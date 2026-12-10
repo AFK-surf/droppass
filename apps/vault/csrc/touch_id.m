@@ -48,7 +48,8 @@ int droppass_touch_save(const char *vault_id, const unsigned char *keys, int len
     // Copy into Keychain's argument without allocating a second plaintext buffer.
     CFDataRef data = CFDataCreateWithBytesNoCopy(kCFAllocatorDefault, keys, length, kCFAllocatorNull);
     OSStatus status = errSecParam;
-    if (control && data) {
+    if (control && data) status = SecItemDelete(item);
+    if (status == errSecSuccess || status == errSecItemNotFound) {
         CFDictionarySetValue(item, kSecAttrAccessControl, control);
         CFDictionarySetValue(item, kSecValueData, data);
         status = SecItemAdd(item, NULL);
@@ -56,7 +57,7 @@ int droppass_touch_save(const char *vault_id, const unsigned char *keys, int len
     if (data) CFRelease(data);
     if (control) CFRelease(control);
     CFRelease(item);
-    return status == errSecSuccess || status == errSecDuplicateItem;
+    return status == errSecSuccess;
 }
 
 void droppass_touch_forget(const char *vault_id) {

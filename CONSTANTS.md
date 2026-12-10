@@ -3,6 +3,7 @@
 | Name | Value | Definition | Necessity | Choice and source |
 | --- | --- | --- | --- | --- |
 | Pion revision | `0fdfa5699427b3e9aaa39ac91f7d421e529d51b0` | [ci.yml:12](.github/workflows/ci.yml#L12) | Reproducible frontend/compiler ABI. | Revision pinned by [Invar CI](https://github.com/AFK-surf/invar/blob/313ae6eeb2f27c25ee996382a5aec0f716debadd/.github/workflows/ci.yml). |
+| CI native libraries | `libgtk-4-dev`, `libepoxy-dev`, `libsqlite3-dev` | [ci.yml](.github/workflows/ci.yml) | Build the native Invar host and link the vault's SQLite adapter for windowless tests. | [Pinned Invar host manifest](https://github.com/AFK-surf/invar/blob/313ae6eeb2f27c25ee996382a5aec0f716debadd/packages/host/pion.toml) and [vault manifest](apps/vault/pion.toml). |
 | CI image | `ubuntu-24.04` | [ci.yml:16](.github/workflows/ci.yml#L16) | The bootstrap script targets Linux x86-64 and requires a C toolchain. | GitHub-hosted Linux image used by the reference Invar Linux CI. |
 | CI deadline | 3 minutes | [ci.yml:17](.github/workflows/ci.yml#L17) | Bounds resource use and enforces the delivery budget. | Pion project CI rule for all consumers. |
 | Slow CI notice | 60 seconds | [ci.yml:63](.github/workflows/ci.yml#L63) | Highlights slowdowns before CI reaches the deadline. | Pion project CI rule for all consumers. |
@@ -52,8 +53,10 @@ The local slice introduces no item-count quota or field-size preference. CBOR de
 
 | Name | Value | Location | Purpose |
 | --- | --- | --- | --- |
-| Service API and access | `/v1/vaults`, 32-byte bearer, canonical CBOR profile 3 | [sync_http.gleam](server/src/droppass/sync_http.gleam), [sync_wire.pion](apps/vault/src/sync_wire.pion) | Versions the sync API. Bootstrap must match the exact wire shape, path vault ID, registered KDF profile, salt, nonce and authentication tag lengths. HKDF derives the bearer from the sync key and the vault ID. |
+| Service API and access | `/v1/vaults`, 32-byte bearer, canonical CBOR profile 3 | [sync_http.gleam](server/src/droppass/sync_http.gleam), [sync_wire.pion](apps/vault/src/sync_wire.pion) | Versions the sync API. Bootstrap must match the exact wire shape, path vault ID, four positive KDF parameters, salt, nonce and authentication tag lengths. HKDF derives the bearer from the sync key and the vault ID. |
 | Automatic snapshot threshold | Compared using persisted encoded bytes. No segment-count threshold. | [sync_state.gleam](server/src/droppass/sync_state.gleam), [sync_store.gleam](server/src/droppass/sync_store.gleam) | Replaces the proposed 128-segment limit. The compactor wakes when the log bytes since the last checkpoint exceed that checkpoint’s size. It publishes only if a new snapshot reduces the bytes a new client must replay. |
+| Removed Wisp request cap | 8,000,000 bytes | [Wisp 2.2.2 connection defaults](https://github.com/gleam-wisp/wisp/blob/v2.2.2/src/wisp/internal.gleam) | Removed from vault registration, append, compact, approval request, response and receive. Mist reads to the end of the framed body. The JSON API still decodes in memory. |
+| JSON request working buffer | 16 KiB | [json_http.gleam](server/src/droppass/json_http.gleam) | One maximum TLS record per read, consistent with the blob stream buffer. Independent of accepted document size. |
 | Individual log segment and blob object | No application file-size quota | [sync_http.gleam](server/src/droppass/sync_http.gleam), [blob_http.gleam](server/src/droppass/blob_http.gleam) | Removes the proposed 16 MiB segment limit. The journal holds encrypted metadata and digest references. Blob bytes stream separately and use the storage provider’s object contract. |
 | Pull unit | One snapshot or one committed log segment per response | [sync_store.gleam](server/src/droppass/sync_store.gleam), [sync_store.pion](apps/vault/src/sync_store.pion) | Removes the proposed 32 MiB and segment-count page budgets. Each response ends at an atomic boundary the desktop can verify, apply and persist as its next cursor. |
 | Blob stream buffer | 16 KiB per service read and desktop hash update. SQLite import uses its configured page size. | [open_loop_s3_http.erl](server/src/open_loop_s3_http.erl), [sync_blobs.pion](apps/vault/src/sync_blobs.pion), [sqlite.c](apps/vault/csrc/sqlite.c) | One maximum TLS record per read and one SQLite page per import write. These are working buffers independent of object length. |
@@ -80,7 +83,7 @@ The local slice introduces no item-count quota or field-size preference. CBOR de
 | Desktop event (4 KiB) | **Replace with 125 bytes.** The largest supported WebSocket control payload is RFC 6455's 125 bytes, and the sync head announcement is shorter. The 4 KiB read buffer remains an I/O chunk only. |
 | Desktop upgrade headers (8 KiB) | **Keep.** Bound the incomplete HTTP upgrade headers while accepting conventional reverse-proxy headers. The authenticated sync events start only after this envelope is parsed. |
 | Desktop HTTP / handshake (15 s) | **Keep.** One inherited bound covers connection establishment, inactive HTTP reads and the total upgrade handshake so an unavailable endpoint can report offline. The server uses the same 15 s deadline to receive the WebSocket authentication frame. The idle authenticated connection has no timeout. |
-| Bootstrap (4 KiB) | **Replace with strict structure.** Accept exactly the deterministic CBOR profile, including path identity, the registered KDF and AEAD byte widths, and the signed public encryption descriptor. The client validates the same shape before deriving keys. |
+| Bootstrap (4 KiB) | **Replace with strict structure.** Accept exactly the deterministic CBOR profile, including path identity, positive KDF parameters, AEAD byte widths, and the public encryption descriptor wire shape. The client verifies the descriptor signature before deriving keys with the stored profile. |
 
 
 ## Remote approval
@@ -90,10 +93,10 @@ The local slice introduces no item-count quota or field-size preference. CBOR de
 | Vault ID and request ID | The vault ID is the first 16 bytes of the SHA-256 hash of the ML-DSA-87 public key, encoded as 32 lowercase hex characters to preserve the existing connect format. Request IDs are independent random 16-byte hex values, matching the existing record identifier width. |
 | Vault bootstrap profile | Profile 3 stores the 32-byte random signing seed under the existing encrypted verifier domain. The 48-byte ciphertext is the seed plus the AES-GCM tag. The public descriptor contains the 2592-byte ML-DSA-87 public key, 1216-byte X25519MLKEM768 recipient share, and 4627-byte signature. The exact 8445-byte CBOR descriptor follows from those three offsets and their deterministic headers. |
 | Hybrid seed derivation | Domain-separated HKDF expands the vault seed to 96 bytes, consumed as a 64-byte ML-KEM seed followed by a 32-byte X25519 seed. The official hybrid package determines the key-share formats and validation. |
-| Approval lifetime | 120 seconds, inherited from the legacy remote approval timeout. Request expiry is signed and AEAD-bound. Redis preserves the original TTL across pending, answered and consumed transitions. |
+| Approval lifetime | 120 seconds, inherited from the legacy remote approval timeout. Request expiry is signed and AEAD-bound. Redis and the single-instance OTP bus preserve the original TTL across pending, answered and consumed transitions. |
 | Collection token | 32 random bytes, separate from agent and vault identity. It prevents unintended collection from an honest relay and grants no decrypting capability. |
 
-The result subscription uses a 32-character base64url prefix of the SHA-256 hash of the vault-scoped Redis key. This fits the same RESP channel envelope as vault sync; it is a wake-up identifier, and collection still checks the separate receipt and durable state.
+The result subscription uses a 32-character base64url prefix of the SHA-256 hash of the vault-scoped approval key. This fits the same RESP channel envelope as vault sync; it is a wake-up identifier, and collection still checks the separate receipt and expiring approval state.
 
 ### Codex OAuth
 
@@ -122,3 +125,76 @@ The result subscription uses a 32-character base64url prefix of the SHA-256 hash
 | IndexedDB name and initial schema | `droppass`, version 1, `encrypted-records` | [encrypted-store.mjs](apps/web/web/encrypted-store.mjs) | Names the origin-local database and its ciphertext record store. | First browser schema for the shared vault wire format. |
 | Browser worker framing | 4-byte result flag and 4-byte byte length, little-endian; 32-byte ASCII vault ID, 32-byte bearer | [web crypto entry](apps/web/crypto/src/lib.pion) | Exchange binary records with the Pion Wasm Worker without converting secret keys to JavaScript objects. | Pion Wasm pointer ABI, existing vault IDs and synchronization bearer output sizes. |
 | Add-field menu geometry | 4 px anchor gap, 200 px width, 300 px maximum height, 4 px padding, 6 px radius | [editor_view.pion](apps/vault/src/editor_view.pion) | Keeps the choices aligned below their trigger and scrollable within the editor. | Legacy Web `web/src/components/ItemDetail/AddFieldDropdown.css` and `web/src/styles/theme.css`. |
+
+## Scanned settings
+
+The CI scanner checks literal timeout, retry and limit settings, explicit pins,
+and body-reading APIs with implicit limits. It reports the path and setting to
+register. Repeated uses of the same setting in one file share a row.
+
+| Source | Setting | Why |
+| --- | --- | --- |
+| `.github/workflows/ci.yml` | `PION_REV 0fdfa5699427b3e9aaa39ac91f7d421e529d51b0` | Compiler pin recorded above. |
+| `.github/workflows/ci.yml` | `timeout-minutes 3` | Single-job Pion deadline. |
+| `.github/workflows/ci.yml` | `elapsed 60` | Pion CI slow-job warning threshold in seconds. |
+| `.github/workflows/ci.yml` | `actions/checkout 11d5960a326750d5838078e36cf38b85af677262` | Existing immutable checkout action. |
+| `.github/workflows/ci.yml` | `actions/cache 0057852bfaa89a56745cba8c7296529d2fc39830` | Existing immutable cache action. |
+| `.github/workflows/ci.yml` | `erlef/setup-beam 54075bcc5e249e4758d363f27d099f55d843f124` | Install the build tools from an immutable action revision. |
+| `.github/workflows/ci.yml` | `otp-version 29.1.2` | Same OTP as the native release pipeline. |
+| `.github/workflows/ci.yml` | `gleam-version 1.19.2` | Same compiler as the native release pipeline. |
+| `.github/workflows/ci.yml` | `rebar3-version 3.27.0` | Compile Mist's Erlang hpack dependency with the same rebar3 version as the native build environment. |
+| `pion.toml` | `rev 313ae6eeb2f27c25ee996382a5aec0f716debadd` | Shared Invar revision paired with the Pion pin. |
+| `apps/vault/pion.toml` | `rev 7d169228bc3a43dc801a65655f70e9ccd96411ec` | Existing date/time formatting package revision. |
+| `apps/cli/src/remote.pion` | `REMOTE_CONNECT_MS 15000` | Reuses the desktop sync HTTP connection budget. |
+| `apps/vault/src/browser_capture.pion` | `http_header_limit 10240` | Farview startup envelope described above. |
+| `apps/vault/src/codex_oauth.pion` | `CODEX_AUTH_TIMEOUT_MS 300000` | Inherited five-minute authorization window. |
+| `apps/vault/src/local_e2e_test.pion` | `E2E_BUDGET_MS 10000` | Guard for the end-to-end fixture described above. |
+| `apps/vault/src/provider_setup.pion` | `PROVIDER_VALIDATE_DEBOUNCE_MS 800.0` | Preserve the legacy form's credential-check debounce. |
+| `apps/vault/src/provider_validation.pion` | `limit 1000` | Existing Anthropic model-list query used for credential validation. |
+| `apps/vault/src/provider_validation_test.pion` | `limit 1000` | Matches the provider route in the local fixture. |
+| `apps/vault/src/sync_e2e_test.pion` | `deadline 20000000L` | Existing 20-second guard for an expected sync or approval event. |
+| `apps/vault/src/sync_e2e_test.pion` | `sleep_ms 10` | Existing poll interval while waiting for a fixture event. |
+| `apps/vault/src/sync_store.pion` | `LIMIT 1` | Select the next durable outbox operation in order. |
+| `apps/vault/src/sync_wire.pion` | `SYNC_HTTP_TIMEOUT_MS 15000` | Inherited desktop HTTP and handshake deadline. |
+| `apps/vault/src/sync_wire.pion` | `max_body_bytes 2147483647L` | Pion Bytes' signed indexing range in place of fetch's implicit body cap. |
+| `packages/core/src/remote_wire.pion` | `REMOTE_APPROVAL_SECONDS 120UL` | Legacy approval lifetime used to sign expiry. |
+| `packages/vault_service/src/timing.pion` | `DEFAULT_TIMEOUT_MINUTES 5` | Existing desktop auto-lock preference. |
+| `packages/vault_service/src/timing.pion` | `SYNC_RECONNECT_MS 1000L` | Existing retry delay for desktop and browser sync. |
+| `scripts/browser-capture-fixture.py` | `timeout 120` | Bound the instrumented browser capture integration run. |
+| `scripts/capture-legacy-auth-details.mjs` | `limit 1000` | Match the legacy Anthropic model-list request. |
+| `scripts/provider-validation-fixture.py` | `limit 1000` | Match the desktop provider request in a loopback fixture. |
+| `scripts/web-e2e.mjs` | `timeout 15000` | Existing guard for UI attachment and asynchronous credential replies. |
+| `scripts/web-e2e.mjs` | `timeout 10000` | Existing guard for UI, approval and decision events. |
+| `scripts/web-e2e.mjs` | `timeout 30000` | Existing guard for cross-device sync and vault startup. |
+| `scripts/web-reference-shots.mjs` | `timeout 5000` | Existing guard for attached controls, focus, dialog and shot state. |
+| `scripts/web-reference-shots.mjs` | `timeout 30000` | Existing guard for Wasm and Invar initialization. |
+| `scripts/web-reference-shots.mjs` | `timeout 750` | Existing short diagnostic lookup after a screenshot failure. |
+| `server/scripts/fetch-beamc.sh` | `--retry 5` | Existing artifact-fetch policy for transient network failures. |
+| `server/scripts/fetch-beamc.sh` | `--connect-timeout 10` | Existing ten-second artifact connection deadline. |
+| `server/scripts/fetch-beamc.sh` | `--speed-limit 10000` | Existing 10,000 bytes/s stalled-download threshold. |
+| `server/scripts/fetch-beamc.sh` | `--speed-time 10` | Existing ten-second observation window for a stalled download. |
+| `server/scripts/fetch-otp-src.sh` | `--retry 5` | Existing artifact-fetch policy for transient network failures. |
+| `server/scripts/fetch-otp-src.sh` | `--connect-timeout 10` | Existing ten-second artifact connection deadline. |
+| `server/src/droppass/json_http.gleam` | `read_chunk_bytes 16_384` | One maximum TLS record per JSON input read. |
+| `server/src/droppass/remote_relay.gleam` | `approval_seconds 120` | Same legacy lifetime as the signed client request. |
+| `server/src/droppass/sync_events.gleam` | `send_after 15_000` | Existing first-frame authentication deadline. |
+| `server/src/open_loop/storage/s3.gleam` | `connect_timeout_ms 10_000` | Existing S3 connection deadline. |
+| `server/src/open_loop/storage/s3.gleam` | `request_timeout_ms 15_000` | Existing S3 request deadline. |
+| `server/src/open_loop_redis_ffi.erl` | `TIMEOUT 1800` | Existing Redis command and subscription deadline. |
+| `server/src/open_loop_redis_ffi.erl` | `HEARTBEAT 5000` | Existing Redis liveness interval. |
+| `server/src/open_loop_redis_ffi.erl` | `timeout 2 * ?TIMEOUT + 500` | Existing startup envelope allows two command budgets and a 500 ms margin. |
+| `server/src/open_loop_redis_ffi.erl` | `backoff 100` | Existing initial Redis reconnect delay in milliseconds. |
+| `server/src/open_loop_s3_http.erl` | `HEADER_LIMIT 10 * 1024` | Existing S3 response header envelope, in bytes. |
+| `server/test/s3_sync.py` | `timeout 25` | Existing loopback HTTP request guard, in seconds. |
+| `server/test/s3_sync.py` | `deadline 25` | Existing readiness guard for MinIO and service startup. |
+| `server/test/s3_sync.py` | `timeout 1` | Existing timeout per readiness probe. |
+| `server/test/s3_sync.py` | `timeout 5` | Existing guard for process teardown and individual async results. |
+| `server/test/s3_sync.py` | `timeout 20` | Existing guard for gated S3 fixture operations. |
+| `server/test/s3_sync.py` | `deadline 20` | Existing guard for compaction and S3 object deletion. |
+| `server/test/s3_sync.py` | `timeout 2` | Existing per-connection Redis fixture guard. |
+| `server/test/s3_sync.py` | `deadline 5` | Existing guard for the Redis subscription fixture. |
+
+The single-instance integration fixture uses 6,000,000 plaintext fixture bytes
+whose Base64 representation and JSON envelope cross the removed Wisp cap. Its
+custom Argon2 fixture uses 8,192 KiB, two passes and one lane to exercise
+non-default values while retaining the protocol's 32-byte derived key.

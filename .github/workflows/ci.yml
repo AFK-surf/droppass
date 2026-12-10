@@ -44,6 +44,20 @@ jobs:
             ~/.cache/pion/git
           key: pion-cas-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-${{ hashFiles('pion.lock', '**/pion.toml', '**/*.pion', '**/*.c') }}
           restore-keys: pion-cas-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-
+      - name: Check constants register
+        run: python3 scripts/check-constants.py
+      - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1
+        with:
+          otp-version: '29.1.2'
+          gleam-version: '1.19.2'
+          rebar3-version: '3.27.0'
+      - name: Check Gleam server
+        working-directory: server
+        run: gleam check
+      - name: Install native vault test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgtk-4-dev libepoxy-dev libsqlite3-dev
       - name: Validate core, native apps and browser entries
         env:
           PION_CACHE_DIR: ${{ runner.temp }}/droppass-pion-cas
@@ -53,6 +67,10 @@ jobs:
           export PION_RT_LIB="$PWD/.pion/out/libpionrt.a"
           .pion/out/pionc2 test packages/core
           .pion/out/pionc2 test packages/vault_service
+          export PIONC="$PWD/.pion/out/pionc2"
+          "$PIONC" test apps/vault --filter Codex
+          "$PIONC" test apps/vault --filter 'relative dates round'
+          python3 scripts/provider-validation-fixture.py
           .pion/out/pionc2 check --target wasm32 packages/core
           .pion/out/pionc2 check apps/cli
           .pion/out/pionc2 check apps/vault/shots

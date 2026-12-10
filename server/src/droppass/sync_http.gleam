@@ -1,3 +1,5 @@
+import droppass/bootstrap
+import droppass/json_http.{type Response, error, reply}
 import droppass/sync_blob_store
 import droppass/sync_codec.{type VaultHead}
 import droppass/sync_state
@@ -8,28 +10,28 @@ import gleam/dynamic/decode.{type Decoder}
 import gleam/http.{Get, Post, Put}
 import gleam/http/request
 import gleam/int
-import gleam/json.{type Json}
+import gleam/json
 import gleam/list
 import gleam/option.{None, Some}
 import gleam/result
 import gleam/string
 import open_loop/storage/port.{type Storage}
-import wisp
+import mist
 
 pub fn handle(
-  req: wisp.Request,
+  req: request.Request(mist.Connection),
   storage: Storage,
   publish: fn(String, Int, Bool) -> Nil,
-) -> wisp.Response {
-  case req.method, wisp.path_segments(req) {
-    Get, ["healthz"] -> response(200, json.object([#("ok", json.bool(True))]))
+) -> Response {
+  case req.method, request.path_segments(req) {
+    Get, ["healthz"] -> reply(200, json.object([#("ok", json.bool(True))]))
     Put, ["v1", "vaults", vault] if vault != "" ->
       with_vault_id(vault, fn() { create(req, storage, vault) })
     Get, ["v1", "vaults", vault, "bootstrap"] ->
       with_vault_id(vault, fn() {
         case sync_store.read_head(storage, vault) {
           Ok(#(head, _)) ->
-            response(
+            reply(
               200,
               json.object([
                 #("bootstrap", sync_codec.encode_bytes(head.bootstrap)),
@@ -58,15 +60,15 @@ pub fn valid_id(value: String) -> Bool {
 
 fn with_vault_id(
   vault: String,
-  handle: fn() -> wisp.Response,
-) -> wisp.Response {
+  handle: fn() -> Response,
+) -> Response {
   case valid_id(vault) {
     True -> handle()
     False -> error(400, "invalid_vault_id")
   }
 }
 
-fn create(req: wisp.Request, storage: Storage, vault: String) -> wisp.Response {
+fn create(req: request.Request(mist.Connection), storage: Storage, vault: String) -> Response {
   case bearer(req) {
     Error(_) -> error(401, "unauthorized")
     Ok(token) ->
@@ -75,17 +77,17 @@ fn create(req: wisp.Request, storage: Storage, vault: String) -> wisp.Response {
         decode.at(["bootstrap"], sync_codec.bytes_decoder()),
         fn(bootstrap) {
           let verifier = crypto.hash(crypto.Sha256, token)
-          case valid_bootstrap(vault, bootstrap) {
+          case bootstrap.valid(vault, bootstrap) {
             True -> {
               case sync_store.create(storage, vault, bootstrap, verifier) {
                 Ok(_) ->
-                  response(201, json.object([#("sequence", json.int(0))]))
+                  reply(201, json.object([#("sequence", json.int(0))]))
                 Error(sync_store.Backend(port.PreconditionFailed)) ->
                   case sync_store.read_head(storage, vault) {
                     Ok(#(head, _)) if head.bootstrap == bootstrap ->
                       case crypto.secure_compare(verifier, head.verifier) {
                         True ->
-                          response(
+                          reply(
                             200,
                             json.object([
                               #("sequence", json.int(head.state.sequence)),
@@ -105,27 +107,11 @@ fn create(req: wisp.Request, storage: Storage, vault: String) -> wisp.Response {
   }
 }
 
-// Deterministic CBOR for [version, id, salt, KDF profile, verifier].
-// Profile 3 fixes Argon2id 65536 KiB, 3 passes, 4 lanes, and a 32-byte key.
-// The encrypted signing seed has a 12-byte nonce and 32-byte seed plus 16-byte tag.
-fn valid_bootstrap(vault: String, bootstrap: BitArray) -> Bool {
-  case bootstrap {
-    <<
-      0x86, 3, 0x78, 32, id:bytes-size(32), 0x50, _:bytes-size(16),
-      0x84, 0x1a, 65536:size(32), 3, 4, 0x18, 32,
-      0x82, 0x4c, _:bytes-size(12), 0x58, 48, _:bytes-size(48),
-      0x59, 8445:size(16), 0x83, 0x59, 2592:size(16), _:bytes-size(2592),
-      0x59, 1216:size(16), _:bytes-size(1216), 0x59, 4627:size(16), _:bytes-size(4627)
-    >> -> id == bit_array.from_string(vault)
-    _ -> False
-  }
-}
-
 pub fn authorize(
   req: request.Request(body),
   storage: Storage,
   vault: String,
-) -> Result(Int, wisp.Response) {
+) -> Result(Int, Response) {
   authorize_head(req, storage, vault) |> result.map(fn(head) { head.state.sequence })
 }
 
@@ -133,7 +119,7 @@ pub fn authorize_head(
   req: request.Request(body),
   storage: Storage,
   vault: String,
-) -> Result(VaultHead, wisp.Response) {
+) -> Result(VaultHead, Response) {
   use token <- result.try(
     bearer(req) |> result.replace_error(error(401, "unauthorized")),
   )
@@ -151,7 +137,7 @@ pub fn authorize_event_bearer(
   |> result.replace_error(Nil)
 }
 
-fn authorize_token(storage: Storage, vault: String, token: BitArray) -> Result(VaultHead, wisp.Response) {
+fn authorize_token(storage: Storage, vault: String, token: BitArray) -> Result(VaultHead, Response) {
   use #(head, _) <- result.try(
     sync_store.read_head(storage, vault) |> result.map_error(sync_error),
   )
@@ -177,12 +163,12 @@ fn decode_bearer(value: String) -> Result(BitArray, Nil) {
 }
 
 fn authorized(
-  req: wisp.Request,
+  req: request.Request(mist.Connection),
   storage: Storage,
   vault: String,
   action: String,
   publish: fn(String, Int, Bool) -> Nil,
-) -> wisp.Response {
+) -> Response {
   case req.method, action {
     Post, "append" ->
       with_body(req, append_decoder(), fn(request) {
@@ -201,7 +187,7 @@ fn authorized(
               )
             {
               Ok(result) -> {
-                response(
+                reply(
                   200,
                   json.object([
                     #("sequence", json.int(result.sequence)),
@@ -215,14 +201,14 @@ fn authorized(
       })
     Get, "pull" -> {
       let after =
-        list.key_find(wisp.get_query(req), "after") |> result.try(int.parse)
+        list.key_find(result.unwrap(request.get_query(req), []), "after") |> result.try(int.parse)
       case after {
         Error(_) -> error(400, "invalid_cursor")
         Ok(after) ->
           case sync_store.pull(storage, vault, after) {
             Error(error) -> sync_error(error)
             Ok(pull) ->
-              response(
+              reply(
                 200,
                 json.object([
                   #("head", json.int(pull.head)),
@@ -247,7 +233,7 @@ fn authorized(
           True ->
             case sync_store.compact(storage, vault, snapshot) {
               Ok(through) ->
-                response(200, json.object([#("through", json.int(through))]))
+                reply(200, json.object([#("through", json.int(through))]))
               Error(error) -> sync_error(error)
             }
         }
@@ -278,25 +264,17 @@ fn valid_mutation(mutation: sync_state.Mutation) -> Bool {
 }
 
 fn with_body(
-  req: wisp.Request,
+  req: request.Request(mist.Connection),
   decoder: Decoder(a),
-  next: fn(a) -> wisp.Response,
-) -> wisp.Response {
-  case wisp.read_body_bits(req) {
-    Error(_) -> error(413, "body_too_large")
-    Ok(bits) ->
-      case bit_array.to_string(bits) {
-        Error(_) -> error(400, "invalid_json")
-        Ok(raw) ->
-          case json.parse(raw, decoder) {
-            Ok(value) -> next(value)
-            Error(_) -> error(400, "invalid_json")
-          }
-      }
+  next: fn(a) -> Response,
+) -> Response {
+  case json_http.read(req, decoder) {
+    Ok(value) -> next(value)
+    Error(_) -> error(400, "invalid_json")
   }
 }
 
-fn sync_error(err: sync_store.SyncError) -> wisp.Response {
+fn sync_error(err: sync_store.SyncError) -> Response {
   case err {
     sync_store.Backend(port.NotFound) -> error(404, "not_found")
     sync_store.MissingBlob -> error(409, "missing_blob")
@@ -309,12 +287,4 @@ fn sync_error(err: sync_store.SyncError) -> wisp.Response {
     sync_store.Backend(_) | sync_store.InvalidObject(_) ->
       error(503, "storage_unavailable")
   }
-}
-
-fn error(status: Int, code: String) -> wisp.Response {
-  response(status, json.object([#("error", json.string(code))]))
-}
-
-fn response(status: Int, body: Json) -> wisp.Response {
-  wisp.json_response(json.to_string(body), status)
 }
