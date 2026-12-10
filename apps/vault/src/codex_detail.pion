@@ -1,0 +1,99 @@
+import "json"
+import "ui"
+import "view"
+
+fn codex_usage_field(key : String) -> Bool {
+  ["usage_summary", "last_usage_sync_at", "has_credits", "credits_balance", "primary_used_percent",
+    "primary_reset_at", "primary_window_seconds", "secondary_used_percent", "secondary_reset_at",
+    "secondary_window_seconds"].contains(key)
+}
+
+fn item_inline_field(item : ItemSummary, key : String) -> String {
+  for field in item.fields {
+    if field.key == key { return field.value.unwrap_or("") }
+  }
+  ""
+}
+
+fn field_seconds(item : ItemSummary, key : String) -> Int64 {
+  date_seconds(item_inline_field(item, key)).unwrap_or(0L)
+}
+
+fn remaining_reset_label(reset : Int64) -> String {
+  if reset <= 0L { return "" }
+  let seconds = reset - unix_seconds()
+  if seconds <= 0L { return "now" }
+  if seconds < 60L { return "<1m" }
+  short_date_distance(seconds)
+}
+
+fn codex_combined_date(timestamp : Int64) -> String {
+  let relative = remaining_reset_label(timestamp)
+  if relative == "" { return "" }
+  let absolute = local_absolute_date(timestamp, false)
+  if absolute == "" { relative } else { relative + " · " + absolute }
+}
+
+fn codex_detail_window(item : ItemSummary, key : String, fallback : String) -> (String, String, String) {
+  let used = item_inline_field(item, key + "_used_percent")
+  let span = field_seconds(item, key + "_window_seconds")
+  let (label, percent) = match json::parse(used) {
+    Ok(.JInt(value)) => codex_quota_label(value as Double, span, fallback)
+    Ok(.JFloat(value)) => codex_quota_label(value, span, fallback)
+    _ => (fallback, "")
+  }
+  (label, percent, codex_combined_date(field_seconds(item, key + "_reset_at")))
+}
+
+#render_thread
+fn codex_usage_cell(parent : view::View, row : (String, String, String)) -> Unit {
+  <ui::Col in={parent} grow={1.0} min_width={0.0} gap={2.0} radius={6.0} ref_view={fn(cell : view::View) -> Unit {
+    let _ = cell.basis(view::Live::Is(Some(0.0))).padding(view::Live::Is((8.0, 6.0, 8.0, 6.0)))
+    settings_subtle_border(cell)
+  }}>
+    <DesktopText text={field_label_upper(row.0)} size={10.0} weight={600} tracking={0.08} color=>{ legacy_text_tertiary() } />
+    if row.1 != "" { <DesktopText text={row.1} size={12.0} line_height={1.45} /> }
+    if row.2 != "" { <DesktopText text={row.2} size={11.0} line_height={1.45} color=>{ ui::tree_theme().muted } /> }
+  </ui::Col>
+}
+
+#render_thread
+fn codex_detail_usage(parent : view::View, item : ItemSummary) -> Unit {
+  let balance = item_inline_field(item, "credits_balance")
+  let last = field_seconds(item, "last_usage_sync_at")
+  let primary = codex_detail_window(item, "primary", "5h")
+  let secondary = codex_detail_window(item, "secondary", "Weekly")
+  if balance == "" && last <= 0L && primary.1 == "" && primary.2 == "" && secondary.1 == "" && secondary.2 == "" { return }
+  let cells : Array[(String, String, String)] = []
+  for row in [("Credits", balance, ""), primary, secondary] {
+    if row.1 != "" || row.2 != "" { cells.push(row) }
+  }
+  <ui::Col in={parent} gap={10.0} pad={10.0} radius={6.0} ref_view={fn(card : view::View) -> Unit {
+    settings_subtle_border(card)
+    let _ = card.margin(view::Live::Is((0.0, 10.0, 0.0, 0.0)))
+  }}>
+    <ui::Row align={.Middle} gap={8.0}>
+      <DesktopText text="usage" size={11.0} color=>{ legacy_text_tertiary() } />
+      <ui::Spacer />
+      if last > 0L {
+        <DesktopText text={field_label_upper("Synced " + codex_combined_date(last))} size={10.0} weight={600} tracking={0.08} color=>{ legacy_text_tertiary() } />
+      }
+    </ui::Row>
+    <ui::Col ref_view={fn(grid : view::View) -> Unit {
+      grid.switch_by(fn() { grid.window_w() <= 720.0 }, fn(list : view::View, narrow : Bool) -> Unit {
+        let _ = list.gap(view::Live::Is(8.0))
+        if narrow {
+          for cell in cells { codex_usage_cell(list, cell) }
+        } else {
+          for i in 0..<(cells.length() + 1) / 2 {
+            <ui::Row in={list} gap={8.0} ref_view={fn(row : view::View) -> Unit {
+              codex_usage_cell(row, cells[i * 2])
+              if i * 2 + 1 < cells.length() { codex_usage_cell(row, cells[i * 2 + 1]) }
+              else { <ui::Spacer in={row} /> }
+            }} />
+          }
+        }
+      })
+    }} />
+  </ui::Col>
+}

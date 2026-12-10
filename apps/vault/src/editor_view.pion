@@ -3,17 +3,28 @@ import "signals"
 import "ui"
 import "view"
 
+fn add_modal_width(window_width : Double, compact : Bool) -> Double {
+  if compact { min_d(420.0, window_width - 24.0) } else { min_d(820.0, window_width - 48.0) }
+}
+
+fn add_modal_max_height(window_height : Double, compact : Bool) -> Double {
+  if compact { window_height - 24.0 } else { min_d(720.0, window_height - 48.0) }
+}
+
 #render_thread
 fn editor(
   parent : view::View, worker : ui::Worker[AppCommand, AppEvent], editing : signals::Signal[Bool],
-  item : Option[ItemSummary], inline_draft : signals::Signal[Bool], reveal : signals::Signal[Option[(FieldReadDestination, String, String, String)]],
+  draft_inspection : DraftInspectionView, connections : ProviderConnectionView, item : Option[ItemSummary], inline_draft : signals::Signal[Bool], reveal : signals::Signal[Option[(FieldReadDestination, String, String, String)]],
+  initial_method~ : String = "",
 ) -> Unit {
   let service = signals::signal(if item.is_some() { "Edit Item" } else { "" })
   let template = signals::signal(if item.is_some() { "edit" } else { "" })
+  let selected_method : signals::Signal[String] = signals::signal("")
   let menu = signals::signal(false)
   let entry = ui::Field::new()
   let url = ui::Field::new()
   let tags = ui::Field::new()
+  let provider_token = ui::Field::new()
   let fields : Array[(String, String, String, ui::Field, signals::Signal[Option[(String, DraftValue)]])] = []
   let field_ids : signals::Signal[ImmArray[Int]] = signals::signal([])
   let add = fn(key : String, kind : String, label : String, initial : String) -> Unit {
@@ -35,6 +46,37 @@ fn editor(
     reveal.set(None)
     for field in fields { field.3.set(""); field.4.set(None) }
     field_ids.set([])
+    provider_token.set("")
+  }
+  let choose_method = fn(method : DesktopAuthMethod) -> Unit {
+    clear_values()
+    selected_method.set(method.id)
+    url.set(method.default_url)
+    if method.id == "website-manual" || method.id == "generic-manual" {
+      entry.set(if method.id == "website-manual" { method.name } else { "" })
+      template.set(if method.id == "generic-manual" { "custom" } else { method.id })
+      inline_draft.set(true)
+    } else if method.id == "openai-codex-oauth" {
+      entry.set("")
+      connections.codex.set(("", ""))
+      template.set("codex")
+    } else if method.token_field_key == "storage_state" {
+      entry.set("")
+      connections.capture.set(("", ""))
+      template.set("browser")
+    } else if provider_setup(method.id).is_some() {
+      entry.set("")
+      template.set("provider-setup")
+    } else {
+      entry.set(method.name)
+      for key in method.field_keys { add(key, auth_method_field_kind(key), auth_method_field_label(key, method=method.id), "") }
+      template.set("provider-fields")
+      inline_draft.set(true)
+    }
+  }
+  if desktop_auth_method(Some(initial_method)) is Some(method) {
+    service.set(method.service)
+    choose_method(method)
   }
   let save = fn(_ : String) -> Unit {
     if entry.text().trim() == "" { return }
@@ -56,7 +98,13 @@ fn editor(
       let value = part.trim()
       if value != "" && !labels.contains(value) { labels.push(value) }
     }
-    let draft = ItemDraft::{ name: entry.text(), url: url.text(), tags: labels.to_imm(), fields: values.to_imm() }
+    let auth_method = match template.untracked() {
+      "custom" => Some("generic-manual")
+      "website-manual" => Some("website-manual")
+      "provider-fields" => Some(selected_method.untracked())
+      _ => None
+    }
+    let draft = ItemDraft::{ auth_method, name: entry.text(), url: url.text(), tags: labels.to_imm(), fields: values.to_imm() }
     let _ = worker.send(match item {
       Some(current) => .ModifyItem(current.id, .Edit(draft))
       None => .Save(draft)
@@ -66,7 +114,13 @@ fn editor(
     editing.set(false)
   }
   let creating = item.is_none()
-  let close = fn() -> Unit { clear_values(); inline_draft.set(false); editing.set(false) }
+  let close = fn() -> Unit {
+    if template.untracked() == "browser" { let _ = worker.send(.DiscardCapture) }
+    clear_values()
+    inline_draft.set(false)
+    editing.set(false)
+  }
+  let provider_flow = fn() -> Bool { ["provider-setup", "browser", "codex"].contains(template.get()) }
   let inline = fn() -> Bool { !creating || inline_draft.get() }
   let compact = fn() -> Bool { parent.window_w() <= COMPACT_WIDTH }
   <ui::Col in={parent} gap={8.0} bg_by=>{ if inline() { legacy_primary() } else { legacy_elevated() } }
@@ -89,14 +143,16 @@ fn editor(
             (Some(if compact() { 0.0 } else { desktop_sidebar_width(w) + desktop_list_width(w) }),
               Some(0.0), Some(0.0), Some(0.0))
           } else {
-            let margin = if compact() { (w - min_d(420.0, w - 24.0)) / 2.0 } else { (w - min_d(820.0, w - 48.0)) / 2.0 }
+            let margin = (w - add_modal_width(w, compact())) / 2.0
             if service.get() == "" {
-              let vertical = if compact() { 12.0 } else { (h - min_d(720.0, h - 48.0)) / 2.0 }
+              let vertical = if compact() { 12.0 } else { (h - add_modal_max_height(h, false)) / 2.0 }
               (Some(margin), Some(vertical), Some(margin), Some(vertical))
             } else {
               (Some(margin), None, Some(margin), if compact() { Some(12.0) } else { None })
             }
           }
+        })).max_height(view::Live::By(fn() {
+          if inline() { None } else { Some(add_modal_max_height(parent.window_h(), compact())) }
         })).edge(view::Live::By(fn() {
           if inline() { (0.0, ui::rgba(0, 0, 0, 0)) }
           else { (1.0, desktop_neutral(ui::rgba(0, 0, 0, 31), ui::rgba(255, 255, 255, 31))) }
@@ -108,7 +164,7 @@ fn editor(
         })).on_press(fn() {})
       } else { let _ = card.fill() }
     }}>
-    <ui::Show when=>{ creating && template.get() == "" && parent.window_w() <= COMPACT_WIDTH }>
+    <ui::Show when=>{ creating && (template.get() == "" || provider_flow()) && parent.window_w() <= COMPACT_WIDTH }>
       <ui::Row align={.Middle} ref_view={fn(handle : view::View) -> Unit {
         let _ = handle.margin(view::Live::Is((0.0, 0.0, 0.0, 4.0)))
       }}>
@@ -124,8 +180,15 @@ fn editor(
           <DesktopText text=>{ if service.get() == "" { "CREATE" } else { "SERVICE" } }
             size={10.0} weight={500} color=>{ legacy_text_tertiary() } />
         </ui::Show>
+        <ui::Show when=>{ provider_flow() }>
+          <DesktopText text="CONNECTION" size={10.0} weight={500} color=>{ legacy_text_tertiary() } />
+        </ui::Show>
         <ui::Show when=>{ !inline() }>
-          <DesktopText text=>{ if service.get() == "" { "New Secret" } else { service.get() } } size={16.0} weight={600} />
+          <DesktopText text=>{
+            if provider_flow() {
+              match desktop_auth_method(Some(selected_method.get())) { Some(method) => method.name; None => service.get() }
+            } else if service.get() == "" { "New Secret" } else { service.get() }
+          } size={16.0} weight={600} />
         </ui::Show>
         <ui::Show when={inline}>
           <DesktopText text="EDITING" size={10.0} weight={500} color=>{ legacy_text_tertiary() } />
@@ -150,7 +213,9 @@ fn editor(
             icon_action(group, "Close", "X", 18.0, close, field_control=true)
           }} />
         }} />
-      <ui::Show in={header} when=>{ !creating || template.get() != "" }>
+      <ui::Show in={header} when=>{ provider_flow() }
+        children={fn(actions : view::View) -> Unit { icon_action(actions, "Close", "X", 18.0, close, field_control=true) }} />
+      <ui::Show in={header} when=>{ !creating || (template.get() != "" && !provider_flow()) }>
         <ui::Row gap={6.0} ref_view={fn(actions : view::View) -> Unit {
           detail_toolbar_action(actions, "Cancel", close)
           detail_toolbar_action(actions, "Save", fn() { save("") }, primary=true, disabled=fn() { entry.text().trim() == "" })
@@ -184,7 +249,7 @@ fn editor(
                         let _ = cell.width(view::Live::By(fn() {
                           let width = parent.window_w()
                           Some(if width <= COMPACT_WIDTH { min_d(420.0, width - 24.0) - 26.0 }
-                            else { (min_d(820.0, width - 48.0) - 42.0) / 2.0 })
+                            else { (add_modal_width(width, false) - 42.0) / 2.0 })
                         }))
                         service_picker_card(cell, choice, fn() {
                           service.set(choice.name)
@@ -208,14 +273,14 @@ fn editor(
               .wraps(view::Live::By(fn() { if compact() { None } else { Some(8.0) } }))
             let method_width = fn() {
               let w = parent.window_w()
-              if compact() { min_d(420.0, w - 24.0) - 24.0 } else { (min_d(820.0, w - 48.0) - 40.0) / 2.0 }
+              if compact() { add_modal_width(w, true) - 24.0 } else { (add_modal_width(w, false) - 40.0) / 2.0 }
             }
             for method in DESKTOP_PROVIDER_METHODS {
-              if method.0 == stage.0 {
+              if method.service == stage.0 {
                 <ui::Col in={methods} shrink={0.0} ref_view={fn(cell : view::View) -> Unit {
                   let _ = cell.width(view::Live::By(fn() { Some(method_width()) }))
-                  service_picker_card(cell, DesktopService::{ ..provider, name: method.1 }, fn() {},
-                    description=method.2, unavailable=true)
+                  service_picker_card(cell, DesktopService::{ ..provider, name: method.name },
+                    fn() { choose_method(method) }, description=method.description)
                 }} />
               }
             }
@@ -235,6 +300,25 @@ fn editor(
             let _ = foot.row(view::Live::By(fn() { !compact() })).lies_along(view::Live::Is(.End))
             let _ = desktop_button(foot, "Back", fn() { service.set("") })
           }} />
+        } else if stage.1 == "provider-setup" {
+          if desktop_auth_method(Some(selected_method.untracked())) is Some(method) && provider_setup(method.id) is Some(config) {
+            let scroll = ui::scroll_box(section, fn(content : view::View) -> Unit {
+              provider_setup_view(content, worker, method, config, entry, provider_token, fn() {
+                clear_values()
+                template.set("")
+              }, close, draft_inspection)
+            }, fill=false)
+            let _ = scroll.max_height(view::Live::By(fn() { Some(add_modal_max_height(parent.window_h(), compact()) - (if compact() { 64.0 } else { 76.0 })) }))
+          }
+        } else if stage.1 == "browser" {
+          if desktop_auth_method(Some(selected_method.untracked())) is Some(method) {
+            browser_setup_view(section, worker, method, entry, url, connections.capture, fn() {
+              let _ = worker.send(.DiscardCapture)
+              template.set("")
+            }, close)
+          }
+        } else if stage.1 == "codex" {
+          codex_setup_view(section, worker, entry, connections.codex, fn() { template.set("") }, close)
         } else {
           <ui::Row in={section} gap={10.0} align={.Middle} ref_view={fn(name_row : view::View) -> Unit {
             <ui::Col in={name_row} width={40.0} height={40.0} center radius={6.0} bg_by={legacy_soft}
@@ -254,10 +338,23 @@ fn editor(
             <DesktopText text="auth method" size={11.0} color=>{ legacy_text_tertiary() } />
             <ui::Row gap={8.0} align={.Middle} pad_x={11.0} min_height={34.0} radius={6.0} ref_view={fn(method : view::View) -> Unit {
               settings_subtle_border(method)
-              let provider = desktop_service_for_url(signals::untracked(fn() { url.text() }))
+              let method_id = match stage.1 {
+                "custom" => Some("generic-manual")
+                "website-manual" => Some("website-manual")
+                "provider-fields" => Some(selected_method.untracked())
+                _ => match item { Some(current) => current.auth_method; None => None }
+              }
+              let chosen = desktop_auth_method(method_id)
+              let provider = match chosen {
+                Some(known) => desktop_service_named(known.service)
+                None => desktop_service_for_url(signals::untracked(fn() { url.text() }))
+              }
+              let label = match chosen {
+                Some(known) => known.service + " · " + known.name
+                None => if item is Some(current) && current.url == "" { "Custom · Custom Secret" } else { "No auth method" }
+              }
               desktop_icon(method, provider.icon, 16.0, fn() { desktop_service_color(provider, 255) })
-              <DesktopText in={method} text={if stage.1 == "custom" || (item is Some(current) && current.url == "") { "Custom · Custom Secret" }
-                else { "No auth method" }} size={13.0} weight={500} lines={1} />
+              <DesktopText in={method} text={label} size={13.0} weight={500} lines={1} />
             }} />
           </ui::Col>
           <DesktopText in={section} text="fields" size={11.0} color=>{ legacy_text_tertiary() } />

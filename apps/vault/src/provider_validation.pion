@@ -1,0 +1,207 @@
+import "fetch"
+import "json"
+
+fn provider_json_string(value : json::JsonValue, key : String) -> Option[String] {
+  if json::obj_get(value, key) is Some(field) {
+    if json::as_str(field) is Some(text) && text != "" { return Some(text) }
+  }
+  None
+}
+
+fn provider_probe_endpoint(method : String) -> Option[String] {
+  match method {
+    "openai-api-key" => Some("https://api.openai.com/v1/models")
+    "anthropic-api-key" => Some("https://api.anthropic.com/v1/models?limit=1000")
+    "linear-api-key" => Some("https://api.linear.app/graphql")
+    "notion-integration-token" => Some("https://api.notion.com/v1/users/me")
+    "vercel-api-token" => Some("https://api.vercel.com/v2/user")
+    "sentry-auth-token" => Some("https://sentry.io/api/0/auth/")
+    "github-pat" => Some("https://api.github.com/user")
+    _ => None
+  }
+}
+
+fn provider_probe(
+  world : World, method : String, endpoint : String, token : String, post~ : String = "",
+) -> Result[(json::JsonValue, fetch::Response), String] {
+  if token.trim() == "" { return Err("Enter a credential first") }
+  let req = fetch::request(if method == "linear-api-key" || post != "" { "POST" } else { "GET" }, endpoint)
+  if endpoint.starts_with("http://127.0.0.1:") { fetch::allow_http(req) }
+  let headers : ImmArray[(String, String)] = match method {
+    "anthropic-api-key" => [("x-api-key", token), ("anthropic-version", "2023-06-01")]
+    "linear-api-key" => [("Authorization", token), ("Content-Type", "application/json")]
+    "notion-integration-token" => [("Authorization", "Bearer " + token), ("Notion-Version", "2022-06-28")]
+    "github-pat" => [("Authorization", "Bearer " + token), ("Accept", "application/vnd.github+json"), ("User-Agent", "droppass"), ("X-GitHub-Api-Version", "2022-11-28")]
+    _ => [("Authorization", "Bearer " + token)]
+  }
+  for header in headers {
+    if fetch::set_header(req, header.0, header.1) is Err(_) { return Err("Invalid provider credential") }
+  }
+  if method == "linear-api-key" {
+    fetch::set_body_string(req, "{\"query\":\"query { viewer { id name email avatarUrl } teams { nodes { id name key } } }\"}")
+  }
+  if post != "" {
+    let _ = fetch::set_header(req, "Content-Type", "application/json")
+    fetch::set_body_string(req, post)
+  }
+  let response = match fetch::send(world, req) {
+    Ok(value) => value
+    Err(_) => return Err("Could not reach the provider")
+  }
+  if response.status == 401 || response.status == 403 { return Err("The provider rejected this credential") }
+  if response.status != 200 { return Err("Provider request failed (" + response.status.to_string() + ")") }
+  match json::parse(response.body.to_string()) {
+    Ok(.JObj(value)) => Ok((.JObj(value), response))
+    _ => Err("Invalid provider response"),
+  }
+}
+
+fn provider_probe_input(
+  world : World, root : String, session : Session, id : String,
+) -> Result[Option[(Int64, String, String, String)], String] {
+  let vault = match session.vault { Some(value) => value; None => return Ok(None) }
+  let dir = active_directory(root, session)?
+  let entry = match resolve_item(list_items(world, dir, vault)?, id, true) {
+    Some(value) => value
+    None => return Ok(None)
+  }
+  if desktop_auth_method(entry.auth_method) is Some(method) && provider_probe_endpoint(method.id) is Some(endpoint) {
+    let bytes = read_field(world, dir, vault, entry, method.token_field_key)?
+    return Ok(Some((session.epoch, method.id, endpoint, bytes.to_string())))
+  }
+  Ok(None)
+}
+
+#derive(Eq)
+
+struct ProviderDetails {
+  display_name : String
+  subtitle : String
+  expiration : String
+  groups : ImmArray[(String, ImmArray[String])]
+}
+
+fn provider_value(value : json::JsonValue, key : String) -> json::JsonValue {
+  json::obj_get(value, key).unwrap_or(.JNull)
+}
+
+fn provider_strings(value : json::JsonValue, field : String) -> ImmArray[String] {
+  let strings : Array[String] = []
+  if value is .JArr(items) {
+    for item in items {
+      let text = if field == "" { json::as_str(item) } else { provider_json_string(item, field) }
+      if text is Some(found) && found != "" { strings.push(found) }
+    }
+  }
+  strings.sort()
+  strings.to_imm()
+}
+
+fn provider_related_url(primary : String, official : String, path : String) -> String {
+  if primary.starts_with("http://127.0.0.1:") { "http://" + primary.split("/")[2] + path }
+  else { official + path }
+}
+
+fn inspect_provider(world : World, method : String, endpoint : String, token : String) -> Result[String, String] {
+  let details = provider_details(world, method, endpoint, token)?
+  Ok(details.display_name)
+}
+
+fn provider_details(world : World, method : String, endpoint : String, token : String) -> Result[ProviderDetails, String] {
+  let (value, response) = provider_probe(world, method, endpoint, token)?
+  let empty = ProviderDetails::{ display_name: "", subtitle: "", expiration: "", groups: [] }
+  match method {
+    "openai-api-key" | "anthropic-api-key" => {
+      let models = provider_strings(provider_value(value, "data"), "id")
+      let mut name = "API Key"
+      if method == "openai-api-key" {
+        if fetch::header(response, "openai-organization") is Some(org) && org != "" { name = org }
+        else {
+          let address = provider_related_url(endpoint, "https://api.openai.com", "/v1/me")
+          if provider_probe(world, method, address, token) is Ok((me, _)) {
+            name = provider_json_string(me, "name").unwrap_or(provider_json_string(me, "id").unwrap_or(name))
+          }
+        }
+      }
+      Ok(ProviderDetails::{ ..empty, display_name: name, subtitle: models.length().to_string() + " models available", groups: [("", models)] })
+    }
+    "linear-api-key" => {
+      if provider_value(value, "errors") is .JArr(errors) && errors.length() > 0 {
+        if provider_json_string(errors[0], "message").unwrap_or("").contains("`read` required") {
+          return Ok(ProviderDetails::{ ..empty, display_name: "Write-only API Key", groups: [("", ["Write-only"])] })
+        }
+        return Err("Could not validate the Linear credential")
+      }
+      let data = provider_value(value, "data")
+      let viewer = provider_value(data, "viewer")
+      if !(viewer is .JObj(_)) { return Err("Invalid API key") }
+      let teams = provider_strings(provider_value(provider_value(data, "teams"), "nodes"), "name")
+      Ok(ProviderDetails::{ ..empty, display_name: provider_json_string(viewer, "name").unwrap_or("Linear User"),
+        subtitle: provider_json_string(viewer, "email").unwrap_or(""), groups: [("Teams", teams)] })
+    }
+    "notion-integration-token" => {
+      let labels : Array[String] = []
+      let capabilities : Array[String] = []
+      if provider_json_string(provider_value(value, "bot"), "workspace_name") is Some(workspace) { labels.push(workspace) }
+      let search = provider_related_url(endpoint, "https://api.notion.com", "/v1/search")
+      if provider_probe(world, method, search, token, post="{\"page_size\":100}") is Ok((result, _)) {
+        capabilities.push("Read content")
+        if provider_value(result, "results") is .JArr(pages) {
+          let more = json::as_bool(provider_value(result, "has_more")).unwrap_or(false)
+          labels.push(pages.length().to_string() + (if more { "+" } else { "" }) + " pages connected")
+        }
+      }
+      let users = provider_related_url(endpoint, "https://api.notion.com", "/v1/users?page_size=1")
+      if provider_probe(world, method, users, token) is Ok(_) { capabilities.push("Read users") }
+      Ok(ProviderDetails::{ ..empty, display_name: provider_json_string(value, "name").unwrap_or("Integration"),
+        subtitle: labels.join(" · "), groups: [("Capabilities", capabilities.to_imm())] })
+    }
+    "vercel-api-token" => {
+      let user = json::obj_get(value, "user").unwrap_or(value)
+      let name = provider_json_string(user, "username").unwrap_or(provider_json_string(user, "name").unwrap_or("Vercel User"))
+      let address = provider_related_url(endpoint, "https://api.vercel.com", "/v5/user/tokens")
+      let scopes : Array[String] = []
+      let mut expiration = ""
+      if provider_probe(world, method, address, token) is Ok((result, _)) && provider_value(result, "tokens") is .JArr(tokens) {
+        let suffix = token.slice(if token.length() > 6 { token.length() - 6 } else { 0 }, token.length())
+        for candidate in tokens {
+          if provider_json_string(candidate, "suffix") != Some(suffix) { continue }
+          expiration = codex_number_text(json::obj_get(candidate, "expiresAt")).unwrap_or("")
+          for kind in provider_strings(provider_value(candidate, "scopes"), "type") {
+            scopes.push(if kind == "team" { "Team access" } else if kind == "user" { "User access" } else { kind })
+          }
+          break
+        }
+      }
+      Ok(ProviderDetails::{ display_name: name, subtitle: provider_json_string(user, "email").unwrap_or(""), expiration,
+        groups: [("Scopes", scopes.to_imm())] })
+    }
+    "sentry-auth-token" => {
+      let user = provider_value(value, "user")
+      let email = provider_json_string(user, "email").unwrap_or("")
+      let name = provider_json_string(user, "name").unwrap_or(if email == "" { "Sentry User" } else { email })
+      Ok(ProviderDetails::{ ..empty, display_name: name, subtitle: email,
+        groups: [("Scopes", provider_strings(provider_value(value, "scopes"), ""))] })
+    }
+    "github-pat" => {
+      let scopes : Array[String] = []
+      for raw in fetch::header(response, "x-oauth-scopes").unwrap_or("").split(",") {
+        let permission = raw.trim()
+        if permission != "" { scopes.push(permission) }
+      }
+      let expiration = fetch::header(response, "github-authentication-token-expiration").unwrap_or("")
+      let token_type = if token.starts_with("github_pat_") { "Fine-grained token" }
+        else if token.starts_with("ghp_") || fetch::header(response, "x-oauth-scopes").is_some() { "Classic token" }
+        else { "" }
+      let labels : Array[String] = []
+      if provider_json_string(value, "name") is Some(name) { labels.push(name) }
+      if token_type != "" { labels.push(token_type) }
+      if expiration == "" { labels.push("No expiration") }
+      Ok(ProviderDetails::{ display_name: provider_json_string(value, "login").unwrap_or("GitHub"),
+        subtitle: labels.join(" · "),
+        expiration,
+        groups: [("Scopes", scopes.to_imm())] })
+    }
+    _ => Err("This provider has no verification endpoint"),
+  }
+}

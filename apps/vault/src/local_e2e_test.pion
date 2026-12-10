@@ -119,6 +119,9 @@ fn exercise_vault(
   t.type_text("example-vault-password")
   t.click(.Button, label="Create Vault", disabled=false)
   add_fixture(t, "Example workspace", "fixture item value")
+  click_text(t, "Example workspace")
+  let _ = wait_visible(t, "Created")
+  debug_assert(t.find("Updated").is_none(), "A new item only records Created")
 
   let connected = cli_start(world, binary, dir, [
     "connect", "local", "--agent-name", "Fixture Agent", "--agent-description", "Reads an example item",
@@ -274,17 +277,17 @@ fn exercise_vault(
   let _ = wait_visible(t, "Concurrent A")
 }
 
-fn verify_idle_lock(catalog : VaultCatalog, vault : UnlockedVault) -> Unit {
+fn verify_idle_lock(world : World, catalog : VaultCatalog, vault : UnlockedVault) -> Unit {
   let settings = desktop_defaults()
   let idle_us = settings.auto_lock_minutes.to_int64() * SECONDS_PER_MINUTE * 1000000L
   let state = Mutex::new(Session::{
-    catalog, settings, vault: Some(vault), access: [], epoch: 0L,
+    catalog, settings, vault: Some(vault), access: [], capture: None, capture_generation: 0L, capture_cancel: -1, epoch: 0L,
     last_activity_us: clock_monotonic_us() - idle_us,
   })
   let changed : Channel[Unit] = Channel::new()
   let (worker, events) : (ui::Worker[AppCommand, AppEvent], ui::WorkerCtx[AppCommand, AppEvent]) = ui::Worker::pair()
   changed.close()
-  run_auto_lock(state, changed, events, fn() { () })
+  run_auto_lock(world, state, changed, events, fn() { () })
   state.with_lock(fn(session : Session) -> Unit {
     debug_assert(session.vault.is_none() && session.epoch == 1L, "Elapsed idle timeout clears keys and invalidates approvals")
   })
@@ -302,11 +305,11 @@ fn attachment_round_trip(world : World, root : String) -> Result[Unit, String] {
   }
   let dir = local_vault_dir(root, descriptor)
   let vault = unlock_vault(world, dir, "example-vault-password")?
-  verify_idle_lock(catalog, vault)
+  verify_idle_lock(world, catalog, vault)
   let payload = Bytes::new(3)
   payload[1] = 255 as Byte
   let entry = save_item(world, dir, vault, ItemDraft::{
-    name: "Fixture attachment", url: "", tags: [],
+    auth_method: None, name: "Fixture attachment", url: "", tags: [],
     fields: [FieldDraft::{ key: "", kind: "file", label: "attachment.bin", value: .FileBytes(payload.to_imm()) }],
   }, None)?
   export_attachment(world, dir, vault, entry, "file", root)?

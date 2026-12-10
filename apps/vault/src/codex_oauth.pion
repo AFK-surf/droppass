@@ -1,0 +1,386 @@
+import "base64"
+import "crypto"
+import "fetch"
+import "http"
+import "json"
+import "net"
+import "os"
+import "proc"
+import "url"
+
+struct CodexAuthorization {
+  state : String
+  verifier : String
+  authorize_url : String
+}
+
+struct CodexTokens {
+  access : String
+  refresh : String
+  identity : Option[String]
+}
+
+fn codex_form(fields : ImmArray[(String, String)]) -> String {
+  let params = url::QueryParams::parse("")
+  for field in fields { params.append(field.0, field.1) }
+  params.to_string()
+}
+
+fn codex_authorization(
+  world : World, issuer : String, client : String, redirect : String,
+) -> Result[CodexAuthorization, String] {
+  // RFC 7636 uses 32 random octets to yield a 43-character verifier.
+  let verifier = base64::url_encode_no_pad(random_bytes(world, 32)?)
+  let state = random_id(world)?
+  let challenge = base64::url_encode_no_pad(crypto::sha256(verifier.to_bytes()))
+  let query = codex_form([
+    ("response_type", "code"), ("client_id", client), ("redirect_uri", redirect),
+    ("scope", "openid profile email offline_access"), ("code_challenge", challenge),
+    ("code_challenge_method", "S256"), ("id_token_add_organizations", "true"),
+    ("codex_cli_simplified_flow", "true"), ("state", state), ("originator", "Codex Desktop"),
+  ])
+  Ok(CodexAuthorization::{ state, verifier, authorize_url: issuer + "/oauth/authorize?" + query })
+}
+
+fn codex_tokens(
+  world : World, issuer : String, fields : ImmArray[(String, String)], previous_refresh : Option[String],
+) -> Result[CodexTokens, String] {
+  let req = fetch::request("POST", issuer + "/oauth/token")
+  if issuer.starts_with("http://127.0.0.1:") { fetch::allow_http(req) }
+  if fetch::set_header(req, "Content-Type", "application/x-www-form-urlencoded") is Err(_) {
+    return Err("Could not prepare the Codex OAuth request")
+  }
+  fetch::set_body_string(req, codex_form(fields))
+  let response = match fetch::send(world, req) {
+    Ok(value) => value
+    Err(_) => return Err("Could not reach the Codex OAuth issuer")
+  }
+  if response.status < 200 || response.status >= 300 {
+    return Err("Codex OAuth token request failed (" + response.status.to_string() + ")")
+  }
+  let body = match json::parse(response.body.to_string()) {
+    Ok(value) => value
+    Err(_) => return Err("Invalid Codex OAuth token response")
+  }
+  let identity = provider_json_string(body, "id_token")
+  let refresh = match provider_json_string(body, "refresh_token") {
+    Some(value) => Some(value)
+    None => previous_refresh
+  }
+  if provider_json_string(body, "access_token") is Some(access) && refresh is Some(token) {
+    if previous_refresh.is_some() || identity.is_some() {
+      return Ok(CodexTokens::{ access, refresh: token, identity })
+    }
+  }
+  Err("Codex OAuth token response is missing required tokens")
+}
+
+fn codex_exchange(
+  world : World, issuer : String, client : String, redirect : String, verifier : String, code : String,
+) -> Result[CodexTokens, String] {
+  codex_tokens(world, issuer, [
+    ("grant_type", "authorization_code"), ("client_id", client), ("redirect_uri", redirect),
+    ("code_verifier", verifier), ("code", code),
+  ], None)
+}
+
+fn codex_refresh(world : World, issuer : String, client : String, refresh : String) -> Result[CodexTokens, String] {
+  codex_tokens(world, issuer, [("grant_type", "refresh_token"), ("client_id", client), ("refresh_token", refresh)], Some(refresh))
+}
+
+// Validate the one-shot loopback callback before exchanging its code.
+fn codex_callback_code(target : String, expected_state : String) -> Result[String, String] {
+  let parts = target.split("?")
+  if parts.length() != 2 || parts[0] != "/auth/callback" {
+    return Err("Unexpected Codex OAuth callback path")
+  }
+  let query = url::QueryParams::parse(parts[1])
+  let states = query.get_all("state")
+  if expected_state == "" || states.length() != 1 || states[0] != expected_state {
+    return Err("Invalid Codex OAuth callback state")
+  }
+  if query.has("error") { return Err("Codex authorization was declined") }
+  let codes = query.get_all("code")
+  if codes.length() != 1 || codes[0] == "" { return Err("Codex OAuth callback is missing a code") }
+  Ok(codes[0])
+}
+
+struct CodexUsage {
+  plan : Option[String]
+  primary_percent : Option[String]
+  secondary_percent : Option[String]
+  primary_reset : Option[Int64]
+  secondary_reset : Option[Int64]
+  primary_seconds : Option[Int64]
+  secondary_seconds : Option[Int64]
+  balance : Option[String]
+  has_credits : Option[Bool]
+  summary : String
+}
+
+fn codex_usage(world : World, endpoint : String, access : String, account : Option[String]) -> Result[CodexUsage, String] {
+  let req = fetch::request("GET", endpoint)
+  if endpoint.starts_with("http://127.0.0.1:") { fetch::allow_http(req) }
+  if fetch::set_bearer(req, access) is Err(_) || fetch::set_header(req, "User-Agent", "droppass") is Err(_) {
+    return Err("Could not prepare Codex usage request")
+  }
+  if account is Some(id) && fetch::set_header(req, "ChatGPT-Account-Id", id) is Err(_) {
+    return Err("Invalid Codex account ID")
+  }
+  let response = match fetch::send(world, req) {
+    Ok(value) => value
+    Err(_) => return Err("Could not reach the Codex usage endpoint")
+  }
+  if response.status != 200 { return Err("Codex usage request failed (" + response.status.to_string() + ")") }
+  let value = match json::parse(response.body.to_string()) {
+    Ok(body) => body
+    Err(_) => return Err("Invalid Codex usage response")
+  }
+  let rate_limit = json::obj_get(value, "rate_limit").unwrap_or(.JNull)
+  let primary = json::obj_get(rate_limit, "primary_window").unwrap_or(.JNull)
+  let secondary = json::obj_get(rate_limit, "secondary_window").unwrap_or(.JNull)
+  let credits = json::obj_get(value, "credits").unwrap_or(.JNull)
+  let primary_percent = codex_number_text(json::obj_get(primary, "used_percent"))
+  let secondary_percent = codex_number_text(json::obj_get(secondary, "used_percent"))
+  let primary_reset = json::as_int(json::obj_get(primary, "reset_at").unwrap_or(.JNull))
+  let secondary_reset = json::as_int(json::obj_get(secondary, "reset_at").unwrap_or(.JNull))
+  let primary_seconds = json::as_int(json::obj_get(primary, "limit_window_seconds").unwrap_or(.JNull))
+  let secondary_seconds = json::as_int(json::obj_get(secondary, "limit_window_seconds").unwrap_or(.JNull))
+  let has_credits = json::as_bool(json::obj_get(credits, "has_credits").unwrap_or(.JNull))
+  let balance = match provider_json_string(credits, "balance") {
+    Some(text) => Some(text)
+    None => codex_number_text(json::obj_get(credits, "balance"))
+  }
+  let labels : Array[String] = []
+  if codex_remaining(primary, primary_seconds, "5h") is Some(label) { labels.push(label) }
+  if codex_remaining(secondary, secondary_seconds, "Weekly") is Some(label) { labels.push(label) }
+  Ok(CodexUsage::{ plan: provider_json_string(value, "plan_type"), primary_percent, secondary_percent,
+    primary_reset, secondary_reset, primary_seconds, secondary_seconds, balance, has_credits, summary: labels.join(" · ") })
+}
+
+fn codex_remaining(window : json::JsonValue, span : Option[Int64], fallback : String) -> Option[String] {
+  let used = match json::obj_get(window, "used_percent") {
+    Some(.JInt(value)) => value as Double
+    Some(.JFloat(value)) => value
+    _ => return None
+  }
+  let (label, percent) = codex_quota_label(used, span.unwrap_or(0L), fallback)
+  Some(label + " " + percent)
+}
+
+fn codex_quota_label(used : Double, seconds : Int64, fallback : String) -> (String, String) {
+  let label = if seconds <= 0L { fallback }
+    else if seconds % 604800L == 0L { "Weekly" }
+    else if seconds % 86400L == 0L { (seconds / 86400L).to_string() + "d" }
+    else if seconds % 3600L == 0L { (seconds / 3600L).to_string() + "h" }
+    else { fallback }
+  let remaining = if used < 0.0 { 100.0 } else if used > 100.0 { 0.0 } else { 100.0 - used }
+  (label, ((remaining + 0.5) as Int).to_string() + "%")
+}
+
+fn codex_number_text(value : Option[json::JsonValue]) -> Option[String] {
+  match value {
+    Some(.JInt(number)) => Some(number.to_string())
+    Some(.JFloat(number)) => Some(number.to_string())
+    _ => None
+  }
+}
+
+// One absolute deadline covers the listener and every accepted connection.
+fn codex_callback_wait(world : World, poller : net::Poller, deadline : Int64, stop : Int) -> Bool {
+  let remaining_us = deadline - clock_monotonic_us()
+  if remaining_us <= 0L { return false }
+  let count = net::poller_wait(world, poller, ((remaining_us + 999L) / 1000L).to_int())
+  for i in 0 ..< count { if poller.fds[i] == stop { return false } }
+  count > 0
+}
+
+fn codex_callback_read(world : World, fd : Int, state : String, deadline : Int64, stop : Int) -> Result[String, String] {
+  let poller = net::poller_new(world)?
+  let result = codex_callback_read_head(world, poller, fd, state, deadline, stop)
+  net::poller_close(world, poller)
+  result
+}
+
+fn codex_callback_read_head(
+  world : World, poller : net::Poller, fd : Int, state : String, deadline : Int64, stop : Int,
+) -> Result[String, String] {
+  if !net::poller_add(world, poller, fd, net::EV_READ) { return Err("Could not watch the Codex callback") }
+  if stop >= 0 && !net::poller_add(world, poller, stop, net::EV_READ) { return Err("Could not watch Codex cancellation") }
+  let input = StringBuilder::new()
+  let head_limit = http::MAX_MESSAGE_BYTES
+  while input.length() < head_limit && codex_callback_wait(world, poller, deadline, stop) {
+    match net::tcp_read_nb_result(world, fd, input, head_limit - input.length()) {
+      .Bytes(_) => {
+        let raw = input.to_string()
+        if raw.contains("\r\n\r\n") || raw.contains("\n\n") {
+          let request = http::parse_request(raw)?
+          if request.method != "GET" { return Err("Unexpected Codex callback method") }
+          return codex_callback_code(request.path + "?" + request.query, state)
+        }
+      }
+      .WouldBlock => ()
+      _ => return Err("Codex callback closed before sending a request")
+    }
+  }
+  Err("Codex callback expired or exceeded the request head limit")
+}
+
+fn codex_listen_for_code(world : World, listener : Int, state : String, timeout_ms : Int, stop~ : Int = -1) -> Result[String, String] {
+  let deadline = clock_monotonic_us() + timeout_ms.to_int64() * 1000L
+  let poller = net::poller_new(world)?
+  let result = codex_accept_code(world, poller, listener, state, deadline, stop)
+  net::poller_close(world, poller)
+  result
+}
+
+fn codex_accept_code(
+  world : World, poller : net::Poller, listener : Int, state : String, deadline : Int64, stop : Int,
+) -> Result[String, String] {
+  if !tcp_set_nonblock(world, listener, true) || !net::poller_add(world, poller, listener, net::EV_READ) {
+    return Err("Could not watch the Codex loopback listener")
+  }
+  if stop >= 0 && !net::poller_add(world, poller, stop, net::EV_READ) { return Err("Could not watch Codex cancellation") }
+  while codex_callback_wait(world, poller, deadline, stop) {
+    match net::tcp_accept_nb_result(world, listener) {
+      .Accepted(fd) => {
+        let result = codex_callback_read(world, fd, state, deadline, stop)
+        let response = if result is Ok(_) {
+          http::HttpResponse::{ status: 200, status_text: "OK", content_type: "text/plain; charset=utf-8",
+            body: "Authorization received. You can return to Droppass." }
+        } else {
+          http::HttpResponse::{ status: 400, status_text: "Bad Request", content_type: "text/plain; charset=utf-8",
+            body: "This callback does not match an active Droppass authorization." }
+        }
+        let _ = net::tcp_write_nb_result(world, fd, http::format_response(response), 0)
+        tcp_close(world, fd)
+        if result is Ok(_) { return result }
+      }
+      .WouldBlock => ()
+      .Error => return Err("Could not accept the Codex callback")
+    }
+  }
+  Err("Codex authorization timed out")
+}
+
+fn codex_connect(
+  world : World, issuer : String, client : String, port : Int, timeout_ms : Int,
+  open_authorization : (String) -> Result[Unit, String], stop~ : Int = -1,
+) -> Result[CodexTokens, String] {
+  let listener = tcp_listen(world, "127.0.0.1", port)
+  if listener < 0 { return Err("Could not bind the Codex loopback callback") }
+  let redirect = "http://127.0.0.1:" + tcp_local_port(world, listener).to_string() + "/auth/callback"
+  let result = match codex_authorization(world, issuer, client, redirect) {
+    Err(error) => Err(error)
+    Ok(auth) => match open_authorization(auth.authorize_url) {
+      Err(error) => Err(error)
+      Ok(_) => match codex_listen_for_code(world, listener, auth.state, timeout_ms, stop=stop) {
+        Err(error) => Err(error)
+        Ok(code) => codex_exchange(world, issuer, client, redirect, auth.verifier, code)
+      }
+    }
+  }
+  tcp_close(world, listener)
+  result
+}
+
+let CODEX_ISSUER : String = "https://auth.openai.com"
+let CODEX_CLIENT : String = "app_EMoamEEZ73f0CkXaXp7hrann"
+let CODEX_CALLBACK_PORT : Int = 1455
+let CODEX_AUTH_TIMEOUT_MS : Int = 300000
+let CODEX_USAGE_ENDPOINT : String = "https://chatgpt.com/backend-api/wham/usage"
+
+fn open_provider_browser(world : World, address : String) -> Result[Unit, String] {
+  let command : Array[String] = match os::os_name() {
+    "macos" => ["/usr/bin/open", address]
+    "linux" => ["xdg-open", address]
+    "windows" => ["rundll32.exe", "url.dll,FileProtocolHandler", address]
+    _ => return Err("Browser launch is unavailable on this platform")
+  }
+  match proc::spawn_detached(world, command, proc::spawn_options()) {
+    Ok(_) => Ok(())
+    Err(_) => Err("Could not open the browser")
+  }
+}
+
+fn codex_claims(token : String) -> json::JsonValue {
+  let parts = token.split(".")
+  if parts.length() != 3 { return .JNull }
+  if base64::url_decode_no_pad(parts[1]) is Ok(payload) {
+    if json::parse(payload.to_string()) is Ok(claims) { return claims }
+  }
+  .JNull
+}
+
+fn codex_field(key : String, kind : String, label : String, value : String) -> FieldDraft {
+  FieldDraft::{ key, kind, label, value: .Text(value) }
+}
+
+fn append_codex_usage(fields : Array[FieldDraft], usage : CodexUsage) -> Unit {
+  fields.push(codex_field("usage_summary", "string", "Usage", usage.summary))
+  fields.push(codex_field("last_usage_sync_at", "string", "Last Usage Sync", unix_seconds().to_string()))
+  if usage.plan is Some(plan) { fields.push(codex_field("plan_type", "string", "Plan", plan)) }
+  if usage.primary_percent is Some(value) { fields.push(codex_field("primary_used_percent", "string", "Primary Used Percent", value)) }
+  if usage.secondary_percent is Some(value) { fields.push(codex_field("secondary_used_percent", "string", "Secondary Used Percent", value)) }
+  if usage.primary_seconds is Some(value) { fields.push(codex_field("primary_window_seconds", "string", "Primary Window Seconds", value.to_string())) }
+  if usage.secondary_seconds is Some(value) { fields.push(codex_field("secondary_window_seconds", "string", "Secondary Window Seconds", value.to_string())) }
+  if usage.primary_reset is Some(value) { fields.push(codex_field("primary_reset_at", "string", "Primary Reset At", value.to_string())) }
+  if usage.secondary_reset is Some(value) { fields.push(codex_field("secondary_reset_at", "string", "Secondary Reset At", value.to_string())) }
+  if usage.balance is Some(value) { fields.push(codex_field("credits_balance", "string", "Credits Balance", value)) }
+  if usage.has_credits is Some(value) {
+    fields.push(codex_field("has_credits", "string", "Has Credits", if value { "true" } else { "false" }))
+  }
+}
+
+fn codex_connected_draft(world : World, stop : Int) -> Result[ItemDraft, String] {
+  let tokens = codex_connect(world, CODEX_ISSUER, CODEX_CLIENT, CODEX_CALLBACK_PORT, CODEX_AUTH_TIMEOUT_MS,
+    fn(address) { open_provider_browser(world, address) }, stop=stop)?
+  let claims = codex_claims(tokens.identity.unwrap_or(""))
+  let access_claims = codex_claims(tokens.access)
+  let auth = json::obj_get(claims, "https://api.openai.com/auth").unwrap_or(.JNull)
+  let access_auth = json::obj_get(access_claims, "https://api.openai.com/auth").unwrap_or(.JNull)
+  let email = provider_json_string(claims, "email").unwrap_or("")
+  let account = match provider_json_string(auth, "chatgpt_account_id") {
+    Some(id) if id != "" => Some(id)
+    _ => provider_json_string(access_auth, "chatgpt_account_id")
+  }
+  let mut fields = [
+    codex_field("access_token", "token", "Access Token", tokens.access),
+    codex_field("refresh_token", "token", "Refresh Token", tokens.refresh),
+    codex_field("id_token", "token", "ID Token", tokens.identity.unwrap_or("")),
+    codex_field("issuer", "url", "Issuer", CODEX_ISSUER),
+    codex_field("client_id", "string", "OAuth Client ID", CODEX_CLIENT),
+  ]
+  let expiry = match json::as_int(json::obj_get(claims, "exp").unwrap_or(.JNull)) {
+    Some(value) => Some(value)
+    None => json::as_int(json::obj_get(access_claims, "exp").unwrap_or(.JNull))
+  }
+  if expiry is Some(expires) {
+    fields.push(codex_field("expires_at", "date", "Token Expires At", expires.to_string()))
+  }
+  if email != "" { fields.push(codex_field("email", "string", "Email", email)) }
+  if account is Some(id) { fields.push(codex_field("account_id", "string", "Account ID", id)) }
+  match codex_usage(world, CODEX_USAGE_ENDPOINT, tokens.access, account) {
+    Ok(usage) => append_codex_usage(fields, usage)
+    Err(_) => {
+      let plan = provider_json_string(auth, "chatgpt_plan_type").unwrap_or(
+        provider_json_string(access_auth, "chatgpt_plan_type").unwrap_or(""))
+      if plan != "" { fields.push(codex_field("plan_type", "string", "Plan", plan)) }
+    }
+  }
+  Ok(ItemDraft::{ name: if email == "" { "Codex OAuth" } else { email }, auth_method: Some("openai-codex-oauth"),
+    url: "https://platform.openai.com/", tags: [], fields: fields.to_imm() })
+}
+
+fn codex_refreshed_fields(renewed : CodexTokens, usage : Option[CodexUsage]) -> ImmArray[FieldDraft] {
+  let fields = [
+    codex_field("access_token", "token", "Access Token", renewed.access),
+    codex_field("refresh_token", "token", "Refresh Token", renewed.refresh),
+  ]
+  if renewed.identity is Some(identity) { fields.push(codex_field("id_token", "token", "ID Token", identity)) }
+  if json::as_int(json::obj_get(codex_claims(renewed.access), "exp").unwrap_or(.JNull)) is Some(expires) {
+    fields.push(codex_field("expires_at", "date", "Token Expires At", expires.to_string()))
+  }
+  if usage is Some(value) { append_codex_usage(fields, value) }
+  fields.to_imm()
+}

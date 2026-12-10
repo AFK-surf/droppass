@@ -1,0 +1,41 @@
+import "json"
+import "time"
+
+extern "C" fn format_local_date(timestamp : Int64, show_year : Int, buffer : Ptr, capacity : Int) -> Int = "droppass_format_local_date"
+
+fn date_seconds(value : String) -> Option[Int64] {
+  if json::parse(value) is Ok(.JInt(seconds)) { return Some(seconds) }
+  let iso = if value.length() == 10 { value + "T00:00:00Z" } else { value }
+  match time::Timestamp::parse_rfc3339(iso) {
+    Ok(timestamp) => Some(timestamp.as_second())
+    Err(_) => None
+  }
+}
+
+fn local_absolute_date(timestamp : Int64, show_year : Bool) -> String {
+  let capacity = 64
+  let buffer = ptr_alloc(capacity as Int64)
+  let result = if format_local_date(timestamp, if show_year { 1 } else { 0 }, buffer, capacity) != 0 {
+    cstr_to_str(buffer)
+  } else { "" }
+  ptr_free(buffer)
+  result
+}
+
+fn short_date_distance(seconds : Int64) -> String {
+  if seconds < 3600L { ((seconds + 30L) / 60L).to_string() + "m" }
+  else if seconds < 86400L { ((seconds + 1800L) / 3600L).to_string() + "h" }
+  else { ((seconds + 43200L) / 86400L).to_string() + "d" }
+}
+
+fn detail_date_display(value : String) -> String {
+  let timestamp = match date_seconds(value) { Some(seconds) => seconds; None => return value }
+  let absolute = local_absolute_date(timestamp, true)
+  if absolute == "" { return value }
+  let delta = timestamp - unix_seconds()
+  let distance = if delta < 0L { 0L - delta } else { delta }
+  let relative = if distance < 60L { "now" }
+    else if delta < 0L { short_date_distance(distance) + " ago" }
+    else { "in " + short_date_distance(distance) }
+  absolute + " · " + relative
+}

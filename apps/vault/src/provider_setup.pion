@@ -1,0 +1,297 @@
+import "headless"
+import "signals"
+import "ui"
+import "view"
+
+struct DraftInspectionView {
+  counter : signals::Signal[Int]
+  result : signals::Signal[Option[(Int, Result[String, String])]]
+}
+
+fn draft_inspection_view() -> DraftInspectionView {
+  DraftInspectionView::{ counter: signals::signal(0), result: signals::signal(None) }
+}
+
+let PROVIDER_VALIDATE_DEBOUNCE_MS : Double = 800.0
+
+struct ProviderSetup {
+  steps : ImmArray[(String, String)]
+  placeholder : String
+  name_field : String
+  name_placeholder : String
+  identifier : Option[(String, String)]
+}
+
+fn github_setup_steps(classic : Bool) -> ImmArray[(String, String)] {
+  if classic {
+    [
+      ("Open the token creation page", "Go to GitHub Settings → Developer settings → Personal access tokens → Tokens (classic) → Generate new token."),
+      ("Configure the token", "Set the token name, expiration, and the scopes you need, such as repo or read:user."),
+      ("Generate and copy", "Click Generate token and copy it immediately. Classic tokens start with ghp_."),
+    ]
+  } else {
+    [
+      ("Open the token creation page", "Go to GitHub Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token."),
+      ("Configure the token", "Set the token name, expiration, owner, repository access, and the permissions you need."),
+      ("Generate and copy", "Click Generate token and copy it immediately. Fine-grained tokens start with github_pat_."),
+    ]
+  }
+}
+
+fn provider_setup_url(method : DesktopAuthMethod, classic : Bool) -> String {
+  if method.id != "github-pat" { method.default_url }
+  else if classic { "https://github.com/settings/tokens/new" }
+  else { "https://github.com/settings/personal-access-tokens/new" }
+}
+
+fn provider_setup(method : String) -> Option[ProviderSetup] {
+  match method {
+    "openai-api-key" => Some(ProviderSetup::{
+      steps: [
+        ("Open the API keys page", "In the left sidebar, click \"API keys\" under the Manage section."),
+        ("Create a new key", "Click the \"+ Create new secret key\" button in the top right. Give it a name and select permissions."),
+        ("Copy the key", "Click \"Create secret key\", then immediately copy the key — you won't be able to see it again."),
+      ],
+      placeholder: "sk-...",
+      name_field: "key_name",
+      name_placeholder: "My account",
+      identifier: None,
+    }),
+    "anthropic-api-key" => Some(ProviderSetup::{
+      steps: [
+        ("Open the API keys page", "Sign in to console.anthropic.com, then go to Settings → API keys."),
+        ("Create a new key", "Click \"Create Key\", enter a name for the key."),
+        ("Copy the key", "Copy the generated key (starts with sk-ant-api03-). Store it safely — it won't be shown again."),
+      ],
+      placeholder: "sk-ant-api03-...",
+      name_field: "key_name",
+      name_placeholder: "My account",
+      identifier: None,
+    }),
+    "linear-api-key" => Some(ProviderSetup::{
+      steps: [
+        ("Open Security & Access settings", "Go to Settings (gear icon) → Account → \"Security & access\" in the left sidebar."),
+        ("Create a new API key", "Scroll down to \"Personal API keys\" section, click \"New API key\". Enter a label and click \"Create\"."),
+        ("Copy the key", "Copy the generated key immediately (starts with lin_api_). It won't be shown again."),
+      ],
+      placeholder: "lin_api_...",
+      name_field: "user_name",
+      name_placeholder: "My account",
+      identifier: None,
+    }),
+    "notion-integration-token" => Some(ProviderSetup::{
+      steps: [
+        ("Open My Integrations", "Go to notion.so/my-integrations, then click \"Internal integrations\" in the left sidebar under \"Build\"."),
+        ("Create a new integration", "Click the \"+ Create new integration\" card. Enter a name, select the workspace, and click \"Save\"."),
+        ("Copy the Integration Token", "On the integration page, find \"Internal Integration Secret\" and click \"Show\" then \"Copy\" (starts with ntn_)."),
+        ("Connect pages", "In Notion, open each page you want the integration to access → click \"...\" menu → \"Connect to\" → select your integration."),
+      ],
+      placeholder: "ntn_...",
+      name_field: "integration_name",
+      name_placeholder: "My account",
+      identifier: None,
+    }),
+    "vercel-api-token" => Some(ProviderSetup::{
+      steps: [
+        ("Open the Tokens page", "Go to your Vercel account settings and click \"Tokens\" in the sidebar."),
+        ("Create a new token", "Click \"Create\", enter a name, choose the scope (full account or specific team), and set expiration."),
+        ("Copy the token", "Copy the generated token immediately — it won't be shown again."),
+      ],
+      placeholder: "xxxxxxxxxxxxxxxxxxxxxxxx",
+      name_field: "token_name",
+      name_placeholder: "My account",
+      identifier: None,
+    }),
+    "sentry-auth-token" => Some(ProviderSetup::{
+      steps: [
+        ("Open Auth Tokens page", "Go to Sentry → Settings → Account → API → Auth Tokens."),
+        ("Create a new token", "Click \"Create New Token\", select the scopes you need, then click \"Create Token\"."),
+        ("Copy the token", "Copy the generated token (starts with sntrys_). It won't be shown again."),
+      ],
+      placeholder: "sntrys_...",
+      name_field: "token_name",
+      name_placeholder: "My account",
+      identifier: None,
+    }),
+    "slack-bot-token" => Some(ProviderSetup::{
+      steps: [
+        ("Create a Slack App", "Click Create an App, choose From scratch, enter an app name, choose the workspace, and create the app."),
+        ("Add bot token scopes", "In OAuth & Permissions, add the bot scopes you need for the integration."),
+        ("Install to workspace", "Install the app to the workspace and approve the requested permissions."),
+        ("Copy the bot token", "Copy the Bot User OAuth Token. Slack bot tokens start with xoxb-."),
+      ],
+      placeholder: "xoxb-...",
+      name_field: "",
+      name_placeholder: "My Slack Workspace",
+      identifier: None,
+    }),
+    "aws-access-keys" => Some(ProviderSetup::{
+      steps: [
+        ("Open IAM security credentials", "Go to AWS Console → IAM → Security Credentials, or open the direct link below."),
+        ("Create a new access key", "Under Access keys, create a new access key and choose the use case that matches your workflow."),
+        ("Copy both values", "Copy the Access Key ID and Secret Access Key. The secret is only shown once."),
+      ],
+      placeholder: "wJalrXUtnFEMI/K7MDENG/bPxRfiCY...",
+      name_field: "key_name",
+      name_placeholder: "My AWS Account",
+      identifier: Some(("access_key_id", "AKIAIOSFODNN7EXAMPLE")),
+    }),
+    "google-calendar-oauth-client" => Some(ProviderSetup::{
+      steps: [
+        ("Create or select a project", "Open Google Cloud Console and choose an existing project or create a new one."),
+        ("Enable Google Calendar API", "In APIs & Services → Library, enable Google Calendar API for the project."),
+        ("Create OAuth credentials", "Go to APIs & Services → Credentials → Create Credentials → OAuth client ID, then choose Desktop app."),
+        ("Copy client ID and secret", "Copy both values from the dialog and store them below."),
+      ],
+      placeholder: "GOCSPX-...",
+      name_field: "",
+      name_placeholder: "My Google Calendar",
+      identifier: Some(("client_id", "xxxxxxxxx.apps.googleusercontent.com")),
+    }),
+    "github-pat" => Some(ProviderSetup::{
+      steps: github_setup_steps(false),
+      placeholder: "github_pat_...",
+      name_field: "username",
+      name_placeholder: "My GitHub Account",
+      identifier: None,
+    }),
+    _ => None,
+  }
+}
+
+#render_thread
+fn provider_setup_view(
+  parent : view::View, worker : ui::Worker[AppCommand, AppEvent],
+  method : DesktopAuthMethod, config : ProviderSetup, name : ui::Field, token : ui::Field,
+  back : () -> Unit, close : () -> Unit, inspection : DraftInspectionView,
+) -> Unit {
+  let identifier = ui::Field::new()
+  let github = method.id == "github-pat"
+  let classic = signals::signal(false)
+  let request : signals::Signal[Int] = signals::signal(0)
+  let can_validate = provider_probe_endpoint(method.id).is_some()
+  let result = fn() -> Option[Result[String, String]] {
+    match inspection.result.get() {
+      Some((id, value)) if id == request.get() => Some(value)
+      _ => None
+    }
+  }
+  let pending = fn() -> Bool { request.get() != 0 && result().is_none() }
+  parent.reacts(fn() { token.text().trim() }, at_start=false, fn(secret : String) {
+    if github {
+      if secret.starts_with("github_pat_") { classic.set(false) }
+      else if secret.starts_with("ghp_") { classic.set(true) }
+    }
+    if !can_validate || secret.length() < (if github { 10 } else { 8 }) { request.set(0); return }
+    let id = inspection.counter.untracked() + 1
+    inspection.counter.set(id)
+    request.set(id)
+    let _ = parent.at_moment(parent.cause_at() + PROVIDER_VALIDATE_DEBOUNCE_MS, fn() {
+      if request.untracked() == id { let _ = worker.send(.InspectDraft(id, method.id, secret)) }
+    })
+  })
+  let can_connect = fn() -> Bool {
+    token.text().trim() != "" && !pending() && (config.identifier.is_none() || identifier.text().trim() != "")
+  }
+  let connect = fn() -> Unit {
+    let secret = token.text().trim()
+    if !can_connect() { return }
+    let entered = name.text().trim()
+    let title = if entered == "" { method.service } else { entered }
+    let label = if github {
+      match result() { Some(Ok(value)) => value; _ => "" }
+    } else if entered != "" { entered } else {
+      match result() { Some(Ok(value)) => value; _ => title }
+    }
+    let fields : Array[FieldDraft] = []
+    for key in method.field_keys {
+      let value = if key == method.token_field_key { secret }
+        else if github && key == "token_type" { if classic.untracked() { "classic" } else { "fine-grained" } }
+        else if key == config.name_field { label }
+        else if config.identifier is Some((identifier_key, _)) && key == identifier_key { identifier.text().trim() }
+        else { "" }
+      let kind = auth_method_field_kind(key)
+      if value != "" || !sensitive_field(kind) {
+        fields.push(FieldDraft::{ key, kind, label: auth_method_field_label(key, method=method.id), value: .Text(value) })
+      }
+    }
+    let _ = worker.send(.Save(ItemDraft::{ auth_method: Some(method.id), name: title, url: method.default_url,
+      tags: [], fields: fields.to_imm() }))
+    close()
+  }
+  let service = desktop_service_named(method.service)
+  let connect_label = if method.id == "google-calendar-oauth-client" { "Save & Authorize Later" } else { "Connect" }
+  <ui::Col in={parent} gap={12.0}>
+    <ui::Col ref_view={fn(header : view::View) -> Unit {
+      connection_header(header, service, "Connect " + method.service, back)
+    }} />
+    if github {
+      <ui::Col gap={8.0} ref_view={fn(choices : view::View) -> Unit {
+        for choice in [false, true] {
+          let title = if choice { "Personal Access Token (Classic)" } else { "Fine-grained Token" }
+          let detail = if choice { "Classic scope-based PAT with simpler setup and broader access." }
+            else { "Per-repository and per-permission control with expiration support." }
+          let _ = headless::button(choices, fn() { title }, fn(_) { classic.set(choice) },
+            fn(button : view::View, state : headless::Button) -> Unit {
+              let _ = button.min_width(view::Live::Is(Some(0.0)))
+                .padding(view::Live::Is((10.0, 10.0, 10.0, 10.0))).radius(view::Live::Is(6.0))
+                .gap(view::Live::Is(2.0))
+                .ground(view::Live::By(fn() {
+                  if classic.get() == choice { ui::rgba(94, 106, 210, 20) }
+                  else if state.hovered() { legacy_soft() } else { 0L }
+                }))
+                .edge(view::Live::By(fn() {
+                  let color = if classic.get() == choice {
+                    desktop_neutral(ui::rgba(89, 100, 198, 108), ui::rgba(103, 114, 213, 108))
+                  } else if state.hovered() { ui::tree_theme().border } else { legacy_border_subtle() }
+                  (1.0, color)
+                }))
+              <DesktopText in={button} text={title} size={13.0} weight={600} wrap />
+              <DesktopText in={button} text={detail} size={12.0} color=>{ ui::tree_theme().muted } wrap />
+            })
+        }
+      }} />
+    }
+    <ui::Col gap={8.0} ref_view={fn(list : view::View) -> Unit {
+      list.switch_by(fn() { classic.get() }, fn(rows : view::View, use_classic : Bool) -> Unit {
+        let steps = if github { github_setup_steps(use_classic) } else { config.steps }
+        connection_steps(rows, steps)
+      })
+    }} />
+    <ui::Row ref_view={fn(row : view::View) -> Unit {
+      row.switch_by(fn() { classic.get() }, fn(link : view::View, use_classic : Bool) -> Unit {
+        let label = if !github { "Open setup page" }
+          else if use_classic { "Create Personal Access Token (Classic) on GitHub" }
+          else { "Create Fine-grained Token on GitHub" }
+        connection_link(link, label, "ExternalLink", fn() { let _ = worker.send(.OpenProviderSetup(method.id, use_classic)) })
+      })
+    }} />
+    <ui::Col gap={5.0} ref_view={fn(row : view::View) -> Unit {
+      <DesktopText in={row} text="Name" size={12.0} weight={600} color=>{ ui::tree_theme().muted } />
+      settings_input(row, name, config.name_placeholder, fn(_) {})
+    }} />
+    if config.identifier is Some((key, placeholder)) {
+      <ui::Col gap={5.0} ref_view={fn(row : view::View) -> Unit {
+        <DesktopText in={row} text={auth_method_field_label(key, method=method.id)} size={12.0} weight={600} color=>{ ui::tree_theme().muted } />
+        settings_input(row, identifier, placeholder, fn(_) {})
+      }} />
+    }
+    <ui::Col gap={5.0} ref_view={fn(row : view::View) -> Unit {
+      <DesktopText in={row} text={if github { "Personal Access Token" } else { auth_method_field_label(method.token_field_key, method=method.id) }} size={12.0} weight={600} color=>{ ui::tree_theme().muted } />
+      legacy_input_frame(row, token, config.placeholder, fn(_) { connect() }, 28.0, 8.0, true)
+      if can_validate { let _ = row.at_moment(row.cause_at(), fn() { token.focus() }, later=true) }
+    }} />
+    <ui::Show when=>{ request.get() != 0 }>
+      <DesktopText text=>{
+        match result() {
+          Some(Ok(value)) => value
+          Some(Err(error)) => error
+          None => "Validating..."
+        }
+      } size={12.0} color=>{ ui::tree_theme().muted } wrap />
+    </ui::Show>
+    <ui::Col ref_view={fn(actions : view::View) -> Unit {
+      connection_actions(actions, connect_label, connect, back, fn() { !can_connect() })
+    }} />
+  </ui::Col>
+}

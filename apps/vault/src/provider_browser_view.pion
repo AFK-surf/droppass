@@ -1,0 +1,189 @@
+import "fetch"
+import "headless"
+import "signals"
+import "ui"
+import "view"
+
+struct ProviderConnectionView {
+  capture : signals::Signal[(String, String)]
+  codex : signals::Signal[(String, String)]
+}
+
+fn provider_connection_view() -> ProviderConnectionView {
+  ProviderConnectionView::{ capture: signals::signal(("", "")), codex: signals::signal(("", "")) }
+}
+
+fn browser_setup_address(text : String) -> Option[String] {
+  let value = text.trim()
+  if value == "" { return None }
+  let address = if value.contains("://") { value } else { "https://" + value }
+  match fetch::parse_url(address) {
+    Ok(parsed) if parsed.host != "" => Some(address)
+    _ => None,
+  }
+}
+
+fn connection_width(parent : view::View) -> Double {
+  let w = parent.window_w()
+  let compact = w <= COMPACT_WIDTH
+  add_modal_width(w, compact) - (if compact { 26.0 } else { 34.0 })
+}
+
+#render_thread
+fn connection_link(parent : view::View, label : String, icon : String, fire : () -> Unit, disabled~ : () -> Bool = fn() { false }) -> Unit {
+  let _ = headless::button(parent, fn() { label }, fn(_) { fire() }, fn(button : view::View, state : headless::Button) -> Unit {
+    let _ = button.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(.Middle))).gap(view::Live::Is(6.0))
+      .min_height(view::Live::Is(Some(28.0))).radius(view::Live::Is(6.0))
+      .padding(view::Live::Is((10.0, 0.0, 10.0, 0.0)))
+      .alpha(view::Live::By(fn() { if disabled() { 0.5 } else { 1.0 } }))
+      .ground(view::Live::By(fn() { if state.hovered() { legacy_soft() } else { 0L } }))
+    let _ = button.width(view::Live::By(fn() {
+      if parent.window_w() <= COMPACT_WIDTH { Some(connection_width(parent)) } else { None }
+    }))
+    settings_subtle_border(button)
+    desktop_icon(button, icon, 14.0, fn() { ui::tree_theme().accent })
+    <DesktopText in={button} text={label} size={13.0} weight={600} color=>{ ui::tree_theme().accent } />
+  }, disabled=disabled)
+}
+
+#render_thread
+fn connection_actions(
+  parent : view::View, label : String, action : () -> Unit, back : () -> Unit,
+  disabled : () -> Bool, cancel_disabled~ : () -> Bool = fn() { false },
+) -> Unit {
+  let narrow = fn() { parent.window_w() <= COMPACT_WIDTH }
+  parent.switch_by(narrow, fn(actions : view::View, compact : Bool) -> Unit {
+    let _ = actions.row(view::Live::Is(!compact)).gap(view::Live::Is(8.0)).lies_along(view::Live::Is(.End))
+    let cancel = fn() { desktop_button(actions, "Cancel", back, disabled=cancel_disabled) }
+    let commit = fn() { desktop_button(actions, label, action, primary=true, disabled=disabled) }
+    if compact {
+      let width = view::Live::By(fn() { Some(connection_width(parent)) })
+      let _ = commit().width(width)
+      let _ = cancel().width(width)
+    } else {
+      let _ = cancel()
+      let _ = commit()
+    }
+  })
+}
+
+#render_thread
+fn connection_steps(parent : view::View, steps : ImmArray[(String, String)]) -> Unit {
+  let _ = parent.gap(view::Live::Is(8.0))
+  let width = fn() {
+    let w = parent.window_w()
+    if w <= COMPACT_WIDTH { min_d(420.0, w - 24.0) - 80.0 } else { min_d(820.0, w - 48.0) - 88.0 }
+  }
+  for i in 0..<steps.length() {
+    let step = steps[i]
+    <ui::Row in={parent} gap={10.0} pad={10.0} radius={6.0} ref_view={settings_subtle_border}>
+      <ui::Col width={22.0} height={22.0} center radius={6.0} bg_by={legacy_soft}>
+        <DesktopText text={(i + 1).to_string()} size={10.0} weight={600} />
+      </ui::Col>
+      <ui::Col grow={1.0} min_width={0.0} gap={2.0} ref_view={fn(copy : view::View) -> Unit {
+        let _ = copy.max_width(view::Live::By(fn() { Some(width()) }))
+      }}>
+        <DesktopText text={step.0} size={13.0} weight={600} wrap />
+        <DesktopText text={step.1} size={12.0} line_height={1.45} color=>{ ui::tree_theme().muted } wrap />
+      </ui::Col>
+    </ui::Row>
+  }
+}
+
+#render_thread
+fn connection_header(parent : view::View, service : DesktopService, title : String, back : () -> Unit, codex~ : Bool = false) -> Unit {
+  <ui::Row in={parent} gap={10.0} align={.Middle} ref_view={fn(header : view::View) -> Unit {
+    icon_action(header, "Back", "ChevronLeft", 16.0, back, field_control=true)
+    <ui::Col in={header} width={28.0} height={28.0} radius={6.0} center bg_by=>{ if codex { 0L } else { desktop_service_color(service, 26) } }
+      ref_view={fn(icon : view::View) -> Unit {
+        desktop_icon(icon, if codex { "SquareTerminal" } else { service.icon }, if codex { 28.0 } else { 20.0 },
+          fn() { if codex { ui::rgba(124, 124, 255, 255) } else { desktop_service_color(service, 255) } })
+      }} />
+    <DesktopText in={header} text={title} size={16.0} weight={600} />
+  }} />
+}
+
+#render_thread
+fn browser_setup_view(
+  parent : view::View, worker : ui::Worker[AppCommand, AppEvent], method : DesktopAuthMethod, name : ui::Field,
+  url : ui::Field, status : signals::Signal[(String, String)], back : () -> Unit, close : () -> Unit,
+) -> Unit {
+  let website = method.id == "website-cookie"
+  let open = fn() -> Unit {
+    let address = if website { browser_setup_address(url.text()) } else { Some(method.default_url) }
+    if address is Some(value) && status.untracked().0 != "opening" {
+      let _ = worker.send(.CaptureBrowser(method.id, value))
+    }
+  }
+  let steps : ImmArray[(String, String)] = if website {
+    [
+      ("Enter the website URL", "Use the login page or any page that requires authentication."),
+      ("Open built-in browser and sign in", "Droppass opens the site in the embedded browser so you can complete the login flow there."),
+      ("Save authenticated state", "After the site is fully logged in, click \"Save Authenticated\" in the browser toolbar."),
+    ]
+  } else {
+    [
+      ("Open built-in browser", "Open " + method.service + " in the built-in browser."),
+      ("Sign in", "Log in with your " + method.service + " account inside the browser window."),
+      ("Save cookies", "After login, click \"Save Authenticated\" in the browser toolbar."),
+    ]
+  }
+  connection_header(parent, desktop_service_named(method.service),
+    if website { "Connect Website Browser Login" } else { "Connect " + method.service }, back)
+  <ui::Col in={parent} ref_view={fn(list : view::View) -> Unit { connection_steps(list, steps) }} />
+  if website {
+    <ui::Col in={parent} gap={5.0} ref_view={fn(row : view::View) -> Unit {
+      <DesktopText in={row} text="Website URL" size={12.0} weight={600} color=>{ ui::tree_theme().muted } />
+      settings_input(row, url, "https://example.com/login", fn(_) { open() })
+      let _ = row.at_moment(row.cause_at(), fn() { url.focus() }, later=true)
+      row.reacts(fn() { url.text() }, at_start=false, fn(_) {
+        if status.untracked().0 == "saved" || status.untracked().0 == "opening" { let _ = worker.send(.DiscardCapture) }
+      })
+    }} />
+  }
+  connection_link(parent, if website { "Open website in browser" } else { "Open " + method.service + " in browser" }, "Globe", open,
+    disabled=fn() { status.get().0 == "opening" || (website && browser_setup_address(url.text()).is_none()) })
+  <ui::Show in={parent} when=>{ status.get().0 == "saved" || status.get().0 == "error" }>
+    <DesktopText text=>{ if status.get().0 == "saved" { "Login state saved" } else { status.get().1 } }
+      size={12.0} color=>{ ui::tree_theme().muted } wrap />
+  </ui::Show>
+  <ui::Col in={parent} gap={5.0} ref_view={fn(row : view::View) -> Unit {
+    <DesktopText in={row} text="Name" size={12.0} weight={600} color=>{ ui::tree_theme().muted } />
+    settings_input(row, name, if website { "My Website Session" } else { "My " + method.service + " Account" }, fn(_) {})
+  }} />
+  <ui::Col in={parent} ref_view={fn(actions : view::View) -> Unit {
+    connection_actions(actions, "Save", fn() {
+      let _ = worker.send(.SaveCapture(name.text()))
+      close()
+    }, back, fn() { status.get().0 != "saved" })
+  }} />
+}
+
+#render_thread
+fn codex_setup_view(
+  parent : view::View, worker : ui::Worker[AppCommand, AppEvent], name : ui::Field,
+  status : signals::Signal[(String, String)], back : () -> Unit, close : () -> Unit,
+) -> Unit {
+  connection_header(parent, desktop_service_named("OpenAI"), "Connect Codex OAuth", back, codex=true)
+  <ui::Col in={parent} ref_view={fn(list : view::View) -> Unit {
+    connection_steps(list, [
+      ("Start OAuth login", "Droppass opens the official Codex sign-in flow in your browser with a local callback."),
+      ("Approve in your browser", "Sign in with the Codex-enabled account you want to store. No token copy-paste is required."),
+      ("Store OAuth credentials", "Droppass saves the OAuth access token, refresh token, ID token, and account metadata."),
+    ])
+  }} />
+  <ui::Col in={parent} gap={5.0} ref_view={fn(row : view::View) -> Unit {
+    <DesktopText in={row} text="Name" size={12.0} weight={600} color=>{ ui::tree_theme().muted } />
+    settings_input(row, name, "My Codex Account", fn(_) {})
+  }} />
+  <ui::Show in={parent} when=>{ status.get().1 != "" }>
+    <DesktopText text=>{ status.get().1 } size={12.0} color=>{ ui::tree_theme().muted } wrap />
+  </ui::Show>
+  <ui::Col in={parent} ref_view={fn(actions : view::View) -> Unit {
+    let busy = fn() { status.get().0 == "opening" }
+    connection_actions(actions, "Connect with Codex", fn() {
+      let _ = worker.send(.ConnectCodex(name.text()))
+    }, back, busy, cancel_disabled=busy)
+  }} />
+  parent.reacts(fn() { status.get().0 }, at_start=false, fn(value) { if value == "saved" { close() } })
+}

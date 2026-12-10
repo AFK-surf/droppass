@@ -1,0 +1,30 @@
+test "provider inspection sends only the credential header required by each provider" (world : World) {
+  if env_get(world, "DROPPASS_TEST_PROVIDER") is Some(origin) {
+    let github = fixture_provider_details(world, "github-pat", origin + "/user")
+    debug_assert(github.display_name == "fixture-user" && github.groups[0].1.contains("repo"),
+      "GitHub profile and scopes come from the response")
+    let linear = fixture_provider_details(world, "linear-api-key", origin + "/graphql")
+    debug_assert(linear.display_name == "Write-only API Key", "Linear distinguishes a valid key without read scope")
+    debug_assert(inspect_provider(world, "anthropic-api-key", origin + "/v1/models?limit=1000", "fixture").is_err(),
+      "provider rejection does not produce a verified detail")
+    let openai = fixture_provider_details(world, "openai-api-key", origin + "/v1/models")
+    debug_assert(openai.display_name == "Fixture organization" && openai.subtitle == "2 models available"
+      && openai.groups[0].1[0] == "model-a", "OpenAI reads the organization and sorts model names")
+    let notion = fixture_provider_details(world, "notion-integration-token", origin + "/v1/users/me")
+    debug_assert(notion.subtitle == "Test space · 1+ pages connected" && notion.groups[0].1.length() == 2,
+      "Notion distinguishes content and user capabilities")
+    let vercel = fixture_provider_details(world, "vercel-api-token", origin + "/v2/user")
+    debug_assert(vercel.display_name == "fixture-vercel" && vercel.groups[0].1.contains("Team access"),
+      "Vercel reads the current token scope")
+    let sentry = fixture_provider_details(world, "sentry-auth-token", origin + "/api/0/auth/")
+    debug_assert(sentry.display_name == "Fixture Sentry" && sentry.groups[0].1.contains("project:read"),
+      "Sentry exposes authenticated scopes")
+  }
+}
+
+fn fixture_provider_details(world : World, method : String, endpoint : String) -> ProviderDetails {
+  match provider_details(world, method, endpoint, "fixture") {
+    Ok(value) => value
+    Err(error) => panic(error)
+  }
+}

@@ -95,6 +95,18 @@ HTTP handles authenticated push, pull and bootstrap. WebSocket events announce n
 The S3 signing, HTTP transport, and Redis RESP code is derived from Open Loop. When Open Loop publishes those transports as a reusable Gleam package, replace the vendored copies with a pinned dependency so both applications receive upstream fixes.
 
 
+## Farview distribution
+
+Droppass opens a separate Farview capture window for each user-initiated provider flow. Farview is built from source revision `c94256ae3aec56d7853f1c5d070b1e87c66f9471` with its own Pion and Invar toolchain. Keep its private runtime libraries and license notices together under the desktop installer’s Farview directory. Resolve the helper relative to the installed application and give it a fresh, private temporary profile. Close the process and remove the profile on completion, cancellation, or failure.
+
+Droppass binds a loopback result listener before launch and writes a fresh random token to each child’s private stdin. Farview requires the token before sending page frames, and the host disables its agent and frame listeners in this mode. Droppass accepts one authenticated terminal message per launch, closes the channel, and invalidates the token. Save returns Playwright storageState. Closing the window cancels the capture and returns no state. Droppass stages the response for the active flow in memory. The user confirms Save in Droppass before the vault encrypts and stores the blob. Cancel, lock, and vault switch discard the staged result and wake the process cleanup path. Stored previews contain counts and domains only. Storage state does not travel over the sync or approval relay in plaintext.
+
+Farview's release workflow packages a headless host for macOS arm64 and Linux x64, and its Windows x64 desktop archive includes the host and `libnode.dll`. Droppass needs both `pion-host` and `pion-app` from the same pinned source tree. Build `pion/cmd/host` and `pion/cmd/app` with the Pion and Invar revisions in Farview's `tools/deps.env`. Use the upstream release recipes to stage the V8 and curl-impersonate dependencies and notices, fix relative loader paths, and sign the macOS binaries with the desktop app.
+
+The unstripped development build on macOS arm64 measured 18.51 MB for the host, 18.06 MB for the window and 68.07 MB for libnode before other libraries and compression. The macOS capture flow has native coverage. Linux has an upstream host package and Windows has an upstream desktop bundle. Droppass still needs packaged helper startup and cleanup verification on both platforms in the packaging slice.
+
+Provider credential verification runs in the desktop worker against the selected provider’s fixed HTTPS endpoints. The worker opens the current credential locally, scopes requests to that provider, and delivers display data to the view. Codex uses PKCE S256 with a one-shot loopback callback and stores tokens encrypted. Refresh checks the vault epoch and refresh token again before applying updates, preserving other fields and any rotated token if the usage endpoint is unavailable.
+
 ## PR sequence
 
 1. Repository foundation, CI, design, constants register and baseline images.

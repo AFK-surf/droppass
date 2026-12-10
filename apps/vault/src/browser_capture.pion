@@ -1,0 +1,255 @@
+import "droppass_local_ipc" as ipc
+import "fetch"
+import "fs"
+import "json"
+import "net"
+import "os"
+import "proc"
+import "rand"
+
+fn capture_binary_dir(world : World) -> Result[String, String] {
+  if env_get(world, "DROPPASS_FARVIEW_DIR") is Some(path) && path != "" { return Ok(path) }
+  match os::current_exe(world) {
+    Ok(path) => {
+      let normalized = path.replace("\\", "/")
+      let parts = normalized.split("/")
+      let name = parts[parts.length() - 1]
+      Ok(normalized.slice(0, normalized.length() - name.length()) + "farview")
+    }
+    Err(_) => Err("Could not locate the installed Farview helper")
+  }
+}
+
+fn capture_terminate(world : World, child : proc::Child) -> Unit {
+  let _ = proc::child_terminate(world, child, 0)
+  proc::child_close(world, child)
+}
+
+fn capture_send_token(world : World, child : proc::Child, token : String) -> Result[Unit, String] {
+  let payload = token + "\n"
+  let written = proc::child_write_stdin_str(world, child, payload)
+  proc::child_close_stdin(world, child)
+  match written {
+    Ok(size) if size == payload.length() => Ok(())
+    _ => Err("Could not give Farview its session token")
+  }
+}
+
+fn capture_host_port(world : World, child : proc::Child) -> Result[Int, String] {
+  let deadline = clock_monotonic_us() + SYNC_HTTP_TIMEOUT_MS.to_int64() * 1000L
+  let output = StringBuilder::new()
+  while true {
+    let left = deadline - clock_monotonic_us()
+    if left <= 0L { return Err("Farview did not report its tab port") }
+    let chunk = match proc::child_read_stdout_timeout(world, child, http_header_limit(), ((left + 999L) / 1000L).to_int()) {
+      Ok(value) => value
+      Err(_) => return Err("Could not read Farview startup status")
+    }
+    match chunk {
+      .Data(bytes) => {
+        output.write_string(bytes.to_string())
+        let text = output.to_string()
+        let end = text.index_of("\n")
+        if end >= 0 {
+          if json::parse(text.slice(0, end)) is Ok(status) && json::obj_get(status, "port") is Some(port) {
+            if json::as_int(port) is Some(value) && value > 0L && value <= 65535L { return Ok(value.to_int()) }
+          }
+          return Err("Farview returned an invalid startup status")
+        }
+        if output.length() > http_header_limit() { return Err("Invalid Farview startup status") }
+      }
+      _ => return Err("Farview exited or timed out during startup")
+    }
+  }
+  Err("Farview did not report its tab port")
+}
+
+fn http_header_limit() -> Int { 10240 }
+
+fn capture_receive(world : World, listener : Int, stop : Int, cancel : Int, token : String) -> Result[Option[String], String] {
+  let poller = net::poller_new(world)?
+  let result = capture_receive_on(world, poller, listener, stop, cancel, token)
+  net::poller_close(world, poller)
+  result
+}
+
+fn capture_receive_on(
+  world : World, poller : net::Poller, listener : Int, stop : Int, cancel : Int, token : String,
+) -> Result[Option[String], String] {
+  if !tcp_set_nonblock(world, listener, true) || !net::poller_add(world, poller, listener, net::EV_READ) {
+    return Err("Could not watch the Farview result channel")
+  }
+  if stop >= 0 && !net::poller_add(world, poller, stop, net::EV_READ) {
+    return Err("Could not watch Farview cancellation")
+  }
+  if cancel >= 0 && !net::poller_add(world, poller, cancel, net::EV_READ) {
+    return Err("Could not watch Farview session cancellation")
+  }
+  // The host connects at startup. This deadline only covers that connection;
+  // reading the user-triggered result has no login deadline.
+  if !capture_wait(world, poller, stop, cancel, SYNC_HTTP_TIMEOUT_MS) { return Ok(None) }
+  match net::tcp_accept_nb_result(world, listener) {
+    .Accepted(socket) => {
+      let _ = net::poller_del(world, poller, listener)
+      let result = capture_read_frame(world, poller, socket, stop, cancel, token)
+      tcp_close(world, socket)
+      result
+    }
+    _ => Err("Farview could not connect to its result channel")
+  }
+}
+
+fn capture_wait(world : World, poller : net::Poller, stop : Int, cancel : Int, timeout : Int) -> Bool {
+  let count = net::poller_wait(world, poller, timeout)
+  for i in 0 ..< count { if poller.fds[i] == stop || poller.fds[i] == cancel { return false } }
+  count > 0
+}
+
+fn capture_read_frame(
+  world : World, poller : net::Poller, socket : Int, stop : Int, cancel : Int, token : String,
+) -> Result[Option[String], String] {
+  if !net::poller_add(world, poller, socket, net::EV_READ) { return Err("Could not watch the Farview result") }
+  let input = StringBuilder::new()
+  while capture_wait(world, poller, stop, cancel, -1) {
+    match net::tcp_read_nb_result(world, socket, input, 65536) {
+      .Bytes(_) | .WouldBlock => ()
+      .Eof => {
+        let frame = input.to_string()
+        if frame == "" { return Ok(None) }
+        if frame == token + "\ncancel\n" { return Ok(None) }
+        let start = token + "\nsave\n"
+        if !frame.starts_with(start) { return Err("Farview result authentication failed") }
+        let state = frame.slice(start.length(), frame.length())
+        if json::parse(state) is Ok(parsed) {
+          if json::obj_get(parsed, "cookies") is Some(.JArr(_)) && json::obj_get(parsed, "origins") is Some(.JArr(_)) {
+            return Ok(Some(state))
+          }
+        }
+        return Err("Farview returned invalid storageState")
+      }
+      .Error => return Err("Could not read the Farview result")
+    }
+  }
+  Ok(None)
+}
+
+fn start_capture_process(
+  world : World, path : String, arguments : Array[String], options : proc::SpawnOptions, token : String,
+) -> Result[proc::Child, String] {
+  let argv = [path]
+  for arg in arguments { argv.push(arg) }
+  let child = match proc::start(world, argv, options) {
+    Ok(value) => value
+    Err(_) => return Err("Could not start the installed Farview helper")
+  }
+  match capture_send_token(world, child, token) {
+    Ok(_) => Ok(child)
+    Err(error) => { capture_terminate(world, child); Err(error) }
+  }
+}
+
+fn capture_run_window(
+  world : World, dir : String, host : proc::Child, listener : Int, stop : Int, cancel : Int, token : String, profile : String,
+) -> Result[Option[String], String] {
+  let port = capture_host_port(world, host)?
+  let opts = proc::SpawnOptions::{ ..proc::spawn_options(), new_process_group: true,
+    stdin: .Pipe, stdout: .Null, stderr: .Null }
+  opts.env_set.set("FV_APP_PORT", port.to_string())
+  opts.env_set.set("FV_PROFILE_DIR", profile)
+  opts.env_set.set("FV_STATE_DIR", profile)
+  let app = start_capture_process(world, fs::join(dir, capture_program("pion-app")), ["--capture-window"], opts, token)?
+  let result = capture_receive(world, listener, stop, cancel, token)
+  capture_terminate(world, app)
+  result
+}
+
+fn capture_in_profile(world : World, profile : String, start : String, stop : Int, cancel : Int, token : String) -> Result[Option[String], String] {
+  let dir = capture_binary_dir(world)?
+  let listener = tcp_listen(world, "127.0.0.1", 0)
+  if listener < 0 { return Err("Could not create a private Farview result channel") }
+  let opts = proc::SpawnOptions::{ ..proc::spawn_options(), new_process_group: true,
+    stdin: .Pipe, stdout: .Pipe, stderr: .Null }
+  let result = match start_capture_process(world, fs::join(dir, capture_program("pion-host")),
+    ["--capture-tab", "0", tcp_local_port(world, listener).to_string(), profile, start], opts, token) {
+    Err(error) => Err(error)
+    Ok(host) => {
+      let state = capture_run_window(world, dir, host, listener, stop, cancel, token, profile)
+      capture_terminate(world, host)
+      state
+    }
+  }
+  tcp_close(world, listener)
+  result
+}
+
+fn capture_program(name : String) -> String {
+  if os::os_name() == "windows" { name + ".exe" } else { name }
+}
+
+fn capture_browser_state(world : World, root : String, address : String, stop : Int, cancel : Int) -> Result[Option[String], String] {
+  if fetch::parse_url(address) is Err(_) { return Err("Enter a valid website URL") }
+  let token = match rand::random_hex(world, 32) {
+    Ok(value) => value
+    Err(_) => return Err("Could not create a Farview session token")
+  }
+  let profile = ipc::ensure_private_dir(world, fs::join(root, "capture-" + random_id(world)?))?
+  let result = capture_in_profile(world, profile, address, stop, cancel, token)
+  if fs::remove_all(world, profile) is Err(_) { return Err("Could not clean up the browser capture profile") }
+  result
+}
+
+fn capture_provider_draft(world : World, root : String, id : String, address : String, stop : Int, cancel : Int) -> Result[Option[ItemDraft], String] {
+  let method = match desktop_auth_method(Some(id)) {
+    Some(found) if found.token_field_key == "storage_state" => found
+    _ => return Err("This provider does not support browser capture")
+  }
+  if capture_browser_state(world, root, address, stop, cancel)? is Some(state) {
+    let label = if method.service == "Website" {
+      match fetch::parse_url(address) { Ok(parsed) => parsed.host; Err(_) => method.service }
+    } else { method.service }
+    return Ok(Some(ItemDraft::{ auth_method: Some(method.id), name: label, url: address, tags: [],
+      fields: [FieldDraft::{ key: "storage_state", kind: "website_auth", label: "Storage State", value: .Text(state) }] }))
+  }
+  Ok(None)
+}
+
+fn website_auth_summary(raw : String) -> String {
+  let state = match json::parse(raw) { Ok(value) => value; Err(_) => return "Website auth state" }
+  let domains : Array[String] = []
+  let mut cookies = 0
+  let mut storage = 0
+  if json::obj_get(state, "cookies") is Some(.JArr(items)) {
+    cookies = items.length()
+    for cookie in items {
+      let domain = provider_json_string(cookie, "domain").unwrap_or("")
+      let host = if domain.starts_with(".") { domain.slice(1, domain.length()) } else { domain }
+      if host != "" && !domains.contains(host) { domains.push(host) }
+    }
+  }
+  if json::obj_get(state, "origins") is Some(.JArr(origins)) {
+    for origin in origins {
+      if json::obj_get(origin, "localStorage") is Some(.JArr(items)) { storage += items.length() }
+      if fetch::parse_url(provider_json_string(origin, "origin").unwrap_or("")) is Ok(url) && !domains.contains(url.host) {
+        domains.push(url.host)
+      }
+    }
+  }
+  let parts = [cookies.to_string() + " cookies"]
+  if storage > 0 { parts.push(storage.to_string() + " localStorage") }
+  if domains.length() > 0 {
+    let shown : Array[String] = []
+    for host in domains {
+      if shown.length() == 3 { break }
+      shown.push(host)
+    }
+    let rem = domains.length() - shown.length()
+    parts.push(shown.join(", ") + (if rem > 0 { " +" + rem.to_string() + " more" } else { "" }))
+  }
+  parts.join(" · ")
+}
+
+fn safe_website_preview(preview : String) -> String {
+  if preview == "" { "No auth state" }
+  else if preview.contains(" cookies") { preview }
+  else { "Website auth state" }
+}

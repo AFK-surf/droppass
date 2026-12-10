@@ -49,6 +49,29 @@ int64_t droppass_unix_seconds(void) {
     return (int64_t)time(NULL);
 }
 
+int droppass_format_local_date(int64_t seconds, int show_year, char *buffer, int capacity) {
+    static const char *months[] = {
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+    };
+    struct tm date;
+    time_t timestamp = (time_t)seconds;
+    if ((int64_t)timestamp != seconds) return 0;
+#ifdef _WIN32
+    if (localtime_s(&date, &timestamp) != 0) return 0;
+#else
+    if (!localtime_r(&timestamp, &date)) return 0;
+#endif
+    int hour = date.tm_hour % 12;
+    if (hour == 0) hour = 12;
+    const char *period = date.tm_hour < 12 ? "AM" : "PM";
+    int written = show_year
+        ? snprintf(buffer, capacity, "%s %d, %d, %d:%02d %s", months[date.tm_mon], date.tm_mday,
+                   date.tm_year + 1900, hour, date.tm_min, period)
+        : snprintf(buffer, capacity, "%s %d, %d:%02d %s", months[date.tm_mon], date.tm_mday,
+                   hour, date.tm_min, period);
+    return written > 0 && written < capacity;
+}
+
 /* Copy an already-verified ciphertext file without building an in-memory
  * SQLite value. The caller owns the enclosing SQLite transaction. */
 int droppass_sqlite_import_blob(sqlite3 *db, const char *id, int id_len,
