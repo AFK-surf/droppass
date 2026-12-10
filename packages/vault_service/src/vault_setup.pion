@@ -1,0 +1,41 @@
+import "droppass_core" as core
+
+pub enum VaultSetup {
+  Create(Bool)
+  Connect(String)
+  Unlock(String, Bool)
+}
+
+pub enum BootstrapSource {
+  Generate
+  Download(String)
+  ReadLocal(String)
+}
+
+pub struct VaultSetupPlan {
+  pub source : BootstrapSource
+  pub cloud : Bool
+  pub register : Bool
+  pub persist : Bool
+  pub synchronize : Bool
+}
+
+pub fn plan_vault_setup(setup : VaultSetup) -> Result[VaultSetupPlan, String] {
+  match setup {
+    .Create(cloud) => Ok(VaultSetupPlan::{ source: .Generate, cloud, register: cloud, persist: true, synchronize: false })
+    .Connect(id) => {
+      if !valid_sync_id(id) { return Err("Invalid vault ID") }
+      Ok(VaultSetupPlan::{ source: .Download(id), cloud: true, register: false, persist: true, synchronize: true })
+    }
+    .Unlock(id, cloud) => {
+      if id == "" { return Err("Create a vault before unlocking") }
+      Ok(VaultSetupPlan::{ source: .ReadLocal(id), cloud, register: false, persist: false, synchronize: true })
+    }
+  }
+}
+
+pub fn open_known_bootstrap(bytes : Bytes, password : String, expected : String, cloud : Bool) -> Result[(String, core::VaultKeys), String] {
+  let (id, keys) = core::unlock_bootstrap(bytes, password, if cloud { Some(expected) } else { None })?
+  if id != expected { return Err("The bootstrap belongs to a different vault") }
+  Ok((id, keys))
+}

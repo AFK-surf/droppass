@@ -137,6 +137,21 @@ pub fn authorize_head(
   use token <- result.try(
     bearer(req) |> result.replace_error(error(401, "unauthorized")),
   )
+  authorize_token(storage, vault, token)
+}
+
+pub fn authorize_event_bearer(
+  storage: Storage,
+  vault: String,
+  encoded: String,
+) -> Result(Nil, Nil) {
+  use token <- result.try(decode_bearer(encoded))
+  authorize_token(storage, vault, token)
+  |> result.map(fn(_) { Nil })
+  |> result.replace_error(Nil)
+}
+
+fn authorize_token(storage: Storage, vault: String, token: BitArray) -> Result(VaultHead, wisp.Response) {
   use #(head, _) <- result.try(
     sync_store.read_head(storage, vault) |> result.map_error(sync_error),
   )
@@ -148,13 +163,15 @@ pub fn authorize_head(
 
 fn bearer(req: request.Request(body)) -> Result(BitArray, Nil) {
   case request.get_header(req, "authorization") {
-    Ok("Bearer " <> value) -> {
-      use token <- result.try(bit_array.base64_decode(value))
-      case bit_array.byte_size(token) {
-        32 -> Ok(token)
-        _ -> Error(Nil)
-      }
-    }
+    Ok("Bearer " <> value) -> decode_bearer(value)
+    _ -> Error(Nil)
+  }
+}
+
+fn decode_bearer(value: String) -> Result(BitArray, Nil) {
+  use token <- result.try(bit_array.base64_decode(value))
+  case bit_array.byte_size(token) {
+    32 -> Ok(token)
     _ -> Error(Nil)
   }
 }

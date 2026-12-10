@@ -1,10 +1,10 @@
+import "droppass_vault_service" as vault_service
 import "cbor"
 import "droppass_core" as core
 import "rand"
 import "fs"
 
-let BOOTSTRAP_PROFILE : UInt64 = 3UL
-let ID_RANDOM_BYTES : Int = 16
+let ID_RANDOM_BYTES : Int = vault_service::ID_RANDOM_BYTES
 
 struct UnlockedVault {
   id : String
@@ -39,13 +39,6 @@ fn random_id(world : World) -> Result[String, String] {
   }
 }
 
-fn derive_keys(password : String, salt : Bytes, kdf : core::VaultKdf) -> Result[core::VaultKeys, String] {
-  match core::derive_vault_keys(password.to_bytes(), salt, kdf) {
-    Ok(keys) => Ok(keys)
-    Err(_) => Err("Could not derive vault keys")
-  }
-}
-
 fn seal(
   world : World, vault : UnlockedVault, kind : core::RecordKind, item : String, field : String, bytes : Bytes,
 ) -> Result[core::Envelope, String] {
@@ -67,31 +60,15 @@ fn decrypt(
 
 fn vault_signing_identity(world : World) -> Result[(String, Bytes), String] {
   let seed = random_bytes(world, core::AGENT_SEED_BYTES)?
-  Ok((vault_id_for_seed(seed)?, seed))
-}
-
-fn vault_id_for_seed(seed : Bytes) -> Result[String, String] {
-  match core::generate_agent_identity(seed) {
-    Ok((public_key, _)) => Ok(core::vault_signing_id(public_key))
-    Err(_) => Err("Invalid vault signing identity"),
-  }
+  Ok((core::vault_id_for_seed(seed)?, seed))
 }
 
 fn create_vault(world : World, dir : String, id : String, signing_seed : Bytes, password : String) -> Result[UnlockedVault, String] {
   if password == "" { return Err("Enter a master password") }
   let salt = random_bytes(world, core::VAULT_SALT_BYTES)?
-  let kdf = core::new_vault_kdf()
-  let keys = derive_keys(password, salt, kdf)?
+  let nonce = random_bytes(world, core::RECORD_NONCE_BYTES)?
+  let (keys, bootstrap) = core::create_bootstrap(id, signing_seed, password, salt, nonce)?
   let vault = UnlockedVault::{ id, keys }
-  let check = seal(world, vault, .Check, "", "", signing_seed)?
-  let descriptor = match core::vault_request_descriptor(signing_seed) {
-    Ok(bytes) => bytes
-    Err(_) => return Err("Could not create the vault encryption descriptor"),
-  }
-  let bootstrap = encode(.Array([
-    .Unsigned(BOOTSTRAP_PROFILE), .Text(id), .Bytes(salt), core::vault_kdf_value(kdf),
-    core::envelope_value(check), .Bytes(descriptor),
-  ]))?
   with_db(world, dir, fn(db : Ptr) -> Result[UnlockedVault, String] {
     insert_record(db, "vault", "bootstrap", bootstrap)?
     Ok(vault)
@@ -113,41 +90,8 @@ fn unlock_vault(world : World, dir : String, password : String) -> Result[Unlock
 }
 
 fn unlock_bootstrap(bytes : Bytes, password : String, remote_id : Option[String]) -> Result[UnlockedVault, String] {
-  let values = match decode(bytes)? {
-    .Array(values) => values
-    _ => return Err("Invalid vault bootstrap")
-  }
-  if values.length() != 6 { return Err("Invalid vault bootstrap") }
-  match values[0] {
-    .Unsigned(version) => if version != BOOTSTRAP_PROFILE { return Err("Unsupported vault format") }
-    _ => return Err("Invalid vault bootstrap")
-  }
-  let id = match values[1] { .Text(id) => id; _ => return Err("Invalid vault identifier") }
-  let salt = match values[2] { .Bytes(salt) => salt; _ => return Err("Invalid vault salt") }
-  let kdf = match core::vault_kdf_from_value(values[3]) {
-    Ok(kdf) => kdf
-    Err(_) => return Err("Invalid vault key derivation parameters")
-  }
-  let descriptor = match values[5] { .Bytes(bytes) => bytes; _ => return Err("Invalid vault encryption descriptor") }
-  if core::verify_vault_request_descriptor(id, descriptor) is Err(_) { return Err("Invalid vault encryption descriptor") }
-  if remote_id is Some(expected) {
-    let envelope = match core::envelope_from_value(values[4]) {
-      Ok(envelope) => envelope
-      Err(_) => return Err("Invalid remote vault verifier")
-    }
-    if envelope.nonce.length() != core::RECORD_NONCE_BYTES || envelope.ciphertext.length() != core::AGENT_SEED_BYTES + 16 {
-      return Err("Invalid remote vault verifier")
-    }
-    if id != expected { return Err("The sync server returned a different vault") }
-    let profile = core::new_vault_kdf()
-    if kdf.memory_kib != profile.memory_kib || kdf.passes != profile.passes ||
-       kdf.lanes != profile.lanes || kdf.output_bytes != profile.output_bytes {
-      return Err("Unsupported remote vault key derivation profile")
-    }
-  }
-  let keys = derive_keys(password, salt, kdf)?
-  let vault = UnlockedVault::{ id, keys }
-  validate_vault(vault, values[4])
+  let (id, keys) = core::unlock_bootstrap(bytes, password, remote_id)?
+  Ok(UnlockedVault::{ id, keys })
 }
 
 fn validate_vault(vault : UnlockedVault, value : cbor::CborValue) -> Result[UnlockedVault, String] {
@@ -156,35 +100,25 @@ fn validate_vault(vault : UnlockedVault, value : cbor::CborValue) -> Result[Unlo
 }
 
 fn open_signing_seed(vault : UnlockedVault, value : cbor::CborValue) -> Result[Bytes, String] {
-  let check = match core::envelope_from_value(value) {
-    Ok(check) => check
-    Err(_) => return Err("Invalid vault verifier")
-  }
-  match decrypt(vault, .Check, "", "", check) {
-    Ok(seed) => {
-      if vault_id_for_seed(seed)? == vault.id { Ok(seed) }
-      else { Err("Vault signing identity does not match its identifier") }
-    }
-    Err(_) => Err("Incorrect master password or damaged vault")
-  }
+  core::open_bootstrap_signing_seed(vault.id, vault.keys, value)
 }
 
 #derive(Eq)
-enum DraftValue {
+pub enum DraftValue {
   Text(String)
   FilePath(String)
   FileBytes(ImmBytes)
   Keep
 }
 
-struct FieldDraft {
+pub struct FieldDraft {
   key : String
   kind : String
   label : String
   value : DraftValue
 }
 
-struct ItemDraft {
+pub struct ItemDraft {
   auth_method : Option[String]
   name : String
   url : String
@@ -192,19 +126,7 @@ struct ItemDraft {
   fields : ImmArray[FieldDraft]
 }
 
-fn sensitive_field(kind : String) -> Bool {
-  match kind {
-    "file" | "password" | "api_key" | "token" | "totp" | "ssh_key" | "website_auth" => true
-    _ => false
-  }
-}
-
-fn password_preview(value : String) -> String {
-  let length = value.length()
-  if length == 0 { "" }
-  else if length <= 8 { length.to_string() + " characters" }
-  else { value.slice(0, 4) + "..." + value.slice(length - 4, length) }
-}
+fn sensitive_field(kind : String) -> Bool { core::sensitive_field(kind) }
 
 fn save_item(
   world : World, dir : String, vault : UnlockedVault, draft : ItemDraft, current : Option[core::SecretEntry],
@@ -257,7 +179,7 @@ fn save_item(
       } else { .Inline(data.to_string()) }
       let preview = if field.kind == "file" { field.label }
         else if field.kind == "website_auth" { website_auth_summary(data.to_string()) }
-        else if sensitive_field(field.kind) { password_preview(data.to_string()) } else { "" }
+        else if sensitive_field(field.kind) { core::password_preview(data.to_string()) } else { "" }
       fields.push(core::Field::{ key, label: field.label, kind: field.kind, value, preview })
     }
   }
@@ -267,7 +189,7 @@ fn save_item(
     Some(entry) => entry
     None => core::SecretEntry::{ id, name, auth_method: draft.auth_method, fields: [], url: "", tags: [], favorite: false, trashed: false, created_at: now, updated_at: now }
   }
-  let entry = core::SecretEntry::{ ..before, name, url: draft.url.trim(), tags: draft.tags, fields, updated_at: if now < before.created_at { before.created_at } else { now } }
+  let entry = vault_service::timestamp_item_change(core::SecretEntry::{ ..before, name, url: draft.url.trim(), tags: draft.tags, fields }, now)
   let metadata = seal(world, vault, .Metadata, id, "", encode(core::entry_value(entry))?)?
   let metadata_bytes = encode(core::envelope_value(metadata))?
   with_db(world, dir, fn(db : Ptr) -> Result[core::SecretEntry, String] {
@@ -283,7 +205,7 @@ fn save_item(
         }
       }
       append_activity(world, db, vault, id, ActivityEvent::{
-        time: now, action: if current.is_some() { "Updated" } else { "Created" }, fields: "",
+        time: now, action: vault_service::item_save_activity(current.is_some()), fields: "",
       })?
       sync_queue_item(world, db, id, metadata_bytes, blobs)?
       Ok(entry)
@@ -300,7 +222,7 @@ fn open_envelope(vault : UnlockedVault, kind : core::RecordKind, item : String, 
 }
 
 #derive(Eq)
-struct ActivityEvent {
+pub struct ActivityEvent {
   time : Int64
   action : String
   fields : String
@@ -310,45 +232,21 @@ fn append_activity(
   world : World, db : Ptr, vault : UnlockedVault, item : String, event : ActivityEvent,
 ) -> Result[Unit, String] {
   let id = random_id(world)?
-  let value : cbor::CborValue = .Array([.Unsigned(event.time as UInt64), .Text(event.action), .Text(event.fields)])
+  let value = core::item_activity_value(core::ItemActivityRecord::{ time: event.time, action: event.action, fields: event.fields })?
   let record = seal(world, vault, .Activity, item, id, encode(value)?)?
   insert_record(db, "activity:" + item, id, encode(core::envelope_value(record))?)
 }
 
 fn load_activity(world : World, dir : String, vault : UnlockedVault, item : String) -> Result[ImmArray[ActivityEvent], String] {
   with_db(world, dir, fn(db : Ptr) -> Result[ImmArray[ActivityEvent], String] {
-    let mut times : Array[Int64] = []
-    let grouped : Map[Int64, Array[ActivityEvent]] = Map::new()
+    let records : Array[core::ItemActivityRecord] = []
     for record in all_records(db, "activity:" + item)? {
       let (id, bytes) = record
-      match decode(open_envelope(vault, .Activity, item, id, bytes)?)? {
-        .Array(parts) if parts.length() == 3 => match (parts[0], parts[1], parts[2]) {
-          (.Unsigned(time), .Text(action), .Text(fields)) => {
-            if time as Int64 < 0L { return Err("Invalid item activity timestamp") }
-            let timestamp = time as Int64
-            let bucket = match grouped.get(timestamp) {
-              Some(bucket) => bucket
-              None => {
-                times.push(timestamp)
-                let bucket : Array[ActivityEvent] = []
-                grouped.set(timestamp, bucket)
-                bucket
-              }
-            }
-            bucket.push(ActivityEvent::{ time: timestamp, action, fields })
-          }
-          _ => return Err("Invalid item activity")
-        }
-        _ => return Err("Invalid item activity")
-      }
+      records.push(core::item_activity_from_value(decode(open_envelope(vault, .Activity, item, id, bytes)?)?)?)
     }
-    times.sort()
-    let mut rows : Array[ActivityEvent] = []
-    for i in 0 ..< times.length() {
-      match grouped.get(times[times.length() - i - 1]) {
-        Some(bucket) => { for event in bucket { rows.push(event) } }
-        None => ()
-      }
+    let rows : Array[ActivityEvent] = []
+    for record in vault_service::order_activity(records) {
+      rows.push(ActivityEvent::{ time: record.time, action: record.action, fields: record.fields })
     }
     Ok(rows.to_imm())
   })
@@ -372,7 +270,7 @@ fn list_items(world : World, dir : String, vault : UnlockedVault) -> Result[Arra
 fn update_item(world : World, dir : String, vault : UnlockedVault, entry : core::SecretEntry, record_update~ : Bool = false) -> Result[Unit, String] {
   let now = unix_seconds()
   if now < 0L { return Err("Could not read the system clock") }
-  let entry = core::SecretEntry::{ ..entry, updated_at: if now < entry.created_at { entry.created_at } else { now } }
+  let entry = vault_service::timestamp_item_change(entry, now)
   let metadata = seal(world, vault, .Metadata, entry.id, "", encode(core::entry_value(entry))?)?
   let bytes = encode(core::envelope_value(metadata))?
   with_db(world, dir, fn(db : Ptr) -> Result[Unit, String] {
@@ -387,7 +285,7 @@ fn update_item(world : World, dir : String, vault : UnlockedVault, entry : core:
 }
 
 fn delete_item(world : World, dir : String, vault : UnlockedVault, entry : core::SecretEntry) -> Result[Unit, String] {
-  if !entry.trashed { return Err("Move the item to Trash first") }
+  vault_service::require_trashed_item(entry)?
   with_db(world, dir, fn(db : Ptr) -> Result[Unit, String] {
     transaction(db, fn() -> Result[Unit, String] {
       if sync_association(db)?.is_some() {
@@ -411,72 +309,36 @@ fn delete_item(world : World, dir : String, vault : UnlockedVault, entry : core:
 fn read_field(
   world : World, dir : String, vault : UnlockedVault, entry : core::SecretEntry, field : String,
 ) -> Result[Bytes, String] {
-  for candidate in entry.fields {
-    if candidate.key == field {
-      match candidate.value {
-        .Inline(_) => return Err("Requested field is not a blob")
-        .BlobReference(blob) => return with_db(world, dir, fn(db : Ptr) -> Result[Bytes, String] {
-          match read_encrypted_blob(db, blob)? {
-            Some(bytes) => open_envelope(vault, .Blob, entry.id, blob, bytes)
-            None => Err("Encrypted field is missing")
-          }
-        })
+  match vault_service::item_field(entry, field)?.value {
+    .Inline(_) => Err("Requested field is not a blob")
+    .BlobReference(blob) => with_db(world, dir, fn(db : Ptr) -> Result[Bytes, String] {
+      match read_encrypted_blob(db, blob)? {
+        Some(bytes) => open_envelope(vault, .Blob, entry.id, blob, bytes)
+        None => Err("Encrypted field is missing")
       }
-    }
+    }),
   }
-  Err("Requested field does not exist")
 }
 
-struct LocalGrant {
-  id : String
-  item_name : String
-  reason : String
-  caller : String
-  grant : core::Grant
-  name : String
-  description : String
-  device : String
-}
-
-fn load_grants(world : World, dir : String, vault : UnlockedVault) -> Result[Array[LocalGrant], String] {
-  with_db(world, dir, fn(db : Ptr) -> Result[Array[LocalGrant], String] {
+fn load_grants(world : World, dir : String, vault : UnlockedVault) -> Result[Array[core::AuthorizationRecord], String] {
+  with_db(world, dir, fn(db : Ptr) -> Result[Array[core::AuthorizationRecord], String] {
     let bytes = match read_record(db, "local", "grants")? {
       Some(record) => record
       None => return Ok([])
     }
-    let values = match decode(open_envelope(vault, .Grant, "", "grants", bytes)?)? {
-      .Array(values) => values
-      _ => return Err("Invalid authorization records")
+    let value = decode(open_envelope(vault, .Grant, "", "grants", bytes)?)?
+    match core::authorization_records_from_value(value) {
+      Ok(records) => Ok(records)
+      Err(_) => Err("Invalid authorization records")
     }
-    let mut grants : Array[LocalGrant] = []
-    for value in values {
-      match value {
-        .Array(parts) if parts.length() == 8 => match (
-          core::grant_from_value(parts[0]), parts[1], parts[2], parts[3], parts[4], parts[5], parts[6], parts[7],
-        ) {
-          (Ok(grant), .Text(name), .Text(description), .Text(device), .Text(id), .Text(item_name), .Text(reason), .Text(caller)) =>
-            grants.push(LocalGrant::{ grant, name, description, device, id, item_name, reason, caller })
-          _ => return Err("Invalid authorization record")
-        }
-        _ => return Err("Invalid authorization record")
-      }
-    }
-    Ok(grants)
   })
 }
 
 fn save_grants(
-  world : World, dir : String, vault : UnlockedVault, grants : Array[LocalGrant],
+  world : World, dir : String, vault : UnlockedVault, grants : Array[core::AuthorizationRecord],
   activity~ : Option[(String, ActivityEvent)] = None,
 ) -> Result[Unit, String] {
-  let mut values : Array[cbor::CborValue] = []
-  for record in grants {
-    values.push(.Array([
-      core::grant_value(record.grant), .Text(record.name), .Text(record.description), .Text(record.device),
-      .Text(record.id), .Text(record.item_name), .Text(record.reason), .Text(record.caller),
-    ]))
-  }
-  let record = seal(world, vault, .Grant, "", "grants", encode(.Array(values))?)?
+  let record = seal(world, vault, .Grant, "", "grants", encode(core::authorization_records_value(grants))?)?
   let bytes = encode(core::envelope_value(record))?
   with_db(world, dir, fn(db : Ptr) -> Result[Unit, String] {
     transaction(db, fn() -> Result[Unit, String] {

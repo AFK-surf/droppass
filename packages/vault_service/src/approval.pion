@@ -1,0 +1,189 @@
+import "droppass_core" as core
+
+pub struct RequestedItem {
+  pub filter : String
+  pub by_id : Bool
+  pub fields : Array[String]
+}
+
+pub fn requested_item(operation : core::LocalOperation) -> Option[RequestedItem] {
+  match operation {
+    .Status => None
+    .Metadata(filter, by_id) => Some(RequestedItem::{ filter, by_id, fields: [] })
+    .Blob(filter, fields) => {
+      let canonical : Array[String] = []
+      for field in fields { canonical.push(field) }
+      canonical.sort()
+      Some(RequestedItem::{ filter, by_id: true, fields: canonical })
+    }
+  }
+}
+
+pub fn resolve_item(entries : Array[core::SecretEntry], filter : String, by_id : Bool) -> Option[core::SecretEntry] {
+  for entry in entries {
+    if (by_id && entry.id == filter) || (!by_id && entry.name == filter) { return Some(entry) }
+  }
+  None
+}
+
+pub fn has_blob_fields(entry : core::SecretEntry, fields : Array[String]) -> Bool {
+  for key in fields {
+    let mut found = false
+    for field in entry.fields {
+      if field.key == key && field.value is .BlobReference(_) { found = true; break }
+    }
+    if !found { return false }
+  }
+  true
+}
+
+pub fn approval_candidates(
+  entries : Array[core::SecretEntry], requested : core::SecretEntry, fields : Array[String], allow_alternates : Bool,
+) -> Array[core::SecretEntry] {
+  let candidates = [requested]
+  if !allow_alternates { return candidates }
+  for item in entries {
+    if !item.trashed && item.id != requested.id && item.auth_method == requested.auth_method && has_blob_fields(item, fields) {
+      candidates.push(item)
+    }
+  }
+  candidates
+}
+
+pub fn reusable_grant(
+  records : Array[core::AuthorizationRecord], agent : String, item : String, fields : Array[String], now_seconds : Int64,
+) -> Option[Int] {
+  let grants : Array[core::Grant] = []
+  for record in records { grants.push(record.grant) }
+  if fields.is_empty() { core::metadata_grant(grants, agent, item, now_seconds) }
+  else { core::blob_grant(grants, agent, item, fields, now_seconds) }
+}
+
+pub struct ApprovalPrincipal {
+  pub fingerprint : String
+  pub name : String
+  pub description : String
+  pub device : String
+  pub caller : String
+  pub reason : String
+}
+
+pub fn approval_grant_scope(item : String, fields : Array[String]) -> core::GrantScope {
+  if fields.is_empty() { .Metadata(item) } else { .Blob(item, fields.to_imm()) }
+}
+
+pub fn approval_grant_index(
+  records : Array[core::AuthorizationRecord], agent : String, grant_scope : core::GrantScope,
+) -> Option[Int] {
+  for index in 0..<records.length() {
+    let grant = records[index].grant
+    if grant.agent == agent && grant.grant_scope == grant_scope { return Some(index) }
+  }
+  None
+}
+
+pub fn renew_approval(record : core::AuthorizationRecord, now : Int64, minutes : Int) -> core::AuthorizationRecord {
+  core::AuthorizationRecord::{ ..record,
+    grant: core::Grant::{ ..record.grant, expires_at: grant_expiry(now, minutes), last_used_at: now },
+  }
+}
+
+pub fn set_approval_grant(
+  records : Array[core::AuthorizationRecord], principal : ApprovalPrincipal, item : String, item_name : String,
+  fields : Array[String], new_id : String, now : Int64, minutes : Int,
+) -> Unit {
+  let grant_scope = approval_grant_scope(item, fields)
+  let prior = approval_grant_index(records, principal.fingerprint, grant_scope)
+  let id = match prior { Some(index) => records[index].id; None => new_id }
+  let record = core::AuthorizationRecord::{
+    id, item_name, reason: principal.reason, caller: principal.caller,
+    grant: core::Grant::{ agent: principal.fingerprint, grant_scope, expires_at: grant_expiry(now, minutes), last_used_at: now },
+    name: principal.name, description: principal.description, device: principal.device,
+  }
+  match prior { Some(index) => records[index] = record; None => records.push(record) }
+}
+
+pub fn approval_expiry_choice(now : Int64, minutes : Option[Int]) -> Result[Option[Int64], String] {
+  match minutes {
+    None => Ok(Some(now))
+    Some(value) if supported_timeout(value) => Ok(grant_expiry(now, value))
+    _ => Err("Invalid authorization expiry"),
+  }
+}
+
+pub enum ApprovalRoute {
+  Reuse(Int)
+  Prompt(Array[core::SecretEntry])
+}
+
+pub struct ApprovalPlan {
+  pub item : core::SecretEntry
+  pub fields : Array[String]
+  pub route : ApprovalRoute
+}
+
+pub fn plan_approval(
+  operation : core::LocalOperation, entries : Array[core::SecretEntry], records : Array[core::AuthorizationRecord],
+  agent : String, now_seconds : Int64, allow_alternates : (Option[String]) -> Bool,
+) -> Result[ApprovalPlan, String] {
+  guard requested_item(operation) is Some(target) else { return Err("Invalid approval request") }
+  guard resolve_item(entries, target.filter, target.by_id) is Some(item) else { return Err("Item not found") }
+  if item.trashed { return Err("Item not found") }
+  if !has_blob_fields(item, target.fields) { return Err("Requested field does not exist") }
+  if now_seconds < 0L { return Err("Could not read the system clock") }
+  let route = match reusable_grant(records, agent, item.id, target.fields, now_seconds) {
+    Some(index) => ApprovalRoute::Reuse(index)
+    None => .Prompt(approval_candidates(entries, item, target.fields, allow_alternates(item.auth_method))),
+  }
+  Ok(ApprovalPlan::{ item, fields: target.fields, route })
+}
+
+pub fn validate_approval_selection(
+  entries : Array[core::SecretEntry], allowed_ids : ImmArray[String], requested_id : String,
+  fields : Array[String], selection : core::SelectionMode, selected : ImmArray[String],
+) -> Result[Array[core::SecretEntry], String] {
+  if selected.is_empty() { return Err("Select at least one item") }
+  if selection is .Fixed && selected != [requested_id] { return Err("This approval names a single item") }
+  if selection is .Single && selected.length() > 1 { return Err("Select one item") }
+  let unique : Map[String, Bool] = Map::new()
+  let entries_selected : Array[core::SecretEntry] = []
+  for id in selected {
+    if unique.get(id).is_some() { continue }
+    if !allowed_ids.contains(id) { return Err("Selected item was not offered") }
+    match resolve_item(entries, id, true) {
+      Some(item) => {
+        if item.trashed || !has_blob_fields(item, fields) { return Err("Selected item changed") }
+        unique.set(id, true)
+        entries_selected.push(item)
+      }
+      None => return Err("Selected item is no longer available"),
+    }
+  }
+  Ok(entries_selected)
+}
+
+pub fn approved_read_activity(agent_name : String, fields : Array[String]) -> (String, String) {
+  let suffix = if fields.is_empty() { " viewed metadata" } else { " accessed credentials" }
+  (agent_name + suffix, fields.join(", "))
+}
+
+pub enum GrantChange {
+  RevokeAgent(String)
+  RevokeGrant(String)
+  SetExpiry(String, Option[Int64])
+}
+
+pub fn edit_grants(records : Array[core::AuthorizationRecord], change : GrantChange) -> Array[core::AuthorizationRecord] {
+  let updated : Array[core::AuthorizationRecord] = []
+  for record in records {
+    match change {
+      .RevokeAgent(agent) if record.grant.agent == agent => ()
+      .RevokeGrant(id) if record.id == id => ()
+      .SetExpiry(id, deadline) if record.id == id => updated.push(core::AuthorizationRecord::{
+        ..record, grant: core::Grant::{ ..record.grant, expires_at: deadline },
+      })
+      _ => updated.push(record),
+    }
+  }
+  updated
+}

@@ -1,0 +1,28 @@
+import "droppass_core" as core
+
+pub fn timestamp_item_change(entry : core::SecretEntry, now : Int64) -> core::SecretEntry {
+  core::SecretEntry::{ ..entry, updated_at: if now < entry.created_at { entry.created_at } else { now } }
+}
+
+pub fn item_save_activity(exists : Bool) -> String {
+  if exists { "Updated" } else { "Created" }
+}
+
+pub fn require_trashed_item(entry : core::SecretEntry) -> Result[Unit, String] {
+  if entry.trashed { Ok(()) } else { Err("Move the item to Trash first") }
+}
+
+pub fn item_field(entry : core::SecretEntry, key : String) -> Result[core::Field, String] {
+  for field in entry.fields {
+    if field.key == key { return Ok(field) }
+  }
+  Err("Requested field does not exist")
+}
+
+pub fn item_blob_ids(entry : core::SecretEntry) -> Array[String] {
+  let ids : Array[String] = []
+  for field in entry.fields {
+    if field.value is .BlobReference(id) { ids.push(id) }
+  }
+  ids
+}

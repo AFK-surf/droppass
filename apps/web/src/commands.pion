@@ -1,0 +1,86 @@
+import "base64"
+import "droppass_vault" as vault
+import "json"
+
+fn property(value : json::JsonValue, key : String) -> json::JsonValue {
+  json::obj_get(value, key).unwrap_or(.JNull)
+}
+
+fn text(value : json::JsonValue, key : String) -> String {
+  json::as_str(property(value, key)).unwrap_or("")
+}
+
+fn draft_json(draft : vault::ItemDraft) -> json::JsonValue {
+  let tags : Array[json::JsonValue] = []
+  for tag in draft.tags { tags.push(.JStr(tag)) }
+  let fields : Array[json::JsonValue] = []
+  for field in draft.fields {
+    let value : json::JsonValue = match field.value {
+      .Text(value) => .JStr(value)
+      .FileBytes(bytes) => .JStr(base64::encode(bytes.to_bytes()))
+      _ => .JNull
+    }
+    fields.push(.JObj([
+      json::field("key", .JStr(field.key)), json::field("kind", .JStr(field.kind)),
+      json::field("label", .JStr(field.label)), json::field("value", value),
+      json::field("keep", .JBool(field.value is .Keep)),
+    ]))
+  }
+  .JObj([
+    json::field("name", .JStr(draft.name)), json::field("url", .JStr(draft.url)),
+    json::field("method", match draft.auth_method { Some(method) => .JStr(method); None => .JNull }),
+    json::field("tags", .JArr(tags)), json::field("fields", .JArr(fields)),
+  ])
+}
+
+fn item_summary(value : json::JsonValue) -> vault::ItemSummary {
+  let tags : Array[String] = []
+  for tag in json::as_arr(property(value, "tags")).unwrap_or([]) {
+    if tag is .JStr(label) { tags.push(label) }
+  }
+  let fields : Array[vault::DisplayField] = []
+  for field in json::as_arr(property(value, "fields")).unwrap_or([]) {
+    fields.push(vault::DisplayField::{
+      key: text(field, "key"), kind: text(field, "kind"), label: text(field, "label"),
+      preview: text(field, "preview"), value: json::as_str(property(field, "value")),
+    })
+  }
+  vault::ItemSummary::{
+    id: text(value, "id"), name: text(value, "name"), url: text(value, "url"),
+    auth_method: json::as_str(property(value, "method")), tags: tags.to_imm(),
+    favorite: json::as_bool(property(value, "favorite")).unwrap_or(false),
+    trashed: json::as_bool(property(value, "trashed")).unwrap_or(false),
+    created_at: json::as_int(property(value, "created_at")).unwrap_or(0L),
+    updated_at: json::as_int(property(value, "updated_at")).unwrap_or(0L),
+    fields: fields.to_imm(),
+  }
+}
+
+fn item_command(command : vault::AppCommand) -> Option[Array[json::JsonField]] {
+  let args = match command {
+    .Save(draft) => [json::field("kind", .JStr("save")), json::field("draft", draft_json(draft))]
+    .ModifyItem(id, .Edit(draft)) => [json::field("kind", .JStr("save")), json::field("id", .JStr(id)), json::field("draft", draft_json(draft))]
+    .ModifyItem(id, .Favorite(value)) => [json::field("kind", .JStr("favorite")), json::field("id", .JStr(id)), json::field("value", .JBool(value))]
+    .ModifyItem(id, .Trash(value)) => [json::field("kind", .JStr("trash")), json::field("id", .JStr(id)), json::field("value", .JBool(value))]
+    .ModifyItem(id, .Delete) => [json::field("kind", .JStr("delete")), json::field("id", .JStr(id))]
+    .Decide(.Allow(id, selected)) => {
+      let choices : Array[json::JsonValue] = []
+      for item in selected { choices.push(.JStr(item)) }
+      [
+        json::field("kind", .JStr("decide")), json::field("id", .JStr(id)),
+        json::field("allow", .JBool(true)), json::field("selected", .JArr(choices)),
+      ]
+    }
+    .Decide(.Deny(id)) => [
+      json::field("kind", .JStr("decide")), json::field("id", .JStr(id)),
+      json::field("allow", .JBool(false)),
+    ]
+    .ReadItemField(id, field, destination) => {
+      let target = match destination { .Clipboard => "clipboard"; .Detail => "detail"; .Editor => "editor" }
+      [json::field("kind", .JStr("read")), json::field("id", .JStr(id)),
+        json::field("field", .JStr(field)), json::field("destination", .JStr(target))]
+    }
+    _ => return None
+  }
+  Some(args)
+}

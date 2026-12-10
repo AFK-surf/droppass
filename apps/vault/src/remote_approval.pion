@@ -1,14 +1,13 @@
+import "droppass_vault_service" as vault_service
 import "base64"
 import "droppass_core" as core
 import "droppass_local_ipc" as ipc
 import "json"
 import "ui"
 
-let REMOTE_APPROVAL_SECONDS : UInt64 = 120UL
-
 fn serve_remote_requests(
   world : World, root : String, requests : Channel[(ActiveSync, String)], state : Mutex[Session],
-  answers : Mutex[Map[String, DecisionMailbox]], events : ui::WorkerCtx[AppCommand, AppEvent],
+  answers : Mutex[vault_service::ApprovalInbox[DecisionMailbox]], events : ui::WorkerCtx[AppCommand, AppEvent],
 ) -> Unit {
   scope(world, fn(tasks : Scope) -> Unit {
     while requests.recv() is Some((target, id)) {
@@ -29,7 +28,7 @@ fn remote_round_trip(
 }
 
 fn remote_request_ciphertext(value : json::JsonValue) -> Result[Bytes, String] {
-  let encoded = match sync_key(value, "packet") {
+  let encoded = match vault_service::sync_key(value, "packet") {
     .JStr(value) => value
     _ => return Err("Missing signed remote packet"),
   }
@@ -52,20 +51,20 @@ fn read_remote_signing_seed(world : World, dir : String, vault : UnlockedVault) 
 
 fn handle_remote_request(
   world : World, root : String, target : ActiveSync, id : String, state : Mutex[Session],
-  answers : Mutex[Map[String, DecisionMailbox]], events : ui::WorkerCtx[AppCommand, AppEvent],
+  answers : Mutex[vault_service::ApprovalInbox[DecisionMailbox]], events : ui::WorkerCtx[AppCommand, AppEvent],
 ) -> Result[Unit, String] {
   if !valid_approval_id(id) { return Err("Invalid remote approval ID") }
   let path = "/approvals/" + id
   let incoming = remote_round_trip(world, target.client, "GET", path + "/request", None)?
-  let expires = match sync_key(incoming, "expires") {
+  let expires = match vault_service::sync_key(incoming, "expires") {
     .JInt(seconds) if seconds > 0L => seconds as UInt64
     _ => return Err("Invalid remote request expiry"),
   }
   if !remote_request_live(expires) { return Err("Remote approval expired") }
   let encrypted = remote_request_ciphertext(incoming)?
   let packet = state.with_lock(fn(session : Session) -> Result[core::RemotePacket, String] {
-    if session.epoch != target.epoch { return Err("Remote approval is no longer current") }
-    let vault = match session.vault { Some(vault) => vault; None => return Err("Vault is locked") }
+    if session.runtime.generation != target.epoch { return Err("Remote approval is no longer current") }
+    let vault = match session.runtime.current { Some(vault) => vault; None => return Err("Vault is locked") }
     let seed = read_remote_signing_seed(world, target.dir, vault)?
     let plain = match core::open_remote_packet(vault.id, id, expires, seed, encrypted) {
       Ok(bytes) => bytes
@@ -85,7 +84,7 @@ fn handle_remote_request(
   }
   let agent = core::agent_fingerprint(packet.agent_key)
   let initial = state.with_lock(fn(session : Session) -> Result[Result[RequestStage, String], String] {
-    if session.epoch != target.epoch || !remote_request_live(signed.expires_at) { return Err("Remote approval is no longer current") }
+    if session.runtime.generation != target.epoch || !remote_request_live(signed.expires_at) { return Err("Remote approval is no longer current") }
     remember_remote_request(world, target.dir, id, signed.expires_at)?
     Ok(begin_request(world, root, session, agent, signed.request, -1, events, remote=Some((id, signed.device_name))))
   })?
@@ -99,8 +98,8 @@ fn handle_remote_request(
     Err(error) => encode(.Array([.Text("error"), .Text(error)]))?,
   }
   let encoded = state.with_lock(fn(session : Session) -> Result[Bytes, String] {
-    if session.epoch != target.epoch || !remote_request_live(signed.expires_at) { return Err("Remote approval is no longer current") }
-    let vault = match session.vault { Some(vault) => vault; None => return Err("Vault is locked") }
+    if session.runtime.generation != target.epoch || !remote_request_live(signed.expires_at) { return Err("Remote approval is no longer current") }
+    let vault = match session.runtime.current { Some(vault) => vault; None => return Err("Vault is locked") }
     let seed = read_remote_signing_seed(world, target.dir, vault)?
     let envelope = match core::seal_remote_response(signed, packet.transcript, packet.signature, seed, plain,
       random_bytes(world, 32)?, random_bytes(world, 32)?, random_bytes(world, core::RECORD_NONCE_BYTES)?) {
@@ -118,17 +117,14 @@ fn handle_remote_request(
 }
 
 fn remote_request_live(expiry : UInt64) -> Bool {
-  let now = unix_seconds()
-  if now < 0L { return false }
-  let now = now as UInt64
-  expiry > now && expiry - now <= REMOTE_APPROVAL_SECONDS
+  vault_service::remote_approval_live(expiry, unix_seconds())
 }
 
 fn remember_remote_request(world : World, dir : String, id : String, expiry : UInt64) -> Result[Unit, String] {
   with_db(world, dir, fn(db : Ptr) -> Result[Unit, String] {
     for previous in all_records(db, "remote_receipts")? {
       match decode(previous.1)? {
-        .Unsigned(deadline) => if deadline <= (unix_seconds() as UInt64) {
+        .Unsigned(deadline) => if vault_service::approval_receipt_expired(deadline, unix_seconds()) {
           remove_record(db, "remote_receipts", previous.0)?
         }
         _ => return Err("Invalid remote replay receipt"),
@@ -140,7 +136,7 @@ fn remember_remote_request(world : World, dir : String, id : String, expiry : UI
 }
 
 fn wait_for_remote_decision(
-  world : World, root : String, state : Mutex[Session], pending : Mutex[Map[String, DecisionMailbox]],
+  world : World, root : String, state : Mutex[Session], pending : Mutex[vault_service::ApprovalInbox[DecisionMailbox]],
   approval : Approval, expiry : UInt64, events : ui::WorkerCtx[AppCommand, AppEvent],
 ) -> Result[ImmBytes, String] {
   if !remote_request_live(expiry) { return Err("Remote approval expired") }
@@ -148,11 +144,9 @@ fn wait_for_remote_decision(
   let mailbox = DecisionMailbox::{ channel: Channel::new(), reader, writer }
   let id = approval.pending.request_id
   let registered = state.with_lock(fn(session : Session) -> Bool {
-    if session.epoch != approval.epoch || !remote_request_live(expiry) { return false }
-    pending.with_lock(fn(boxes : Map[String, DecisionMailbox]) -> Bool {
-      if boxes.get(id).is_some() { return false }
-      boxes.set(id, mailbox)
-      true
+    if session.runtime.generation != approval.epoch || !remote_request_live(expiry) { return false }
+    pending.with_lock(fn(boxes : vault_service::ApprovalInbox[DecisionMailbox]) -> Bool {
+      boxes.offer(id, mailbox)
     })
   })
   if !registered {
@@ -165,7 +159,7 @@ fn wait_for_remote_decision(
   let seconds = (expiry as Int64) - unix_seconds()
   let remaining = if seconds > 0L { seconds * 1000L } else { 0L }
   let decision = mailbox.channel.recv_timeout(remaining)
-  pending.with_lock(fn(boxes : Map[String, DecisionMailbox]) -> Unit { let _ = boxes.remove(id) })
+  pending.with_lock(fn(boxes : vault_service::ApprovalInbox[DecisionMailbox]) -> Unit { let _ = boxes.take(id) })
   events.emit(.Finished(id))
   mailbox.channel.close()
   ipc::close_peer(world, reader)

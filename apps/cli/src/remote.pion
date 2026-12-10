@@ -10,7 +10,6 @@ import "rand"
 
 extern "C" fn remote_unix_time(ignored : Ptr) -> Int64 = "time"
 
-let REMOTE_APPROVAL_SECONDS : Int64 = 120L
 let REMOTE_CONNECT_MS : Int = 15000
 
 struct RemoteTarget {
@@ -129,7 +128,7 @@ fn exchange_remote(world : World, target : RemoteTarget, identity : AgentIdentit
   let vault_share = remote_vault_share(world, target)?
   let now = remote_unix_time(ptr_null())
   if now < 0L { return Err("Could not read the system clock") }
-  let expiry = now + REMOTE_APPROVAL_SECONDS
+  let expiry = now + (core::REMOTE_APPROVAL_SECONDS as Int64)
   let id = match rand::random_hex(world, 16) { Ok(value) => value; Err(error) => return Err(error.message) }
   let (public_key, private_key) = match core::generate_agent_identity(identity.seed) {
     Ok(pair) => pair

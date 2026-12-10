@@ -24,6 +24,7 @@ Set these environment variables before launching the service.
 | `DROPPASS_S3_ACCESS_KEY_ID`, `DROPPASS_S3_SECRET_ACCESS_KEY` | Credentials granting object read and conditional write for the configured prefix. |
 | `DROPPASS_S3_SESSION_TOKEN` | Session credential if the provider requires it. |
 | `DROPPASS_REDIS_URL` | Redis endpoint for WebSocket events across service instances. Omit for a single service instance. |
+| `DROPPASS_WEB_ROOT` | Optional absolute directory of the built Invar web bundle. The same listener serves both the web app and the vault API. |
 | `DROPPASS_BIND`, `DROPPASS_PORT` | Listen address and port. Defaults to `127.0.0.1:8080`. |
 
 Expose the service behind HTTPS with WebSocket Upgrade forwarded. The native client also permits plaintext HTTP for local loopback fixtures. Desktop Settings specifies the service URL. Create with **Enable Sync** or enable it on an existing unlocked vault. Copy the full Vault ID and use **Connect Vault** with the original master password on the second device.
@@ -40,3 +41,17 @@ python3 test/s3_sync.py build/native/droppass-server /path/to/minio
 Add `--native-vault-repo /path/to/droppass --redis-url redis://127.0.0.1:6379` with an isolated Redis instance to run the bidirectional sync check using two desktop workers, two service instances and distinct SQLite directories. Set `PIONC` to the repository's pinned compiler. The check waits for both subscriptions, decrypts the peer’s field from SQLite, and tests catching up after one device locks and reconnects. Add `--large-blob` to exercise a streamed object larger than the buffered metadata adapter can read.
 
 Use an unversioned bucket without object retention for permanent blob deletion. Blob transfers use immutable item-scoped keys and a verified SHA-256 digest. The service submits a checkpoint when replay data exceeds the encoded checkpoint. Pulls end at one durable snapshot or segment so a client can store its cursor atomically with the received records.
+
+
+## Web vault
+
+Build the web bundle with the repository's pinned Pion and Invar toolchain.
+
+```sh
+python3 scripts/build-web.py --invar /path/to/invar/scripts/invar --out /path/to/droppass-web
+```
+
+Set `DROPPASS_WEB_ROOT` to the output directory and open the Gleam listener at
+`/`. Use HTTPS for deployed browsers. Loopback HTTP is suitable for local
+testing. The page, Wasm, Worker and API use the same origin. The server sends
+the CSP as a response header. The browser uses the same WebSocket endpoint and first-frame bearer authentication as desktop.

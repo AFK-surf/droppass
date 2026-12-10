@@ -1,0 +1,90 @@
+import "cbor"
+
+let BOOTSTRAP_PROFILE : UInt64 = 3UL
+
+fn derive_keys(password : String, salt : Bytes, kdf : VaultKdf) -> Result[VaultKeys, String] {
+  match derive_vault_keys(password.to_bytes(), salt, kdf) {
+    Ok(keys) => Ok(keys)
+    Err(_) => Err("Could not derive vault keys")
+  }
+}
+
+pub fn vault_id_for_seed(seed : Bytes) -> Result[String, String] {
+  match generate_agent_identity(seed) {
+    Ok((public_key, _)) => Ok(vault_signing_id(public_key))
+    Err(_) => Err("Invalid vault signing identity"),
+  }
+}
+
+pub fn create_bootstrap(id : String, signing_seed : Bytes, password : String, salt : Bytes, nonce : Bytes) -> Result[(VaultKeys, Bytes), String] {
+  if password == "" { return Err("Enter a master password") }
+  let kdf = new_vault_kdf()
+  let keys = derive_keys(password, salt, kdf)?
+  let check = match seal_record(keys, id, .Check, "", "", nonce, signing_seed) {
+    Ok(envelope) => envelope
+    Err(_) => return Err("Could not encrypt vault data"),
+  }
+  let descriptor = match vault_request_descriptor(signing_seed) {
+    Ok(bytes) => bytes
+    Err(_) => return Err("Could not create the vault encryption descriptor"),
+  }
+  match local_wire_encode(.Array([
+    .Unsigned(BOOTSTRAP_PROFILE), .Text(id), .Bytes(salt), vault_kdf_value(kdf),
+    envelope_value(check), .Bytes(descriptor),
+  ])) {
+    Ok(bootstrap) => Ok((keys, bootstrap))
+    Err(_) => Err("Could not encode vault data")
+  }
+}
+
+pub fn unlock_bootstrap(bytes : Bytes, password : String, remote_id : Option[String]) -> Result[(String, VaultKeys), String] {
+  let values = match local_wire_decode(bytes) {
+    Ok(.Array(values)) => values
+    _ => return Err("Invalid vault bootstrap")
+  }
+  if values.length() != 6 { return Err("Invalid vault bootstrap") }
+  match values[0] {
+    .Unsigned(version) => if version != BOOTSTRAP_PROFILE { return Err("Unsupported vault format") }
+    _ => return Err("Invalid vault bootstrap")
+  }
+  let id = match values[1] { .Text(id) => id; _ => return Err("Invalid vault identifier") }
+  let salt = match values[2] { .Bytes(salt) => salt; _ => return Err("Invalid vault salt") }
+  let kdf = match vault_kdf_from_value(values[3]) {
+    Ok(kdf) => kdf
+    Err(_) => return Err("Invalid vault key derivation parameters")
+  }
+  let descriptor = match values[5] { .Bytes(bytes) => bytes; _ => return Err("Invalid vault encryption descriptor") }
+  if verify_vault_request_descriptor(id, descriptor) is Err(_) { return Err("Invalid vault encryption descriptor") }
+  if remote_id is Some(expected) {
+    let envelope = match envelope_from_value(values[4]) {
+      Ok(envelope) => envelope
+      Err(_) => return Err("Invalid remote vault verifier")
+    }
+    if envelope.nonce.length() != RECORD_NONCE_BYTES || envelope.ciphertext.length() != AGENT_SEED_BYTES + 16 {
+      return Err("Invalid remote vault verifier")
+    }
+    if id != expected { return Err("The sync server returned a different vault") }
+    let profile = new_vault_kdf()
+    if kdf.memory_kib != profile.memory_kib || kdf.passes != profile.passes ||
+       kdf.lanes != profile.lanes || kdf.output_bytes != profile.output_bytes {
+      return Err("Unsupported remote vault key derivation profile")
+    }
+  }
+  let keys = derive_keys(password, salt, kdf)?
+  let _ = open_bootstrap_signing_seed(id, keys, values[4])?
+  Ok((id, keys))
+}
+
+pub fn open_bootstrap_signing_seed(id : String, keys : VaultKeys, value : cbor::CborValue) -> Result[Bytes, String] {
+  let check = match envelope_from_value(value) {
+    Ok(check) => check
+    Err(_) => return Err("Invalid vault verifier")
+  }
+  match open_record(keys, id, .Check, "", "", check) {
+    Ok(seed) => {
+      if vault_id_for_seed(seed)? == id { Ok(seed) }
+      else { Err("Vault signing identity does not match its identifier") }
+    }
+    Err(_) => Err("Incorrect master password or damaged vault")
+  }
+}

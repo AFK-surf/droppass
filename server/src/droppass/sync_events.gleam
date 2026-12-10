@@ -1,3 +1,4 @@
+import droppass/sync_http
 import droppass/sync_store
 import gleam/erlang/process
 import gleam/http/request.{type Request}
@@ -57,6 +58,12 @@ type Notification {
   Head(Int)
   Approval(String)
   Disconnected
+  AuthenticationExpired
+}
+
+type ConnectionState {
+  AwaitingBearer(process.Subject(Notification), process.Timer)
+  Subscribed
 }
 
 fn subscribe(
@@ -86,47 +93,86 @@ pub fn websocket(
 ) -> Response(mist.ResponseData) {
   mist.websocket(
     request: req,
-    on_init: fn(conn) {
+    on_init: fn(_) {
       let subject = process.new_subject()
-      let subscribed =
-        subscribe(bus, vault, fn(payload) {
-          case int.parse(payload), string.length(payload) {
-            _, 32 -> process.send(subject, Approval(payload))
-            Ok(-1), _ -> process.send(subject, Disconnected)
-            Ok(head), _ -> process.send(subject, Head(head))
-            Error(_), _ -> Nil
-          }
-        })
-      let ready = case subscribed, sync_store.read_head(storage, vault) {
-        Ok(_), Ok(#(head, _)) ->
-          mist.send_text_frame(conn, frame(head.state.sequence))
-        _, _ -> {
-          process.send(subject, Disconnected)
-          mist.send_text_frame(conn, "{\"error\":\"events_unavailable\"}")
-        }
-      }
-      let _ = ready
-      #(Nil, Some(process.new_selector() |> process.select(subject)))
+      // Match the existing 15 s client upgrade deadline.
+      let timer = process.send_after(subject, 15_000, AuthenticationExpired)
+      #(
+        AwaitingBearer(subject, timer),
+        Some(process.new_selector() |> process.select(subject)),
+      )
     },
-    on_close: fn(_) { Nil },
+    on_close: fn(state) {
+      case state {
+        AwaitingBearer(_, timer) -> {
+          let _ = process.cancel_timer(timer)
+          Nil
+        }
+        Subscribed -> Nil
+      }
+    },
     handler: fn(state, msg, conn) {
-      case msg {
-        mist.Custom(Disconnected) -> mist.stop()
-        mist.Custom(notification) -> {
+      case state, msg {
+        AwaitingBearer(subject, timer), mist.Text(bearer) -> {
+          case process.cancel_timer(timer) {
+            process.TimerNotFound -> mist.stop()
+            process.Cancelled(_) ->
+              case
+                authenticate_and_subscribe(storage, bus, vault, bearer, subject)
+              {
+                Ok(head) ->
+                  case mist.send_text_frame(conn, frame(head)) {
+                    Ok(_) -> mist.continue(Subscribed)
+                    Error(_) -> mist.stop()
+                  }
+                Error(_) -> mist.stop()
+              }
+          }
+        }
+        AwaitingBearer(_, _), _ -> mist.stop()
+        Subscribed, mist.Custom(AuthenticationExpired) -> mist.continue(state)
+        Subscribed, mist.Custom(Disconnected) -> mist.stop()
+        Subscribed, mist.Custom(notification) -> {
           let message = case notification {
             Head(head) -> frame(head)
-            Approval(id) -> json.object([#("approval", json.string(id))]) |> json.to_string
-            Disconnected -> ""
+            Approval(id) ->
+              json.object([#("approval", json.string(id))]) |> json.to_string
+            Disconnected | AuthenticationExpired -> ""
           }
           case mist.send_text_frame(conn, message) {
             Ok(_) -> mist.continue(state)
             Error(_) -> mist.stop()
           }
         }
-        _ -> mist.continue(state)
+        Subscribed, _ -> mist.continue(state)
       }
     },
   )
+}
+
+fn authenticate_and_subscribe(
+  storage: Storage,
+  bus: Bus,
+  vault: String,
+  bearer: String,
+  subject: process.Subject(Notification),
+) -> Result(Int, Nil) {
+  use _ <- result.try(sync_http.authorize_event_bearer(storage, vault, bearer))
+  use _ <- result.try(
+    subscribe(bus, vault, fn(payload) {
+      case int.parse(payload), string.length(payload) {
+        _, 32 -> process.send(subject, Approval(payload))
+        Ok(-1), _ -> process.send(subject, Disconnected)
+        Ok(head), _ -> process.send(subject, Head(head))
+        Error(_), _ -> Nil
+      }
+    })
+    |> result.replace_error(Nil),
+  )
+  // Read after subscribing so a concurrent commit is in the head or queued.
+  sync_store.read_head(storage, vault)
+  |> result.map(fn(value) { value.0.state.sequence })
+  |> result.replace_error(Nil)
 }
 
 @external(erlang, "droppass_bus_ffi", "start")

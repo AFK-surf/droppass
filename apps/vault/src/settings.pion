@@ -1,10 +1,11 @@
 import "cbor"
+import "droppass_vault_service" as vault_service
 import "fs"
 import "fetch"
 
 let DEFAULT_SYNC_SERVER : String = "https://sync.droppass.ai"
-let DEFAULT_TIMEOUT_MINUTES : Int = 5
-let SECONDS_PER_MINUTE : Int64 = 60L
+let DEFAULT_TIMEOUT_MINUTES : Int = vault_service::DEFAULT_TIMEOUT_MINUTES
+let SECONDS_PER_MINUTE : Int64 = vault_service::SECONDS_PER_MINUTE
 
 #derive(Eq)
 struct DesktopSettings {
@@ -12,6 +13,10 @@ struct DesktopSettings {
   sync_server : String
   approval_minutes : Int
   auto_lock_minutes : Int
+}
+
+pub fn default_approval_minutes() -> Int {
+  DEFAULT_TIMEOUT_MINUTES
 }
 
 fn desktop_defaults() -> DesktopSettings {
@@ -22,7 +27,7 @@ fn desktop_defaults() -> DesktopSettings {
 }
 
 fn supported_timeout(value : Int) -> Bool {
-  value == 0 || value == DEFAULT_TIMEOUT_MINUTES || value == 15 || value == 60
+  vault_service::supported_timeout(value)
 }
 
 fn validate_settings(settings : DesktopSettings) -> Result[DesktopSettings, String] {

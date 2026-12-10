@@ -1,0 +1,113 @@
+import "base64"
+import "droppass_core" as core
+import "droppass_vault_service" as service
+
+struct BrowserVault {
+  id : String
+  keys : core::VaultKeys
+  bearer : String
+  mut cloud : Bool
+  mut sync_error : String
+}
+
+struct BrowserVaultStaging {
+  mut candidate : Option[BrowserVault]
+}
+
+let staged_vault : Mutex[BrowserVaultStaging] = Mutex::new(BrowserVaultStaging::{ candidate: None })
+let active_vault : Mutex[service::VaultSession[BrowserVault]] = Mutex::new(service::VaultSession::new())
+
+fn with_active_vault(run : (String, core::VaultKeys) -> Result[Bytes, String]) -> Result[Bytes, String] {
+  active_vault.with_lock(fn(session : service::VaultSession[BrowserVault]) -> Result[Bytes, String] {
+    match session.current {
+      Some(vault) => run(vault.id, vault.keys)
+      None => Err("Unlock the vault first"),
+    }
+  })
+}
+
+// Requests transfer ownership of the input buffer to Wasm. Responses contain
+// a success flag, an i32 byte count, then the payload. The host frees them.
+fn response(result : Result[Bytes, String]) -> Ptr {
+  let (status, payload) = match result {
+    Ok(bytes) => (1, bytes)
+    Err(message) => (0, message.to_bytes())
+  }
+  let size = payload.length()
+  let pointer = ptr_alloc((8 + size).to_int64())
+  ptr_write_i32(pointer, 0L, status)
+  ptr_write_i32(pointer, 4L, size)
+  bytes_copy_to_ptr(payload, 0, ptr_offset(pointer, 8L), size)
+  pointer
+}
+
+fn create(input : Bytes) -> Result[Bytes, String] {
+  let salt_start = core::AGENT_SEED_BYTES
+  let nonce_start = salt_start + core::VAULT_SALT_BYTES
+  let password_start = nonce_start + core::RECORD_NONCE_BYTES
+  if input.length() <= password_start { return Err("Enter a master password") }
+  let seed = input.slice(0, salt_start)
+  let salt = input.slice(salt_start, nonce_start)
+  let nonce = input.slice(nonce_start, password_start)
+  let password = input.slice(password_start, input.length()).to_string()
+  let id = core::vault_id_for_seed(seed)?
+  let (keys, bootstrap) = core::create_bootstrap(id, seed, password, salt, nonce)?
+  let credential = activate_vault(id, keys)?
+  Ok(credential.concat(bootstrap))
+}
+
+pub extern "C" fn create_vault(input : Ptr, size : Int) -> Ptr = "create_vault" {
+  let bytes = bytes_from_ptr(input, size)
+  ptr_free(input)
+  response(create(bytes))
+}
+
+fn activate_vault(id : String, keys : core::VaultKeys) -> Result[Bytes, String] {
+  let bearer = match core::vault_sync_bearer(keys, id) {
+    Ok(bytes) => bytes
+    Err(_) => return Err("Could not derive the vault synchronization credential")
+  }
+  let vault = BrowserVault::{ id, keys, bearer: base64::encode(bearer), cloud: false, sync_error: "" }
+  staged_vault.with_lock(fn(staging : BrowserVaultStaging) { staging.candidate = Some(vault) })
+  Ok(id.to_bytes().concat(bearer))
+}
+
+fn unlock(input : Ptr, size : Int, remote : Bool) -> Ptr {
+  let id_size = service::ID_RANDOM_BYTES * 2
+  let header = 4 + id_size
+  if size < header {
+    ptr_free(input)
+    return response(Err("Invalid unlock request"))
+  }
+  let bootstrap_size = ptr_read_i32(input, 0L)
+  if bootstrap_size < 0 || bootstrap_size > size - header {
+    ptr_free(input)
+    return response(Err("Invalid unlock request"))
+  }
+  let expected = bytes_from_ptr(ptr_offset(input, 4L), id_size).to_string()
+  let bytes = bytes_from_ptr(ptr_offset(input, header.to_int64()), size - header)
+  ptr_free(input)
+  let bootstrap = bytes.slice(0, bootstrap_size)
+  let password = bytes.slice(bootstrap_size, bytes.length()).to_string()
+  response(match service::open_known_bootstrap(bootstrap, password, expected, remote) {
+    Ok((id, keys)) => activate_vault(id, keys)
+    Err(message) => Err(message)
+  })
+}
+
+pub extern "C" fn unlock_vault(input : Ptr, size : Int) -> Ptr = "unlock_vault" {
+  unlock(input, size, false)
+}
+
+pub extern "C" fn connect_vault(input : Ptr, size : Int) -> Ptr = "connect_vault" {
+  unlock(input, size, true)
+}
+
+pub extern "C" fn discard_staged_vault() -> Unit = "discard_staged_vault" {
+  staged_vault.with_lock(fn(staging : BrowserVaultStaging) { staging.candidate = None })
+}
+
+pub extern "C" fn lock_vault() -> Unit = "lock_vault" {
+  discard_staged_vault()
+  active_vault.with_lock(fn(session : service::VaultSession[BrowserVault]) { session.clear() })
+}

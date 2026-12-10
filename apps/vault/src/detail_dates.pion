@@ -1,10 +1,16 @@
 import "json"
 import "time"
 
+extern "C" fn unix_milliseconds() -> Int64 = "droppass_unix_milliseconds"
 extern "C" fn format_local_date(timestamp : Int64, show_year : Int, buffer : Ptr, capacity : Int) -> Int = "droppass_format_local_date"
 
 fn date_seconds(value : String) -> Option[Int64] {
-  if json::parse(value) is Ok(.JInt(seconds)) { return Some(seconds) }
+  if json::parse(value) is Ok(.JInt(seconds)) {
+    return match time::Timestamp::from_second(seconds) {
+      Ok(_) => Some(seconds)
+      Err(_) => None
+    }
+  }
   let iso = if value.length() == 10 { value + "T00:00:00Z" } else { value }
   match time::Timestamp::parse_rfc3339(iso) {
     Ok(timestamp) => Some(timestamp.as_second())
@@ -28,14 +34,49 @@ fn short_date_distance(seconds : Int64) -> String {
   else { ((seconds + 43200L) / 86400L).to_string() + "d" }
 }
 
-fn detail_date_display(value : String) -> String {
+pub struct VaultViewRuntime {
+  now_seconds : () -> Int64
+  now_milliseconds : () -> Int64
+  absolute_date : (Int64, Bool) -> String
+  embedded_browser_auth : Bool
+  native_oauth_callback : Bool
+  privileged_http : Bool
+  native_approval_window : Bool
+  confirm_delete : Option[() -> Bool]
+}
+
+fn desktop_view_runtime() -> VaultViewRuntime {
+  VaultViewRuntime::{
+    now_seconds: unix_seconds, now_milliseconds: unix_milliseconds, absolute_date: local_absolute_date,
+    embedded_browser_auth: true, native_oauth_callback: true,
+    privileged_http: true, native_approval_window: true, confirm_delete: None,
+  }
+}
+
+fn detail_date_display(value : String, runtime : VaultViewRuntime) -> String {
   let timestamp = match date_seconds(value) { Some(seconds) => seconds; None => return value }
-  let absolute = local_absolute_date(timestamp, true)
+  let absolute = runtime.absolute_date(timestamp, true)
   if absolute == "" { return value }
-  let delta = timestamp - unix_seconds()
+  let millis = match time::Timestamp::parse_rfc3339(value) {
+    Ok(precise) => precise.as_millisecond()
+    Err(_) => timestamp * 1000L
+  }
+  absolute + " · " + relative_date_milliseconds(millis - runtime.now_milliseconds())
+}
+
+fn relative_date_milliseconds(delta : Int64) -> String {
   let distance = if delta < 0L { 0L - delta } else { delta }
-  let relative = if distance < 60L { "now" }
-    else if delta < 0L { short_date_distance(distance) + " ago" }
-    else { "in " + short_date_distance(distance) }
-  absolute + " · " + relative
+  if distance < 60000L { return "now" }
+  let unit = if distance < 3600000L { (60000L, "m") }
+    else if distance < 86400000L { (3600000L, "h") }
+    else { (86400000L, "d") }
+  let label = ((distance + unit.0 / 2L) / unit.0).to_string() + unit.1
+  if delta < 0L { label + " ago" } else { "in " + label }
+}
+
+test "relative dates round like the legacy web renderer" {
+  debug_assert(relative_date_milliseconds(86399999L) == "in 24h", "Rounds up within the hours bucket")
+  debug_assert(relative_date_milliseconds(86400000L) == "in 1d", "At one day the unit changes")
+  debug_assert(relative_date_milliseconds(-179999L) == "3m ago", "Past dates round symmetrically")
+  debug_assert(relative_date_milliseconds(59999L) == "now", "Sub-minute dates are immediate")
 }

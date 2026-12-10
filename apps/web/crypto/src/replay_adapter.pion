@@ -1,0 +1,166 @@
+import "base64"
+import "droppass_core" as core
+import "droppass_vault_service" as service
+import "json"
+
+struct IndexedRecord {
+  key : Array[json::JsonValue]
+  bytes : Option[Bytes]
+}
+
+struct IndexedReplay {
+  vault : String
+  seen : Map[String, IndexedRecord]
+  edits : Map[String, IndexedRecord]
+  mut clock : Int64
+}
+
+fn indexed_key(vault : String, collection : String, item : String, field : Option[String]) -> Array[json::JsonValue] {
+  let key : Array[json::JsonValue] = [.JStr(vault), .JStr(collection), .JStr(item)]
+  if field is Some(value) { key.push(.JStr(value)) }
+  key
+}
+
+fn IndexedReplay::change(self : IndexedReplay, key : Array[json::JsonValue], bytes : Option[Bytes]) -> Unit {
+  let encoded = json::stringify(.JArr(key))
+  let row = IndexedRecord::{ key, bytes }
+  self.seen.set(encoded, row)
+  self.edits.set(encoded, row)
+}
+
+fn IndexedReplay::read(self : IndexedReplay, key : Array[json::JsonValue]) -> Option[Bytes] {
+  match self.seen.get(json::stringify(.JArr(key))) { Some(row) => row.bytes; None => None }
+}
+
+fn indexed_json(bytes : Bytes) -> Result[json::JsonValue, String] {
+  match json::parse(bytes.to_string()) { Ok(value) => Ok(value); Err(_) => Err("Invalid IndexedDB sync record") }
+}
+
+fn indexed_outbox(row : IndexedRecord) -> Result[Option[service::SyncOperation], String] {
+  guard row.bytes is Some(bytes) else { return Ok(None) }
+  let raw = indexed_json(bytes)?
+  let id = service::sync_string(property(raw, "operation"))?
+  let mutations : Array[service::SyncMutation] = []
+  for mutation in list(raw, "mutations") { mutations.push(service::parse_sync_mutation(mutation)?) }
+  Ok(Some(service::SyncOperation::{ after: 0L, id, mutations: mutations.to_imm() }))
+}
+
+fn IndexedReplay::remove_item(self : IndexedReplay, item : String) -> Result[Unit, String] {
+  for name in self.seen.keys() {
+    guard self.seen.get(name) is Some(row) else { continue }
+    let collection = json::as_str(row.key[1]).unwrap_or("")
+    if collection == "outbox" {
+      if indexed_outbox(row)? is Some(operation) && service::outbox_item(operation) == Some(item) {
+        self.change(row.key, None)
+      }
+    } else if row.key.length() > 2 && json::as_str(row.key[2]) == Some(item) &&
+      ["items", "blobs", "digests", "versions", "activity"].contains(collection) {
+      self.change(row.key, None)
+    }
+  }
+  self.change(indexed_key(self.vault, "deleted", item, None), Some("1".to_bytes()))
+  Ok(())
+}
+
+fn IndexedReplay::apply(
+  self : IndexedReplay, keys : core::VaultKeys, operation : String, mutation : service::SyncMutation,
+) -> Result[Unit, String] {
+  let (item, field, timestamp) = match mutation {
+    .Delete(item) => return self.remove_item(item)
+    .Put(item, timestamp, _) => (item, None, timestamp)
+    .Link(item, field, timestamp, _) => (item, Some(field), timestamp)
+  }
+  if self.read(indexed_key(self.vault, "deleted", item, None)).is_some() { return Ok(()) }
+  let revision_key = indexed_key(self.vault, "versions", item, Some(field.unwrap_or("")))
+  let previous = match self.read(revision_key) {
+    Some(bytes) => {
+      let raw = indexed_json(bytes)?
+      Some(service::SyncVersion::{ timestamp: service::sync_int(property(raw, "timestamp"))?,
+        operation: service::sync_string(property(raw, "operation"))? })
+    }
+    None => None,
+  }
+  if !service::sync_revision_wins(previous, timestamp, operation) { return Ok(()) }
+  match mutation {
+    .Put(item, _, ciphertext) => {
+      let raw = ciphertext.to_bytes()
+      let _ = open_entry(self.vault, keys, item, base64::encode(raw))?
+      self.change(indexed_key(self.vault, "items", item, None), Some(raw))
+    }
+    .Link(item, field, _, digest) => {
+      let digest_key = indexed_key(self.vault, "digests", item, Some(field))
+      let same = match self.read(digest_key) { Some(prior) => prior.to_string() == digest; None => false }
+      if !same { self.change(indexed_key(self.vault, "blobs", item, Some(field)), None) }
+      self.change(digest_key, Some(digest.to_bytes()))
+    }
+    .Delete(_) => (),
+  }
+  if timestamp > self.clock { self.clock = timestamp }
+  let revision = json::stringify(.JObj([
+    json::field("timestamp", .JInt(timestamp)), json::field("operation", .JStr(operation)),
+  ])).to_bytes()
+  self.change(revision_key, Some(revision))
+  Ok(())
+}
+
+fn indexed_replay(vault : String, keys : core::VaultKeys, request : json::JsonValue) -> Result[Bytes, String] {
+  let after = service::sync_int(property(request, "after"))?
+  let page = service::parse_sync_pull(property(request, "page"), after)?
+  let progress = service::sync_page_progress(after, page)?
+  if !progress.apply { return indexed_replay_result(page.through, progress.complete, []) }
+  let seen : Map[String, IndexedRecord] = Map::new()
+  for value in list(request, "records") {
+    let key = list(value, "key")
+    if key.length() < 2 || json::as_str(key[0]) != Some(vault) { return Err("Invalid IndexedDB sync key") }
+    let payload = match json::as_str(property(value, "value")) { Some(raw) => Some(binary(raw)?); None => None }
+    seen.set(json::stringify(.JArr(key)), IndexedRecord::{ key, bytes: payload })
+  }
+  let clock = match json::as_int(property(request, "clock")) { Some(value) => value; None => 0L }
+  let replay = IndexedReplay::{ vault, seen, edits: Map::new(), clock }
+  for step in service::sync_replay_steps(page, []) {
+    match step {
+      .ResetSnapshot => {
+        for name in replay.seen.keys() {
+          if replay.seen.get(name) is Some(row) {
+            let kind = json::as_str(row.key[1]).unwrap_or("")
+            if ["items", "versions", "deleted"].contains(kind) { replay.change(row.key, None) }
+          }
+        }
+      }
+      .RemoveItem(item) => replay.remove_item(item)?
+      .ApplyRemote(operation, mutation) => replay.apply(keys, operation, mutation)?
+      .ReplayLocalOutbox => {
+        for name in replay.seen.keys() {
+          if replay.seen.get(name) is Some(row) && json::as_str(row.key[1]) == Some("outbox") {
+            if indexed_outbox(row)? is Some(operation) {
+              for mutation in operation.mutations { replay.apply(keys, operation.id, mutation)? }
+            }
+          }
+        }
+      }
+    }
+  }
+  replay.change(indexed_key(vault, "sync", "cursor", None), Some(page.through.to_string().to_bytes()))
+  replay.change(indexed_key(vault, "sync", "clock", None), Some(replay.clock.to_string().to_bytes()))
+  let edits : Array[json::JsonValue] = []
+  for name in replay.edits.keys() {
+    if replay.edits.get(name) is Some(row) {
+      let value : json::JsonValue = match row.bytes { Some(bytes) => .JStr(base64::encode(bytes)); None => .JNull }
+      edits.push(.JObj([json::field("key", .JArr(row.key)), json::field("value", value)]))
+    }
+  }
+  indexed_replay_result(page.through, progress.complete, edits)
+}
+
+fn indexed_replay_result(through : Int64, complete : Bool, edits : Array[json::JsonValue]) -> Result[Bytes, String] {
+  Ok(json::stringify(.JObj([
+    json::field("through", .JInt(through)), json::field("complete", .JBool(complete)), json::field("edits", .JArr(edits)),
+  ])).to_bytes())
+}
+
+pub extern "C" fn plan_indexed_replay(input : Ptr, size : Int) -> Ptr = "plan_indexed_replay" {
+  let body = bytes_from_ptr(input, size).to_string()
+  ptr_free(input)
+  let request = match json::parse(body) { Ok(value) => value; Err(_) => return response(Err("Invalid IndexedDB replay request")) }
+  response(with_active_vault(fn(vault : String, keys : core::VaultKeys) { indexed_replay(vault, keys, request) }))
+}

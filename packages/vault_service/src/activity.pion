@@ -1,0 +1,26 @@
+import "droppass_core" as core
+
+pub fn order_activity(records : Array[core::ItemActivityRecord]) -> Array[core::ItemActivityRecord] {
+  let times : Array[Int64] = []
+  let grouped : Map[Int64, Array[core::ItemActivityRecord]] = Map::new()
+  for record in records {
+    let bucket = match grouped.get(record.time) {
+      Some(present) => present
+      None => {
+        let created : Array[core::ItemActivityRecord] = []
+        grouped.set(record.time, created)
+        times.push(record.time)
+        created
+      }
+    }
+    bucket.push(record)
+  }
+  times.sort()
+  let ordered : Array[core::ItemActivityRecord] = []
+  for i in 0..<times.length() {
+    if grouped.get(times[times.length() - i - 1]) is Some(bucket) {
+      for record in bucket { ordered.push(record) }
+    }
+  }
+  ordered
+}

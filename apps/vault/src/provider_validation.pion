@@ -1,3 +1,4 @@
+import "droppass_vault_service" as vault_service
 import "fetch"
 import "json"
 
@@ -59,15 +60,15 @@ fn provider_probe(
 fn provider_probe_input(
   world : World, root : String, session : Session, id : String,
 ) -> Result[Option[(Int64, String, String, String)], String] {
-  let vault = match session.vault { Some(value) => value; None => return Ok(None) }
+  let vault = match session.runtime.current { Some(value) => value; None => return Ok(None) }
   let dir = active_directory(root, session)?
-  let entry = match resolve_item(list_items(world, dir, vault)?, id, true) {
+  let entry = match vault_service::resolve_item(list_items(world, dir, vault)?, id, true) {
     Some(value) => value
     None => return Ok(None)
   }
   if desktop_auth_method(entry.auth_method) is Some(method) && provider_probe_endpoint(method.id) is Some(endpoint) {
     let bytes = read_field(world, dir, vault, entry, method.token_field_key)?
-    return Ok(Some((session.epoch, method.id, endpoint, bytes.to_string())))
+    return Ok(Some((session.runtime.generation, method.id, endpoint, bytes.to_string())))
   }
   Ok(None)
 }

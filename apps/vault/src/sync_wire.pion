@@ -1,3 +1,4 @@
+import "droppass_vault_service" as vault_service
 import "base64"
 import "droppass_core" as core
 import "fetch"
@@ -9,37 +10,6 @@ struct SyncClient {
   base : String
   vault : String
   bearer : String
-}
-
-enum SyncMutation {
-  Put(String, Int64, ImmBytes)
-  Link(String, String, Int64, String)
-  Delete(String)
-}
-
-struct SyncOperation {
-  after : Int64
-  id : String
-  mutations : ImmArray[SyncMutation]
-}
-
-struct SyncChange {
-  sequence : Int64
-  operation : String
-  mutation : SyncMutation
-}
-
-struct SyncSnapshot {
-  through : Int64
-  changes : ImmArray[SyncChange]
-  tombstones : ImmArray[(String, Int64)]
-}
-
-struct SyncPull {
-  head : Int64
-  through : Int64
-  snapshot : Option[SyncSnapshot]
-  changes : ImmArray[SyncChange]
 }
 
 struct SyncFailure {
@@ -103,7 +73,7 @@ fn sync_request(
     }
   }
   let code = match parsed {
-    Ok(value) => match sync_key(value, "error") { .JStr(code) => code; _ => "" }
+    Ok(value) => match vault_service::sync_key(value, "error") { .JStr(code) => code; _ => "" }
     Err(_) => "",
   }
   let message = match code {
@@ -117,94 +87,11 @@ fn sync_request(
   Err(SyncFailure::{ message, status: response.status, code })
 }
 
-fn sync_key(value : json::JsonValue, key : String) -> json::JsonValue {
-  if value is .JObj(fields) {
-    for property in fields { if property.key == key { return property.value } }
-  }
-  .JNull
-}
-
-fn sync_int(value : json::JsonValue) -> Result[Int64, String] {
-  match value { .JInt(n) if n >= 0L => Ok(n); _ => Err("Invalid sync sequence") }
-}
-
-fn sync_string(value : json::JsonValue) -> Result[String, String] {
-  match value { .JStr(s) if s != "" => Ok(s); _ => Err("Invalid sync identifier") }
-}
-
-fn sync_binary(value : json::JsonValue) -> Result[Bytes, String] {
-  match base64::decode(sync_string(value)?) {
-    Ok(bytes) => Ok(bytes)
-    Err(_) => Err("Invalid sync payload"),
-  }
-}
-
-fn sync_list(value : json::JsonValue) -> Result[Array[json::JsonValue], String] {
-  match value { .JArr(values) => Ok(values); _ => Err("Invalid sync record list") }
-}
-
-fn sync_mutation_record(item : String, field : json::JsonValue) -> json::JsonField {
-  json::field("record", .JObj([json::field("item", .JStr(item)), json::field("field", field)]))
-}
-
-fn sync_mutation_json(mutation : SyncMutation) -> json::JsonValue {
-  match mutation {
-    .Delete(item) => .JObj([json::field("delete", .JStr(item))])
-    .Put(item, timestamp, ciphertext) => .JObj([
-      sync_mutation_record(item, .JNull), json::field("timestamp", .JInt(timestamp)),
-      json::field("ciphertext", .JStr(base64::encode(ciphertext.to_bytes()))),
-    ])
-    .Link(item, blob, timestamp, digest) => .JObj([
-      sync_mutation_record(item, .JStr(blob)), json::field("timestamp", .JInt(timestamp)),
-      json::field("blob", .JStr(digest)),
-    ])
-  }
-}
-
-fn valid_blob_digest(digest : String) -> Bool {
-  if digest.length() != 64 { return false }
-  for i in 0..<digest.length() {
-    let c = digest.code_unit_at(i)
-    if !(c >= 48 && c <= 57) && !(c >= 97 && c <= 102) { return false }
-  }
-  true
-}
-
-fn parse_sync_mutation(value : json::JsonValue) -> Result[SyncMutation, String] {
-  if sync_key(value, "delete") is .JStr(id) {
-    if !valid_local_id(id) { return Err("Invalid remote item identifier") }
-    return Ok(.Delete(id))
-  }
-  let record = sync_key(value, "record")
-  let item = sync_string(sync_key(record, "item"))?
-  if !valid_local_id(item) { return Err("Invalid remote item identifier") }
-  let timestamp = sync_int(sync_key(value, "timestamp"))?
-  match sync_key(record, "field") {
-    .JNull => Ok(.Put(item, timestamp, sync_binary(sync_key(value, "ciphertext"))?.to_imm()))
-    .JStr(id) if valid_local_id(id) => {
-      let digest = sync_string(sync_key(value, "blob"))?
-      if !valid_blob_digest(digest) { return Err("Invalid remote blob digest") }
-      Ok(.Link(item, id, timestamp, digest))
-    }
-    _ => Err("Invalid remote blob identifier"),
-  }
-}
-
-fn sync_operation_json(operation : SyncOperation) -> json::JsonValue {
-  let mutations : Array[json::JsonValue] = []
-  for mutation in operation.mutations { mutations.push(sync_mutation_json(mutation)) }
-  .JObj([
-    json::field("after", .JInt(operation.after)),
-    json::field("operation", .JStr(operation.id)),
-    json::field("mutations", .JArr(mutations)),
-  ])
-}
-
 fn sync_fetch_bootstrap(world : World, server : String, vault : String) -> Result[Bytes, String] {
   if !valid_local_id(vault) { return Err("Enter a valid Vault ID") }
   let client = SyncClient::{ base: sync_server_origin(server)?, vault, bearer: "" }
   match sync_request(world, client, "GET", "/bootstrap", None) {
-    Ok(response) => sync_binary(sync_key(response, "bootstrap"))
+    Ok(response) => vault_service::sync_binary(vault_service::sync_key(response, "bootstrap"))
     Err(error) => Err(error.message),
   }
 }
@@ -217,65 +104,18 @@ fn sync_register(world : World, client : SyncClient, bootstrap : Bytes) -> Resul
   }
 }
 
-fn sync_push(world : World, client : SyncClient, operation : SyncOperation) -> Result[Int64, SyncFailure] {
-  let response = sync_request(world, client, "POST", "/append", Some(sync_operation_json(operation)))?
-  match sync_int(sync_key(response, "sequence")) {
+fn sync_push(world : World, client : SyncClient, operation : vault_service::SyncOperation) -> Result[Int64, SyncFailure] {
+  let response = sync_request(world, client, "POST", "/append", Some(vault_service::sync_operation_json(operation)))?
+  match vault_service::sync_int(vault_service::sync_key(response, "sequence")) {
     Ok(sequence) => Ok(sequence)
     Err(error) => Err(protocol_failure(error)),
   }
 }
 
-fn parse_sync_snapshot(value : json::JsonValue) -> Result[SyncSnapshot, String] {
-  let through = sync_int(sync_key(value, "through"))?
-  let changes : Array[SyncChange] = []
-  for record in sync_list(sync_key(value, "records"))? {
-    let sequence = sync_int(sync_key(record, "sequence"))?
-    let operation = sync_string(sync_key(record, "operation"))?
-    let mutation = parse_sync_mutation(sync_key(record, "mutation"))?
-    if sequence == 0L || sequence > through || !valid_local_id(operation) {
-      return Err("Invalid snapshot revision")
-    }
-    changes.push(SyncChange::{ sequence, operation, mutation })
-  }
-  let tombstones : Array[(String, Int64)] = []
-  match sync_key(value, "tombstones") {
-    .JObj(rows) => {
-      for row in rows {
-        let sequence = sync_int(row.value)?
-        if !valid_local_id(row.key) || sequence == 0L || sequence > through {
-          return Err("Invalid snapshot tombstone")
-        }
-        tombstones.push((row.key, sequence))
-      }
-    }
-    _ => return Err("Invalid snapshot tombstones"),
-  }
-  Ok(SyncSnapshot::{ through, changes: changes.to_imm(), tombstones: tombstones.to_imm() })
-}
-
-fn sync_pull(world : World, client : SyncClient, after : Int64) -> Result[SyncPull, String] {
+fn sync_pull(world : World, client : SyncClient, after : Int64) -> Result[vault_service::SyncPull, String] {
   let response = match sync_request(world, client, "GET", "/pull?after=" + after.to_string(), None) {
     Ok(response) => response
     Err(error) => return Err(error.message),
   }
-  let head = sync_int(sync_key(response, "head"))?
-  let through = sync_int(sync_key(response, "through"))?
-  let snapshot = match sync_key(response, "snapshot") {
-    .JNull => None
-    value => Some(parse_sync_snapshot(value)?),
-  }
-  let mut cursor = match snapshot { Some(snapshot) => snapshot.through; None => after }
-  if cursor < after || through < cursor || head < through { return Err("Invalid remote sync cursor") }
-  let changes : Array[SyncChange] = []
-  for batch in sync_list(sync_key(response, "changes"))? {
-    let predecessor = sync_int(sync_key(batch, "predecessor"))?
-    let operation = sync_string(sync_key(batch, "operation"))?
-    if predecessor != cursor || !valid_local_id(operation) { return Err("Invalid remote log sequence") }
-    cursor += 1L
-    for record in sync_list(sync_key(batch, "mutations"))? {
-      changes.push(SyncChange::{ sequence: cursor, operation, mutation: parse_sync_mutation(record)? })
-    }
-  }
-  if through != cursor { return Err("Incomplete remote log page") }
-  Ok(SyncPull::{ head, through, snapshot, changes: changes.to_imm() })
+  vault_service::parse_sync_pull(response, after)
 }

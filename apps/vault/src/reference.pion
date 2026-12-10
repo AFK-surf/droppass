@@ -4,10 +4,13 @@ import "view"
 
 // Renders the product's views with fictitious data for visual comparison.
 #render_thread
-pub fn reference_view(root : view::View, page : String, compact : Bool) -> Unit {
+pub fn reference_view(
+  root : view::View, page : String, compact : Bool, runtime~ : VaultViewRuntime = desktop_view_runtime(),
+) -> Unit {
   let worker : ui::Worker[AppCommand, AppEvent] = ui::Worker::inline(fn(_, _) {})
   let empty : signals::Signal[ImmArray[ItemSummary]] = signals::signal([])
-  let fixture_time = unix_seconds()
+  let fixture_time = runtime.now_seconds()
+  let browser = runtime.confirm_delete.is_some()
   let filter_fixture = page == "favorites" || page == "tags" || page == "trash-detail" || page == "delete-confirmation" || page == "collections" || page == "setup-agent"
   let fixture_tags : ImmArray[String] = if filter_fixture { ["Example tag"] } else { [] }
   let samples : ImmArray[ItemSummary] = [
@@ -47,28 +50,31 @@ pub fn reference_view(root : view::View, page : String, compact : Bool) -> Unit 
       }
       vault_content(root, worker, signals::signal([entry]), records, activity, inspection, draft_inspection, connections, reveal,
         fn() { "My Vault" }, fn() { id }, signals::signal(ItemFilter::All),
-        signals::signal(if showing_detail { entry.id } else { "" }), fn() {}, fn() {}, fn() {}, fn() {}, local_sync)
+        signals::signal(if showing_detail { entry.id } else { "" }), fn() {}, fn() {}, fn() {}, fn() {}, local_sync, runtime=runtime)
     }
     return
   }
   if page.starts_with("auth-method-") {
     vault_content(root, worker, empty, records, activity, inspection, draft_inspection, connections, reveal,
       fn() { "My Vault" }, fn() { id }, signals::signal(ItemFilter::All), signals::signal(""),
-      fn() {}, fn() {}, fn() {}, fn() {}, local_sync, initial_method=page.slice(12, page.length()))
+      fn() {}, fn() {}, fn() {}, fn() {}, local_sync, runtime=runtime, initial_method=page.slice(12, page.length()))
     return
   }
+  if browser && (page == "create-vault" || page == "locked-vault") {
+    let _ = root.height(view::Live::By(fn() { Some(root.window_h()) }))
+  }
   match page {
-    "create-vault" => vault_gate(root, false, worker, fn() {}, fn() { false }, signals::signal([]), fn() { "" }, fn() { DEFAULT_TIMEOUT_MINUTES }, signals::signal(""))
-    "locked-vault" => vault_gate(root, true, worker, fn() {}, fn() { false }, signals::signal([(id, "My Vault")]), fn() { id }, fn() { DEFAULT_TIMEOUT_MINUTES }, signals::signal(""))
-    "empty-vault" => vault_content(root, worker, empty, records, activity, inspection, draft_inspection, connections, signals::signal(None), fn() { "My Vault" }, fn() { id }, signals::signal(ItemFilter::All), signals::signal(""), fn() {}, fn() {}, fn() {}, fn() {}, local_sync)
-    "items" | "item-detail" | "item-edit" | "favorites" | "tags" | "collections" => vault_content(root, worker, items, records, activity, inspection, draft_inspection, connections, reveal, fn() { "My Vault" }, fn() { id }, signals::signal(ItemFilter::All), signals::signal(""), fn() {}, fn() {}, fn() {}, fn() {}, local_sync)
+    "create-vault" => vault_gate(root, false, worker, fn() {}, fn() { false }, signals::signal([]), fn() { "" }, fn() { DEFAULT_TIMEOUT_MINUTES }, signals::signal(""), browser=browser)
+    "locked-vault" => vault_gate(root, true, worker, fn() {}, fn() { false }, signals::signal([(id, "My Vault")]), fn() { id }, fn() { DEFAULT_TIMEOUT_MINUTES }, signals::signal(""), browser=browser)
+    "empty-vault" => vault_content(root, worker, empty, records, activity, inspection, draft_inspection, connections, signals::signal(None), fn() { "My Vault" }, fn() { id }, signals::signal(ItemFilter::All), signals::signal(""), fn() {}, fn() {}, fn() {}, fn() {}, local_sync, runtime=runtime)
+    "items" | "item-detail" | "item-edit" | "favorites" | "tags" | "collections" => vault_content(root, worker, items, records, activity, inspection, draft_inspection, connections, reveal, fn() { "My Vault" }, fn() { id }, signals::signal(ItemFilter::All), signals::signal(""), fn() {}, fn() {}, fn() {}, fn() {}, local_sync, runtime=runtime)
     "trash" | "trash-detail" | "delete-confirmation" =>
-      vault_content(root, worker, trash, records, activity, inspection, draft_inspection, connections, reveal, fn() { "My Vault" }, fn() { id }, signals::signal(ItemFilter::All), signals::signal(""), fn() {}, fn() {}, fn() {}, fn() {}, local_sync)
+      vault_content(root, worker, trash, records, activity, inspection, draft_inspection, connections, reveal, fn() { "My Vault" }, fn() { id }, signals::signal(ItemFilter::All), signals::signal(""), fn() {}, fn() {}, fn() {}, fn() {}, local_sync, runtime=runtime)
     "service-picker" | "service-method" | "add-account" | "add-custom" | "field-menu"
     | "provider-openai" | "provider-anthropic" | "provider-linear" | "provider-notion" | "provider-vercel" | "provider-sentry"
     | "provider-github" | "provider-slack" | "provider-aws" | "provider-google-calendar" =>
       vault_content(root, worker, empty, records, activity, inspection, draft_inspection, connections, reveal, fn() { "My Vault" }, fn() { id },
-        signals::signal(ItemFilter::All), signals::signal(""), fn() {}, fn() {}, fn() {}, fn() {}, local_sync)
+        signals::signal(ItemFilter::All), signals::signal(""), fn() {}, fn() {}, fn() {}, fn() {}, local_sync, runtime=runtime)
     "agents" | "agents-populated" | "settings" | "danger-zone" | "vault-manager" | "create-form" | "connect-form" => {
       <ui::Row in={root} fill>
         <ui::Show when=>{ root.window_w() > COMPACT_WIDTH }>
@@ -87,7 +93,7 @@ pub fn reference_view(root : view::View, page : String, compact : Bool) -> Unit 
                   reason: "View details for \"Example workspace\"", fields: "", expires_at: None, last_used_at: fixture_time }],
               }]
             }
-            agents_view(pane, worker, signals::signal(grants), fn() {}, fn(_) {})
+            agents_view(pane, worker, signals::signal(grants), fn() {}, fn(_) {}, runtime=runtime)
           } else { settings_view(pane, worker, signals::signal(desktop_defaults()), id, "My Vault", 1, true, fn() {}, fn() {}, local_sync) }
         }} />
       </ui::Row>
@@ -100,10 +106,10 @@ pub fn reference_view(root : view::View, page : String, compact : Bool) -> Unit 
       let showing = signals::signal(!compact)
       if compact {
         vault_content(root, worker, items, records, activity, inspection, draft_inspection, connections, reveal, fn() { "My Vault" }, fn() { id },
-          signals::signal(ItemFilter::Favorites), signals::signal(""), fn() {}, fn() {}, fn() {}, fn() { showing.set(true) }, local_sync)
+          signals::signal(ItemFilter::Favorites), signals::signal(""), fn() {}, fn() {}, fn() {}, fn() { showing.set(true) }, local_sync, runtime=runtime)
       } else {
         vault_content(root, worker, trash, records, activity, inspection, draft_inspection, connections, reveal, fn() { "My Vault" }, fn() { id },
-          signals::signal(ItemFilter::Trash), signals::signal("example-item"), fn() {}, fn() {}, fn() {}, fn() {}, local_sync)
+          signals::signal(ItemFilter::Trash), signals::signal("example-item"), fn() {}, fn() {}, fn() {}, fn() {}, local_sync, runtime=runtime)
       }
       <ui::Show in={root} when=>{ showing.get() } children={fn(modal : view::View) -> Unit {
         let _ = modal.over(view::Live::Is(true))
@@ -113,10 +119,10 @@ pub fn reference_view(root : view::View, page : String, compact : Bool) -> Unit 
     "authorization" | "authorization-remote" => approval_dialog(root, Prompt::{
       request_id: "example-request", agent: "Fixture Agent",
       agent_fingerprint: "example-agent",
-      device_name: if page == "authorization-remote" { "Cloud relay" } else { "Lin’s MacBook Pro" },
-      remote: page == "authorization-remote",
-      caller_pid: if page == "authorization-remote" { -1 } else { 12345 },
-      caller_executable: if page == "authorization-remote" { "" } else { "/usr/local/bin/droppass" },
+      device_name: if browser || page == "authorization-remote" { "Cloud relay" } else { "Lin’s MacBook Pro" },
+      remote: browser || page == "authorization-remote",
+      caller_pid: if browser || page == "authorization-remote" { -1 } else { 12345 },
+      caller_executable: if browser || page == "authorization-remote" { "" } else { "/usr/local/bin/droppass" },
       description: "Reads an example item",
       reason: "View details for \"Example workspace\"", field_names: "",
       requested: "example-item", selection: .Fixed,
@@ -124,8 +130,11 @@ pub fn reference_view(root : view::View, page : String, compact : Bool) -> Unit 
     }, fn(_) {})
     "authorization-choice" | "authorization-details" => approval_dialog(root, Prompt::{
       request_id: "example-request", agent: "Droppass CLI",
-      agent_fingerprint: "example-agent", device_name: "Lin’s MacBook Pro", remote: false, caller_pid: 12345, caller_executable: "/usr/local/bin/go", description: "This agent needs access to vault items to complete its work.",
-      reason: "Choose which Codex items to share with Droppass CLI", field_names: "",
+      agent_fingerprint: "example-agent", device_name: if browser { "Cloud relay" } else { "Lin’s MacBook Pro" },
+      remote: browser, caller_pid: if browser { -1 } else { 12345 },
+      caller_executable: if browser { "" } else { "/usr/local/bin/go" },
+      description: "This agent needs access to vault items to complete its work.",
+      reason: "Choose which Codex items to share with Droppass CLI", field_names: if browser && page == "authorization-details" { "password" } else { "" },
       requested: "example-item", selection: .Multiple,
       options: [
         PromptItem::{ id: "example-item", name: "lin@example.com", icon: "SquareTerminal", caption: "5h 100% · Weekly 100%" },

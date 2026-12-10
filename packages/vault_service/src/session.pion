@@ -1,0 +1,32 @@
+pub struct VaultSession[T] {
+  pub mut current : Option[T]
+  pub mut generation : Int64
+  pub mut idle_generation : Int64
+  pub mut last_activity_us : Int64
+}
+
+pub fn VaultSession::new[T]() -> VaultSession[T] {
+  VaultSession::{ current: None, generation: 0L, idle_generation: 0L, last_activity_us: 0L }
+}
+
+pub fn VaultSession::install[T](self : VaultSession[T], vault : T, now_us : Int64) -> Unit {
+  self.generation += 1L
+  self.current = Some(vault)
+  self.touch(now_us)
+}
+
+pub fn VaultSession::clear[T](self : VaultSession[T]) -> Unit {
+  self.generation += 1L
+  self.current = None
+  self.idle_generation += 1L
+}
+
+pub fn VaultSession::idle[T](self : VaultSession[T], minutes : Int, now_us : Int64) -> IdleAction {
+  let elapsed_ms = (now_us - self.last_activity_us) / 1000L
+  idle_action(self.current.is_some(), minutes, 0L, elapsed_ms)
+}
+
+pub fn VaultSession::touch[T](self : VaultSession[T], now_us : Int64) -> Unit {
+  self.idle_generation += 1L
+  self.last_activity_us = now_us
+}

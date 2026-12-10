@@ -1,0 +1,44 @@
+const host = globalThis.__mbhost;
+const readEnv = host.env;
+const shortDate = new Intl.DateTimeFormat("en-US", {
+  month: "short", day: "numeric", hour: "numeric", minute: "2-digit",
+});
+const fullDate = new Intl.DateTimeFormat("en-US", {
+  year: "numeric", month: "short", day: "numeric", hour: "numeric", minute: "2-digit",
+});
+
+host.env = (name) => {
+  if (name === "droppass:confirm-delete") return globalThis.confirm("This will permanently delete this secret. This action cannot be undone.") ? "yes" : "no";
+  if (name === "droppass:now-milliseconds") return String(Date.now());
+  const date = /^droppass:date:(-?\d+)(:year)?$/.exec(name);
+  if (!date) return readEnv(name);
+  const instant = new Date(Number(date[1]) * 1000);
+  if (!Number.isFinite(instant.getTime())) return "";
+  return (date[2] ? fullDate : shortDate).format(instant);
+};
+
+const postHost = host.post;
+const worker = new Worker("./vault-worker.mjs", { type: "module" });
+const requests = new Set();
+let workerFault = null;
+function reply(message) {
+  requests.delete(message.request);
+  postHost("droppass:reply", JSON.stringify(message));
+}
+
+worker.onmessage = ({ data }) => reply(data);
+worker.onerror = () => {
+  workerFault = "The vault worker could not start";
+  for (const request of requests) reply({ request, error: workerFault });
+};
+
+host.post = (channel, json, bytes) => {
+  if (channel !== "droppass:command") return postHost(channel, json, bytes);
+  const command = JSON.parse(json);
+  if (workerFault) {
+    reply({ request: command.request, error: workerFault });
+    return;
+  }
+  requests.add(command.request);
+  worker.postMessage(command);
+};

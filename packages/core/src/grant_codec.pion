@@ -56,3 +56,40 @@ pub fn grant_from_value(value : cbor::CborValue) -> Result[Grant, LocalWireError
     last_used_at: grant_time(parts[3])?,
   })
 }
+
+pub struct AuthorizationRecord {
+  pub id : String
+  pub item_name : String
+  pub reason : String
+  pub caller : String
+  pub grant : Grant
+  pub name : String
+  pub description : String
+  pub device : String
+}
+
+pub fn authorization_records_value(records : Array[AuthorizationRecord]) -> cbor::CborValue {
+  let values : Array[cbor::CborValue] = []
+  for record in records {
+    values.push(.Array([
+      grant_value(record.grant), .Text(record.name), .Text(record.description), .Text(record.device),
+      .Text(record.id), .Text(record.item_name), .Text(record.reason), .Text(record.caller),
+    ]))
+  }
+  .Array(values)
+}
+
+pub fn authorization_records_from_value(value : cbor::CborValue) -> Result[Array[AuthorizationRecord], LocalWireError] {
+  let values = wire_array(value)?
+  let records : Array[AuthorizationRecord] = []
+  for value in values {
+    let parts = wire_array(value)?
+    if parts.length() != 8 { return Err(.InvalidMessage) }
+    records.push(AuthorizationRecord::{
+      grant: grant_from_value(parts[0])?, name: wire_text(parts[1])?, description: wire_text(parts[2])?,
+      device: wire_text(parts[3])?, id: wire_text(parts[4])?, item_name: wire_text(parts[5])?,
+      reason: wire_text(parts[6])?, caller: wire_text(parts[7])?,
+    })
+  }
+  Ok(records)
+}

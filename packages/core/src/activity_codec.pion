@@ -1,0 +1,21 @@
+import "cbor"
+
+pub struct ItemActivityRecord {
+  pub time : Int64
+  pub action : String
+  pub fields : String
+}
+
+pub fn item_activity_value(record : ItemActivityRecord) -> Result[cbor::CborValue, String] {
+  if record.time < 0L { return Err("Invalid item activity timestamp") }
+  Ok(.Array([.Unsigned(record.time as UInt64), .Text(record.action), .Text(record.fields)]))
+}
+
+pub fn item_activity_from_value(value : cbor::CborValue) -> Result[ItemActivityRecord, String] {
+  if value is .Array(parts) && parts.length() == 3 &&
+    parts[0] is .Unsigned(time) && parts[1] is .Text(action) && parts[2] is .Text(fields) {
+    if time as Int64 < 0L { return Err("Invalid item activity timestamp") }
+    return Ok(ItemActivityRecord::{ time: time as Int64, action, fields })
+  }
+  Err("Invalid item activity")
+}

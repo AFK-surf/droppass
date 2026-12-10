@@ -1,0 +1,80 @@
+import "droppass_vault_service" as service
+import "json"
+
+struct WebSync {
+  mut step : service::SyncStep
+  mut cursor : Int64
+}
+
+let web_sync : Mutex[WebSync] = Mutex::new(WebSync::{ step: .Complete, cursor: 0L })
+
+fn sync_effect(state : WebSync) -> json::JsonValue {
+  let blobs : Array[json::JsonValue] = []
+  if state.step is .Prepare(_, operation) {
+    for blob in service::sync_blob_uploads(operation) {
+      blobs.push(.JObj([
+        json::field("item", .JStr(blob.item)), json::field("id", .JStr(blob.id)), json::field("digest", .JStr(blob.digest)),
+      ]))
+    }
+  }
+  let (kind, key, operation) : (String, String, json::JsonValue) = match state.step {
+    .PullBefore | .PullOnTombstone(_) | .PullAfter => ("pull", "", .JNull)
+    .ReadPending => ("read-pending", "", .JNull)
+    .Prepare(key, _) => ("prepare", key, .JNull)
+    .Append(key, operation) => ("append", key, service::sync_operation_json(service::SyncOperation::{ ..operation, after: state.cursor }))
+    .Acknowledge(key) => ("acknowledge", key, .JNull)
+    .Complete => ("complete", "", .JNull)
+  }
+  .JObj([
+    json::field("kind", .JStr(kind)), json::field("key", .JStr(key)),
+    json::field("operation", operation), json::field("blobs", .JArr(blobs)),
+  ])
+}
+
+fn sync_outcome(state : WebSync, request : json::JsonValue) -> Result[service::SyncResult, String] {
+  match text(request, "kind") {
+    "pulled" => {
+      state.cursor = service::sync_int(property(request, "cursor"))?
+      Ok(.Pulled)
+    }
+    "pending" => {
+      let key = text(request, "key")
+      if key == "" { return Ok(.Pending(None)) }
+      let operation = service::parse_sync_operation(property(request, "operation"))?
+      Ok(.Pending(Some((key, operation))))
+    }
+    "prepared" => Ok(.Prepared(json::as_bool(property(request, "ready")).unwrap_or(false)))
+    "appended" => Ok(.Appended)
+    "tombstoned" => Ok(.Tombstoned)
+    "acknowledged" => Ok(.Acknowledged)
+    _ => Err("Invalid browser synchronization result"),
+  }
+}
+
+pub extern "C" fn advance_web_sync(input : Ptr, size : Int) -> Ptr = "advance_web_sync" {
+  let body = bytes_from_ptr(input, size).to_string()
+  ptr_free(input)
+  let request = match json::parse(body) { Ok(value) => value; Err(_) => return response(Err("Invalid synchronization result")) }
+  response(web_sync.with_lock(fn(state : WebSync) -> Result[Bytes, String] {
+    if text(request, "kind") == "begin" {
+      state.step = .PullBefore
+      state.cursor = 0L
+    } else { state.step = service::advance_sync(state.step, sync_outcome(state, request)?)? }
+    Ok(json::stringify(sync_effect(state)).to_bytes())
+  }))
+}
+
+pub extern "C" fn vault_sync_requires_blob(input : Ptr, size : Int) -> Ptr = "vault_sync_requires_blob" {
+  let body = bytes_from_ptr(input, size).to_string()
+  ptr_free(input)
+  let request = match json::parse(body) {
+    Ok(value) => value
+    Err(_) => return response(Err("Invalid browser blob availability")),
+  }
+  let present = json::as_bool(property(request, "present")).unwrap_or(false)
+  let tombstoned = json::as_bool(property(request, "tombstoned")).unwrap_or(false)
+  response(match service::sync_requires_blob(present, tombstoned) {
+    Ok(upload) => Ok(json::stringify(.JBool(upload)).to_bytes())
+    Err(error) => Err(error),
+  })
+}

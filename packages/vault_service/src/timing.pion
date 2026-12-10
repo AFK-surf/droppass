@@ -1,0 +1,25 @@
+#derive(Eq)
+pub enum IdleAction {
+  NoTimer
+  Wait(Int64)
+  Lock
+}
+
+pub let DEFAULT_TIMEOUT_MINUTES : Int = 5
+pub let SECONDS_PER_MINUTE : Int64 = 60L
+pub let SYNC_RECONNECT_MS : Int64 = 1000L
+
+pub fn supported_timeout(minutes : Int) -> Bool {
+  minutes == 0 || minutes == DEFAULT_TIMEOUT_MINUTES || minutes == 15 || minutes == 60
+}
+
+pub fn grant_expiry(now_seconds : Int64, minutes : Int) -> Option[Int64] {
+  if minutes == 0 { None }
+  else { Some(now_seconds + minutes.to_int64() * SECONDS_PER_MINUTE) }
+}
+
+pub fn idle_action(unlocked : Bool, timeout_minutes : Int, last_activity_ms : Int64, now_ms : Int64) -> IdleAction {
+  if !unlocked || timeout_minutes == 0 { return .NoTimer }
+  let remaining = timeout_minutes.to_int64() * SECONDS_PER_MINUTE * 1000L - (now_ms - last_activity_ms)
+  if remaining <= 0L { .Lock } else { .Wait(remaining) }
+}
