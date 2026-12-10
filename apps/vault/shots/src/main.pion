@@ -1,0 +1,23 @@
+import "droppass_vault" as vault
+import "film"
+import "view"
+
+pub fn main(world : World) -> Int {
+  let output = match env_get(world, "MBUI_LG_OUT") {
+    Some(path) => path
+    None => return 1
+  }
+  let mut complete = true
+  for dark in [false, true] {
+    let label = if dark { "dark" } else { "light" }
+    for page in ["create-vault", "locked-vault", "empty-vault", "authorization", "authorization-choice"] {
+      let saved = film::picture(
+        fn(root : view::View) -> Unit { vault::reference_view(root, page) },
+        path=output + "/" + label + "-" + page + ".png", w=1280.0, h=900.0, dark=dark,
+        theme=fn() { vault::legacy_theme(dark) },
+      )
+      complete = complete && saved
+    }
+  }
+  if complete { 0 } else { 1 }
+}

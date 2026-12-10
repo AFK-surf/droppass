@@ -1,0 +1,104 @@
+extern "C" fn c_sql_open(path : Ptr) -> Ptr = "droppass_sqlite_open"
+extern "C" fn c_sql_close(db : Ptr) -> Int = "sqlite3_close"
+extern "C" fn c_sql_prepare(db : Ptr, sql : Ptr) -> Ptr = "droppass_sqlite_prepare"
+extern "C" fn c_sql_finalize(st : Ptr) -> Int = "sqlite3_finalize"
+extern "C" fn c_sql_text(st : Ptr, index : Int, data : Ptr, size : Int) -> Int = "droppass_sqlite_text"
+extern "C" fn c_sql_blob(st : Ptr, index : Int, data : Ptr, size : Int) -> Int = "droppass_sqlite_blob"
+extern "C" fn c_sql_step(st : Ptr) -> Int = "droppass_sqlite_step"
+extern "C" fn c_sql_value(st : Ptr, col : Int) -> Ptr = "sqlite3_column_blob"
+extern "C" fn c_sql_size(st : Ptr, col : Int) -> Int = "sqlite3_column_bytes"
+extern "C" fn c_sql_error(db : Ptr) -> Ptr = "sqlite3_errmsg"
+
+fn open_db(world : World, dir : String) -> Result[Ptr, String] {
+  let _ = world
+  let path = dir + "/vault.sqlite3"
+  let db = c_sql_open(str_data_ptr(path))
+  if ptr_is_null(db) { Err("Could not open the vault database") } else { Ok(db) }
+}
+
+fn db_error(db : Ptr) -> String { "Vault storage: " + cstr_to_str(c_sql_error(db)) }
+
+fn statement[T](db : Ptr, sql : String, run : (Ptr) -> Result[T, String]) -> Result[T, String] {
+  let st = c_sql_prepare(db, str_data_ptr(sql))
+  if ptr_is_null(st) { return Err(db_error(db)) }
+  let result = run(st)
+  let _ = c_sql_finalize(st)
+  result
+}
+
+fn control(db : Ptr, sql : String) -> Result[Unit, String] {
+  statement(db, sql, fn(st : Ptr) -> Result[Unit, String] {
+    if c_sql_step(st) == 0 { Ok(()) } else { Err(db_error(db)) }
+  })
+}
+
+fn with_db[T](world : World, dir : String, run : (Ptr) -> Result[T, String]) -> Result[T, String] {
+  let db = open_db(world, dir)?
+  let result = run(db)
+  let _ = c_sql_close(db)
+  result
+}
+
+fn transaction[T](db : Ptr, run : () -> Result[T, String]) -> Result[T, String] {
+  control(db, "BEGIN IMMEDIATE")?
+  match run() {
+    Ok(value) => {
+      match control(db, "COMMIT") {
+        Ok(_) => Ok(value)
+        Err(error) => {
+          let _ = control(db, "ROLLBACK")
+          Err(error)
+        }
+      }
+    }
+    Err(error) => {
+      let _ = control(db, "ROLLBACK")
+      Err(error)
+    }
+  }
+}
+
+fn bind_text(st : Ptr, index : Int, value : String) -> Bool {
+  c_sql_text(st, index, str_data_ptr(value), value.to_bytes().length()) != 0
+}
+
+fn record_value(st : Ptr, column : Int) -> Bytes {
+  let data = c_sql_value(st, column)
+  bytes_from_ptr(data, c_sql_size(st, column))
+}
+
+fn read_record(db : Ptr, collection : String, id : String) -> Result[Option[Bytes], String] {
+  statement(db, "SELECT value FROM records WHERE collection = ? AND id = ?", fn(st : Ptr) -> Result[Option[Bytes], String] {
+    if !bind_text(st, 1, collection) || !bind_text(st, 2, id) { return Err(db_error(db)) }
+    match c_sql_step(st) {
+      1 => Ok(Some(record_value(st, 0)))
+      0 => Ok(None)
+      _ => Err(db_error(db))
+    }
+  })
+}
+
+fn all_records(db : Ptr, collection : String) -> Result[Array[(String, Bytes)], String] {
+  statement(db, "SELECT id, value FROM records WHERE collection = ? ORDER BY id", fn(st : Ptr) -> Result[Array[(String, Bytes)], String] {
+    if !bind_text(st, 1, collection) { return Err(db_error(db)) }
+    let mut result : Array[(String, Bytes)] = []
+    while true {
+      match c_sql_step(st) {
+        1 => result.push((record_value(st, 0).to_string(), record_value(st, 1)))
+        0 => return Ok(result)
+        _ => return Err(db_error(db))
+      }
+    }
+    Ok(result)
+  })
+}
+
+fn insert_record(db : Ptr, collection : String, id : String, value : Bytes) -> Result[Unit, String] {
+  statement(db, "INSERT INTO records(collection, id, value) VALUES (?, ?, ?)", fn(st : Ptr) -> Result[Unit, String] {
+    if !bind_text(st, 1, collection) || !bind_text(st, 2, id) ||
+    c_sql_blob(st, 3, bytes_data_ptr(value), value.length()) == 0 {
+      return Err(db_error(db))
+    }
+    if c_sql_step(st) != 0 { Err(db_error(db)) } else { Ok(()) }
+  })
+}

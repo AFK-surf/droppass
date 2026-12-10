@@ -1,0 +1,40 @@
+test "vault records authenticate their purpose and identity" {
+  let salt = Bytes::new(VAULT_SALT_BYTES)
+  let nonce = Bytes::new(RECORD_NONCE_BYTES)
+  let payload = "fixture only".to_bytes()
+  match derive_vault_keys("fixture password".to_bytes(), salt, new_vault_kdf()) {
+    Err(_) => debug_assert(false, "derive vault keys")
+    Ok(keys) => match seal_record(keys, "vault", .Blob, "item", "password", nonce, payload) {
+      Err(_) => debug_assert(false, "seal record")
+      Ok(record) => {
+        match open_record(keys, "vault", .Blob, "item", "password", record) {
+          Err(_) => debug_assert(false, "open matching record")
+          Ok(plain) => debug_assert(plain.to_string() == "fixture only", "round trip")
+        }
+        debug_assert(open_record(keys, "vault", .Blob, "item", "token", record) is Err(_), "field bound")
+        debug_assert(open_record(keys, "vault", .Metadata, "item", "password", record) is Err(_), "scope bound")
+      }
+    }
+  }
+}
+
+test "an agent signature binds the request to a socket challenge" {
+  match generate_agent_identity(Bytes::new(AGENT_SEED_BYTES)) {
+    Err(_) => debug_assert(false, "generate fixture identity")
+    Ok((public_key, private_key)) => {
+      let request = LocalRequest::{ agent_name: "Fixture agent", agent_description: "Fixture description", reason: "Read fixture password", operation: .Blob("item", ["password"]) }
+      let challenge = Bytes::new(LOCAL_CHALLENGE_BYTES)
+      match encode_local_request(request) {
+        Err(_) => debug_assert(false, "encode request")
+        Ok(message) => match sign_local_request(challenge, message, private_key) {
+          Err(_) => debug_assert(false, "sign request")
+          Ok(signature) => {
+            debug_assert(verify_local_request(challenge, message, signature, public_key) is Ok(_), "signature verifies")
+            challenge[0] = 1.to_byte()
+            debug_assert(verify_local_request(challenge, message, signature, public_key) is Err(_), "challenge replacement rejected")
+          }
+        }
+      }
+    }
+  }
+}

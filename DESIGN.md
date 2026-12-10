@@ -31,6 +31,22 @@ Reuse requires the same agent and an unexpired grant with coverage for the opera
 
 Remote requests use an ephemeral X25519 and ML-KEM-768 key pair held by the requesting CLI. The approving device encapsulates using the two mechanisms and uses the hybrid combiner and HKDF to derive an AES-256-GCM response key bound to the signed request transcript. Authenticate the response against the requested scope and request ID. The remote PR specifies the reviewed combiner, wire representation, and enrollment trust model before freezing test vectors. Approvers receive WebSocket events and can deny or approve. Remote requests expire, and losing Redis can cause an affected request to terminate so the requester can initiate a new approval. A disconnected CLI cannot receive an expired approval.
 
+### Local approval slice
+
+Each local socket frame is an unsigned four-octet big-endian payload length followed by a deterministic CBOR document. The document is a two-element array with the message name and an array of arguments.
+
+| Message | Arguments |
+| --- | --- |
+| `handshake` | ML-DSA-87 public key bytes |
+| `handshake_ack` | Fresh random challenge bytes |
+| `request` | Canonical request bytes, ML-DSA-87 signature bytes |
+| `get_secret_pending`, `get_secret_blobs_pending` | Empty argument array |
+| `*_result` | `"ok"` and typed value, or `"error"` and error message |
+
+The signed transcript is the deterministic CBOR array `[challenge, request_bytes]` under ML-DSA context `droppass/local-request/v1`. Request bytes encode `[version, agent_name, agent_description, reason, operation]`. Each accepted connection runs in its own task and accepts one signed operation. Pending approvals have request-specific decision channels and wakeup pipes. The desktop presents approval windows in arrival order while other connections continue processing. A metadata result carries the selected item and blob references. A field result carries key/value pairs from the selected item. The CLI opens a second signed connection when metadata resolution is needed before asking for a field. A disconnected peer cancels its pending approval through socket readiness and cannot block a subsequent request. Explicit window close denies the request. A vault lock revokes grants and invalidates approvals already displayed.
+
+The primary SQLite table keys opaque values by collection and record ID. Bootstrap is the CBOR tuple `[profile, vault_id, salt, [memory_kib, passes, lanes, output_bytes], password_check]`. Profile 1 specifies Argon2id v0x13 and a 32-byte root key. New vaults persist the defaults of 65,536 KiB, 3 passes, 4 lanes and 32 output bytes. Unlock derives keys from the stored parameters. Each encrypted record contains nonce and ciphertext/tag. AEAD associated data is the deterministic CBOR tuple of format version, vault ID, purpose, item ID and field/blob identity. Password item metadata and its separate sensitive blob commit together. The local approval slice retains reusable grants in the unlocked process state. The desktop follow-up adds Agents, encrypts persistent approvals as `RecordKind::Grant`, and matches the old approval cards, Requested badge, details disclosure and device name. The provider follow-up moves multi-selection eligibility into the auth-method catalog.
+
 ## Cloud sync
 
 Only S3/R2 holds durable service state. Each vault's objects have their own prefix:
@@ -53,8 +69,8 @@ HTTP handles authenticated push, pull and bootstrap. WebSocket events announce n
 
 1. Repository foundation, CI, design, constants register and baseline images.
 2. Local vertical slice: create/unlock vault, create an item and retrieve its approved field via native CLI, IPC and Invar approval. Verify exact-scope reuse and denial.
-3. Desktop vault UI, CRUD, tags, favorites, search, trash, Agents, settings, Touch ID and auto-lock. Capture parity by state.
-4. Two-device encrypted synchronization with S3/R2: conflict resolution, tombstones, snapshots and reconnect.
+3. Desktop vault UI, CRUD, tags, favorites, search, trash, Agents, settings, Touch ID, auto-lock and local multi-vault creation and switching, and the Connect Vault interface. Capture parity by state.
+4. Two-device encrypted synchronization with S3/R2: conflict resolution, tombstones, snapshots, connecting to an existing cloud vault and reconnect.
 5. Remote auth: enrolled CLI, hybrid relay and approval across devices, including disconnect and replay behavior.
 6. Provider/auth-method flows and isolated Farview login, using the provider catalog and matching old views. Keep browser state scoped to the user-initiated provider flow.
 7. Independently usable Wasm32 web vault and remote approval, sharing Invar UI and Pion core.

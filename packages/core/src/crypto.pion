@@ -1,0 +1,140 @@
+import "argon2"
+import "cbor"
+import "crypto"
+
+pub let VAULT_SALT_BYTES : Int = 16
+pub let RECORD_NONCE_BYTES : Int = 12
+let AES_KEY_BYTES : Int = 32
+let STORAGE_FORMAT : UInt64 = 1UL
+
+pub struct VaultKeys {
+  priv metadata : ImmBytes
+  priv blob : ImmBytes
+  priv sync : ImmBytes
+}
+
+pub enum RecordKind {
+  Check
+  Metadata
+  Blob
+  Grant
+}
+
+pub enum VaultError {
+  InvalidFormat
+  DerivationFailed
+  EncodingFailed
+  AuthenticationFailed
+}
+
+pub struct Envelope {
+  pub nonce : Bytes
+  pub ciphertext : Bytes
+}
+
+fn subkey(root : Bytes, label : String) -> Result[Bytes, VaultError] {
+  match crypto::hkdf_sha256(Bytes::new(0), root, label.to_bytes(), AES_KEY_BYTES) {
+    Ok(key) => Ok(key)
+    Err(_) => Err(.DerivationFailed)
+  }
+}
+
+pub val struct VaultKdf {
+  pub memory_kib : Int
+  pub passes : Int
+  pub lanes : Int
+  pub output_bytes : Int
+}
+
+// RFC 9106 §4's memory-constrained option. Only vault creation selects defaults.
+pub fn new_vault_kdf() -> VaultKdf {
+  VaultKdf::{ memory_kib: 65536, passes: 3, lanes: 4, output_bytes: AES_KEY_BYTES }
+}
+
+pub fn vault_kdf_value(kdf : VaultKdf) -> cbor::CborValue {
+  .Array([
+    .Unsigned(kdf.memory_kib as UInt64), .Unsigned(kdf.passes as UInt64),
+    .Unsigned(kdf.lanes as UInt64), .Unsigned(kdf.output_bytes as UInt64),
+  ])
+}
+
+fn kdf_int(value : cbor::CborValue) -> Result[Int, VaultError] {
+  match value {
+    .Unsigned(n) => {
+      let parsed = n.to_int()
+      if parsed <= 0 || (parsed as UInt64) != n { Err(.InvalidFormat) } else { Ok(parsed) }
+    }
+    _ => Err(.InvalidFormat)
+  }
+}
+
+pub fn vault_kdf_from_value(value : cbor::CborValue) -> Result[VaultKdf, VaultError] {
+  match value {
+    .Array(values) => {
+      if values.length() != 4 { return Err(.InvalidFormat) }
+      Ok(VaultKdf::{
+        memory_kib: kdf_int(values[0])?, passes: kdf_int(values[1])?,
+        lanes: kdf_int(values[2])?, output_bytes: kdf_int(values[3])?,
+      })
+    }
+    _ => Err(.InvalidFormat)
+  }
+}
+
+pub fn derive_vault_keys(password : Bytes, salt : Bytes, kdf : VaultKdf) -> Result[VaultKeys, VaultError] {
+  if salt.length() != VAULT_SALT_BYTES || kdf.output_bytes != AES_KEY_BYTES { return Err(.InvalidFormat) }
+  let params = argon2::Params::new(kdf.memory_kib, kdf.passes, kdf.lanes, kdf.output_bytes)
+  let root = match argon2::hash_raw(password, salt, .Argon2id, params) {
+    Ok(key) => key
+    Err(_) => return Err(.DerivationFailed)
+  }
+  let metadata = subkey(root, "droppass/metadata/v1")?
+  let blob = subkey(root, "droppass/blob/v1")?
+  let sync = subkey(root, "droppass/sync/v1")?
+  Ok(VaultKeys::{ metadata: metadata.to_imm(), blob: blob.to_imm(), sync: sync.to_imm() })
+}
+
+fn record_aad(vault : String, kind : RecordKind, item : String, field : String) -> Result[Bytes, VaultError] {
+  let label = match kind {
+    .Check => "check"
+    .Metadata => "metadata"
+    .Blob => "blob"
+    .Grant => "grant"
+  }
+  let value : cbor::CborValue = .Array([.Unsigned(STORAGE_FORMAT), .Text(vault), .Text(label), .Text(item), .Text(field)])
+  match cbor::encode(value, cbor::EncodeOptions::deterministic()) {
+    Ok(aad) => Ok(aad)
+    Err(_) => Err(.EncodingFailed)
+  }
+}
+
+fn record_key(keys : VaultKeys, kind : RecordKind) -> Bytes {
+  match kind {
+    .Blob => keys.blob.to_bytes()
+    _ => keys.metadata.to_bytes()
+  }
+}
+
+pub fn seal_record(
+  keys : VaultKeys, vault : String, kind : RecordKind, item : String, field : String,
+  nonce : Bytes, plaintext : Bytes,
+) -> Result[Envelope, VaultError] {
+  if nonce.length() != RECORD_NONCE_BYTES { return Err(.InvalidFormat) }
+  let aad = record_aad(vault, kind, item, field)?
+  match crypto::aes256_gcm_seal(record_key(keys, kind), nonce, aad, plaintext) {
+    Ok(ciphertext) => Ok(Envelope::{ nonce, ciphertext })
+    Err(_) => Err(.AuthenticationFailed)
+  }
+}
+
+pub fn open_record(
+  keys : VaultKeys, vault : String, kind : RecordKind, item : String, field : String,
+  envelope : Envelope,
+) -> Result[Bytes, VaultError] {
+  if envelope.nonce.length() != RECORD_NONCE_BYTES { return Err(.InvalidFormat) }
+  let aad = record_aad(vault, kind, item, field)?
+  match crypto::aes256_gcm_open(record_key(keys, kind), envelope.nonce, aad, envelope.ciphertext) {
+    Ok(plaintext) => Ok(plaintext)
+    Err(_) => Err(.AuthenticationFailed)
+  }
+}

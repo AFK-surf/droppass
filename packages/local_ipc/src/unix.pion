@@ -1,0 +1,182 @@
+import "fs"
+import "os"
+
+extern "C" fn c_private_dir(path : Ptr, len : Int) -> Int = "droppass_private_dir"
+extern "C" fn c_instance_lock(path : Ptr, len : Int) -> Int = "droppass_instance_lock"
+extern "C" fn c_listen(path : Ptr, len : Int) -> Int = "droppass_unix_listen"
+extern "C" fn c_connect(path : Ptr, len : Int) -> Int = "droppass_unix_connect"
+extern "C" fn c_accept(listener : Int, stop : Int) -> Int = "droppass_unix_accept"
+extern "C" fn c_recv(fd : Int, stop : Int, data : Ptr, offset : Int, len : Int) -> Int = "droppass_unix_recv"
+extern "C" fn c_send(fd : Int, stop : Int, data : Ptr, offset : Int, len : Int) -> Int = "droppass_unix_send"
+extern "C" fn c_stop_pipe(reader : Ptr, writer : Ptr) -> Int = "droppass_stop_pipe"
+extern "C" fn c_notify(fd : Int) -> Int = "droppass_notify"
+extern "C" fn c_wait_for_decision(peer : Int, stop : Int, reply : Int) -> Int = "droppass_wait_for_decision"
+extern "C" fn c_close(fd : Int) -> Unit = "droppass_fd_close"
+extern "C" fn c_remove(path : Ptr, len : Int) -> Unit = "droppass_unix_remove"
+
+let FRAME_HEADER_BYTES : Int = 4
+let NO_STOP : Int = -1
+
+pub struct Listener {
+  pub socket : Int
+  pub stop_reader : Int
+  pub stop_writer : Int
+  priv lock : Int
+  priv path : String
+}
+
+pub fn private_data_dir(world : World) -> Result[String, String] {
+  let path = match env_get(world, "DROPPASS_DATA_DIR") {
+    Some(path) => path
+    None => match os::home_dir(world) {
+      Ok(home) => home + "/.droppass"
+      Err(_) => return Err("Could not find the home directory")
+    }
+  }
+  if c_private_dir(str_data_ptr(path), path.to_bytes().length()) != 0 {
+    return Err("Could not open the private Droppass directory: " + path)
+  }
+  match fs::canonicalize(world, path) {
+    Ok(canonical) => Ok(canonical)
+    Err(error) => Err(error.message)
+  }
+}
+
+pub fn listen_local(world : World, dir : String) -> Result[Listener, String] {
+  let _ = world
+  let file = dir + "/vault.lock"
+  let lock = c_instance_lock(str_data_ptr(file), file.to_bytes().length())
+  if lock < 0 { return Err("Could not acquire the vault instance lock") }
+  let path = socket_path(dir)
+  let socket = c_listen(str_data_ptr(path), path.to_bytes().length())
+  if socket < 0 {
+    c_close(lock)
+    return Err("Could not listen on the local socket: " + path)
+  }
+  let (stop_reader, stop_writer) = match signal_pipe(world) {
+    Ok(pair) => pair
+    Err(error) => {
+      c_close(socket)
+      c_remove(str_data_ptr(path), path.to_bytes().length())
+      c_close(lock)
+      return Err(error)
+    }
+  }
+  Ok(Listener::{ socket, stop_reader, stop_writer, lock, path })
+}
+
+fn socket_path(dir : String) -> String { dir + "/vault.sock" }
+
+pub fn connect_local(world : World, dir : String) -> Result[Int, String] {
+  let _ = world
+  let path = socket_path(dir)
+  let fd = c_connect(str_data_ptr(path), path.to_bytes().length())
+  if fd < 0 { Err("Could not connect to the local vault") } else { Ok(fd) }
+}
+
+pub fn accept_local(world : World, listener : Listener) -> Option[Int] {
+  let _ = world
+  let fd = c_accept(listener.socket, listener.stop_reader)
+  if fd < 0 { None } else { Some(fd) }
+}
+
+pub fn stop_local(world : World, listener : Listener) -> Unit {
+  let _ = world
+  c_close(listener.stop_writer)
+}
+
+pub fn close_listener(world : World, listener : Listener) -> Unit {
+  let _ = world
+  c_close(listener.stop_reader)
+  c_close(listener.socket)
+  c_remove(str_data_ptr(listener.path), listener.path.to_bytes().length())
+  c_close(listener.lock)
+}
+
+pub fn close_peer(world : World, fd : Int) -> Unit {
+  let _ = world
+  c_close(fd)
+}
+
+fn read_exact(fd : Int, stop : Int, size : Int) -> Result[Bytes, String] {
+  let data = Bytes::new(size)
+  let mut received = 0
+  while received < size {
+    let count = c_recv(fd, stop, bytes_data_ptr(data), received, size - received)
+    if count <= 0 { return Err("Local socket closed while reading") }
+    received += count
+  }
+  Ok(data)
+}
+
+pub fn read_frame(world : World, fd : Int, stop : Int = NO_STOP) -> Result[Bytes, String] {
+  let _ = world
+  let header = read_exact(fd, stop, FRAME_HEADER_BYTES)?
+  let mut size : Int64 = 0L
+  for i in 0 ..< FRAME_HEADER_BYTES { size = (size << 8) | header[i].to_int().to_int64() }
+  let length = size.to_int()
+  if length <= 0 || length.to_int64() != size {
+    return Err("Invalid local message length")
+  }
+  if length <= fs::CHUNK { return read_exact(fd, stop, length) }
+  // Allocate only as bytes arrive, then assemble the completed frame.
+  let mut chunks : Array[Bytes] = []
+  let mut remaining = length
+  while remaining > 0 {
+    let count = if remaining < fs::CHUNK { remaining } else { fs::CHUNK }
+    chunks.push(read_exact(fd, stop, count)?)
+    remaining -= count
+  }
+  let data = Bytes::new(length)
+  let mut offset = 0
+  for chunk in chunks {
+    chunk.blit_to(data, 0, offset, chunk.length())
+    offset += chunk.length()
+  }
+  Ok(data)
+}
+
+fn write_exact(fd : Int, stop : Int, data : Bytes) -> Result[Unit, String] {
+  let mut sent = 0
+  while sent < data.length() {
+    let count = c_send(fd, stop, bytes_data_ptr(data), sent, data.length() - sent)
+    if count <= 0 { return Err("Local socket closed while writing") }
+    sent += count
+  }
+  Ok(())
+}
+
+pub fn write_frame(world : World, fd : Int, data : Bytes, stop : Int = NO_STOP) -> Result[Unit, String] {
+  let _ = world
+  if data.length() == 0 { return Err("Cannot send an empty local message") }
+  let header = Bytes::new(FRAME_HEADER_BYTES)
+  let mut remaining = data.length()
+  for i in 0 ..< FRAME_HEADER_BYTES {
+    header[FRAME_HEADER_BYTES - i - 1] = (remaining & 255).to_byte()
+    remaining = remaining >> 8
+  }
+  write_exact(fd, stop, header)?
+  write_exact(fd, stop, data)
+}
+
+pub fn signal_pipe(world : World) -> Result[(Int, Int), String] {
+  let _ = world
+  let read = ptr_alloc(4L)
+  let write = ptr_alloc(4L)
+  let result = c_stop_pipe(read, write)
+  let reader = if result == 0 { ptr_read_i32(read, 0L) } else { NO_STOP }
+  let writer = if result == 0 { ptr_read_i32(write, 0L) } else { NO_STOP }
+  ptr_free(read)
+  ptr_free(write)
+  if result == 0 { Ok((reader, writer)) } else { Err("Could not open a local wake channel") }
+}
+
+pub fn notify(world : World, writer : Int) -> Bool {
+  let _ = world
+  c_notify(writer) == 0
+}
+
+pub fn wait_for_decision(world : World, peer : Int, stop : Int, reader : Int) -> Bool {
+  let _ = world
+  c_wait_for_decision(peer, stop, reader) != 0
+}

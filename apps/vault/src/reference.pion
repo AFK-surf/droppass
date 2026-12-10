@@ -1,0 +1,31 @@
+import "signals"
+import "ui"
+import "view"
+
+// Renders the product's views with fictitious data for visual comparison.
+#render_thread
+pub fn reference_view(root : view::View, page : String) -> Unit {
+  let worker : ui::Worker[AppCommand, AppEvent] = ui::Worker::inline(fn(_, _) {})
+  let empty : signals::Signal[ImmArray[(String, String)]] = signals::signal([])
+  let _ = root.ground(view::Live::By(fn() { ui::tree_theme().bg }))
+  match page {
+    "create-vault" => vault_gate(root, false, worker)
+    "locked-vault" => vault_gate(root, true, worker)
+    "empty-vault" => vault_content(root, worker, empty)
+    "authorization" => approval_dialog(root, Prompt::{
+      request_id: "example-request", agent: "Fixture Agent",
+      agent_fingerprint: "example-agent", description: "Reads an example item",
+      reason: "View details for \"Example workspace\"", field_names: "",
+      requested: "example-item", selection: .Fixed,
+      options: [("example-item", "Example workspace")],
+    }, fn(_) {})
+    "authorization-choice" => approval_dialog(root, Prompt::{
+      request_id: "example-request", agent: "Droppass CLI",
+      agent_fingerprint: "example-agent", description: "This agent needs access to vault items to complete its work.",
+      reason: "Choose which Codex items to share with Droppass CLI", field_names: "",
+      requested: "example-item", selection: .Multiple,
+      options: [("example-item", "lin@example.com"), ("alternate", "alt@example.com")],
+    }, fn(_) {})
+    _ => ()
+  }
+}

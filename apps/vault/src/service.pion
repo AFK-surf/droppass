@@ -1,0 +1,351 @@
+import "cbor"
+import "droppass_core" as core
+import "droppass_local_ipc" as ipc
+import "ui"
+
+let DEFAULT_APPROVAL_LIFETIME_US : Int64 = 300000000L
+
+struct Session {
+  mut vault : Option[UnlockedVault]
+  mut access : Array[core::Grant]
+  mut epoch : Int64
+}
+
+enum AppCommand {
+  Load
+  Unlock(String)
+  Create(String)
+  Save(String, String)
+  Lock
+  Decide(Decision)
+}
+
+#derive(Eq)
+struct Prompt {
+  request_id : String
+  agent : String
+  agent_fingerprint : String
+  description : String
+  reason : String
+  field_names : String
+  requested : String
+  selection : core::SelectionMode
+  options : ImmArray[(String, String)]
+}
+
+enum AppEvent {
+  VaultReady(Bool, Bool)
+  Items(ImmArray[(String, String)])
+  Error(String)
+  Prompt(Prompt)
+  Finished(String)
+}
+
+enum Decision {
+  Allow(String, ImmArray[String])
+  Deny(String)
+}
+
+struct DecisionMailbox {
+  channel : Channel[Decision]
+  reader : Int
+  writer : Int
+}
+
+enum RequestStage {
+  Result(ImmBytes)
+  Pending(Approval)
+}
+
+struct Approval {
+  epoch : Int64
+  fields : ImmArray[String]
+  pending : Prompt
+}
+
+fn item_labels(entries : Array[core::SecretEntry]) -> Array[(String, String)] {
+  let mut labels : Array[(String, String)] = []
+  for entry in entries { labels.push((entry.id, entry.name)) }
+  labels
+}
+
+fn refresh(world : World, dir : String, vault : UnlockedVault, emit : (AppEvent) -> Unit) -> Result[Unit, String] {
+  emit(.Items(item_labels(list_items(world, dir, vault)?).to_imm()))
+  Ok(())
+}
+
+fn installed_session(
+  world : World, dir : String, session : Session, vault : UnlockedVault, emit : (AppEvent) -> Unit,
+) -> Result[Unit, String] {
+  refresh(world, dir, vault, emit)?
+  session.epoch += 1L
+  session.vault = Some(vault)
+  session.access = []
+  emit(.VaultReady(true, true))
+  Ok(())
+}
+
+fn apply_command(
+  world : World, dir : String, session : Session, command : AppCommand, emit : (AppEvent) -> Unit,
+) -> Result[Unit, String] {
+  match command {
+    .Load => emit(.VaultReady(bootstrap_record(world, dir)? is Some(_), session.vault is Some(_)))
+    .Create(password) => installed_session(world, dir, session, create_vault(world, dir, password)?, emit)?
+    .Unlock(password) => installed_session(world, dir, session, unlock_vault(world, dir, password)?, emit)?
+    .Save(name, password) => {
+      let vault = match session.vault { Some(vault) => vault; None => return Err("Unlock the vault first") }
+      let _ = save_item(world, dir, vault, name, password)?
+      refresh(world, dir, vault, emit)?
+    }
+    .Decide(_) => return Err("Unexpected decision command"),
+    .Lock => {
+      session.epoch += 1L
+      session.vault = None
+      session.access = []
+      emit(.Items([]))
+      emit(.VaultReady(true, false))
+    }
+  }
+  Ok(())
+}
+
+fn sort_field_keys(fields : Array[String]) -> Array[String] {
+  let mut sorted : Array[String] = []
+  for field in fields { sorted.push(field) }
+  sorted.sort()
+  sorted
+}
+
+fn has_blob_fields(entry : core::SecretEntry, fields : Array[String]) -> Bool {
+  for key in fields {
+    let mut found = false
+    for field in entry.fields {
+      if field.key == key && field.value is .BlobReference(_) { found = true }
+    }
+    if !found { return false }
+  }
+  true
+}
+
+fn resolve_item(entries : Array[core::SecretEntry], filter : String, by_id : Bool) -> Option[core::SecretEntry] {
+  for entry in entries {
+    if (by_id && entry.id == filter) || (!by_id && entry.name == filter) { return Some(entry) }
+  }
+  None
+}
+
+fn read_approved(
+  world : World, dir : String, vault : UnlockedVault, item : core::SecretEntry, fields : Array[String],
+) -> Result[cbor::CborValue, String] {
+  if fields.length() == 0 { return Ok(core::entry_value(item)) }
+  let mut result : Array[cbor::CborValue] = []
+  for field in fields { result.push(.Array([.Text(field), .Bytes(read_field(world, dir, vault, item, field)?)])) }
+  Ok(.Array(result))
+}
+
+fn grant_value(agent : String, grant_scope : core::GrantScope, now : Int64) -> core::Grant {
+  core::Grant::{ agent, grant_scope, expires_at: Some(now + DEFAULT_APPROVAL_LIFETIME_US), last_used_at: now }
+}
+
+fn begin_request(
+  world : World, dir : String, session : Session, agent : String, request : core::LocalRequest,
+) -> Result[RequestStage, String] {
+  if request.operation is .Status {
+    let status = if session.vault is Some(_) { "Vault unlocked" }
+    else if bootstrap_record(world, dir)? is Some(_) { "Vault locked" }
+    else { "Vault has not been created" }
+    return Ok(.Result(encode(.Text(status))?.to_imm()))
+  }
+  let vault = match session.vault { Some(vault) => vault; None => return Err("Unlock the vault to approve this request") }
+  let (filter, by_id, fields) = match request.operation {
+    .Metadata(value, by_id) => (value, by_id, []),
+    .Blob(value, fields) => (value, true, sort_field_keys(fields)),
+    .Status => return Err("Invalid request"),
+  }
+  let entries = list_items(world, dir, vault)?
+  let item = match resolve_item(entries, filter, by_id) {
+    Some(item) => item
+    None => return Err("Item not found")
+  }
+  if !has_blob_fields(item, fields) { return Err("Requested field does not exist") }
+  let now = clock_monotonic_us()
+  let grant = if fields.length() == 0 { core::metadata_grant(session.access, agent, item.id, now) }
+  else { core::blob_grant(session.access, agent, item.id, fields, now) }
+  match grant {
+    Some(index) => {
+      let result = read_approved(world, dir, vault, item, fields)?
+      session.access[index] = grant_value(agent, session.access[index].grant_scope, now)
+      return Ok(.Result(encode(result)?.to_imm()))
+    }
+    None => ()
+  }
+  let mut candidates : Array[(String, String)] = [(item.id, item.name)]
+  // Plain account/custom credentials keep their requested item. The legacy
+  // catalog enables multiple alternatives for Codex OAuth.
+  let mut selection : core::SelectionMode = .Fixed
+  if item.auth_method == Some("openai-codex-oauth") {
+    for entry in entries {
+      if entry.id != item.id && entry.auth_method == item.auth_method && has_blob_fields(entry, fields) {
+        candidates.push((entry.id, entry.name))
+      }
+    }
+    if candidates.length() > 1 { selection = .Multiple }
+  }
+  let prompt = Prompt::{
+    request_id: random_id(world)?, agent: request.agent_name, agent_fingerprint: agent,
+    description: request.agent_description, reason: request.reason, requested: item.id,
+    field_names: fields.join(", "), selection, options: candidates.to_imm(),
+  }
+  Ok(.Pending(Approval::{ epoch: session.epoch, fields: fields.to_imm(), pending: prompt }))
+}
+
+fn complete_request(
+  world : World, dir : String, session : Session, approval : Approval, selected : ImmArray[String],
+) -> Result[ImmBytes, String] {
+  if session.epoch != approval.epoch { return Err("Vault changed while approval was pending") }
+  let vault = match session.vault { Some(vault) => vault; None => return Err("Vault locked") }
+  if selected.length() == 0 { return Err("Select at least one item") }
+  if approval.pending.selection is .Fixed && selected != [approval.pending.requested] {
+    return Err("This approval names a single item")
+  }
+  let entries = list_items(world, dir, vault)?
+  let fields = approval.fields.to_array()
+  let mut granted : Array[core::SecretEntry] = []
+  for id in selected {
+    let mut eligible = false
+    for option in approval.pending.options { if option.0 == id { eligible = true } }
+    if !eligible { return Err("Selected item was not offered") }
+    match resolve_item(entries, id, true) {
+      Some(item) => {
+        if !has_blob_fields(item, fields) { return Err("Selected item changed") }
+        granted.push(item)
+      }
+      None => return Err("Selected item is no longer available")
+    }
+  }
+  let result = read_approved(world, dir, vault, granted[0], fields)?
+  let now = clock_monotonic_us()
+  for item in granted {
+    let grant_scope : core::GrantScope = if approval.fields.length() == 0 { .Metadata(item.id) } else { .Blob(item.id, fields.to_imm()) }
+    session.access.push(grant_value(approval.pending.agent_fingerprint, grant_scope, now))
+  }
+  Ok(encode(result)?.to_imm())
+}
+
+fn receive_request(world : World, fd : Int, stop : Int) -> Result[(String, core::LocalRequest), String] {
+  let (hello, keys) = ipc::receive_message(world, fd, stop=stop)?
+  if hello != "handshake" || keys.length() != 1 { return Err("Invalid handshake") }
+  let public_key = match keys[0] {
+    .Bytes(key) => key
+    _ => return Err("Invalid agent public key")
+  }
+  if public_key.length() != core::AGENT_KEY_BYTES { return Err("Invalid agent public key") }
+  let challenge = random_bytes(world, core::LOCAL_CHALLENGE_BYTES)?
+  ipc::send_message(world, fd, "handshake_ack", [.Bytes(challenge)], stop=stop)?
+  let (kind, values) = ipc::receive_message(world, fd, stop=stop)?
+  if kind != "request" || values.length() != 2 { return Err("Invalid signed request") }
+  match (values[0], values[1]) {
+    (.Bytes(data), .Bytes(signature)) => match core::verify_local_request(challenge, data, signature, public_key) {
+      Ok(request) => Ok((core::agent_fingerprint(public_key), request))
+      Err(_) => Err("Invalid agent signature")
+    }
+    _ => Err("Invalid signed request")
+  }
+}
+
+fn send_decision(world : World, pending : Mutex[Map[String, DecisionMailbox]], decision : Decision) -> Bool {
+  let id = match decision {
+    .Allow(id, _) => id
+    .Deny(id) => id
+  }
+  pending.with_lock(fn(boxes : Map[String, DecisionMailbox]) -> Bool {
+    // At most one answer is forwarded. Closing the pipe is ordered with
+    // notification by this same lock, so a descriptor cannot be reused here.
+    match boxes.get(id) {
+      Some(mailbox) => {
+        boxes.remove(id)
+        mailbox.channel.send(decision) && ipc::notify(world, mailbox.writer)
+      }
+      None => true
+    }
+  })
+}
+
+fn wait_for_approval(
+  world : World, dir : String, fd : Int, stop : Int, state : Mutex[Session], answers : DecisionMailbox, approval : Approval,
+) -> Result[ImmBytes, String] {
+  if !ipc::wait_for_decision(world, fd, stop, answers.reader) {
+    return Err("Local request disconnected")
+  }
+  match answers.channel.recv() {
+    Some(.Allow(_, selected)) => state.with_lock(fn(session : Session) -> Result[ImmBytes, String] {
+      complete_request(world, dir, session, approval, selected)
+    })
+    _ => Err("Authorization denied")
+  }
+}
+
+fn request_approval(
+  world : World, dir : String, fd : Int, stop : Int, state : Mutex[Session], pending : Mutex[Map[String, DecisionMailbox]],
+  approval : Approval, events : ui::WorkerCtx[AppCommand, AppEvent],
+) -> Result[ImmBytes, String] {
+  let (reader, writer) = ipc::signal_pipe(world)?
+  let mailbox = DecisionMailbox::{ channel: Channel::new(), reader, writer }
+  let id = approval.pending.request_id
+  let registered = pending.with_lock(fn(boxes : Map[String, DecisionMailbox]) -> Bool {
+    if boxes.get(id) is Some(_) { return false }
+    boxes.set(id, mailbox)
+    true
+  })
+  let reply = if registered {
+    events.emit(.Prompt(approval.pending))
+    let result = wait_for_approval(world, dir, fd, stop, state, mailbox, approval)
+    pending.with_lock(fn(boxes : Map[String, DecisionMailbox]) -> Unit { let _ = boxes.remove(id) })
+    events.emit(.Finished(id))
+    result
+  } else { Err("Duplicate approval request") }
+  mailbox.channel.close()
+  ipc::close_peer(world, reader)
+  ipc::close_peer(world, writer)
+  reply
+}
+
+fn serve_peer(
+  world : World, dir : String, fd : Int, stop : Int, state : Mutex[Session], answers : Mutex[Map[String, DecisionMailbox]],
+  events : ui::WorkerCtx[AppCommand, AppEvent],
+) -> Result[Unit, String] {
+  let (agent, request) = receive_request(world, fd, stop)?
+  let (pending, result) = core::local_message_names(request.operation)
+  let initial = state.with_lock(fn(session : Session) -> Result[RequestStage, String] {
+    begin_request(world, dir, session, agent, request)
+  })
+  let reply = match initial {
+    Err(error) => Err(error)
+    Ok(.Result(value)) => Ok(value)
+    Ok(.Pending(approval)) => {
+      ipc::send_message(world, fd, pending, [], stop=stop)?
+      request_approval(world, dir, fd, stop, state, answers, approval, events)
+    }
+  }
+  match reply {
+    Ok(value) => ipc::send_message(world, fd, result, [.Text("ok"), decode(value.to_bytes())?], stop=stop)
+    Err(error) => ipc::send_message(world, fd, result, [.Text("error"), .Text(error)], stop=stop)
+  }
+}
+
+fn serve(
+  world : World, dir : String, listener : ipc::Listener, state : Mutex[Session], answers : Mutex[Map[String, DecisionMailbox]],
+  events : ui::WorkerCtx[AppCommand, AppEvent],
+) -> Unit {
+  scope(world, fn(peers : Scope) -> Unit {
+    while true {
+      match ipc::accept_local(world, listener) {
+        None => break
+        Some(fd) => spawn(peers, fn() -> Unit {
+          let _ = serve_peer(world, dir, fd, listener.stop_reader, state, answers, events)
+          ipc::close_peer(world, fd)
+        })
+      }
+    }
+  })
+}

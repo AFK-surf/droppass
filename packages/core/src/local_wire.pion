@@ -1,0 +1,168 @@
+import "cbor"
+import "crypto"
+
+import "mldsa87"
+
+let LOCAL_WIRE_VERSION : UInt64 = 1UL
+let LOCAL_SIGN_CONTEXT : String = "droppass/local-request/v1"
+
+pub let AGENT_SEED_BYTES : Int = mldsa87::SEED_BYTES
+pub let AGENT_KEY_BYTES : Int = mldsa87::PUBLIC_KEY_BYTES
+pub let LOCAL_CHALLENGE_BYTES : Int = 32
+
+pub enum LocalOperation {
+  Status
+  Metadata(String, Bool)
+  Blob(String, Array[String])
+}
+
+pub struct LocalRequest {
+  pub agent_name : String
+  pub agent_description : String
+  pub reason : String
+  pub operation : LocalOperation
+}
+
+pub enum LocalWireError {
+  InvalidMessage
+  InvalidSignature
+}
+
+pub fn generate_agent_identity(seed : Bytes) -> Result[(Bytes, Bytes), LocalWireError] {
+  match mldsa87::keygen(seed) {
+    Ok(pair) => Ok(pair)
+    Err(_) => Err(.InvalidSignature)
+  }
+}
+
+pub fn local_wire_encode(value : cbor::CborValue) -> Result[Bytes, LocalWireError] {
+  match cbor::encode(value, cbor::EncodeOptions::deterministic()) {
+    Ok(bytes) => Ok(bytes)
+    Err(_) => Err(.InvalidMessage)
+  }
+}
+
+pub fn local_wire_decode(bytes : Bytes) -> Result[cbor::CborValue, LocalWireError] {
+  match cbor::decode_strict(bytes, .CoreDeterministic) {
+    Ok(value) => Ok(value)
+    Err(_) => Err(.InvalidMessage)
+  }
+}
+
+fn operation_value(operation : LocalOperation) -> cbor::CborValue {
+  match operation {
+    .Status => .Array([.Text("status")])
+    .Metadata(item, by_id) => .Array([.Text("get_secret"), .Text(item), .Bool(by_id)])
+    .Blob(item, fields) => {
+      let mut names : Array[cbor::CborValue] = []
+      for field in fields { names.push(.Text(field)) }
+      .Array([.Text("get_secret_blobs"), .Text(item), .Array(names)])
+    }
+  }
+}
+
+pub fn wire_array(value : cbor::CborValue) -> Result[Array[cbor::CborValue], LocalWireError] {
+  match value {
+    .Array(values) => Ok(values)
+    _ => Err(.InvalidMessage)
+  }
+}
+
+pub fn wire_text(value : cbor::CborValue) -> Result[String, LocalWireError] {
+  match value {
+    .Text(text) => Ok(text)
+    _ => Err(.InvalidMessage)
+  }
+}
+
+pub fn wire_bytes(value : cbor::CborValue) -> Result[Bytes, LocalWireError] {
+  match value {
+    .Bytes(bytes) => Ok(bytes)
+    _ => Err(.InvalidMessage)
+  }
+}
+
+fn decode_operation(value : cbor::CborValue) -> Result[LocalOperation, LocalWireError] {
+  let values = wire_array(value)?
+  if values.length() == 0 { return Err(.InvalidMessage) }
+  match (wire_text(values[0])?, values.length()) {
+    ("status", 1) => Ok(.Status)
+    ("get_secret", 3) => match values[2] {
+      .Bool(by_id) => Ok(.Metadata(wire_text(values[1])?, by_id))
+      _ => Err(.InvalidMessage)
+    }
+    ("get_secret_blobs", 3) => {
+      let names = wire_array(values[2])?
+      if names.length() == 0 { return Err(.InvalidMessage) }
+      let mut fields : Array[String] = []
+      for name in names { fields.push(wire_text(name)?) }
+      Ok(.Blob(wire_text(values[1])?, fields))
+    }
+    _ => Err(.InvalidMessage)
+  }
+}
+
+pub fn encode_local_request(request : LocalRequest) -> Result[Bytes, LocalWireError] {
+  local_wire_encode(.Array([
+    .Unsigned(LOCAL_WIRE_VERSION), .Text(request.agent_name), .Text(request.agent_description),
+    .Text(request.reason), operation_value(request.operation),
+  ]))
+}
+
+pub fn decode_local_request(bytes : Bytes) -> Result[LocalRequest, LocalWireError] {
+  let values = wire_array(local_wire_decode(bytes)?)?
+  if values.length() != 5 { return Err(.InvalidMessage) }
+  match values[0] {
+    .Unsigned(version) => if version != LOCAL_WIRE_VERSION { return Err(.InvalidMessage) }
+    _ => return Err(.InvalidMessage)
+  }
+  Ok(LocalRequest::{
+    agent_name: wire_text(values[1])?,
+    agent_description: wire_text(values[2])?,
+    reason: wire_text(values[3])?,
+    operation: decode_operation(values[4])?,
+  })
+}
+
+fn local_signed_bytes(challenge : Bytes, request_bytes : Bytes) -> Result[Bytes, LocalWireError] {
+  if challenge.length() != LOCAL_CHALLENGE_BYTES { return Err(.InvalidMessage) }
+  local_wire_encode(.Array([.Bytes(challenge), .Bytes(request_bytes)]))
+}
+
+pub fn sign_local_request(challenge : Bytes, request_bytes : Bytes, private_key : Bytes) -> Result[Bytes, LocalWireError] {
+  let transcript = local_signed_bytes(challenge, request_bytes)?
+  match mldsa87::sign_deterministic(transcript, private_key, ctx=LOCAL_SIGN_CONTEXT.to_bytes()) {
+    Ok(signature) => Ok(signature)
+    Err(_) => Err(.InvalidSignature)
+  }
+}
+
+pub fn verify_local_request(
+  challenge : Bytes, request_bytes : Bytes, signature : Bytes, public_key : Bytes,
+) -> Result[LocalRequest, LocalWireError] {
+  let transcript = local_signed_bytes(challenge, request_bytes)?
+  if !mldsa87::verify(transcript, signature, public_key, ctx=LOCAL_SIGN_CONTEXT.to_bytes()) {
+    return Err(.InvalidSignature)
+  }
+  decode_local_request(request_bytes)
+}
+
+pub fn local_message_names(operation : LocalOperation) -> (String, String) {
+  match operation {
+    .Status => ("status_pending", "status_result")
+    .Metadata(_, _) => ("get_secret_pending", "get_secret_result")
+    .Blob(_, _) => ("get_secret_blobs_pending", "get_secret_blobs_result")
+  }
+}
+
+pub fn agent_fingerprint(public_key : Bytes) -> String {
+  let digest = crypto::sha256(public_key)
+  let alphabet = "0123456789abcdef".to_bytes()
+  let label = Bytes::new(digest.length() * 2)
+  for i in 0 ..< digest.length() {
+    let n = digest[i].to_int()
+    label[2 * i] = alphabet[n >> 4]
+    label[2 * i + 1] = alphabet[n & 15]
+  }
+  label.to_string()
+}
