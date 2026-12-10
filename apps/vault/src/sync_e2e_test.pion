@@ -1,0 +1,143 @@
+import "crypto"
+import "droppass_local_ipc" as ipc
+import "ui"
+
+fn wait_for_sync_event(
+  world : World, worker : ui::Worker[AppCommand, AppEvent], description : String, finished : (AppEvent) -> Bool,
+) -> Unit {
+  let deadline = clock_monotonic_us() + 20000000L
+  while clock_monotonic_us() < deadline {
+    let mut received = false
+    let _ = worker.drain(fn(event : AppEvent) -> Unit {
+      match event {
+        .Error(message) => panic(description + ": " + message)
+        _ => if finished(event) { received = true }
+      }
+    })
+    if received { return }
+    sleep_ms(world, 10)
+  }
+  panic("Timed out: " + description)
+}
+
+fn wait_for_synced_item(world : World, worker : ui::Worker[AppCommand, AppEvent], name : String) -> Unit {
+  wait_for_sync_event(world, worker, name, fn(event : AppEvent) -> Bool {
+    if event is .Items(items) {
+      for item in items { if item.name == name { return true } }
+    }
+    false
+  })
+}
+
+fn sync_fixture_item(name : String, value : String) -> ItemDraft {
+  ItemDraft::{ name, url: "", tags: [], fields: [
+    FieldDraft::{ key: "password", kind: "password", label: "Password", value: .Text(value) },
+  ] }
+}
+
+fn wait_for_published_item(world : World, worker : ui::Worker[AppCommand, AppEvent], name : String) -> String {
+  let mut id = ""
+  wait_for_sync_event(world, worker, name + " uploaded", fn(event : AppEvent) -> Bool {
+    match event {
+      .Items(items) => { for item in items { if item.name == name { id = item.id } } }
+      .SyncStatus("SYNCED", _) => return id != ""
+      _ => (),
+    }
+    false
+  })
+  id
+}
+
+fn reopen_fixture_vault(world : World, root : String, password : String) -> Result[(String, UnlockedVault), String] {
+  let catalog = load_catalog(world, root)?
+  let descriptor = match lookup_vault(catalog, catalog.active) {
+    Some(vault) => vault
+    None => return Err("Missing connected vault")
+  }
+  let dir = local_vault_dir(root, descriptor)
+  Ok((dir, unlock_vault(world, dir, password)?))
+}
+
+fn received_value(world : World, dir : String, vault : UnlockedVault, name : String, key : String) -> Result[Bytes, String] {
+  for item in list_items(world, dir, vault)? {
+    if item.name == name { return read_field(world, dir, vault, item, key) }
+  }
+  Err("Remote item is missing from the local SQLite database")
+}
+
+fn run_native_sync_test(
+  world : World, root : String, server : String, peer : String, attachment : Option[(String, String)],
+) -> Result[Unit, String] {
+  let root = ipc::ensure_private_dir(world, root)?
+  let a_dir = ipc::ensure_private_dir(world, root + "/device-a")?
+  let b_dir = ipc::ensure_private_dir(world, root + "/device-b")?
+  let settings = desktop_defaults()
+  let _ = save_settings(world, a_dir, DesktopSettings::{ ..settings, sync_server: server })?
+  let _ = save_settings(world, b_dir, DesktopSettings::{ ..settings, sync_server: peer })?
+  let password = "isolated sync integration passphrase"
+  with_local_app(world, a_dir, fn(a : ui::Worker[AppCommand, AppEvent]) -> Unit {
+    let _ = a.send(.CreateSynced(password))
+    wait_for_sync_event(world, a, "First device subscribed", fn(event) { event is .SyncStatus("SYNCED", _) })
+    let catalog = match load_catalog(world, a_dir) { Ok(catalog) => catalog; Err(error) => panic(error) }
+    match with_local_app(world, b_dir, fn(b : ui::Worker[AppCommand, AppEvent]) -> Unit {
+      let _ = b.send(.ConnectVault(catalog.active, password))
+      wait_for_sync_event(world, b, "Second device subscribed", fn(event) { event is .SyncStatus("SYNCED", _) })
+      let _ = a.send(.Save(sync_fixture_item("Saved by device A", "A synthetic password")))
+      wait_for_synced_item(world, b, "Saved by device A")
+      let _ = b.send(.Save(sync_fixture_item("Saved by device B", "B synthetic password")))
+      wait_for_synced_item(world, a, "Saved by device B")
+      if attachment is Some((path, _)) {
+        let _ = a.send(.Save(ItemDraft::{ name: "Large attached fixture", url: "", tags: [], fields: [
+          FieldDraft::{ key: "file", kind: "file", label: "fixture.bin", value: .FilePath(path) },
+        ] }))
+        wait_for_synced_item(world, b, "Large attached fixture")
+      }
+      let _ = b.send(.Lock)
+      wait_for_sync_event(world, b, "Lock second device", fn(event) { event is .VaultReady(true, false) })
+      let _ = a.send(.Save(sync_fixture_item("Deleted while peer was locked", "Discarded synthetic password")))
+      let deleted = wait_for_published_item(world, a, "Deleted while peer was locked")
+      let _ = a.send(.ModifyItem(deleted, .Trash(true)))
+      let _ = a.send(.ModifyItem(deleted, .Delete))
+      let _ = a.send(.Save(sync_fixture_item("Saved while peer was locked", "Offline synthetic password")))
+      wait_for_sync_event(world, a, "First device published offline change", fn(event) { event is .SyncStatus("SYNCED", _) })
+      let _ = b.send(.Unlock(password))
+      wait_for_synced_item(world, b, "Saved while peer was locked")
+    }) {
+      Ok(_) => (),
+      Err(error) => panic(error),
+    }
+  })?
+  let (a_storage, a_vault) = reopen_fixture_vault(world, a_dir, password)?
+  let (b_storage, b_vault) = reopen_fixture_vault(world, b_dir, password)?
+  if received_value(world, b_storage, b_vault, "Saved by device A", "password")?.to_string() != "A synthetic password" ||
+     received_value(world, a_storage, a_vault, "Saved by device B", "password")?.to_string() != "B synthetic password" ||
+     received_value(world, b_storage, b_vault, "Saved while peer was locked", "password")?.to_string() != "Offline synthetic password" {
+    return Err("Remote field did not decrypt to the saved value")
+  }
+  if attachment is Some((_, digest)) {
+    let raw = received_value(world, b_storage, b_vault, "Large attached fixture", "file")?
+    if crypto::sha256_hex(raw) != digest { return Err("Streamed attachment did not decrypt to the source file") }
+  }
+  for item in list_items(world, b_storage, b_vault)? {
+    if item.name == "Deleted while peer was locked" { return Err("Reconnect resurrected a deleted item") }
+  }
+  Ok(())
+}
+
+test "two native vault devices round-trip encrypted records via sync events" (world : World) {
+  let server = match env_get(world, "DROPPASS_SYNC_E2E_SERVER") { Some(url) => url; None => return }
+  let peer = match env_get(world, "DROPPASS_SYNC_E2E_PEER") { Some(url) => url; None => server }
+  let root = match env_get(world, "DROPPASS_SYNC_E2E_DIR") {
+    Some(path) => path
+    None => panic("Use an isolated data directory for the sync integration test"),
+  }
+  let attachment = match (env_get(world, "DROPPASS_SYNC_E2E_ATTACHMENT"),
+                          env_get(world, "DROPPASS_SYNC_E2E_ATTACHMENT_SHA256")) {
+    (Some(path), Some(digest)) => Some((path, digest))
+    _ => None,
+  }
+  match run_native_sync_test(world, root, server, peer, attachment) {
+    Ok(_) => (),
+    Err(error) => panic(error),
+  }
+}

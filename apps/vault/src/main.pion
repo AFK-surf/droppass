@@ -3,6 +3,11 @@ import "host"
 import "ui"
 import "view"
 
+fn signal_sync_change(world : World, changed : Channel[Unit], active : Mutex[ActiveSyncStream]) -> Unit {
+  let _ = changed.send(())
+  wake_sync_stream(world, active)
+}
+
 fn with_local_app(
   world : World, dir : String, run : (ui::Worker[AppCommand, AppEvent]) -> Unit,
 ) -> Result[Unit, String] {
@@ -11,6 +16,8 @@ fn with_local_app(
   let listener = ipc::listen_local(world, dir)?
   let state = Mutex::new(Session::{ catalog, settings, vault: None, access: [], epoch: 0L, last_activity_us: 0L })
   let lock_changed : Channel[Unit] = Channel::new()
+  let sync_changed : Channel[Unit] = Channel::new()
+  let sync_stream : Mutex[ActiveSyncStream] = Mutex::new(ActiveSyncStream::{ waker: None })
   let answers : Mutex[Map[String, DecisionMailbox]] = Mutex::new(Map::new())
   let (worker, ctx) : (ui::Worker[AppCommand, AppEvent], ui::WorkerCtx[AppCommand, AppEvent]) = ui::Worker::pair()
   scope(world, fn(tasks : Scope) -> Unit {
@@ -18,7 +25,20 @@ fn with_local_app(
       ctx.run_loop(fn(command : AppCommand, emit : (AppEvent) -> Unit) -> Unit {
         match command {
           .UnlockTouchId => match prompt_touch_id(world, dir, state, emit) {
-            Ok(_) => { let _ = lock_changed.send(()) }
+            Ok(_) => { let _ = lock_changed.send(()); signal_sync_change(world, sync_changed, sync_stream) }
+            Err(error) => emit(.Error(error))
+          }
+          .ConnectVault(id, password) => match connect_cloud_vault(world, dir, state, id, password, emit) {
+            Ok(_) => { let _ = lock_changed.send(()); signal_sync_change(world, sync_changed, sync_stream) }
+            Err(error) => emit(.Error(error))
+          }
+          .CreateSynced(password) => match create_synced_vault(world, dir, state, password, emit) {
+            Ok(_) => { let _ = lock_changed.send(()); signal_sync_change(world, sync_changed, sync_stream) }
+            Err(error) => emit(.Error(error))
+          }
+          .SyncNow => { signal_sync_change(world, sync_changed, sync_stream) }
+          .EnableSync => match enable_active_sync(world, dir, state) {
+            Ok(_) => { emit(.SyncStatus("SYNCING", "")); signal_sync_change(world, sync_changed, sync_stream) }
             Err(error) => emit(.Error(error))
           }
           .Decide(decision) => {
@@ -27,7 +47,8 @@ fn with_local_app(
           _ => state.with_lock(fn(session : Session) -> Unit {
             match apply_command(world, dir, session, command, emit) {
               Ok(_) => match command {
-                .Create(_, _) | .Unlock(_) | .SwitchVault(_) | .RemoveVault(_) | .Settings(_) | .Lock => { let _ = lock_changed.send(()) }
+                .Create(_, _) | .Unlock(_) | .SwitchVault(_) | .RemoveVault(_) | .Settings(_) | .Lock => { let _ = lock_changed.send(()); signal_sync_change(world, sync_changed, sync_stream) }
+                .Save(_) | .ModifyItem(_, _) => { signal_sync_change(world, sync_changed, sync_stream) }
                 _ => ()
               }
               Err(error) => emit(.Error(error))
@@ -36,11 +57,14 @@ fn with_local_app(
         }
       })
     })
-    spawn(tasks, fn() -> Unit { run_auto_lock(state, lock_changed, ctx) })
+    spawn(tasks, fn() -> Unit { run_sync_worker(world, dir, state, sync_changed, sync_stream, ctx) })
+    spawn(tasks, fn() -> Unit { run_auto_lock(state, lock_changed, ctx, fn() { signal_sync_change(world, sync_changed, sync_stream) }) })
     spawn(tasks, fn() -> Unit { serve(world, dir, listener, state, answers, ctx) })
     run(worker)
     worker.close()
     lock_changed.close()
+    sync_changed.close()
+    wake_sync_stream(world, sync_stream)
     ipc::stop_local(world, listener)
   })
   ipc::close_listener(world, listener)

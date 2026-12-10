@@ -1,0 +1,335 @@
+import "ui"
+import "base64"
+import "dial"
+import "fetch"
+import "json"
+import "net"
+import "tls"
+import "websocket" as ws
+
+enum SyncEventStream {
+  Secure(tls::TlsConn)
+  Loopback(Int, net::Poller, net::WakeHandle)
+}
+
+enum SyncStreamWaker {
+  Secure(tls::TlsWaker)
+  Loopback(net::WakeHandle)
+}
+
+struct ActiveSyncStream {
+  mut waker : Option[SyncStreamWaker]
+}
+
+fn wake_sync_stream(world : World, active : Mutex[ActiveSyncStream]) -> Unit {
+  active.with_lock(fn(active : ActiveSyncStream) -> Unit {
+    match active.waker {
+      Some(.Secure(handle)) => { let _ = tls::tls_waker_wake(world, handle) }
+      Some(.Loopback(handle)) => { let _ = net::waker_wake(world, handle) }
+      None => (),
+    }
+  })
+}
+
+fn open_sync_stream(world : World, url : fetch::Url) -> Result[SyncEventStream, String] {
+  if url.scheme == "https" {
+    let config = tls::TlsConfig::{ ..tls::tls_config_default(),
+      connect_timeout_ms: SYNC_HTTP_TIMEOUT_MS, write_timeout_ms: SYNC_HTTP_TIMEOUT_MS,
+    }
+    return Ok(.Secure(tls::tls_connect_with(world, url.host, url.port, config)?))
+  }
+  let fd = match dial::tcp_connect_timeout(world, url.host, url.port, SYNC_HTTP_TIMEOUT_MS) {
+    Ok(fd) => fd
+    Err(error) => return Err(error.message)
+  }
+  match net::poller_new(world) {
+    Ok(poller) => {
+      if net::poller_add(world, poller, fd, net::EV_READ) {
+        match net::poller_waker_new(world, poller) {
+          Ok(waker) => return Ok(.Loopback(fd, poller, waker))
+          Err(_) => (),
+        }
+      }
+      net::poller_close(world, poller)
+    }
+    Err(_) => (),
+  }
+  tcp_close(world, fd)
+  Err("Could not monitor the sync connection")
+}
+
+fn close_sync_stream(world : World, stream : SyncEventStream) -> Unit {
+  match stream {
+    .Secure(conn) => tls::tls_close(world, conn)
+    .Loopback(fd, poller, waker) => {
+      net::waker_close_unattached(world, waker)
+      net::poller_close(world, poller)
+      tcp_close(world, fd)
+    }
+  }
+}
+
+fn read_sync_stream(world : World, stream : SyncEventStream, timeout : Int) -> Result[Option[Bytes], String] {
+  match stream {
+    .Secure(conn) => match tls::tls_read_bytes_result(world, conn, 4096, timeout) {
+      .Data(bytes) => Ok(Some(bytes))
+      .Timeout | .Woken => Ok(None)
+      .Eof => Err("The sync event connection closed")
+      .Error(error) => Err(error)
+    }
+    .Loopback(fd, poller, waker) => match net::poller_wait_result(world, poller, timeout) {
+      .Timeout => Ok(None)
+      .Ready(_) => {
+        if net::waker_drain(world, waker) > 0 { return Ok(None) }
+        let chunk = tcp_read(world, fd, 4096)
+        if chunk.length() == 0 { Err("The sync event connection closed") } else { Ok(Some(chunk.to_bytes())) }
+      }
+      .Error => Err("Could not read sync events")
+    }
+  }
+}
+
+fn write_sync_stream(world : World, stream : SyncEventStream, bytes : Bytes) -> Result[Unit, String] {
+  let written = match stream {
+    .Secure(conn) => tls::tls_write_bytes(world, conn, bytes)?
+    .Loopback(fd, _, _) => tcp_write(world, fd, bytes.to_string()),
+  }
+  if written != bytes.length() { Err("Could not write to the sync event connection") } else { Ok(()) }
+}
+
+fn upgrade_sync_stream(
+  world : World, stream : SyncEventStream, url : fetch::Url, bearer : String,
+) -> Result[ws::Decoder, String] {
+  let key = base64::encode(random_bytes(world, 16)?)
+  let headers = match ws::try_build_client_handshake(fetch::url_host_header(url), url.target, key, []) {
+    Ok(headers) => headers
+    Err(_) => return Err("Invalid sync event URL")
+  }
+  let request = headers.slice(0, headers.length() - 2) + "Authorization: Bearer " + bearer + "\r\n\r\n"
+  write_sync_stream(world, stream, request.to_bytes())?
+  let response = StringBuilder::new()
+  let deadline = clock_monotonic_us() + SYNC_HTTP_TIMEOUT_MS.to_int64() * 1000L
+  while true {
+    let remaining_us = deadline - clock_monotonic_us()
+    if remaining_us <= 0L { break }
+    let remaining_ms = ((remaining_us + 999L) / 1000L).to_int()
+    if read_sync_stream(world, stream, remaining_ms)? is Some(chunk) {
+      response.write_string(chunk.to_string())
+      let raw = response.to_string()
+      let header_end = raw.index_of("\r\n\r\n")
+      if header_end >= 0 && header_end <= 8192 {
+        let rest = header_end + 4
+        match ws::verify_server_handshake(raw.slice(0, rest), key, []) {
+          Ok(_) => {
+            let decoder = ws::Decoder::new(.Client, 125)
+            if raw.length() > rest { decoder.feed(raw.slice(rest, raw.length()).to_bytes()) }
+            return Ok(decoder)
+          }
+          Err(_) => return Err("The server rejected the sync event connection"),
+        }
+      }
+      if raw.length() > 8192 { return Err("Invalid sync event response") }
+    }
+  }
+  Err("The sync event connection timed out")
+}
+
+fn sync_event_head(message : String) -> Result[Int64, String] {
+  match json::parse(message) {
+    Ok(value) => sync_int(sync_key(value, "head"))
+    Err(_) => Err("Invalid vault synchronization event"),
+  }
+}
+
+struct ActiveSync {
+  epoch : Int64
+  dir : String
+  client : SyncClient
+}
+
+fn sync_target(world : World, root : String, state : Mutex[Session]) -> Result[Option[ActiveSync], String] {
+  state.with_lock(fn(session : Session) -> Result[Option[ActiveSync], String] {
+    let vault = match session.vault { Some(vault) => vault; None => return Ok(None) }
+    let dir = active_directory(root, session)?
+    let server = match sync_server_for(world, dir)? { Some(server) => server; None => return Ok(None) }
+    Ok(Some(ActiveSync::{ epoch: session.epoch, dir, client: sync_client(server, vault)? }))
+  })
+}
+
+fn sync_epoch(session : Session, target : ActiveSync) -> Result[UnlockedVault, String] {
+  if session.epoch == target.epoch && session.vault is Some(vault) { return Ok(vault) }
+  Err("The active vault changed")
+}
+
+fn exchange_active_sync(
+  world : World, state : Mutex[Session], target : ActiveSync, events : ui::WorkerCtx[AppCommand, AppEvent],
+) -> Result[Int64, String] {
+  let cursor = fn() -> Result[Int64, String] {
+    state.with_lock(fn(session : Session) -> Result[Int64, String] {
+      let _ = sync_epoch(session, target)?
+      sync_cursor(world, target.dir)
+    })
+  }
+  let pull = fn() -> Result[Unit, String] {
+    sync_catch_up(world, target.client, cursor, fn(after, page) {
+      let blobs = stage_sync_page(world, target.dir, target.client, page, fn(item, id, digest) {
+        state.with_lock(fn(session : Session) -> Result[Bool, String] {
+          let _ = sync_epoch(session, target)?
+          sync_cached_blob_at(world, target.dir, item, id, digest)
+        })
+      })?
+      let applied = state.with_lock(fn(session : Session) -> Result[Unit, String] {
+        sync_apply_page(world, target.dir, sync_epoch(session, target)?, after, page, blobs)
+      })
+      clear_staged_sync_blobs(world, blobs.downloaded)
+      applied
+    })
+  }
+  let before = cursor()?
+  pull()?
+  while true {
+    let pending = state.with_lock(fn(session : Session) -> Result[Option[(String, SyncOperation)], String] {
+      let _ = sync_epoch(session, target)?
+      sync_first_pending(world, target.dir)
+    })?
+    match pending {
+      None => break
+      Some((key, operation)) => {
+        if !upload_operation_blobs(world, state, target, operation)? { continue }
+        match sync_push(world, target.client, operation) {
+          Ok(_) => (),
+          Err(failure) => {
+            if failure.code != "tombstoned" { return Err(failure.message) }
+            pull()?
+          }
+        }
+        state.with_lock(fn(session : Session) -> Result[Unit, String] {
+          let _ = sync_epoch(session, target)?
+          sync_ack(world, target.dir, key)
+        })?
+      }
+    }
+  }
+  pull()?
+  state.with_lock(fn(session : Session) -> Result[Int64, String] {
+    let vault = sync_epoch(session, target)?
+    let through = sync_cursor(world, target.dir)?
+    if before != through { refresh(world, target.dir, vault, fn(event) { events.emit(event) })? }
+    events.emit(.SyncStatus("SYNCED", ""))
+    Ok(through)
+  })
+}
+
+fn upload_operation_blobs(
+  world : World, state : Mutex[Session], target : ActiveSync, operation : SyncOperation,
+) -> Result[Bool, String] {
+  for mutation in operation.mutations {
+    if mutation is .Link(item, id, _, digest) {
+      if remote_blob_present(world, target.client, item, digest)? { continue }
+      let bytes = state.with_lock(fn(session : Session) -> Result[Option[ImmBytes], String] {
+        let _ = sync_epoch(session, target)?
+        with_db(world, target.dir, fn(db : Ptr) -> Result[Option[ImmBytes], String] {
+          if sync_has_tombstone(db, item)? { return Ok(None) }
+          match read_encrypted_blob(db, id)? {
+            Some(bytes) => Ok(Some(bytes.to_imm()))
+            None => Err("A pending synchronized blob is missing locally"),
+          }
+        })
+      })?
+      match bytes {
+        Some(ciphertext) => upload_sync_blob(world, target.client, item, digest, ciphertext.to_bytes())?,
+        None => return Ok(false),
+      }
+    }
+  }
+  Ok(true)
+}
+
+fn watch_sync_events(
+  world : World, stream : SyncEventStream, decoder : ws::Decoder,
+  state : Mutex[Session], target : ActiveSync, wake : Channel[Unit], events : ui::WorkerCtx[AppCommand, AppEvent],
+) -> Result[Unit, String] {
+  let mut cursor = exchange_active_sync(world, state, target, events)?
+  while state.with_lock(fn(session : Session) { session.epoch == target.epoch }) {
+    match wake.try_recv() {
+      Ok(None) => return Ok(())
+      Ok(Some(_)) => {
+        while wake.try_recv() is Ok(Some(_)) {}
+        cursor = exchange_active_sync(world, state, target, events)?
+      }
+      Err(_) => (),
+    }
+    let mut head = cursor
+    while true {
+      match decoder.next_message() {
+        Ok(None) => break
+        Ok(Some(.Text(message))) => {
+          let announced = sync_event_head(message)?
+          if announced > head { head = announced }
+        }
+        Ok(Some(.Ping(payload))) => {
+          let mask = random_bytes(world, 4)?
+          let key = (mask[0].to_int() as UInt) << 24 | (mask[1].to_int() as UInt) << 16 |
+            (mask[2].to_int() as UInt) << 8 | (mask[3].to_int() as UInt)
+          write_sync_stream(world, stream, ws::encode_frame(ws::Frame::pong(payload, Some(key))))?
+        }
+        Ok(Some(.Pong(_))) => (),
+        Ok(Some(.Close(_))) => return Err("The sync event connection closed"),
+        _ => return Err("Invalid vault synchronization event"),
+      }
+    }
+    if head > cursor { cursor = exchange_active_sync(world, state, target, events)? }
+    if read_sync_stream(world, stream, -1)? is Some(chunk) { decoder.feed(chunk) }
+  }
+  Ok(())
+}
+
+fn run_sync_worker(
+  world : World, root : String, state : Mutex[Session], wake : Channel[Unit], active : Mutex[ActiveSyncStream], events : ui::WorkerCtx[AppCommand, AppEvent],
+) -> Unit {
+  while true {
+    match sync_target(world, root, state) {
+      Ok(None) => {
+        if wake.recv().is_none() { return }
+        continue
+      }
+      Ok(Some(target)) => {
+        match follow_sync_target(world, state, target, wake, active, events) {
+          Ok(_) => {
+            if wake.try_recv() is Ok(None) { return }
+            continue
+          }
+          Err(message) => state.with_lock(fn(session : Session) -> Unit {
+            if session.epoch == target.epoch { events.emit(.SyncStatus("OFFLINE", message)) }
+          }),
+        }
+      }
+      Err(_) => (),
+    }
+    match wake.recv_timeout(1000L) {
+      Ok(None) => return
+      _ => (),
+    }
+  }
+}
+
+fn follow_sync_target(
+  world : World, state : Mutex[Session], target : ActiveSync, wake : Channel[Unit], active : Mutex[ActiveSyncStream],
+  events : ui::WorkerCtx[AppCommand, AppEvent],
+) -> Result[Unit, String] {
+  discard_abandoned_sync_downloads(world, target.dir)
+  let url = fetch::parse_url(target.client.base + "/v1/vaults/" + target.client.vault + "/events")?
+  let stream = open_sync_stream(world, url)?
+  let handle : SyncStreamWaker = match stream {
+    .Secure(conn) => .Secure(tls::tls_waker(conn))
+    .Loopback(_, _, waker) => .Loopback(waker),
+  }
+  active.with_lock(fn(current : ActiveSyncStream) -> Unit { current.waker = Some(handle) })
+  let result = match upgrade_sync_stream(world, stream, url, target.client.bearer) {
+    Ok(decoder) => watch_sync_events(world, stream, decoder, state, target, wake, events),
+    Err(error) => Err(error),
+  }
+  active.with_lock(fn(current : ActiveSyncStream) -> Unit { current.waker = None })
+  close_sync_stream(world, stream)
+  result
+}

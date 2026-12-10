@@ -1,5 +1,6 @@
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <time.h>
 
 #include <sqlite3.h>
@@ -14,7 +15,9 @@ sqlite3 *droppass_sqlite_open(const char *path) {
     const char *schema =
         "CREATE TABLE IF NOT EXISTS records("
         "collection TEXT NOT NULL, id TEXT NOT NULL, value BLOB NOT NULL,"
-        "PRIMARY KEY(collection,id)) WITHOUT ROWID";
+        "PRIMARY KEY(collection,id)) WITHOUT ROWID;"
+        "CREATE TABLE IF NOT EXISTS streamed_blobs("
+        "id TEXT NOT NULL UNIQUE, value BLOB NOT NULL)";
     if (sqlite3_exec(db, schema, NULL, NULL, NULL) != SQLITE_OK) {
         sqlite3_close(db);
         return NULL;
@@ -44,4 +47,51 @@ int droppass_sqlite_step(sqlite3_stmt *statement) {
 
 int64_t droppass_unix_seconds(void) {
     return (int64_t)time(NULL);
+}
+
+/* Copy an already-verified ciphertext file without building an in-memory
+ * SQLite value. The caller owns the enclosing SQLite transaction. */
+int droppass_sqlite_import_blob(sqlite3 *db, const char *id, int id_len,
+                               const char *path, int64_t length) {
+    int rc = SQLITE_ERROR;
+    sqlite3_stmt *statement = NULL;
+    sqlite3_blob *blob = NULL;
+    FILE *file = fopen(path, "rb");
+    if (!file) return 0;
+    const char *sql =
+        "INSERT INTO streamed_blobs(id,value) VALUES (?,?) "
+        "ON CONFLICT(id) DO UPDATE SET value=excluded.value RETURNING rowid";
+    if (sqlite3_prepare_v2(db, sql, -1, &statement, NULL) != SQLITE_OK ||
+        sqlite3_bind_text(statement, 1, id, id_len, SQLITE_TRANSIENT) != SQLITE_OK ||
+        sqlite3_bind_zeroblob64(statement, 2, (sqlite3_uint64)length) != SQLITE_OK ||
+        sqlite3_step(statement) != SQLITE_ROW) goto done;
+    sqlite3_int64 rowid = sqlite3_column_int64(statement, 0);
+    if (sqlite3_step(statement) != SQLITE_DONE) goto done;
+    if (sqlite3_blob_open(db, "main", "streamed_blobs", "value", rowid, 1, &blob) != SQLITE_OK) goto done;
+
+    /* One SQLite database page per read; the byte count is not a file limit. */
+    sqlite3_stmt *page = NULL;
+    if (sqlite3_prepare_v2(db, "PRAGMA page_size", -1, &page, NULL) != SQLITE_OK) goto done;
+    int page_size = sqlite3_step(page) == SQLITE_ROW ? sqlite3_column_int(page, 0) : 0;
+    sqlite3_finalize(page);
+    if (page_size <= 0 || sqlite3_blob_bytes(blob) != length) goto done;
+    unsigned char *buffer = sqlite3_malloc(page_size);
+    if (!buffer) goto done;
+    rc = SQLITE_OK;
+    for (int offset = 0; offset < length;) {
+        int count = length - offset < page_size ? (int)(length - offset) : page_size;
+        if (fread(buffer, 1, (size_t)count, file) != (size_t)count ||
+            sqlite3_blob_write(blob, buffer, count, offset) != SQLITE_OK) {
+            rc = SQLITE_IOERR;
+            break;
+        }
+        offset += count;
+    }
+    if (rc == SQLITE_OK && (fgetc(file) != EOF || ferror(file))) rc = SQLITE_IOERR;
+    sqlite3_free(buffer);
+done:
+    if (blob && sqlite3_blob_close(blob) != SQLITE_OK) rc = SQLITE_IOERR;
+    if (statement) sqlite3_finalize(statement);
+    if (fclose(file) != 0) rc = SQLITE_IOERR;
+    return rc == SQLITE_OK;
 }

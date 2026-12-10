@@ -30,23 +30,24 @@ pub fn reference_view(root : view::View, page : String, compact : Bool) -> Unit 
   ]))
   let records : signals::Signal[ImmArray[AgentSummary]] = signals::signal([])
   let id = "8c44b96A"
+  let local_sync = fn() { ("LOCAL ONLY", "") }
   let _ = root.ground(view::Live::By(fn() { ui::tree_theme().bg }))
   match page {
-    "create-vault" => vault_gate(root, false, worker, fn() {}, fn() { false }, signals::signal([]), fn() { "" }, fn() { DEFAULT_TIMEOUT_MINUTES })
-    "locked-vault" => vault_gate(root, true, worker, fn() {}, fn() { false }, signals::signal([(id, "My Vault")]), fn() { id }, fn() { DEFAULT_TIMEOUT_MINUTES })
-    "empty-vault" => vault_content(root, worker, empty, records, activity, signals::signal(None), fn() { "My Vault" }, fn() { id }, signals::signal(ItemFilter::All), signals::signal(""), fn() {}, fn() {}, fn() {}, fn() {})
-    "items" | "item-detail" | "item-edit" | "favorites" | "tags" | "collections" => vault_content(root, worker, items, records, activity, reveal, fn() { "My Vault" }, fn() { id }, signals::signal(ItemFilter::All), signals::signal(""), fn() {}, fn() {}, fn() {}, fn() {})
+    "create-vault" => vault_gate(root, false, worker, fn() {}, fn() { false }, signals::signal([]), fn() { "" }, fn() { DEFAULT_TIMEOUT_MINUTES }, signals::signal(""))
+    "locked-vault" => vault_gate(root, true, worker, fn() {}, fn() { false }, signals::signal([(id, "My Vault")]), fn() { id }, fn() { DEFAULT_TIMEOUT_MINUTES }, signals::signal(""))
+    "empty-vault" => vault_content(root, worker, empty, records, activity, signals::signal(None), fn() { "My Vault" }, fn() { id }, signals::signal(ItemFilter::All), signals::signal(""), fn() {}, fn() {}, fn() {}, fn() {}, local_sync)
+    "items" | "item-detail" | "item-edit" | "favorites" | "tags" | "collections" => vault_content(root, worker, items, records, activity, reveal, fn() { "My Vault" }, fn() { id }, signals::signal(ItemFilter::All), signals::signal(""), fn() {}, fn() {}, fn() {}, fn() {}, local_sync)
     "trash" | "trash-detail" | "delete-confirmation" =>
-      vault_content(root, worker, trash, records, activity, reveal, fn() { "My Vault" }, fn() { id }, signals::signal(ItemFilter::All), signals::signal(""), fn() {}, fn() {}, fn() {}, fn() {})
+      vault_content(root, worker, trash, records, activity, reveal, fn() { "My Vault" }, fn() { id }, signals::signal(ItemFilter::All), signals::signal(""), fn() {}, fn() {}, fn() {}, fn() {}, local_sync)
     "service-picker" | "service-method" | "add-account" | "add-custom" | "field-menu" =>
       vault_content(root, worker, empty, records, activity, reveal, fn() { "My Vault" }, fn() { id },
-        signals::signal(ItemFilter::All), signals::signal(""), fn() {}, fn() {}, fn() {}, fn() {})
+        signals::signal(ItemFilter::All), signals::signal(""), fn() {}, fn() {}, fn() {}, fn() {}, local_sync)
     "agents" | "agents-populated" | "settings" | "danger-zone" | "vault-manager" | "create-form" | "connect-form" => {
       <ui::Row in={root} fill>
         <ui::Show when=>{ root.window_w() > COMPACT_WIDTH }>
           <ui::Col ref_view={fn(sidebar : view::View) -> Unit {
             app_sidebar(sidebar, worker, items, fn() { "My Vault" }, fn() { id }, signals::signal(ItemFilter::All), if page == "agents" || page == "agents-populated" { "agents" } else { "settings" },
-              fn() { false }, fn(_) {}, fn() {}, fn() {}, fn() {}, fn() {})
+              fn() { false }, fn(_) {}, fn() {}, fn() {}, fn() {}, fn() {}, local_sync)
           }} />
         </ui::Show>
         <ui::Col grow={1.0} min_width={0.0} bg_by=>{ ui::tree_theme().surface } ref_view={fn(pane : view::View) -> Unit {
@@ -60,22 +61,22 @@ pub fn reference_view(root : view::View, page : String, compact : Bool) -> Unit 
               }]
             }
             agents_view(pane, worker, signals::signal(grants), fn() {}, fn(_) {})
-          } else { settings_view(pane, worker, signals::signal(desktop_defaults()), id, "My Vault", 1, true, fn() {}, fn() {}) }
+          } else { settings_view(pane, worker, signals::signal(desktop_defaults()), id, "My Vault", 1, true, fn() {}, fn() {}, local_sync) }
         }} />
       </ui::Row>
       if page == "vault-manager" || page == "create-form" || page == "connect-form" {
         manage_vaults(root, worker, signals::signal([(id, "My Vault")]), signals::signal(id),
-          fn() { DEFAULT_TIMEOUT_MINUTES }, fn() {})
+          fn() { DEFAULT_TIMEOUT_MINUTES }, fn() {}, signals::signal(""))
       }
     }
     "setup-agent" => {
       let showing = signals::signal(!compact)
       if compact {
         vault_content(root, worker, items, records, activity, reveal, fn() { "My Vault" }, fn() { id },
-          signals::signal(ItemFilter::Favorites), signals::signal(""), fn() {}, fn() {}, fn() {}, fn() { showing.set(true) })
+          signals::signal(ItemFilter::Favorites), signals::signal(""), fn() {}, fn() {}, fn() {}, fn() { showing.set(true) }, local_sync)
       } else {
         vault_content(root, worker, trash, records, activity, reveal, fn() { "My Vault" }, fn() { id },
-          signals::signal(ItemFilter::Trash), signals::signal("example-item"), fn() {}, fn() {}, fn() {}, fn() {})
+          signals::signal(ItemFilter::Trash), signals::signal("example-item"), fn() {}, fn() {}, fn() {}, fn() {}, local_sync)
       }
       <ui::Show in={root} when=>{ showing.get() } children={fn(modal : view::View) -> Unit {
         let _ = modal.over(view::Live::Is(true))

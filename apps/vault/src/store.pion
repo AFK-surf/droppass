@@ -90,6 +90,10 @@ fn unlock_vault(world : World, dir : String, password : String) -> Result[Unlock
     Some(bytes) => bytes
     None => return Err("Create a vault before unlocking")
   }
+  unlock_bootstrap(bytes, password, None)
+}
+
+fn unlock_bootstrap(bytes : Bytes, password : String, remote_id : Option[String]) -> Result[UnlockedVault, String] {
   let values = match decode(bytes)? {
     .Array(values) => values
     _ => return Err("Invalid vault bootstrap")
@@ -104,6 +108,21 @@ fn unlock_vault(world : World, dir : String, password : String) -> Result[Unlock
   let kdf = match core::vault_kdf_from_value(values[3]) {
     Ok(kdf) => kdf
     Err(_) => return Err("Invalid vault key derivation parameters")
+  }
+  if remote_id is Some(expected) {
+    let envelope = match core::envelope_from_value(values[4]) {
+      Ok(envelope) => envelope
+      Err(_) => return Err("Invalid remote vault verifier")
+    }
+    if envelope.nonce.length() != core::RECORD_NONCE_BYTES || envelope.ciphertext.length() != 16 {
+      return Err("Invalid remote vault verifier")
+    }
+    if id != expected { return Err("The sync server returned a different vault") }
+    let profile = core::new_vault_kdf()
+    if kdf.memory_kib != profile.memory_kib || kdf.passes != profile.passes ||
+       kdf.lanes != profile.lanes || kdf.output_bytes != profile.output_bytes {
+      return Err("Unsupported remote vault key derivation profile")
+    }
   }
   let keys = derive_keys(password, salt, kdf)?
   let vault = UnlockedVault::{ id, keys }
@@ -225,14 +244,17 @@ fn save_item(
       if current.is_some() { replace_record(db, "entries", id, metadata_bytes)? }
       else { insert_record(db, "entries", id, metadata_bytes)? }
       for blob in blobs { insert_record(db, "blobs", blob.0, blob.1)? }
-      for field in before.fields {
-        if field.value is .BlobReference(blob) {
-          if !retained.contains(blob) { remove_record(db, "blobs", blob)? }
+      if sync_association(db)?.is_none() {
+        for field in before.fields {
+          if field.value is .BlobReference(blob) {
+            if !retained.contains(blob) { remove_encrypted_blob(db, blob)? }
+          }
         }
       }
       append_activity(world, db, vault, id, ActivityEvent::{
         time: now, action: if current.is_some() { "Updated" } else { "Created" }, fields: "",
       })?
+      sync_queue_item(world, db, id, metadata_bytes, blobs)?
       Ok(entry)
     })
   })
@@ -319,21 +341,31 @@ fn list_items(world : World, dir : String, vault : UnlockedVault) -> Result[Arra
 fn update_item(world : World, dir : String, vault : UnlockedVault, entry : core::SecretEntry) -> Result[Unit, String] {
   let metadata = seal(world, vault, .Metadata, entry.id, "", encode(core::entry_value(entry))?)?
   let bytes = encode(core::envelope_value(metadata))?
-  with_db(world, dir, fn(db : Ptr) -> Result[Unit, String] { replace_record(db, "entries", entry.id, bytes) })
+  with_db(world, dir, fn(db : Ptr) -> Result[Unit, String] {
+    transaction(db, fn() -> Result[Unit, String] {
+      replace_record(db, "entries", entry.id, bytes)?
+      sync_queue_item(world, db, entry.id, bytes, [])
+    })
+  })
 }
 
 fn delete_item(world : World, dir : String, vault : UnlockedVault, entry : core::SecretEntry) -> Result[Unit, String] {
   if !entry.trashed { return Err("Move the item to Trash first") }
   with_db(world, dir, fn(db : Ptr) -> Result[Unit, String] {
     transaction(db, fn() -> Result[Unit, String] {
+      if sync_association(db)?.is_some() {
+        sync_remove_item(db, vault, entry.id)?
+        return sync_queue_delete(world, db, entry.id)
+      }
       for field in entry.fields {
         match field.value {
-          .BlobReference(id) => remove_record(db, "blobs", id)?
+          .BlobReference(id) => remove_encrypted_blob(db, id)?
           .Inline(_) => ()
         }
       }
       let collection = "activity:" + entry.id
       for row in all_records(db, collection)? { remove_record(db, collection, row.0)? }
+      sync_queue_delete(world, db, entry.id)?
       remove_record(db, "entries", entry.id)
     })
   })
@@ -347,7 +379,7 @@ fn read_field(
       match candidate.value {
         .Inline(_) => return Err("Requested field is not a blob")
         .BlobReference(blob) => return with_db(world, dir, fn(db : Ptr) -> Result[Bytes, String] {
-          match read_record(db, "blobs", blob)? {
+          match read_encrypted_blob(db, blob)? {
             Some(bytes) => open_envelope(vault, .Blob, entry.id, blob, bytes)
             None => Err("Encrypted field is missing")
           }
