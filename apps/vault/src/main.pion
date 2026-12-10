@@ -18,6 +18,7 @@ fn with_local_app(
   let lock_changed : Channel[Unit] = Channel::new()
   let sync_changed : Channel[Unit] = Channel::new()
   let sync_stream : Mutex[ActiveSyncStream] = Mutex::new(ActiveSyncStream::{ waker: None })
+  let remote_requests : Channel[(ActiveSync, String)] = Channel::new()
   let answers : Mutex[Map[String, DecisionMailbox]] = Mutex::new(Map::new())
   let (worker, ctx) : (ui::Worker[AppCommand, AppEvent], ui::WorkerCtx[AppCommand, AppEvent]) = ui::Worker::pair()
   scope(world, fn(tasks : Scope) -> Unit {
@@ -57,13 +58,23 @@ fn with_local_app(
         }
       })
     })
-    spawn(tasks, fn() -> Unit { run_sync_worker(world, dir, state, sync_changed, sync_stream, ctx) })
+    spawn(tasks, fn() -> Unit { run_sync_worker(world, dir, state, sync_changed, sync_stream, remote_requests, ctx) })
+    spawn(tasks, fn() -> Unit { serve_remote_requests(world, dir, remote_requests, state, answers, ctx) })
     spawn(tasks, fn() -> Unit { run_auto_lock(state, lock_changed, ctx, fn() { signal_sync_change(world, sync_changed, sync_stream) }) })
     spawn(tasks, fn() -> Unit { serve(world, dir, listener, state, answers, ctx) })
     run(worker)
     worker.close()
     lock_changed.close()
     sync_changed.close()
+    remote_requests.close()
+    state.with_lock(fn(session : Session) -> Unit {
+      session.epoch += 1L
+      answers.with_lock(fn(boxes : Map[String, DecisionMailbox]) -> Unit {
+        for key in boxes.keys() {
+          if boxes.get(key) is Some(mailbox) { mailbox.channel.close() }
+        }
+      })
+    })
     wake_sync_stream(world, sync_stream)
     ipc::stop_local(world, listener)
   })

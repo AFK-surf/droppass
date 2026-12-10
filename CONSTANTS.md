@@ -52,7 +52,7 @@ The local slice introduces no item-count quota or field-size preference. CBOR de
 
 | Name | Value | Location | Purpose |
 | --- | --- | --- | --- |
-| Service API and access | `/v1/vaults`, 32-byte bearer, canonical CBOR profile 1 | [sync_http.gleam](server/src/droppass/sync_http.gleam), [sync_wire.pion](apps/vault/src/sync_wire.pion) | Versions the sync API. Bootstrap must match the exact wire shape, path vault ID, registered KDF profile, salt, nonce and authentication tag lengths. HKDF derives the bearer from the sync key and the vault ID. |
+| Service API and access | `/v1/vaults`, 32-byte bearer, canonical CBOR profile 3 | [sync_http.gleam](server/src/droppass/sync_http.gleam), [sync_wire.pion](apps/vault/src/sync_wire.pion) | Versions the sync API. Bootstrap must match the exact wire shape, path vault ID, registered KDF profile, salt, nonce and authentication tag lengths. HKDF derives the bearer from the sync key and the vault ID. |
 | Automatic snapshot threshold | Compared using persisted encoded bytes. No segment-count threshold. | [sync_state.gleam](server/src/droppass/sync_state.gleam), [sync_store.gleam](server/src/droppass/sync_store.gleam) | Replaces the proposed 128-segment limit. The compactor wakes when the log bytes since the last checkpoint exceed that checkpoint’s size. It publishes only if a new snapshot reduces the bytes a new client must replay. |
 | Individual log segment and blob object | No application file-size quota | [sync_http.gleam](server/src/droppass/sync_http.gleam), [blob_http.gleam](server/src/droppass/blob_http.gleam) | Removes the proposed 16 MiB segment limit. The journal holds encrypted metadata and digest references. Blob bytes stream separately and use the storage provider’s object contract. |
 | Pull unit | One snapshot or one committed log segment per response | [sync_store.gleam](server/src/droppass/sync_store.gleam), [sync_store.pion](apps/vault/src/sync_store.pion) | Removes the proposed 32 MiB and segment-count page budgets. Each response ends at an atomic boundary the desktop can verify, apply and persist as its next cursor. |
@@ -80,4 +80,17 @@ The local slice introduces no item-count quota or field-size preference. CBOR de
 | Desktop event (4 KiB) | **Replace with 125 bytes.** The largest supported WebSocket control payload is RFC 6455's 125 bytes, and the sync head announcement is shorter. The 4 KiB read buffer remains an I/O chunk only. |
 | Desktop upgrade headers (8 KiB) | **Keep.** Bound the incomplete HTTP upgrade headers while accepting conventional reverse-proxy headers. The authenticated sync events start only after this envelope is parsed. |
 | Desktop HTTP / handshake (15 s) | **Keep.** One inherited bound covers connection establishment, inactive HTTP reads and the total upgrade handshake so an unavailable endpoint can report offline. The idle upgraded stream has no timeout. |
-| Bootstrap (4 KiB) | **Replace with strict structure.** Accept exactly the deterministic CBOR profile, including path identity and the registered KDF and AEAD byte widths. The client validates the same shape before deriving keys. |
+| Bootstrap (4 KiB) | **Replace with strict structure.** Accept exactly the deterministic CBOR profile, including path identity, the registered KDF and AEAD byte widths, and the signed public encryption descriptor. The client validates the same shape before deriving keys. |
+
+
+## Remote approval
+
+| Name | Choice and source |
+| --- | --- |
+| Vault ID and request ID | The vault ID is the first 16 bytes of the SHA-256 hash of the ML-DSA-87 public key, encoded as 32 lowercase hex characters to preserve the existing connect format. Request IDs are independent random 16-byte hex values, matching the existing record identifier width. |
+| Vault bootstrap profile | Profile 3 stores the 32-byte random signing seed under the existing encrypted verifier domain. The 48-byte ciphertext is the seed plus the AES-GCM tag. The public descriptor contains the 2592-byte ML-DSA-87 public key, 1216-byte X25519MLKEM768 recipient share, and 4627-byte signature. The exact 8445-byte CBOR descriptor follows from those three offsets and their deterministic headers. |
+| Hybrid seed derivation | Domain-separated HKDF expands the vault seed to 96 bytes, consumed as a 64-byte ML-KEM seed followed by a 32-byte X25519 seed. The official hybrid package determines the key-share formats and validation. |
+| Approval lifetime | 120 seconds, inherited from the legacy remote approval timeout. Request expiry is signed and AEAD-bound. Redis preserves the original TTL across pending, answered and consumed transitions. |
+| Collection token | 32 random bytes, separate from agent and vault identity. It prevents unintended collection from an honest relay and grants no decrypting capability. |
+
+The result subscription uses a 32-character base64url prefix of the SHA-256 hash of the vault-scoped Redis key. This fits the same RESP channel envelope as vault sync; it is a wake-up identifier, and collection still checks the separate receipt and durable state.

@@ -3,7 +3,7 @@ import "droppass_core" as core
 import "rand"
 import "fs"
 
-let BOOTSTRAP_PROFILE : UInt64 = 1UL
+let BOOTSTRAP_PROFILE : UInt64 = 3UL
 let ID_RANDOM_BYTES : Int = 16
 
 struct UnlockedVault {
@@ -65,14 +65,33 @@ fn decrypt(
   }
 }
 
-fn create_vault(world : World, dir : String, id : String, password : String) -> Result[UnlockedVault, String] {
+fn vault_signing_identity(world : World) -> Result[(String, Bytes), String] {
+  let seed = random_bytes(world, core::AGENT_SEED_BYTES)?
+  Ok((vault_id_for_seed(seed)?, seed))
+}
+
+fn vault_id_for_seed(seed : Bytes) -> Result[String, String] {
+  match core::generate_agent_identity(seed) {
+    Ok((public_key, _)) => Ok(core::vault_signing_id(public_key))
+    Err(_) => Err("Invalid vault signing identity"),
+  }
+}
+
+fn create_vault(world : World, dir : String, id : String, signing_seed : Bytes, password : String) -> Result[UnlockedVault, String] {
   if password == "" { return Err("Enter a master password") }
   let salt = random_bytes(world, core::VAULT_SALT_BYTES)?
   let kdf = core::new_vault_kdf()
   let keys = derive_keys(password, salt, kdf)?
   let vault = UnlockedVault::{ id, keys }
-  let check = seal(world, vault, .Check, "", "", Bytes::new(0))?
-  let bootstrap = encode(.Array([.Unsigned(BOOTSTRAP_PROFILE), .Text(id), .Bytes(salt), core::vault_kdf_value(kdf), core::envelope_value(check)]))?
+  let check = seal(world, vault, .Check, "", "", signing_seed)?
+  let descriptor = match core::vault_request_descriptor(signing_seed) {
+    Ok(bytes) => bytes
+    Err(_) => return Err("Could not create the vault encryption descriptor"),
+  }
+  let bootstrap = encode(.Array([
+    .Unsigned(BOOTSTRAP_PROFILE), .Text(id), .Bytes(salt), core::vault_kdf_value(kdf),
+    core::envelope_value(check), .Bytes(descriptor),
+  ]))?
   with_db(world, dir, fn(db : Ptr) -> Result[UnlockedVault, String] {
     insert_record(db, "vault", "bootstrap", bootstrap)?
     Ok(vault)
@@ -98,7 +117,7 @@ fn unlock_bootstrap(bytes : Bytes, password : String, remote_id : Option[String]
     .Array(values) => values
     _ => return Err("Invalid vault bootstrap")
   }
-  if values.length() != 5 { return Err("Invalid vault bootstrap") }
+  if values.length() != 6 { return Err("Invalid vault bootstrap") }
   match values[0] {
     .Unsigned(version) => if version != BOOTSTRAP_PROFILE { return Err("Unsupported vault format") }
     _ => return Err("Invalid vault bootstrap")
@@ -109,12 +128,14 @@ fn unlock_bootstrap(bytes : Bytes, password : String, remote_id : Option[String]
     Ok(kdf) => kdf
     Err(_) => return Err("Invalid vault key derivation parameters")
   }
+  let descriptor = match values[5] { .Bytes(bytes) => bytes; _ => return Err("Invalid vault encryption descriptor") }
+  if core::verify_vault_request_descriptor(id, descriptor) is Err(_) { return Err("Invalid vault encryption descriptor") }
   if remote_id is Some(expected) {
     let envelope = match core::envelope_from_value(values[4]) {
       Ok(envelope) => envelope
       Err(_) => return Err("Invalid remote vault verifier")
     }
-    if envelope.nonce.length() != core::RECORD_NONCE_BYTES || envelope.ciphertext.length() != 16 {
+    if envelope.nonce.length() != core::RECORD_NONCE_BYTES || envelope.ciphertext.length() != core::AGENT_SEED_BYTES + 16 {
       return Err("Invalid remote vault verifier")
     }
     if id != expected { return Err("The sync server returned a different vault") }
@@ -130,12 +151,20 @@ fn unlock_bootstrap(bytes : Bytes, password : String, remote_id : Option[String]
 }
 
 fn validate_vault(vault : UnlockedVault, value : cbor::CborValue) -> Result[UnlockedVault, String] {
+  let _ = open_signing_seed(vault, value)?
+  Ok(vault)
+}
+
+fn open_signing_seed(vault : UnlockedVault, value : cbor::CborValue) -> Result[Bytes, String] {
   let check = match core::envelope_from_value(value) {
     Ok(check) => check
     Err(_) => return Err("Invalid vault verifier")
   }
   match decrypt(vault, .Check, "", "", check) {
-    Ok(_) => Ok(vault)
+    Ok(seed) => {
+      if vault_id_for_seed(seed)? == vault.id { Ok(seed) }
+      else { Err("Vault signing identity does not match its identifier") }
+    }
     Err(_) => Err("Incorrect master password or damaged vault")
   }
 }

@@ -4,7 +4,7 @@ import "droppass_local_ipc" as ipc
 import "json"
 import "os"
 
-let USAGE : String = "Usage: droppass connect local --agent-name NAME --agent-description DESCRIPTION\n       droppass status\n       droppass get NAME [--fields FIELD,FIELD]\n       droppass get --id ID [--fields FIELD,FIELD]"
+let USAGE : String = "Usage: droppass connect local --agent-name NAME --agent-description DESCRIPTION\n       droppass connect VAULT-ID --backend URL\n       droppass status\n       droppass get NAME [--fields FIELD,FIELD]\n       droppass get --id ID [--fields FIELD,FIELD]"
 let VERSION : String = "0.1.0"
 
 struct Arguments {
@@ -15,11 +15,12 @@ struct Arguments {
   mut agent_name : String
   mut agent_description : String
   mut json : Bool
+  mut backend : String
 }
 
 fn args(world : World) -> Result[Arguments, String] {
   let argv = args_get(world)
-  let parsed = Arguments::{ command: "", target: "", id: "", fields: "", agent_name: "", agent_description: "", json: false }
+  let parsed = Arguments::{ command: "", target: "", id: "", fields: "", agent_name: "", agent_description: "", json: false, backend: "" }
   let mut i = 1
   while i < argv.length() {
     let arg = argv[i]
@@ -32,13 +33,14 @@ fn args(world : World) -> Result[Arguments, String] {
       i += 1
       continue
     }
-    if arg == "--id" || arg == "--fields" || arg == "--agent-name" || arg == "--agent-description" {
+    if arg == "--id" || arg == "--fields" || arg == "--agent-name" || arg == "--agent-description" || arg == "--backend" {
       i += 1
       if i >= argv.length() || argv[i].starts_with("--") { return Err("Missing value for " + arg) }
       match arg {
         "--id" => parsed.id = argv[i]
         "--fields" => parsed.fields = argv[i]
         "--agent-name" => parsed.agent_name = argv[i]
+        "--backend" => parsed.backend = argv[i]
         _ => parsed.agent_description = argv[i]
       }
     } else if arg.starts_with("-") {
@@ -58,6 +60,7 @@ fn args(world : World) -> Result[Arguments, String] {
 fn wire_error() -> String { "The vault sent an invalid local response" }
 
 fn exchange(world : World, dir : String, identity : AgentIdentity, request : core::LocalRequest) -> Result[cbor::CborValue, String] {
+  if read_remote_target(world, dir)? is Some(target) { return exchange_remote(world, target, identity, request) }
   let fd = ipc::connect_local(world, dir)?
   let result = exchange_connected(world, fd, identity, request)
   ipc::close_peer(world, fd)
@@ -206,13 +209,20 @@ fn run(world : World, flags : Arguments) -> Result[Unit, String] {
   let dir = ipc::private_data_dir(world)?
   let path = dir + "/agent.cbor"
   let identity = if flags.command == "connect" {
-    if flags.target != "local" { return Err("Use connect local") }
     register_identity(world, dir, path, flags.agent_name, flags.agent_description)?
   } else {
     match read_identity(world, path)? {
       Some(identity) => identity
-      None => return Err("Connect this agent to the local vault first")
+      None => return Err("Connect this agent to a vault first")
     }
+  }
+  if flags.command == "connect" {
+    if flags.target != "local" {
+      let backend = if flags.backend != "" { flags.backend }
+        else { match env_get(world, "DROPPASS_BACKEND") { Some(value) => value; None => return Err("Remote connect requires --backend or DROPPASS_BACKEND") } }
+      return connect_remote_target(world, dir, flags.target, backend)
+    }
+    select_local_target(world, dir)?
   }
   if flags.command == "get" { return run_get(world, dir, identity, flags) }
   let result = exchange(world, dir, identity, request(identity, .Status, "Check vault status"))?

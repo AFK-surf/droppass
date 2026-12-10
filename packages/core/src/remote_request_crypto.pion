@@ -1,0 +1,98 @@
+import "cbor"
+import "crypto"
+import "mldsa87"
+import "mlkem768"
+
+fn derive_vault_recipient(seed : Bytes) -> Result[mlkem768::X25519MlKem768ClientKey, LocalWireError] {
+  let derived = match crypto::hkdf_sha256(Bytes::new(0), seed, "droppass/vault-request-kem/v1".to_bytes(), 96) {
+    Ok(bytes) => bytes
+    Err(_) => return Err(.InvalidMessage),
+  }
+  let mlkem_seed = Bytes::new(64)
+  let x25519_secret = Bytes::new(32)
+  derived.blit_to(mlkem_seed, 0, 0, mlkem_seed.length())
+  derived.blit_to(x25519_secret, mlkem_seed.length(), 0, x25519_secret.length())
+  match mlkem768::x25519_mlkem768_client_keygen(mlkem_seed, x25519_secret) {
+    Ok(pair) => Ok(pair)
+    Err(_) => Err(.InvalidMessage),
+  }
+}
+
+pub fn vault_request_descriptor(seed : Bytes) -> Result[Bytes, LocalWireError] {
+  let (public_key, private_key) = generate_agent_identity(seed)?
+  let recipient = derive_vault_recipient(seed)?
+  let result = match mldsa87::sign_deterministic(recipient.share, private_key, ctx="droppass/vault-request-kem/v1".to_bytes()) {
+    Ok(signature) => local_wire_encode(.Array([.Bytes(public_key), .Bytes(recipient.share), .Bytes(signature)]))
+    Err(_) => Err(.InvalidSignature),
+  }
+  recipient.zeroize()
+  result
+}
+
+pub fn verify_vault_request_descriptor(vault_id : String, bytes : Bytes) -> Result[Bytes, LocalWireError] {
+  let fields = wire_array(local_wire_decode(bytes)?)?
+  if fields.length() != 3 { return Err(.InvalidMessage) }
+  let public_key = wire_bytes(fields[0])?
+  let share = wire_bytes(fields[1])?
+  let signature = wire_bytes(fields[2])?
+  if public_key.length() != AGENT_KEY_BYTES || vault_signing_id(public_key) != vault_id ||
+     share.length() != mlkem768::x25519_mlkem768_client_share_len ||
+     !mldsa87::verify(share, signature, public_key, ctx="droppass/vault-request-kem/v1".to_bytes()) {
+    return Err(.InvalidSignature)
+  }
+  Ok(share)
+}
+
+fn remote_request_aad(vault : String, id : String, expiry : UInt64) -> Result[Bytes, LocalWireError] {
+  local_wire_encode(.Array([
+    .Text("droppass/remote-request-envelope/v1"), .Text(vault), .Text(id), .Unsigned(expiry),
+  ]))
+}
+
+fn remote_request_key(shared : Bytes, aad : Bytes) -> Result[Bytes, LocalWireError] {
+  match crypto::hkdf_sha256(Bytes::new(0), shared, aad, 32) {
+    Ok(key) => Ok(key)
+    Err(_) => Err(.InvalidMessage),
+  }
+}
+
+pub fn seal_remote_packet(
+  vault : String, id : String, expiry : UInt64, recipient_share : Bytes, packet : Bytes,
+  mlkem_random : Bytes, x25519_secret : Bytes, nonce : Bytes,
+) -> Result[Bytes, LocalWireError] {
+  if nonce.length() != RECORD_NONCE_BYTES { return Err(.InvalidMessage) }
+  let aad = remote_request_aad(vault, id, expiry)?
+  let encapsulated = match mlkem768::x25519_mlkem768_server_encapsulate(recipient_share, mlkem_random, x25519_secret) {
+    Ok(result) => result
+    Err(_) => return Err(.InvalidMessage),
+  }
+  let key = remote_request_key(encapsulated.shared_secret, aad)?
+  match crypto::aes256_gcm_seal(key, nonce, aad, packet) {
+    Ok(ciphertext) => local_wire_encode(.Array([.Bytes(encapsulated.share), .Bytes(nonce), .Bytes(ciphertext)]))
+    Err(_) => Err(.InvalidMessage),
+  }
+}
+
+pub fn open_remote_packet(
+  vault : String, id : String, expiry : UInt64, seed : Bytes, envelope : Bytes,
+) -> Result[Bytes, LocalWireError] {
+  let parts = wire_array(local_wire_decode(envelope)?)?
+  if parts.length() != 3 { return Err(.InvalidMessage) }
+  let share = wire_bytes(parts[0])?
+  let nonce = wire_bytes(parts[1])?
+  let ciphertext = wire_bytes(parts[2])?
+  if nonce.length() != RECORD_NONCE_BYTES { return Err(.InvalidMessage) }
+  let aad = remote_request_aad(vault, id, expiry)?
+  let recipient = derive_vault_recipient(seed)?
+  let shared = mlkem768::x25519_mlkem768_client_decapsulate(recipient, share)
+  recipient.zeroize()
+  let shared = match shared {
+    Ok(secret) => secret
+    Err(_) => return Err(.InvalidMessage),
+  }
+  let key = remote_request_key(shared, aad)?
+  match crypto::aes256_gcm_open(key, nonce, aad, ciphertext) {
+    Ok(packet) => Ok(packet)
+    Err(_) => Err(.InvalidSignature),
+  }
+}

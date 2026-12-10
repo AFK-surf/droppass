@@ -130,11 +130,11 @@ fn add_local_vault(
   world : World, root : String, catalog : VaultCatalog, name : String, password : String,
 ) -> Result[(VaultCatalog, UnlockedVault), String] {
   if password == "" { return Err("Enter a master password") }
-  let id = random_id(world)?
+  let (id, signing_seed) = vault_signing_identity(world)?
   let label = name.trim()
   let descriptor = LocalVault::{ id, name: if label == "" { "My Vault" } else { label }, legacy_dir: false }
   let dir = ipc::ensure_private_dir(world, local_vault_dir(root, descriptor))?
-  let vault = create_vault(world, dir, id, password)?
+  let vault = create_vault(world, dir, id, signing_seed, password)?
   let next = add_vault_descriptor(world, root, catalog, descriptor)?
   Ok((next, vault))
 }

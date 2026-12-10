@@ -83,16 +83,21 @@ pub fn reference_view(root : view::View, page : String, compact : Bool) -> Unit 
         setup_agent_view(modal, id, fn() { showing.set(false) })
       }} />
     }
-    "authorization" => approval_dialog(root, Prompt::{
+    "authorization" | "authorization-remote" => approval_dialog(root, Prompt::{
       request_id: "example-request", agent: "Fixture Agent",
-      agent_fingerprint: "example-agent", device_name: "Lin’s MacBook Pro", caller_pid: 12345, caller_executable: "/usr/local/bin/droppass", description: "Reads an example item",
+      agent_fingerprint: "example-agent",
+      device_name: if page == "authorization-remote" { "Cloud relay" } else { "Lin’s MacBook Pro" },
+      remote: page == "authorization-remote",
+      caller_pid: if page == "authorization-remote" { -1 } else { 12345 },
+      caller_executable: if page == "authorization-remote" { "" } else { "/usr/local/bin/droppass" },
+      description: "Reads an example item",
       reason: "View details for \"Example workspace\"", field_names: "",
       requested: "example-item", selection: .Fixed,
       options: [PromptItem::{ id: "example-item", name: "Example workspace", icon: "Key", caption: "" }],
     }, fn(_) {})
     "authorization-choice" | "authorization-details" => approval_dialog(root, Prompt::{
       request_id: "example-request", agent: "Droppass CLI",
-      agent_fingerprint: "example-agent", device_name: "Lin’s MacBook Pro", caller_pid: 12345, caller_executable: "/usr/local/bin/go", description: "This agent needs access to vault items to complete its work.",
+      agent_fingerprint: "example-agent", device_name: "Lin’s MacBook Pro", remote: false, caller_pid: 12345, caller_executable: "/usr/local/bin/go", description: "This agent needs access to vault items to complete its work.",
       reason: "Choose which Codex items to share with Droppass CLI", field_names: "",
       requested: "example-item", selection: .Multiple,
       options: [
