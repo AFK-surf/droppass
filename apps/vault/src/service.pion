@@ -28,6 +28,10 @@ enum AppCommand {
   Unlock(String)
   UnlockTouchId
   Create(String, String)
+  ConnectVault(String, String)
+  CreateSynced(String)
+  EnableSync
+  SyncNow
   SwitchVault(String)
   RenameVault(String)
   RemoveVault(String)
@@ -127,6 +131,7 @@ enum ItemChange {
 
 enum AppEvent {
   VaultReady(Bool, Bool)
+  SyncStatus(String, String)
   Vaults(String, ImmArray[(String, String)])
   SettingsLoaded(DesktopSettings)
   Agents(ImmArray[AgentSummary])
@@ -184,12 +189,14 @@ fn installed_session(
   world : World, dir : String, session : Session, vault : UnlockedVault, emit : (AppEvent) -> Unit,
 ) -> Result[Unit, String] {
   let grants = load_grants(world, dir, vault)?
+  let synced = sync_server_for(world, dir)?.is_some()
   refresh(world, dir, vault, emit)?
   session.epoch += 1L
   session.vault = Some(vault)
   session.access = grants
   emit(.Agents(summarize_agents(grants)))
   session.last_activity_us = clock_monotonic_us()
+  emit(.SyncStatus(if synced { "SYNCING" } else { "LOCAL ONLY" }, ""))
   emit(.VaultReady(true, true))
   Ok(())
 }
@@ -213,6 +220,7 @@ fn clear_session(session : Session, emit : (AppEvent) -> Unit) -> Unit {
   session.access = []
   emit(.Items([]))
   emit(.Agents([]))
+  emit(.SyncStatus("LOCAL ONLY", ""))
   emit(.VaultReady(session.catalog.active != "", false))
 }
 
@@ -220,6 +228,7 @@ fn apply_command(
   world : World, root : String, session : Session, command : AppCommand, emit : (AppEvent) -> Unit,
 ) -> Result[Unit, String] {
   match command {
+    .ConnectVault(_, _) | .CreateSynced(_) | .EnableSync | .SyncNow => return Err("This command requires the sync worker"),
     .Load => {
       emit(.SettingsLoaded(session.settings))
       emit_catalog(session.catalog, emit)
@@ -713,7 +722,7 @@ fn serve(
 }
 
 fn run_auto_lock(
-  state : Mutex[Session], changed : Channel[Unit], events : ui::WorkerCtx[AppCommand, AppEvent],
+  state : Mutex[Session], changed : Channel[Unit], events : ui::WorkerCtx[AppCommand, AppEvent], on_lock : () -> Unit,
 ) -> Unit {
   while true {
     let wait_ms = state.with_lock(fn(session : Session) -> Option[Int64] {
@@ -722,6 +731,7 @@ fn run_auto_lock(
       let deadline_ms = session.settings.auto_lock_minutes.to_int64() * SECONDS_PER_MINUTE * 1000L
       if inactive_ms >= deadline_ms {
         clear_session(session, fn(event) { events.emit(event) })
+        on_lock()
         None
       } else { Some(deadline_ms - inactive_ms) }
     })
@@ -733,4 +743,76 @@ fn run_auto_lock(
       }
     }
   }
+}
+
+fn connect_cloud_vault(
+  world : World, root : String, state : Mutex[Session], id : String, password : String,
+  emit : (AppEvent) -> Unit,
+) -> Result[Unit, String] {
+  let (epoch, server) = state.with_lock(fn(session : Session) -> Result[(Int64, String), String] {
+    if lookup_vault(session.catalog, id).is_some() { return Err("This vault is already on this device") }
+    Ok((session.epoch, session.settings.sync_server))
+  })?
+  let (descriptor, vault) = stage_cloud_vault(world, root, server, id, password)?
+  install_synced_vault(world, root, state, epoch, descriptor, vault, emit)
+}
+
+fn install_synced_vault(
+  world : World, root : String, state : Mutex[Session], epoch : Int64,
+  descriptor : LocalVault, vault : UnlockedVault, emit : (AppEvent) -> Unit,
+) -> Result[Unit, String] {
+  state.with_lock(fn(session : Session) -> Result[Unit, String] {
+    if session.epoch != epoch { return Err("The active vault changed during cloud setup") }
+    let catalog = add_vault_descriptor(world, root, session.catalog, descriptor)?
+    session.catalog = catalog
+    clear_session(session, emit)
+    emit_catalog(catalog, emit)
+    installed_session(world, local_vault_dir(root, descriptor), session, vault, emit)?
+    prepare_touch_id(world, vault, emit)
+    Ok(())
+  })
+}
+
+fn create_synced_vault(
+  world : World, root : String, state : Mutex[Session], password : String, emit : (AppEvent) -> Unit,
+) -> Result[Unit, String] {
+  let (epoch, server) = state.with_lock(fn(session : Session) { (session.epoch, session.settings.sync_server) })
+  let id = random_id(world)?
+  let descriptor = LocalVault::{ id, name: "My Vault", legacy_dir: false }
+  let dir = ipc::ensure_private_dir(world, local_vault_dir(root, descriptor))?
+  let vault = create_vault(world, dir, id, password)?
+  enable_vault_sync(world, dir, vault, server)?
+  install_synced_vault(world, root, state, epoch, descriptor, vault, emit)
+}
+
+fn enable_vault_sync(world : World, dir : String, vault : UnlockedVault, server : String) -> Result[Unit, String] {
+  if sync_server_for(world, dir)?.is_some() { return Ok(()) }
+  let bootstrap = match bootstrap_record(world, dir)? {
+    Some(bytes) => bytes
+    None => return Err("Vault bootstrap is missing")
+  }
+  let client = sync_client(server, vault)?
+  sync_register(world, client, bootstrap)?
+  sync_attach_existing(world, dir, vault, client.base)
+}
+
+fn enable_active_sync(world : World, root : String, state : Mutex[Session]) -> Result[Unit, String] {
+  let (epoch, dir, client, bootstrap) = state.with_lock(fn(session : Session) -> Result[(Int64, String, SyncClient, ImmBytes), String] {
+    let vault = match session.vault { Some(vault) => vault; None => return Err("Unlock the vault first") }
+    let dir = active_directory(root, session)?
+    let server = match sync_server_for(world, dir)? { Some(server) => server; None => session.settings.sync_server }
+    let client = sync_client(server, vault)?
+    let bootstrap = match bootstrap_record(world, dir)? {
+      Some(bytes) => bytes.to_imm()
+      None => return Err("Vault bootstrap is missing")
+    }
+    Ok((session.epoch, dir, client, bootstrap))
+  })?
+  sync_register(world, client, bootstrap.to_bytes())?
+  state.with_lock(fn(session : Session) -> Result[Unit, String] {
+    if session.epoch == epoch && session.vault is Some(vault) {
+      return sync_attach_existing(world, dir, vault, client.base)
+    }
+    Err("The active vault changed during cloud setup")
+  })
 }

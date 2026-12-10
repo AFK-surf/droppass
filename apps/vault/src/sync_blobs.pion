@@ -1,0 +1,139 @@
+import "crypto"
+import "fetch"
+import "fs"
+
+struct StagedBlob {
+  item : String
+  id : String
+  digest : String
+  path : String
+  bytes : Int64
+}
+
+struct PreparedSyncBlobs {
+  downloaded : Array[StagedBlob]
+  deleted : Array[String]
+}
+
+fn blob_http_request(
+  client : SyncClient, method : String, item : String, digest : String,
+) -> Result[fetch::Request, String] {
+  let url = client.base + "/v1/vaults/" + client.vault + "/blob/" + item + "/" + digest
+  let req = fetch::minimal(method, url)
+  if client.base.starts_with("http://") { fetch::allow_http(req) }
+  req.connect_timeout_ms = SYNC_HTTP_TIMEOUT_MS
+  req.read_timeout_ms = SYNC_HTTP_TIMEOUT_MS
+  if fetch::set_bearer(req, client.bearer) is Err(_) { return Err("Invalid vault credential") }
+  Ok(req)
+}
+
+fn remote_blob_present(world : World, client : SyncClient, item : String, digest : String) -> Result[Bool, String] {
+  let req = blob_http_request(client, "HEAD", item, digest)?
+  match fetch::send(world, req) {
+    Ok(response) if response.status == 204 => Ok(true)
+    Ok(response) if response.status == 404 || response.status == 410 => Ok(false)
+    Ok(_) | Err(_) => Err("Could not check the encrypted blob at the sync server"),
+  }
+}
+
+fn upload_sync_blob(
+  world : World, client : SyncClient, item : String, digest : String, ciphertext : Bytes,
+) -> Result[Unit, String] {
+  let req = blob_http_request(client, "PUT", item, digest)?
+  fetch::set_body(req, ciphertext)
+  match fetch::send(world, req) {
+    Ok(response) if response.status == 204 => Ok(())
+    Ok(response) if response.status == 409 => Ok(()),
+    Ok(response) => Err("The encrypted blob upload returned HTTP " + response.status.to_string()),
+    Err(_) => Err("Could not upload the encrypted blob"),
+  }
+}
+
+fn read_verified_ciphertext(world : World, path : String, digest : String) -> Result[Int64, String] {
+  let file = match fs::open_read(world, path) { Ok(file) => file; Err(error) => return Err(error.message) }
+  let result = digest_ciphertext_stream(world, file, digest)
+  let closed = fs::close(world, file)
+  if closed is Err(error) { return Err(error.message) }
+  result
+}
+
+fn digest_ciphertext_stream(world : World, file : fs::File, digest : String) -> Result[Int64, String] {
+  let hash = crypto::Sha256::new()
+  let mut length = 0L
+  while true {
+    match fs::read(world, file, SYNC_STREAM_READ_BYTES) {
+      Ok(.Data(chunk)) => { hash.update(chunk); length += chunk.length().to_int64() }
+      Ok(.Eof) => break
+      Err(error) => return Err(error.message),
+    }
+  }
+  if hash.finalize_hex() != digest { return Err("The downloaded ciphertext did not match its digest") }
+  Ok(length)
+}
+
+// Match a maximum TLS record. This bounds hashing memory, not file size.
+let SYNC_STREAM_READ_BYTES : Int = 16384
+
+fn stage_sync_blob(
+  world : World, dir : String, client : SyncClient, item : String, id : String, digest : String,
+) -> Result[Option[StagedBlob], String] {
+  let path = dir + "/sync-stage-" + random_id(world)?
+  let req = blob_http_request(client, "GET", item, digest)?
+  match fetch::download(world, req, path, fn(_, _) {}) {
+    Ok(response) if response.status == 410 => return Ok(None)
+    Ok(response) if response.status == 200 => (),
+    Ok(response) => {
+      let _ = fs::remove_file(world, path)
+      return Err("The encrypted blob download returned HTTP " + response.status.to_string())
+    }
+    Err(_) => return Err("Could not download the encrypted blob"),
+  }
+  match read_verified_ciphertext(world, path, digest) {
+    Ok(bytes) => Ok(Some(StagedBlob::{ item, id, digest, path, bytes }))
+    Err(error) => {
+      let _ = fs::remove_file(world, path)
+      Err(error)
+    }
+  }
+}
+
+fn stage_sync_page(
+  world : World, dir : String, client : SyncClient, page : SyncPull,
+  cached : (String, String, String) -> Result[Bool, String],
+) -> Result[PreparedSyncBlobs, String] {
+  let downloaded : Array[StagedBlob] = []
+  let deleted : Array[String] = []
+  let mut changes : Array[SyncChange] = []
+  if page.snapshot is Some(snapshot) { for change in snapshot.changes { changes.push(change) } }
+  for change in page.changes { changes.push(change) }
+  for change in changes {
+    if change.mutation is .Link(item, id, _, digest) {
+      let result = match cached(item, id, digest) {
+        Ok(true) => continue
+        Ok(false) => stage_sync_blob(world, dir, client, item, id, digest)
+        Err(error) => Err(error),
+      }
+      match result {
+        Ok(Some(blob)) => downloaded.push(blob)
+        Ok(None) => deleted.push(item)
+        Err(error) => {
+          clear_staged_sync_blobs(world, downloaded)
+          return Err(error)
+        }
+      }
+    }
+  }
+  Ok(PreparedSyncBlobs::{ downloaded, deleted })
+}
+
+fn clear_staged_sync_blobs(world : World, blobs : Array[StagedBlob]) -> Unit {
+  for blob in blobs { let _ = fs::remove_file(world, blob.path) }
+}
+
+fn discard_abandoned_sync_downloads(world : World, dir : String) -> Unit {
+  if fs::read_dir(world, dir) is Ok(entries) {
+    for entry in entries {
+      if entry.name.starts_with("sync-stage-") { let _ = fs::remove_file(world, dir + "/" + entry.name) }
+    }
+  }
+}

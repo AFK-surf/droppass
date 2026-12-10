@@ -188,10 +188,10 @@ fn vault_gate(
   parent : view::View, existing : Bool, worker : ui::Worker[AppCommand, AppEvent],
   manage : () -> Unit, touch_id : () -> Bool,
   vaults : signals::Signal[ImmArray[(String, String)]], active : () -> String, idle_minutes : () -> Int,
+  error : signals::Signal[String],
 ) -> Unit {
   let mode = signals::signal(if existing { "unlock" } else { "create" })
   let cloud = signals::signal(false)
-  let error = signals::signal("")
   let master = ui::Field::new()
   let remote_id = ui::Field::new()
   let compact = fn() -> Bool { parent.window_w() <= COMPACT_WIDTH }
@@ -207,8 +207,11 @@ fn vault_gate(
     let current = mode.untracked()
     if current == "connect" && remote_id.text().trim() == "" { return }
     master.set("")
-    if current == "connect" || (current == "create" && cloud.untracked()) {
-      error.set("Could not connect to the sync server")
+    error.set("")
+    if current == "connect" {
+      let _ = worker.send(.ConnectVault(remote_id.text().trim(), value))
+    } else if current == "create" && cloud.untracked() {
+      let _ = worker.send(.CreateSynced(value))
     } else {
       let _ = worker.send(if current == "unlock" { .Unlock(value) } else { .Create("", value) })
     }
@@ -674,7 +677,7 @@ fn app_sidebar(
   parent : view::View, worker : ui::Worker[AppCommand, AppEvent], items : signals::Signal[ImmArray[ItemSummary]],
   vault_name : () -> String, vault_id : () -> String, filter : signals::Signal[ItemFilter], view_name : String, compact : () -> Bool,
   select_filter : (ItemFilter) -> Unit, manage : () -> Unit, settings : () -> Unit, agents : () -> Unit,
-  setup : () -> Unit,
+  setup : () -> Unit, sync_status : () -> (String, String),
 ) -> Unit {
     <ui::Col in={parent} shrink={0.0} gap={8.0} bg_by=>{ if compact() { legacy_elevated() } else { ui::tree_theme().sidebar } }
       ref_view={fn(sidebar : view::View) -> Unit {
@@ -749,19 +752,37 @@ fn app_sidebar(
         <ui::Row align={.Middle} gap={4.0}>
           <DesktopText text="Sync Status" size={13.0} weight={500} />
           <ui::Spacer />
-          <DesktopText text="LOCAL ONLY" size={10.0} tracking={0.04} color=>{ legacy_text_tertiary() } />
+          <DesktopText text=>{ sync_status().0 } size={10.0} tracking={0.04} color=>{ legacy_text_tertiary() } />
         </ui::Row>
-        <DesktopText text="This vault is only stored locally." size={12.0} line_height={1.4} color=>{ ui::tree_theme().muted } wrap />
-        <DesktopText text="Sync will use the server configured in Settings." size={11.0} line_height={1.4} color=>{ legacy_text_tertiary() } wrap />
+        <DesktopText text=>{
+          match sync_status().0 {
+            "SYNCED" => "Up to date."
+            "SYNCING" => "A sync cycle is currently running."
+            "OFFLINE" => sync_status().1
+            _ => "This vault is only stored locally."
+          }
+        } size={12.0} line_height={1.4} color=>{ ui::tree_theme().muted } wrap />
+        <ui::Show when=>{ sync_status().0 == "LOCAL ONLY" }>
+          <DesktopText text="Sync will use the server configured in Settings." size={11.0} line_height={1.4} color=>{ legacy_text_tertiary() } wrap />
+        </ui::Show>
         <ui::Col ref_view={fn(action : view::View) -> Unit {
-          let _ = headless::button(action, fn() { "Enable Sync" }, fn(_) {}, fn(button : view::View, _ : headless::Button) -> Unit {
+          let label = fn() {
+            match sync_status().0 {
+              "LOCAL ONLY" => "Enable Sync"
+              "OFFLINE" => "Retry Sync"
+              "SYNCING" => "Syncing…"
+              _ => "Sync Now"
+            }
+          }
+          let _ = headless::button(action, label, fn(_) {
+            let _ = worker.send(if signals::untracked(sync_status).0 == "LOCAL ONLY" { .EnableSync } else { .SyncNow })
+          }, fn(button : view::View, _ : headless::Button) -> Unit {
             let _ = button.center().min_height(view::Live::Is(Some(28.0)))
               .corners(view::Live::Is(Some((6.0, 6.0, 6.0, 6.0))))
               .ground(view::Live::By(legacy_tertiary))
               .edge(view::Live::By(fn() { (1.0, ui::tree_theme().border) }))
-              .alpha(view::Live::Is(0.5))
-            <DesktopText in={button} text="Enable Sync" size={12.0} weight={500} />
-          }, disabled=fn() { true })
+            <DesktopText in={button} text={label} size={12.0} weight={500} />
+          }, disabled=fn() { sync_status().0 == "SYNCING" })
         }} />
       </ui::Col>
       <ui::Col ref_view={fn(nav : view::View) -> Unit {
@@ -806,7 +827,7 @@ fn vault_content(
   parent : view::View, worker : ui::Worker[AppCommand, AppEvent], items : signals::Signal[ImmArray[ItemSummary]], records : signals::Signal[ImmArray[AgentSummary]],
   activity : signals::Signal[(String, ImmArray[ActivityEvent])],
   reveal : signals::Signal[Option[(FieldReadDestination, String, String, String)]], vault_name : () -> String, vault_id : () -> String, filter : signals::Signal[ItemFilter], active : signals::Signal[String],
-  manage : () -> Unit, settings : () -> Unit, agents : () -> Unit, setup : () -> Unit,
+  manage : () -> Unit, settings : () -> Unit, agents : () -> Unit, setup : () -> Unit, sync_status : () -> (String, String),
 ) -> Unit {
   let editing = signals::signal(false)
   let inline_draft = signals::signal(false)
@@ -822,7 +843,7 @@ fn vault_content(
     <ui::Show when=>{ !compact() }>
     <ui::Col ref_view={fn(sidebar : view::View) -> Unit {
       app_sidebar(sidebar, worker, items, vault_name, vault_id, filter, "vault", compact, select_filter,
-        manage, settings, agents, setup)
+        manage, settings, agents, setup, sync_status)
     }} />
     </ui::Show>
     <ui::Show when={list_open}>
@@ -1006,7 +1027,7 @@ fn vault_content(
         <ui::Col ref_view={fn(sheet_sidebar : view::View) -> Unit {
           let viewport = ui::scroll_box(sheet_sidebar, fn(content : view::View) -> Unit {
             app_sidebar(content, worker, items, vault_name, vault_id, filter, "vault", compact, select_filter,
-              manage, settings, agents, setup)
+              manage, settings, agents, setup, sync_status)
           }, fill=false)
           let _ = viewport.max_height(view::Live::By(fn() {
             let available = parent.window_h() * 0.9 - 60.0
@@ -1041,6 +1062,8 @@ fn build_view(root : view::View, worker : ui::Worker[AppCommand, AppEvent]) -> U
   let touch_id = signals::signal(false)
   let ready = signals::signal(false)
   let unlocked = signals::signal(false)
+  let sync_status = signals::signal(("LOCAL ONLY", ""))
+  let current_sync = fn() { sync_status.get() }
   let error = signals::signal("")
   let managing = signals::signal(false)
   let settings_open = signals::signal(false)
@@ -1185,6 +1208,7 @@ fn build_view(root : view::View, worker : ui::Worker[AppCommand, AppEvent]) -> U
           if id != "" { let _ = worker.send(.LoadActivity(id)) }
           error.set("")
         }
+        .SyncStatus(status, message) => sync_status.set((status, message))
         .Error(message) => error.set(message)
         .Prompt(pending) => {
           if prompt.untracked().is_none() { present(pending) }
@@ -1227,19 +1251,19 @@ fn build_view(root : view::View, worker : ui::Worker[AppCommand, AppEvent]) -> U
               <DesktopText text="Opening vault…" />
             </ui::Col>
           },
-          "vault" => vault_content(node, worker, items, agents, activity, reveal, vault_name, vault_id, filter, active_item, open_manager, open_settings, open_agents, open_setup),
+          "vault" => vault_content(node, worker, items, agents, activity, reveal, vault_name, vault_id, filter, active_item, open_manager, open_settings, open_agents, open_setup, current_sync),
           "agents" | "settings" => {
             let is_unlocked = unlocked.untracked()
             <ui::Row in={node} fill>
               <ui::Show when=>{ is_unlocked && node.window_w() > COMPACT_WIDTH }>
                 <ui::Col ref_view={fn(sidebar : view::View) -> Unit {
                   app_sidebar(sidebar, worker, items, vault_name, vault_id, filter, stage, fn() { false }, select_from_sidebar,
-                    open_manager, open_settings, open_agents, open_setup)
+                    open_manager, open_settings, open_agents, open_setup, current_sync)
                 }} />
               </ui::Show>
               <ui::Col grow={1.0} min_width={0.0} bg_by=>{ ui::tree_theme().surface } ref_view={fn(pane : view::View) -> Unit {
                 if stage == "settings" {
-                  settings_view(pane, worker, settings, active_vault.untracked(), signals::untracked(vault_name), vaults.untracked().length(), is_unlocked, open_manager, close_settings)
+                  settings_view(pane, worker, settings, active_vault.untracked(), signals::untracked(vault_name), vaults.untracked().length(), is_unlocked, open_manager, close_settings, current_sync)
                 } else {
                   agents_view(pane, worker, agents, fn() { agents_open.set(false) }, fn(id) {
                     filter.set(.All)
@@ -1250,8 +1274,8 @@ fn build_view(root : view::View, worker : ui::Worker[AppCommand, AppEvent]) -> U
               }} />
             </ui::Row>
           },
-          "locked" => vault_gate(node, true, worker, open_settings, fn() { touch_id.get() }, vaults, vault_id, fn() { settings.get().auto_lock_minutes }),
-          "new" => vault_gate(node, false, worker, open_settings, fn() { false }, vaults, vault_id, fn() { settings.get().auto_lock_minutes }),
+          "locked" => vault_gate(node, true, worker, open_settings, fn() { touch_id.get() }, vaults, vault_id, fn() { settings.get().auto_lock_minutes }, error),
+          "new" => vault_gate(node, false, worker, open_settings, fn() { false }, vaults, vault_id, fn() { settings.get().auto_lock_minutes }, error),
           _ => match prompt.untracked() {
             Some(pending) => approval_dialog(node, pending, answer)
             None => ()
@@ -1261,13 +1285,13 @@ fn build_view(root : view::View, worker : ui::Worker[AppCommand, AppEvent]) -> U
     }} />
     <ui::Show when=>{ managing.get() } children={fn(modal : view::View) -> Unit {
       let _ = modal.over(view::Live::Is(true))
-      manage_vaults(modal, worker, vaults, active_vault, fn() { settings.get().auto_lock_minutes }, close_manager)
+      manage_vaults(modal, worker, vaults, active_vault, fn() { settings.get().auto_lock_minutes }, close_manager, error)
     }} />
     <ui::Show when=>{ setup_open.get() } children={fn(modal : view::View) -> Unit {
       let _ = modal.over(view::Live::Is(true))
       setup_agent_view(modal, active_vault.untracked(), fn() { setup_open.set(false) })
     }} />
-    <ui::Show when=>{ error.get() != "" }>
+    <ui::Show when=>{ error.get() != "" && !managing.get() && (unlocked.get() || settings_open.get()) }>
       <ui::Col pad={12.0}>
         <DesktopText text={error} size={14.0} color=>{ ui::tree_theme().danger } wrap />
       </ui::Col>

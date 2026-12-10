@@ -117,3 +117,34 @@ fn remove_record(db : Ptr, collection : String, id : String) -> Result[Unit, Str
     if c_sql_step(st) != 0 { Err(db_error(db)) } else { Ok(()) }
   })
 }
+
+
+extern "C" fn c_sql_import_blob(db : Ptr, id : Ptr, id_size : Int, path : Ptr, length : Int64) -> Int = "droppass_sqlite_import_blob"
+
+fn import_encrypted_blob(db : Ptr, id : String, path : String, size : Int64) -> Result[Unit, String] {
+  if c_sql_import_blob(db, str_data_ptr(id), id.length(), str_data_ptr(path), size) == 0 {
+    return Err("Could not import the encrypted blob into SQLite")
+  }
+  remove_record(db, "blobs", id)
+}
+
+fn read_encrypted_blob(db : Ptr, id : String) -> Result[Option[Bytes], String] {
+  let local = read_record(db, "blobs", id)?
+  if local.is_some() { return Ok(local) }
+  statement(db, "SELECT value FROM streamed_blobs WHERE id = ?", fn(row : Ptr) -> Result[Option[Bytes], String] {
+    if !bind_text(row, 1, id) { return Err(db_error(db)) }
+    match c_sql_step(row) {
+      1 => Ok(Some(record_value(row, 0)))
+      0 => Ok(None)
+      _ => Err(db_error(db))
+    }
+  })
+}
+
+fn remove_encrypted_blob(db : Ptr, id : String) -> Result[Unit, String] {
+  remove_record(db, "blobs", id)?
+  statement(db, "DELETE FROM streamed_blobs WHERE id = ?", fn(row : Ptr) -> Result[Unit, String] {
+    if !bind_text(row, 1, id) || c_sql_step(row) != 0 { return Err(db_error(db)) }
+    Ok(())
+  })
+}

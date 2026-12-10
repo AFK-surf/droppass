@@ -24,10 +24,9 @@ fn desktop_modal(
 #render_thread
 fn manage_vaults(
   parent : view::View, worker : ui::Worker[AppCommand, AppEvent],
-  vaults : signals::Signal[ImmArray[(String, String)]], active : signals::Signal[String], idle_minutes : () -> Int, close : () -> Unit,
+  vaults : signals::Signal[ImmArray[(String, String)]], active : signals::Signal[String], idle_minutes : () -> Int, close : () -> Unit, message : signals::Signal[String],
 ) -> Unit {
   let panel = signals::signal("list")
-  let message = signals::signal("")
   let cloud = signals::signal(false)
   let password = ui::Field::new()
   let remote_id = ui::Field::new()
@@ -35,13 +34,16 @@ fn manage_vaults(
     let value = password.text()
     if value == "" { return }
     password.set("")
-    if cloud.untracked() { message.set("Could not connect to the sync server") }
-    else { let _ = worker.send(.Create("", value)) }
+    message.set("")
+    let _ = worker.send(if cloud.untracked() { .CreateSynced(value) } else { .Create("", value) })
   }
   let connect = fn(_ : String) -> Unit {
-    if remote_id.text().trim() == "" || password.text() == "" { return }
+    let id = remote_id.text().trim()
+    let value = password.text()
+    if id == "" || value == "" { return }
     password.set("")
-    message.set("Could not connect to the sync server")
+    message.set("")
+    let _ = worker.send(.ConnectVault(id, value))
   }
   let compact = fn() -> Bool { parent.window_w() <= COMPACT_WIDTH }
   desktop_modal(parent, "vault management", close, compact, fn(overlay : view::View) -> Unit {
@@ -184,7 +186,7 @@ fn settings_id_help(parent : view::View, before : String, id : String, after : S
 #render_thread
 fn settings_view(
   parent : view::View, worker : ui::Worker[AppCommand, AppEvent], settings : signals::Signal[DesktopSettings],
-  vault_id : String, vault_name : String, vault_count : Int, unlocked : Bool, manage : () -> Unit, close : () -> Unit,
+  vault_id : String, vault_name : String, vault_count : Int, unlocked : Bool, manage : () -> Unit, close : () -> Unit, sync_status : () -> (String, String),
 ) -> Unit {
   let name = ui::Field::new()
   name.set(vault_name)
@@ -240,7 +242,7 @@ fn settings_view(
                 size={10.0} weight={600} color=>{ ui::tree_theme().muted } />
             </ui::Col>
             <ui::Col pad={4.0} radius={10.0} ref_view={settings_subtle_border}>
-              <DesktopText text="LOCAL ONLY" size={10.0} weight={600} color=>{ ui::tree_theme().muted } />
+              <DesktopText text=>{ if sync_status().0 == "LOCAL ONLY" { "LOCAL ONLY" } else { "SYNC ENABLED" } } size={10.0} weight={600} color=>{ ui::tree_theme().muted } />
             </ui::Col>
           </ui::Row>
           <ui::Row ref_view={fn(row : view::View) -> Unit {

@@ -102,6 +102,7 @@ fn remove_local_vault(world : World, root : String, catalog : VaultCatalog, conf
   }
   if confirmation.trim() != selected.id { return Err("Type the current vault ID to remove it") }
   let dir = local_vault_dir(root, selected)
+  discard_abandoned_sync_downloads(world, dir)
   match fs::remove_file(world, dir + "/vault.sqlite3") {
     Ok(_) => ()
     Err(error) if error.kind is .NotFound => ()
@@ -134,10 +135,17 @@ fn add_local_vault(
   let descriptor = LocalVault::{ id, name: if label == "" { "My Vault" } else { label }, legacy_dir: false }
   let dir = ipc::ensure_private_dir(world, local_vault_dir(root, descriptor))?
   let vault = create_vault(world, dir, id, password)?
+  let next = add_vault_descriptor(world, root, catalog, descriptor)?
+  Ok((next, vault))
+}
+
+fn add_vault_descriptor(
+  world : World, root : String, catalog : VaultCatalog, descriptor : LocalVault,
+) -> Result[VaultCatalog, String] {
   let mut vaults : Array[LocalVault] = []
   for row in catalog.vaults { vaults.push(row) }
   vaults.push(descriptor)
-  let next = VaultCatalog::{ active: id, vaults }
+  let next = VaultCatalog::{ active: descriptor.id, vaults }
   save_catalog(world, root, next)?
-  Ok((next, vault))
+  Ok(next)
 }

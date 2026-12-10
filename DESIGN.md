@@ -59,6 +59,8 @@ The desktop uses an Invar confirmation for permanent deletion. The web implement
 
 Touch ID hardware acceptance awaits a Mac with an enrolled sensor or paired Touch ID accessory. The current Mac Studio reports `LAErrorBiometryNotPaired`. The unavailable path keeps the password unlock action and hides the biometric action.
 
+The macOS packaging slice must sign the app with the `keychain-access-groups` entitlement required by `kSecUseDataProtectionKeychain` and verify it can save and retrieve a biometric-gated vault key. An unsigned development build can return `errSecMissingEntitlement`.
+
 ## Cloud sync
 
 Only S3/R2 holds durable service state. Each vault's objects have their own prefix:
@@ -67,15 +69,22 @@ Only S3/R2 holds durable service state. Each vault's objects have their own pref
 | --- | --- |
 | `head` | Committed sequence, current snapshot pointer, tombstones, per-item winning revisions, and synchronization authentication metadata. |
 | `log/<sequence>` | Immutable append candidate with operation ID, predecessor reference, and opaque encrypted mutations with the routing data needed for conflict resolution. |
-| `snapshot/<id>` | Immutable ciphertext snapshot and its covered sequence. |
+| `snapshot/<id>` | Immutable snapshot of encrypted metadata, blob references and tombstones, with its covered sequence. |
+| `blob/<item ID>/<SHA-256 of ciphertext>` | Immutable ciphertext blob streamed separately. Scope the digest to its item. |
 
 Reads capture one head and stream only its committed prefix; a candidate object beyond that head is invisible. The writer reads the head and uploads the next sequence with `If-None-Match: *`. Advancing the head with `If-Match` is the sole publication point. Since sequences have fixed object keys, a crash after upload could otherwise wedge that vault forever. On a collision, read the stored candidate, verify its link to the currently committed logical predecessor and run the same deterministic transition to help publish it. Then re-read and retry the caller's operation against the new head. Validate all preconditions before reserving a sequence. Preserve a stable operation identifier across ambiguous retries. A head CAS failure always triggers a re-read and never overwrites another writer's head.
 
 Compare changes by client timestamp, breaking equal timestamps with a documented stable operation identity. Resolve permanent deletions before last-write-wins comparison. A permanent tombstone rejects both later metadata and later blob writes for that item ID. The head carries routing/version and tombstone information. The service sees that operational metadata and ciphertext sizes, while item names, field data and secret contents stay encrypted.
 
-A compaction reads the committed head, builds a snapshot from already-encrypted winning records, writes the snapshot object and publishes its pointer with the same head CAS. It leaves the logical sequence and tombstones intact. Clients behind the snapshot install it and request the remaining committed entries. Durable history reclamation must account for pulls that have already read the old head. Verify append versus compaction, lost append response, competing writers and offline stale writes against the actual S3 conditional semantics. Reuse Open Loop's OTP SigV4, ETag CAS and RESP code after verifying beamc supports their runtime dependencies.
+A compaction reads the committed head, builds a snapshot from winning encrypted metadata and blob references, writes the snapshot object and publishes its pointer with the same head CAS. It leaves the logical sequence and tombstones intact. The head records the encoded size of the snapshot and the sum of encoded segments published after it. The service schedules a checkpoint when the latter exceeds the former and publishes an automatic checkpoint only when it reduces replay bytes. Concurrent writers can temporarily advance the condition before a successful checkpoint. A pull supplies one snapshot or committed log segment. The desktop validates and installs that unit in one SQLite transaction with the new cursor. Durable history reclamation must account for pulls that have already read the old head.
 
-HTTP handles authenticated push, pull and bootstrap. WebSocket events announce new heads and remote approval requests/results. A sync client reconnects and reconciles from its committed cursor; Pub/Sub is a wake-up channel and cannot commit changes. Redis stores only expiring request coordination and notifications. Single-replica operation may use OTP process state for these ephemeral events.
+A blob upload streams from the authenticated HTTP body to its conditional S3 PUT. The service hashes the stream and releases the final buffer to S3 only when the complete inbound digest matches the key. The client's download streams to a private temporary ciphertext file, verifies its digest incrementally, and imports it with SQLite's incremental blob API in the cursor transaction. An append verifies each referenced object exists before reserving its log key. A permanent deletion first commits the tombstone, then deletes every blob object in the deleted item's prefix. Compaction retries cleanup for tombstoned items. An upload that finishes concurrently rechecks the committed tombstone and deletes its object if the item was deleted. Ciphertext uploaded before a lost append can remain orphaned while its item has no tombstone. There is no time-based orphan reclamation.
+
+Use a dedicated unversioned S3 bucket or an R2 bucket without retention that would preserve deleted objects. A versioned S3 bucket can retain previous versions after ordinary object deletion, so it cannot provide the required physical blob erasure through this delete path. [AWS DeleteObject semantics](https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObject.html) · [R2 conditional operations](https://developers.cloudflare.com/r2/api/s3/api/#object-level-operations)
+
+HTTP handles authenticated push, pull and bootstrap. WebSocket events announce new heads and remote approval requests/results. A sync client reconnects and reconciles from its committed cursor. Pub/Sub is a wake-up channel and cannot commit changes. If Redis loses the subscription, the service closes the affected sockets so the clients reconcile after reconnecting. The desktop serializes SQLite changes with other vault operations and performs network requests outside the session lock. Redis stores only expiring request coordination and notifications. Single-replica operation may use OTP process state for these ephemeral events.
+The S3 signing, HTTP transport, and Redis RESP code is derived from Open Loop. When Open Loop publishes those transports as a reusable Gleam package, replace the vendored copies with a pinned dependency so both applications receive upstream fixes.
+
 
 ## PR sequence
 

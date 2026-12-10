@@ -1,0 +1,378 @@
+import "droppass_local_ipc" as ipc
+import "cbor"
+import "crypto"
+import "droppass_core" as core
+import "json"
+
+let SYNC_MICROS_PER_SECOND : Int64 = 1000000L
+
+struct SyncVersion {
+  timestamp : Int64
+  operation : String
+}
+
+fn sync_association(db : Ptr) -> Result[Option[String], String] {
+  match read_record(db, "sync", "server")? {
+    Some(bytes) => Ok(Some(bytes.to_string()))
+    None => Ok(None),
+  }
+}
+
+fn sync_server_for(world : World, dir : String) -> Result[Option[String], String] {
+  with_db(world, dir, sync_association)
+}
+
+fn sync_number(db : Ptr, key : String) -> Result[Int64, String] {
+  match read_record(db, "sync", key)? {
+    Some(bytes) => {
+      match decode(bytes)? {
+        .Unsigned(n) => {
+          let value = n as Int64
+          if value < 0L { Err("Invalid local synchronization counter") } else { Ok(value) }
+        }
+        _ => Err("Invalid local synchronization counter"),
+      }
+    }
+    None => Ok(0L),
+  }
+}
+
+fn set_sync_number(db : Ptr, key : String, value : Int64) -> Result[Unit, String] {
+  replace_record(db, "sync", key, encode(.Unsigned(value as UInt64))?)
+}
+
+fn sync_cursor(world : World, dir : String) -> Result[Int64, String] {
+  with_db(world, dir, fn(db : Ptr) -> Result[Int64, String] { sync_number(db, "cursor") })
+}
+
+fn sync_timestamp(db : Ptr) -> Result[Int64, String] {
+  let now = unix_seconds()
+  if now < 0L { return Err("Could not read the system clock") }
+  let last = sync_number(db, "clock")?
+  if last == 9223372036854775807L { return Err("Synchronization clock exhausted") }
+  let wall = now * SYNC_MICROS_PER_SECOND
+  let next = if wall > last { wall } else { last + 1L }
+  set_sync_number(db, "clock", next)?
+  Ok(next)
+}
+
+fn sync_order_key(timestamp : Int64) -> String {
+  let digits = timestamp.to_string()
+  ("00000000000000000000" + digits).slice(digits.length(), 20 + digits.length())
+}
+
+fn sync_revision_key(item : String, blob : Option[String]) -> String {
+  match blob { Some(blob) => item + ":" + blob; None => item }
+}
+
+fn sync_read_version(db : Ptr, key : String) -> Result[Option[SyncVersion], String] {
+  match read_record(db, "sync_versions", key)? {
+    None => Ok(None)
+    Some(bytes) => match decode(bytes)? {
+      .Array(row) if row.length() == 2 => match (row[0], row[1]) {
+        (.Unsigned(timestamp), .Text(operation)) =>
+          Ok(Some(SyncVersion::{ timestamp: timestamp as Int64, operation }))
+        _ => Err("Invalid local record revision"),
+      }
+      _ => Err("Invalid local record revision"),
+    },
+  }
+}
+
+fn sync_put_version(db : Ptr, key : String, timestamp : Int64, operation : String) -> Result[Unit, String] {
+  replace_record(db, "sync_versions", key, encode(.Array([.Unsigned(timestamp as UInt64), .Text(operation)]))?)
+}
+
+// Vault operation IDs are padded ASCII hex of equal length, like the Gleam ordering.
+fn sync_id_after(candidate : String, current : String) -> Bool {
+  for i in 0..<candidate.length() {
+    let left = candidate.code_unit_at(i)
+    let right = current.code_unit_at(i)
+    if left != right { return left > right }
+  }
+  false
+}
+
+fn sync_has_tombstone(db : Ptr, item : String) -> Result[Bool, String] {
+  Ok(read_record(db, "sync_tombstones", item)?.is_some())
+}
+
+fn sync_track_blob(db : Ptr, item : String, blob : String, digest : String) -> Result[Unit, String] {
+  replace_record(db, "sync_blobs:" + item, blob, digest.to_bytes())
+}
+
+fn sync_cached_blob(db : Ptr, item : String, blob : String, digest : String) -> Result[Bool, String] {
+  match read_record(db, "sync_blobs:" + item, blob)? {
+    Some(value) => Ok(value.to_string() == digest)
+    None => Ok(false),
+  }
+}
+
+fn sync_cached_blob_at(world : World, dir : String, item : String, blob : String, digest : String) -> Result[Bool, String] {
+  with_db(world, dir, fn(db : Ptr) { sync_cached_blob(db, item, blob, digest) })
+}
+
+fn sync_mark_deleted(db : Ptr, item : String) -> Result[Unit, String] {
+  replace_record(db, "sync_tombstones", item, "1".to_bytes())
+}
+
+fn sync_remove_item(db : Ptr, vault : UnlockedVault, item : String) -> Result[Unit, String] {
+  if read_record(db, "entries", item)? is Some(raw) {
+    let value = decode(open_envelope(vault, .Metadata, item, "", raw)?)?
+    match core::entry_from_value(value) {
+      Err(_) => return Err("Invalid local item metadata"),
+      Ok(entry) => {
+        for field in entry.fields {
+          if field.value is .BlobReference(blob) { remove_encrypted_blob(db, blob)? }
+        }
+      }
+    }
+  }
+  for blob in all_records(db, "sync_blobs:" + item)? {
+    remove_encrypted_blob(db, blob.0)?
+    remove_record(db, "sync_blobs:" + item, blob.0)?
+    remove_record(db, "sync_versions", sync_revision_key(item, Some(blob.0)))?
+  }
+  for event in all_records(db, "activity:" + item)? { remove_record(db, "activity:" + item, event.0)? }
+  remove_record(db, "entries", item)?
+  remove_record(db, "sync_versions", item)?
+  sync_prune_outbox(db, item)?
+  sync_mark_deleted(db, item)
+}
+
+fn sync_queue_item(
+  world : World, db : Ptr, item : String, metadata : Bytes, new_blobs : Array[(String, Bytes)],
+) -> Result[Unit, String] {
+  if sync_association(db)?.is_none() { return Ok(()) }
+  let timestamp = sync_timestamp(db)?
+  let operation = random_id(world)?
+  let mutations : Array[SyncMutation] = [.Put(item, timestamp, metadata.to_imm())]
+  sync_put_version(db, item, timestamp, operation)?
+  for blob in new_blobs {
+    let (id, payload) = blob
+    sync_put_version(db, sync_revision_key(item, Some(id)), timestamp, operation)?
+    let digest = crypto::sha256_hex(payload)
+    sync_track_blob(db, item, id, digest)?
+    mutations.push(.Link(item, id, timestamp, digest))
+  }
+  sync_store_pending(db, timestamp, operation, mutations.to_imm())
+}
+
+fn sync_queue_delete(world : World, db : Ptr, item : String) -> Result[Unit, String] {
+  if sync_association(db)?.is_none() { return Ok(()) }
+  let timestamp = sync_timestamp(db)?
+  let operation = random_id(world)?
+  sync_prune_outbox(db, item)?
+  sync_mark_deleted(db, item)?
+  sync_store_pending(db, timestamp, operation, [.Delete(item)])
+}
+
+fn sync_store_pending(
+  db : Ptr, timestamp : Int64, id : String, mutations : ImmArray[SyncMutation],
+) -> Result[Unit, String] {
+  let after = sync_number(db, "cursor")?
+  let operation = SyncOperation::{ after, id, mutations }
+  let encoded = json::stringify(sync_operation_json(operation)).to_bytes()
+  insert_record(db, "sync_outbox", sync_order_key(timestamp), encoded)
+}
+
+fn sync_decode_outbox(raw : Bytes) -> Result[SyncOperation, String] {
+  let value = json::parse(raw.to_string())?
+  let after = sync_int(sync_key(value, "after"))?
+  let id = sync_string(sync_key(value, "operation"))?
+  if !valid_local_id(id) { return Err("Invalid local sync operation") }
+  let mutations : Array[SyncMutation] = []
+  for row in sync_list(sync_key(value, "mutations"))? { mutations.push(parse_sync_mutation(row)?) }
+  if mutations.is_empty() { return Err("Invalid empty sync operation") }
+  Ok(SyncOperation::{ after, id, mutations: mutations.to_imm() })
+}
+
+fn sync_prune_outbox(db : Ptr, deleting : String) -> Result[Unit, String] {
+  for row in all_records(db, "sync_outbox")? {
+    let operation = sync_decode_outbox(row.1)?
+    // Each local transaction queues the mutations of one item.
+    let item = match operation.mutations[0] {
+      .Put(item, _, _) | .Link(item, _, _, _) | .Delete(item) => item,
+    }
+    if item == deleting { remove_record(db, "sync_outbox", row.0)? }
+  }
+  Ok(())
+}
+
+fn sync_first_pending(world : World, dir : String) -> Result[Option[(String, SyncOperation)], String] {
+  with_db(world, dir, fn(db : Ptr) -> Result[Option[(String, SyncOperation)], String] {
+    statement(db, "SELECT id, value FROM records WHERE collection = 'sync_outbox' ORDER BY id LIMIT 1",
+      fn(row : Ptr) -> Result[Option[(String, SyncOperation)], String] {
+        match c_sql_step(row) {
+          1 => Ok(Some((record_value(row, 0).to_string(), sync_decode_outbox(record_value(row, 1))?)))
+          0 => Ok(None)
+          _ => Err(db_error(db))
+        }
+      })
+  })
+}
+
+fn sync_ack(world : World, dir : String, key : String) -> Result[Unit, String] {
+  with_db(world, dir, fn(db : Ptr) -> Result[Unit, String] { remove_record(db, "sync_outbox", key) })
+}
+
+fn sync_wins(
+  db : Ptr, item : String, key : String, timestamp : Int64, operation : String,
+) -> Result[Bool, String] {
+  if sync_has_tombstone(db, item)? { return Ok(false) }
+  match sync_read_version(db, key)? {
+    Some(previous) => Ok(timestamp > previous.timestamp ||
+      (timestamp == previous.timestamp && sync_id_after(operation, previous.operation)))
+    None => Ok(true),
+  }
+}
+
+fn sync_accept_version(db : Ptr, key : String, timestamp : Int64, operation : String) -> Result[Unit, String] {
+  if timestamp > sync_number(db, "clock")? { set_sync_number(db, "clock", timestamp)? }
+  sync_put_version(db, key, timestamp, operation)
+}
+
+fn sync_apply_mutation(
+  db : Ptr, vault : UnlockedVault, operation : String, mutation : SyncMutation, staged : Array[StagedBlob],
+) -> Result[Unit, String] {
+  match mutation {
+    .Delete(item) => sync_remove_item(db, vault, item)
+    .Put(item, timestamp, ciphertext) => {
+      if !sync_wins(db, item, item, timestamp, operation)? { return Ok(()) }
+      let raw = ciphertext.to_bytes()
+      let encoded = decode(open_envelope(vault, .Metadata, item, "", raw)?)?
+      match core::entry_from_value(encoded) {
+        Ok(entry) if entry.id == item => replace_record(db, "entries", item, raw)?,
+        _ => return Err("Invalid remote item metadata"),
+      }
+      sync_accept_version(db, item, timestamp, operation)
+    }
+    .Link(item, id, timestamp, digest) => {
+      let key = sync_revision_key(item, Some(id))
+      if !sync_wins(db, item, key, timestamp, operation)? { return Ok(()) }
+      if !sync_cached_blob(db, item, id, digest)? {
+        let mut imported = false
+        for blob in staged {
+          if blob.item == item && blob.id == id && blob.digest == digest {
+            import_encrypted_blob(db, id, blob.path, blob.bytes)?
+            imported = true
+            break
+          }
+        }
+        if !imported { return Err("Missing verified payload for a synchronized blob") }
+        sync_track_blob(db, item, id, digest)?
+      }
+      sync_accept_version(db, key, timestamp, operation)
+    }
+  }
+}
+
+fn sync_apply_page(
+  world : World, dir : String, vault : UnlockedVault, after : Int64, page : SyncPull, blobs : PreparedSyncBlobs,
+) -> Result[Unit, String] {
+  with_db(world, dir, fn(db : Ptr) -> Result[Unit, String] {
+    transaction(db, fn() -> Result[Unit, String] {
+      if sync_number(db, "cursor")? != after { return Err("The local vault sync cursor changed") }
+      if page.snapshot is Some(snapshot) {
+        for collection in ["entries", "sync_versions", "sync_tombstones"] {
+          for row in all_records(db, collection)? { remove_record(db, collection, row.0)? }
+        }
+        for tombstone in snapshot.tombstones { sync_remove_item(db, vault, tombstone.0)? }
+      }
+      for item in blobs.deleted { sync_remove_item(db, vault, item)? }
+      if page.snapshot is Some(snapshot) {
+        for change in snapshot.changes {
+          sync_apply_mutation(db, vault, change.operation, change.mutation, blobs.downloaded)?
+        }
+        for row in all_records(db, "sync_outbox")? {
+          let pending = sync_decode_outbox(row.1)?
+          for mutation in pending.mutations { sync_apply_mutation(db, vault, pending.id, mutation, [])? }
+        }
+      }
+      for change in page.changes {
+        sync_apply_mutation(db, vault, change.operation, change.mutation, blobs.downloaded)?
+      }
+      set_sync_number(db, "cursor", page.through)
+    })
+  })
+}
+
+fn sync_attach_existing(world : World, dir : String, vault : UnlockedVault, server : String) -> Result[Unit, String] {
+  let rows = list_items(world, dir, vault)?
+  with_db(world, dir, fn(db : Ptr) -> Result[Unit, String] {
+    transaction(db, fn() -> Result[Unit, String] {
+      if sync_association(db)?.is_some() { return Ok(()) }
+      replace_record(db, "sync", "server", server.to_bytes())?
+      for item in rows {
+        let metadata = sync_required_record(db, "entries", item.id)?
+        let blobs : Array[(String, Bytes)] = []
+        for field in item.fields {
+          if field.value is .BlobReference(id) {
+            let ciphertext = match read_encrypted_blob(db, id)? {
+              Some(bytes) => bytes
+              None => return Err("Encrypted vault blob is missing")
+            }
+            blobs.push((id, ciphertext))
+          }
+        }
+        sync_queue_item(world, db, item.id, metadata, blobs)?
+      }
+      Ok(())
+    })
+  })
+}
+
+fn sync_required_record(db : Ptr, collection : String, key : String) -> Result[Bytes, String] {
+  match read_record(db, collection, key)? {
+    Some(bytes) => Ok(bytes)
+    None => Err("The vault is missing a record needed for synchronization"),
+  }
+}
+
+fn sync_catch_up(
+  world : World, client : SyncClient, access : () -> Result[Int64, String],
+  apply : (Int64, SyncPull) -> Result[Unit, String],
+) -> Result[Unit, String] {
+  let mut cursor = access()?
+  while true {
+    let page = sync_pull(world, client, cursor)?
+    if page.through > cursor { apply(cursor, page)? }
+    if page.through == page.head { return Ok(()) }
+    if page.through == cursor { return Err("The sync server did not advance the vault cursor") }
+    cursor = page.through
+  }
+  Ok(())
+}
+
+fn stage_cloud_vault(
+  world : World, root : String, server : String, id : String, password : String,
+) -> Result[(LocalVault, UnlockedVault), String] {
+  let bootstrap = sync_fetch_bootstrap(world, server, id)?
+  let vault = unlock_bootstrap(bootstrap, password, Some(id))?
+  let client = sync_client(server, vault)?
+  let descriptor = LocalVault::{ id, name: "My Vault", legacy_dir: false }
+  let dir = ipc::ensure_private_dir(world, local_vault_dir(root, descriptor))?
+  with_db(world, dir, fn(db : Ptr) -> Result[Unit, String] {
+    transaction(db, fn() -> Result[Unit, String] {
+      if read_record(db, "vault", "bootstrap")? is Some(existing) {
+        if existing.to_imm() != bootstrap.to_imm() || sync_association(db)? != Some(client.base) {
+          return Err("This vault ID has a different local bootstrap or sync server")
+        }
+        return Ok(())
+      }
+      insert_record(db, "vault", "bootstrap", bootstrap)?
+      insert_record(db, "sync", "server", client.base.to_bytes())
+    })
+  })?
+  discard_abandoned_sync_downloads(world, dir)
+  sync_catch_up(world, client, fn() { sync_cursor(world, dir) },
+    fn(after, page) {
+      let blobs = stage_sync_page(world, dir, client, page, fn(item, id, digest) {
+        sync_cached_blob_at(world, dir, item, id, digest)
+      })?
+      let applied = sync_apply_page(world, dir, vault, after, page, blobs)
+      clear_staged_sync_blobs(world, blobs.downloaded)
+      applied
+    })?
+  Ok((descriptor, vault))
+}
