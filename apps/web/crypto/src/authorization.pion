@@ -1,0 +1,118 @@
+import "droppass_core" as core
+import "droppass_vault_service" as vault_service
+import "json"
+
+fn read_authorizations(
+  id : String, keys : core::VaultKeys, ciphertext : String,
+) -> Result[Array[core::AuthorizationRecord], String] {
+  if ciphertext == "" { return Ok([]) }
+  let plaintext = open_bytes(id, keys, .Grant, "", "grants", ciphertext)?
+  if core::local_wire_decode(plaintext) is Ok(value) &&
+    core::authorization_records_from_value(value) is Ok(records) {
+    return Ok(records)
+  }
+  Err("Invalid authorization records")
+}
+
+fn write_authorizations(
+  id : String, keys : core::VaultKeys, request : json::JsonValue, records : Array[core::AuthorizationRecord],
+) -> Result[Bytes, String] {
+  let plaintext = match core::local_wire_encode(core::authorization_records_value(records)) {
+    Ok(bytes) => bytes
+    Err(_) => return Err("Could not encode authorization records"),
+  }
+  let nonce = binary(text(request, "nonce"))?
+  Ok(seal_bytes(id, keys, .Grant, "", "grants", nonce, plaintext)?.to_bytes())
+}
+
+fn approval_fields(request : json::JsonValue) -> Array[String] {
+  let fields : Array[String] = []
+  for value in list(request, "fields") {
+    if value is .JStr(field) { fields.push(field) }
+  }
+  fields.sort()
+  fields
+}
+
+fn authorization_json(record : core::AuthorizationRecord) -> json::JsonValue {
+  let fields : Array[json::JsonValue] = []
+  let item = match record.grant.grant_scope {
+    .MetadataList => ""
+    .Metadata(id) => id
+    .Blob(id, keys) => {
+      for field in keys { fields.push(.JStr(field)) }
+      id
+    }
+  }
+  .JObj([
+    json::field("id", .JStr(record.id)), json::field("agent", .JStr(record.grant.agent)),
+    json::field("name", .JStr(record.name)), json::field("description", .JStr(record.description)),
+    json::field("reason", .JStr(record.reason)), json::field("item", .JStr(item)),
+    json::field("item_name", .JStr(record.item_name)), json::field("fields", .JArr(fields)),
+    json::field("expires_at", match record.grant.expires_at { Some(time) => .JInt(time); None => .JNull }),
+    json::field("last_used_at", .JInt(record.grant.last_used_at)),
+  ])
+}
+
+fn authorization_effect(records : Array[core::AuthorizationRecord], ciphertext : Option[Bytes]) -> Bytes {
+  let output : Array[json::JsonValue] = []
+  for record in records { output.push(authorization_json(record)) }
+  let write : json::JsonValue = match ciphertext {
+    Some(bytes) => .JStr(bytes.to_string())
+    None => .JNull,
+  }
+  json::stringify(.JObj([
+    json::field("authorizations", .JArr(output)), json::field("ciphertext", write),
+  ])).to_bytes()
+}
+
+fn authorization_command(
+  id : String, keys : core::VaultKeys, request : json::JsonValue, operation : String,
+) -> Result[Bytes, String] {
+  let records = read_authorizations(id, keys, text(request, "ciphertext"))?
+  if operation == "grant-list" { return Ok(authorization_effect(records, None)) }
+  let target = text(request, "target")
+  let change : Option[vault_service::GrantChange] = match operation {
+    "grant-revoke-agent" => Some(.RevokeAgent(target))
+    "grant-revoke" => Some(.RevokeGrant(target))
+    "grant-expire" => {
+      let now = json::as_int(property(request, "now")).unwrap_or(-1L)
+      if now < 0L { return Err("Could not read the system clock") }
+      let choice = match json::as_int(property(request, "minutes")) {
+        Some(value) => Some(value.to_int())
+        None => None,
+      }
+      Some(.SetExpiry(target, vault_service::approval_expiry_choice(now, choice)?))
+    }
+    _ => None,
+  }
+  if change is Some(edit) {
+    let updated = vault_service::edit_grants(records, edit)
+    return Ok(authorization_effect(updated, Some(write_authorizations(id, keys, request, updated)?)))
+  }
+  let agent = text(request, "agent")
+  let item = text(request, "item")
+  let fields = approval_fields(request)
+  let now = json::as_int(property(request, "now")).unwrap_or(-1L)
+  if now < 0L { return Err("Invalid authorization timestamp") }
+  let reusable = vault_service::reusable_grant(records, agent, item, fields, now)
+  let minutes = browser_approval_minutes()
+  if operation == "grant-renew" {
+    if reusable is Some(index) {
+      records[index] = vault_service::renew_approval(records[index], now, minutes)
+      return write_authorizations(id, keys, request, records)
+    }
+    return Err("No matching authorization to renew")
+  }
+  let selected = list(request, "selected")
+  if selected.is_empty() { return Err("Select at least one item") }
+  let principal = vault_service::ApprovalPrincipal::{
+    fingerprint: agent, name: text(request, "name"), description: text(request, "description"),
+    device: "Cloud relay", caller: "", reason: text(request, "reason"),
+  }
+  for selected_item in selected {
+    vault_service::set_approval_grant(records, principal, text(selected_item, "id"), text(selected_item, "name"),
+      fields, text(selected_item, "grant"), now, minutes)
+  }
+  write_authorizations(id, keys, request, records)
+}

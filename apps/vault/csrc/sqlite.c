@@ -49,6 +49,12 @@ int64_t droppass_unix_seconds(void) {
     return (int64_t)time(NULL);
 }
 
+int64_t droppass_unix_milliseconds(void) {
+    struct timespec now;
+    if (timespec_get(&now, TIME_UTC) != TIME_UTC) return droppass_unix_seconds() * 1000;
+    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
 int droppass_format_local_date(int64_t seconds, int show_year, char *buffer, int capacity) {
     static const char *months[] = {
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"

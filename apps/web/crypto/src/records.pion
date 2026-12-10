@@ -1,0 +1,207 @@
+import "base64"
+import "droppass_core" as core
+import "droppass_vault_service" as service
+import "json"
+
+fn property(value : json::JsonValue, key : String) -> json::JsonValue {
+  json::obj_get(value, key).unwrap_or(.JNull)
+}
+
+fn text(value : json::JsonValue, key : String) -> String {
+  json::as_str(property(value, key)).unwrap_or("")
+}
+
+fn list(value : json::JsonValue, key : String) -> Array[json::JsonValue] {
+  json::as_arr(property(value, key)).unwrap_or([])
+}
+
+fn binary(value : String) -> Result[Bytes, String] {
+  match base64::decode(value) { Ok(bytes) => Ok(bytes); Err(_) => Err("Malformed vault record") }
+}
+
+fn open_bytes(id : String, keys : core::VaultKeys, kind : core::RecordKind, item : String, field : String, data : String) -> Result[Bytes, String] {
+  let bytes = binary(data)?
+  if core::local_wire_decode(bytes) is Ok(value) && core::envelope_from_value(value) is Ok(envelope) {
+    if core::open_record(keys, id, kind, item, field, envelope) is Ok(plain) { return Ok(plain) }
+  }
+  Err("Could not authenticate the vault record")
+}
+
+fn seal_bytes(id : String, keys : core::VaultKeys, kind : core::RecordKind, item : String, field : String, nonce : Bytes, plain : Bytes) -> Result[String, String] {
+  if core::seal_record(keys, id, kind, item, field, nonce, plain) is Ok(envelope) {
+    if core::local_wire_encode(core::envelope_value(envelope)) is Ok(bytes) { return Ok(base64::encode(bytes)) }
+  }
+  Err("Could not seal the vault record")
+}
+
+fn open_entry(id : String, keys : core::VaultKeys, item : String, data : String) -> Result[core::SecretEntry, String] {
+  let plain = open_bytes(id, keys, .Metadata, item, "", data)?
+  if core::local_wire_decode(plain) is Ok(value) && core::entry_from_value(value) is Ok(entry) && entry.id == item { return Ok(entry) }
+  Err("Invalid vault item")
+}
+
+fn field_json(field : core::Field) -> json::JsonValue {
+  .JObj([
+    json::field("key", .JStr(field.key)), json::field("label", .JStr(field.label)),
+    json::field("kind", .JStr(field.kind)), json::field("preview", .JStr(field.preview)),
+    json::field("value", match field.value { .Inline(value) => .JStr(value); _ => .JNull }),
+    json::field("blob", match field.value { .BlobReference(id) => .JStr(id); _ => .JNull }),
+  ])
+}
+
+fn item_json(item : core::SecretEntry) -> json::JsonValue {
+  let tags : Array[json::JsonValue] = []
+  for tag in item.tags { tags.push(.JStr(tag)) }
+  let fields : Array[json::JsonValue] = []
+  for field in item.fields { fields.push(field_json(field)) }
+  .JObj([
+    json::field("id", .JStr(item.id)), json::field("name", .JStr(item.name)),
+    json::field("method", match item.auth_method { Some(method) => .JStr(method); None => .JNull }),
+    json::field("url", .JStr(item.url)), json::field("tags", .JArr(tags)),
+    json::field("favorite", .JBool(item.favorite)), json::field("trashed", .JBool(item.trashed)),
+    json::field("created_at", .JInt(item.created_at)), json::field("updated_at", .JInt(item.updated_at)),
+    json::field("fields", .JArr(fields)),
+  ])
+}
+
+fn build_entry(id : String, keys : core::VaultKeys, item : String, current : Option[core::SecretEntry], request : json::JsonValue, now : Int64) -> Result[(core::SecretEntry, Array[json::JsonValue]), String] {
+  let draft = property(request, "draft")
+  let name = text(draft, "name").trim()
+  if name == "" { return Err("Enter an item name") }
+  let before = current.unwrap_or(core::SecretEntry::{
+    id: item, name, auth_method: json::as_str(property(draft, "method")),
+    fields: [], url: "", tags: [], favorite: false, trashed: false, created_at: now, updated_at: now,
+  })
+  let used : Map[String, Bool] = Map([])
+  let fields : Array[core::Field] = []
+  let blobs : Array[json::JsonValue] = []
+  for previous in before.fields { used.set(previous.key, true) }
+  for field in list(draft, "fields") {
+    let kind = text(field, "kind")
+    let label = text(field, "label")
+    let mut key = text(field, "key")
+    if property(field, "keep") is .JBool(true) {
+      for previous in before.fields {
+        if previous.key == key { fields.push(core::Field::{ ..previous, label }); break }
+      }
+      continue
+    }
+    if key == "" {
+      key = kind
+      let mut suffix = 1
+      while used.get(key).is_some() { suffix = suffix + 1; key = kind + "-" + suffix.to_string() }
+      used.set(key, true)
+    }
+    let value = text(field, "value")
+    if core::sensitive_field(kind) {
+      let blob = text(field, "blob")
+      let nonce = binary(text(field, "nonce"))?
+      let bytes = if kind == "file" { binary(value)? } else { value.to_bytes() }
+      let sealed = seal_bytes(id, keys, .Blob, item, blob, nonce, bytes)?
+      blobs.push(.JObj([json::field("id", .JStr(blob)), json::field("ciphertext", .JStr(sealed))]))
+      fields.push(core::Field::{ key, kind, label, value: .BlobReference(blob),
+        preview: if kind == "file" { label } else { core::password_preview(value) } })
+    } else { fields.push(core::Field::{ key, kind, label, value: .Inline(value), preview: "" }) }
+  }
+  let tags : Array[String] = []
+  for tag in list(draft, "tags") { if tag is .JStr(value) { tags.push(value) } }
+  Ok((core::SecretEntry::{ ..before, name, fields, url: text(draft, "url").trim(), tags: tags.to_imm() }, blobs))
+}
+
+fn activity_command(id : String, keys : core::VaultKeys, request : json::JsonValue, operation : String) -> Result[Bytes, String] {
+  let item = text(request, "id")
+  let record = text(request, "record")
+  if operation == "activity" {
+    let records : Array[core::ItemActivityRecord] = []
+    for row in list(request, "records") {
+      let plaintext = open_bytes(id, keys, .Activity, item, text(row, "record"), text(row, "ciphertext"))?
+      guard core::local_wire_decode(plaintext) is Ok(value) else { return Err("Invalid item activity") }
+      records.push(core::item_activity_from_value(value)?)
+    }
+    let output : Array[json::JsonValue] = []
+    for row in service::order_activity(records) {
+      output.push(.JObj([
+        json::field("time", .JInt(row.time)), json::field("action", .JStr(row.action)),
+        json::field("fields", .JStr(row.fields)),
+      ]))
+    }
+    return Ok(json::stringify(.JArr(output)).to_bytes())
+  }
+  let time = json::as_int(property(request, "now")).unwrap_or(-1L)
+  let value = core::item_activity_value(core::ItemActivityRecord::{
+    time, action: text(request, "action"), fields: text(request, "fields"),
+  })?
+  let plaintext = match core::local_wire_encode(value) {
+    Ok(bytes) => bytes
+    Err(_) => return Err("Could not encode the vault activity"),
+  }
+  let sealed = seal_bytes(id, keys, .Activity, item, record, binary(text(request, "nonce"))?, plaintext)?
+  Ok(sealed.to_bytes())
+}
+
+fn field_read_effect(kind : String, data : String) -> Result[Bytes, String] {
+  Ok(json::stringify(.JObj([json::field(kind, .JStr(data))])).to_bytes())
+}
+
+fn record_command(id : String, keys : core::VaultKeys, request : json::JsonValue) -> Result[Bytes, String] {
+  let item = text(request, "id")
+  let operation = text(request, "operation")
+  if operation == "activity" || operation == "log" { return activity_command(id, keys, request, operation) }
+  if operation.starts_with("grant-") {
+    return authorization_command(id, keys, request, operation)
+  }
+  let data = text(request, "ciphertext")
+  let current = if data == "" { None } else { Some(open_entry(id, keys, item, data)?) }
+  if operation == "show" {
+    if current is Some(entry) { return Ok(json::stringify(item_json(entry)).to_bytes()) }
+    return Err("Item not found")
+  }
+  if operation == "validate-delete" {
+    guard current is Some(entry) else { return Err("Item not found") }
+    service::require_trashed_item(entry)?
+    return Ok("".to_bytes())
+  }
+  if operation == "read" || operation == "read-plan" {
+    guard current is Some(entry) else { return Err("Item not found") }
+    if entry.trashed { return Err("Item is in Trash") }
+    let field = service::item_field(entry, text(request, "field"))?
+    match field.value {
+      .Inline(value) => return if operation == "read-plan" { field_read_effect("value", value) } else { Ok(value.to_bytes()) }
+      .BlobReference(blob) => {
+        if operation == "read-plan" { return field_read_effect("blob", blob) }
+        return open_bytes(id, keys, .Blob, item, blob, text(request, "blob_ciphertext"))
+      }
+    }
+  }
+  let now = match json::as_int(property(request, "now")) { Some(value) if value >= 0L => value; _ => return Err("Invalid item timestamp") }
+  let (entry, blobs) = if operation == "save" {
+    build_entry(id, keys, item, current, request, now)?
+  } else {
+    let entry = match current { Some(value) => value; None => return Err("Item not found") }
+    let value = json::as_bool(property(request, "value")).unwrap_or(false)
+    let updated = if operation == "favorite" { core::SecretEntry::{ ..entry, favorite: value } }
+      else if operation == "trash" { core::SecretEntry::{ ..entry, trashed: value } }
+      else { return Err("Unsupported item operation") }
+    (updated, [])
+  }
+  let plain = match core::local_wire_encode(core::entry_value(service::timestamp_item_change(entry, now))) {
+    Ok(bytes) => bytes
+    Err(_) => return Err("Could not encode the vault item"),
+  }
+  let ciphertext = seal_bytes(id, keys, .Metadata, item, "", binary(text(request, "nonce"))?, plain)?
+  Ok(json::stringify(.JObj([
+    json::field("ciphertext", .JStr(ciphertext)), json::field("blobs", .JArr(blobs)),
+    json::field("activity", match operation {
+      "save" => .JStr(service::item_save_activity(current.is_some()))
+      "favorite" => .JStr(service::item_save_activity(true))
+      _ => .JNull,
+    }),
+  ])).to_bytes())
+}
+
+pub extern "C" fn change_record(input : Ptr, size : Int) -> Ptr = "change_record" {
+  let body = bytes_from_ptr(input, size).to_string()
+  ptr_free(input)
+  let request = match json::parse(body) { Ok(value) => value; Err(_) => return response(Err("Invalid vault request")) }
+  response(with_active_vault(fn(id : String, keys : core::VaultKeys) { record_command(id, keys, request) }))
+}

@@ -16,11 +16,13 @@ fn editor(
   parent : view::View, worker : ui::Worker[AppCommand, AppEvent], editing : signals::Signal[Bool],
   draft_inspection : DraftInspectionView, connections : ProviderConnectionView, item : Option[ItemSummary], inline_draft : signals::Signal[Bool], reveal : signals::Signal[Option[(FieldReadDestination, String, String, String)]],
   initial_method~ : String = "",
+  runtime~ : VaultViewRuntime = desktop_view_runtime(),
 ) -> Unit {
   let service = signals::signal(if item.is_some() { "Edit Item" } else { "" })
   let template = signals::signal(if item.is_some() { "edit" } else { "" })
   let selected_method : signals::Signal[String] = signals::signal("")
   let menu = signals::signal(false)
+  let menu_offset = signals::signal((0.0, 0.0))
   let entry = ui::Field::new()
   let url = ui::Field::new()
   let tags = ui::Field::new()
@@ -48,6 +50,10 @@ fn editor(
     field_ids.set([])
     provider_token.set("")
   }
+  let available = fn(method : DesktopAuthMethod) -> Bool {
+    (method.token_field_key != "storage_state" || runtime.embedded_browser_auth) &&
+      (method.id != "openai-codex-oauth" || runtime.native_oauth_callback)
+  }
   let choose_method = fn(method : DesktopAuthMethod) -> Unit {
     clear_values()
     selected_method.set(method.id)
@@ -74,7 +80,7 @@ fn editor(
       inline_draft.set(true)
     }
   }
-  if desktop_auth_method(Some(initial_method)) is Some(method) {
+  if desktop_auth_method(Some(initial_method)) is Some(method) && available(method) {
     service.set(method.service)
     choose_method(method)
   }
@@ -276,7 +282,7 @@ fn editor(
               if compact() { add_modal_width(w, true) - 24.0 } else { (add_modal_width(w, false) - 40.0) / 2.0 }
             }
             for method in DESKTOP_PROVIDER_METHODS {
-              if method.service == stage.0 {
+              if method.service == stage.0 && available(method) {
                 <ui::Col in={methods} shrink={0.0} ref_view={fn(cell : view::View) -> Unit {
                   let _ = cell.width(view::Live::By(fn() { Some(method_width()) }))
                   service_picker_card(cell, DesktopService::{ ..provider, name: method.name },
@@ -306,7 +312,7 @@ fn editor(
               provider_setup_view(content, worker, method, config, entry, provider_token, fn() {
                 clear_values()
                 template.set("")
-              }, close, draft_inspection)
+              }, close, draft_inspection, privileged_http=runtime.privileged_http)
             }, fill=false)
             let _ = scroll.max_height(view::Live::By(fn() { Some(add_modal_max_height(parent.window_h(), compact()) - (if compact() { 64.0 } else { 76.0 })) }))
           }
@@ -441,32 +447,22 @@ fn editor(
                 </ui::Col>
               })
           }} />
-          <ui::Col in={section} ref_view={fn(dropdown : view::View) -> Unit {
-            <ui::Row in={dropdown} ref_view={fn(action : view::View) -> Unit {
-              icon_action(action, "add another field", "Plus", 14.0,
-                fn() { menu.set(!menu.untracked()) }, title="add another field")
-            }} />
-            <ui::Show in={dropdown} when=>{ menu.get() } children={fn(overlay : view::View) -> Unit {
-              let _ = overlay.over_at(view::Live::Is((Some(0.0), Some(32.0), None, None)))
-                .width(view::Live::Is(Some(200.0))).height(view::Live::Is(Some(300.0)))
-                .padding(view::Live::Is((4.0, 4.0, 4.0, 4.0)))
+          <ui::Row in={section} ref_view={fn(action : view::View) -> Unit {
+            let accent = fn() { ui::tree_theme().accent }
+            let _ = headless::button(action, fn() { "add another field" }, fn(_) {
+              let (x, y, _, height) = action.rect()
+              let (left, top, _, _) = section.rect()
+              menu_offset.set((x - left, y - top + height + 4.0))
+              menu.set(!menu.untracked())
+            }, fn(button : view::View, state : headless::Button) -> Unit {
+              let _ = button.padding(view::Live::Is((8.0, 4.0, 8.0, 4.0)))
                 .corners(view::Live::Is(Some((6.0, 6.0, 6.0, 6.0))))
-                .ground(view::Live::By(legacy_elevated))
-              settings_card_border(overlay)
-              <ui::Scroll in={overlay} children={fn(list : view::View) -> Unit {
-                for option in [
-                  ("string", "Text"), ("url", "URL"), ("email", "Email"), ("file", "File"), ("password", "Password"),
-                  ("api_key", "API Key"), ("token", "Token"), ("totp", "One-Time Password"),
-                  ("ssh_key", "SSH Key"), ("json", "JSON"), ("note", "Note"), ("date", "Date"),
-                ] {
-                  let _ = headless::button(list, fn() { option.1 }, fn(_) { add("", option.0, if option.0 == "totp" { "TOTP" } else { option.1 }, "") },
-                    fn(button : view::View, _ : headless::Button) -> Unit {
-                      let _ = button.padding(view::Live::Is((8.0, 6.0, 8.0, 6.0)))
-                      <DesktopText in={button} text={option.1} size={13.0} />
-                    })
-                }
+                .ground(view::Live::By(fn() { ui::rgba(94, 106, 210, if state.hovered() { 31 } else { 0 }) }))
+              <ui::Row in={button} gap={6.0} align={.Middle} ref_view={fn(label : view::View) -> Unit {
+                desktop_icon(label, "Plus", 14.0, accent)
+                <DesktopText in={label} text="add another field" size={13.0} weight={600} color_by={accent} />
               }} />
-            }} />
+            })
           }} />
           <ui::Col in={section} gap={8.0}>
             <DesktopText text="primary url" size={11.0} color=>{ legacy_text_tertiary() } />
@@ -491,6 +487,30 @@ fn editor(
               }} />
             }} />
           }
+          <ui::Show in={section} when=>{ menu.get() } children={fn(overlay : view::View) -> Unit {
+            let _ = overlay.over_at(view::Live::By(fn() {
+              let (x, y) = menu_offset.get()
+              (Some(x), Some(y), None, None)
+            }))
+              .width(view::Live::Is(Some(200.0))).height(view::Live::Is(Some(300.0)))
+              .padding(view::Live::Is((4.0, 4.0, 4.0, 4.0)))
+              .corners(view::Live::Is(Some((6.0, 6.0, 6.0, 6.0))))
+              .ground(view::Live::By(legacy_elevated))
+            settings_card_border(overlay)
+            <ui::Scroll in={overlay} children={fn(list : view::View) -> Unit {
+              for option in [
+                ("string", "Text"), ("url", "URL"), ("email", "Email"), ("file", "File"), ("password", "Password"),
+                ("api_key", "API Key"), ("token", "Token"), ("totp", "One-Time Password"),
+                ("ssh_key", "SSH Key"), ("json", "JSON"), ("note", "Note"), ("date", "Date"),
+              ] {
+                let _ = headless::button(list, fn() { option.1 }, fn(_) { add("", option.0, if option.0 == "totp" { "TOTP" } else { option.1 }, "") },
+                  fn(button : view::View, _ : headless::Button) -> Unit {
+                    let _ = button.padding(view::Live::Is((8.0, 6.0, 8.0, 6.0)))
+                    <DesktopText in={button} text={option.1} size={13.0} />
+                  })
+              }
+            }} />
+          }} />
         }
       })
     }} />

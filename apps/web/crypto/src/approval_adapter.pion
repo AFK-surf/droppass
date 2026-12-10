@@ -1,0 +1,257 @@
+import "droppass_core" as core
+import "droppass_vault_service" as service
+import "json"
+
+struct BrowserApprovalSettings {
+  mut multiple_methods : ImmArray[String]
+  mut duration_minutes : Int
+}
+
+let approval_settings : Mutex[BrowserApprovalSettings] = Mutex::new(BrowserApprovalSettings::{
+  multiple_methods: [], duration_minutes: service::DEFAULT_TIMEOUT_MINUTES,
+})
+
+fn configure_approvals(request : json::JsonValue) -> Result[Unit, String] {
+  let duration = service::sync_int(property(request, "approval_minutes"))?
+  if !service::supported_timeout(duration.to_int()) { return Err("Invalid authorization expiry") }
+  let methods : Array[String] = []
+  for method in list(request, "multiple_approval_methods") {
+    if method is .JStr(id) { methods.push(id) }
+  }
+  approval_settings.with_lock(fn(settings : BrowserApprovalSettings) {
+    settings.multiple_methods = methods.to_imm()
+    settings.duration_minutes = duration.to_int()
+  })
+  Ok(())
+}
+
+fn browser_approval_minutes() -> Int {
+  approval_settings.with_lock(fn(settings : BrowserApprovalSettings) { settings.duration_minutes })
+}
+
+struct BrowserApproval {
+  payload : json::JsonValue
+  expires : Int64
+}
+
+let browser_approvals : Mutex[service::ApprovalInbox[BrowserApproval]] = Mutex::new(service::ApprovalInbox::new())
+
+fn approval_inbox_reply(
+  inbox : service::ApprovalInbox[BrowserApproval], request : json::JsonValue,
+) -> Result[json::JsonValue, String] {
+  let id = text(request, "id")
+  match text(request, "kind") {
+    "clear" => {
+      let ids : Array[json::JsonValue] = []
+      for entry in inbox.drain() { ids.push(.JStr(entry.0)) }
+      Ok(.JArr(ids))
+    }
+    "can_fetch" => Ok(.JBool(service::valid_sync_id(id) && !inbox.contains(id)))
+    "expired_receipts" => {
+      let now = service::sync_int(property(request, "now"))?
+      let expired : Array[json::JsonValue] = []
+      for receipt in list(request, "receipts") {
+        let deadline = service::sync_int(property(receipt, "deadline"))?
+        if service::approval_receipt_expired(deadline as UInt64, now) {
+          expired.push(.JStr(text(receipt, "id")))
+        }
+      }
+      Ok(.JArr(expired))
+    }
+    "decide" => {
+      let now = service::sync_int(property(request, "now"))?
+      match inbox.take(id) {
+        Some(approval) if approval.expires > now => {
+          let signed = property(approval.payload, "signed")
+          let read_records = json::as_bool(property(request, "allow")).unwrap_or(false) &&
+            json::as_bool(property(signed, "read_records")).unwrap_or(false)
+          Ok(.JObj([
+            json::field("payload", approval.payload), json::field("read_records", .JBool(read_records)),
+          ]))
+        }
+        _ => Ok(.JNull),
+      }
+    }
+    "expire" => Ok(.JBool(inbox.take(id).is_some()))
+    _ => Err("Invalid approval inbox action"),
+  }
+}
+
+pub extern "C" fn vault_approval_inbox(input : Ptr, size : Int) -> Ptr = "vault_approval_inbox" {
+  let body = bytes_from_ptr(input, size).to_string()
+  ptr_free(input)
+  let request = match json::parse(body) { Ok(value) => value; Err(_) => return response(Err("Invalid approval inbox action")) }
+  response(browser_approvals.with_lock(fn(inbox : service::ApprovalInbox[BrowserApproval]) -> Result[Bytes, String] {
+    Ok(json::stringify(approval_inbox_reply(inbox, request)?).to_bytes())
+  }))
+}
+
+fn browser_approval_plan(
+  vault : String, keys : core::VaultKeys, request : json::JsonValue,
+) -> Result[json::JsonValue, String] {
+  let signed = property(request, "signed")
+  let operation : core::LocalOperation = match text(signed, "operation") {
+    "status" => .Status
+    "metadata" => .Metadata(text(signed, "item"), json::as_bool(property(signed, "by_id")).unwrap_or(false))
+    "blob" => .Blob(text(signed, "item"), approval_fields(signed))
+    _ => return Err("Invalid browser approval operation"),
+  }
+  if operation is .Status { return Ok(.JObj([json::field("action", .JStr("status"))])) }
+  let entries : Array[core::SecretEntry] = []
+  for record in list(request, "entries") {
+    entries.push(open_entry(vault, keys, text(record, "id"), text(record, "ciphertext"))?)
+  }
+  let records = read_authorizations(vault, keys, text(request, "grants"))?
+  let now = service::sync_int(property(request, "now"))?
+  let multiple = approval_settings.with_lock(fn(settings : BrowserApprovalSettings) { settings.multiple_methods }).to_array()
+  match service::plan_approval(operation, entries, records, text(signed, "fingerprint"), now, fn(method) {
+    method.is_some() && multiple.contains(method.unwrap_or(""))
+  }) {
+    Err(_) => Ok(.JObj([json::field("action", .JStr("deny"))]))
+    Ok(plan) => {
+      let (action, choices) = match plan.route {
+        .Reuse(_) => ("reuse", [plan.item])
+        .Prompt(options) => ("prompt", options),
+      }
+      let options : Array[json::JsonValue] = []
+      for item in choices {
+        let method = item.auth_method.unwrap_or("")
+        options.push(.JObj([
+          json::field("id", .JStr(item.id)), json::field("name", .JStr(item.name)),
+          json::field("method", match item.auth_method { Some(value) => .JStr(value); None => .JNull }),
+          json::field("icon", .JStr(if multiple.contains(method) { "SquareTerminal" } else { "Key" })),
+        ]))
+      }
+      Ok(.JObj([
+        json::field("action", .JStr(action)), json::field("item", item_json(plan.item)),
+        json::field("options", .JArr(options)),
+      ]))
+    }
+  }
+}
+
+pub extern "C" fn plan_browser_approval(input : Ptr, size : Int) -> Ptr = "plan_browser_approval" {
+  let body = bytes_from_ptr(input, size).to_string()
+  ptr_free(input)
+  let request = match json::parse(body) { Ok(value) => value; Err(_) => return response(Err("Invalid browser approval request")) }
+  response(with_active_vault(fn(vault : String, keys : core::VaultKeys) -> Result[Bytes, String] {
+    let dispatch = browser_approval_dispatch(vault, keys, request)?
+    Ok(json::stringify(dispatch).to_bytes())
+  }))
+}
+
+fn browser_approval_dispatch(vault : String, keys : core::VaultKeys, request : json::JsonValue) -> Result[json::JsonValue, String] {
+  let id = text(request, "id")
+  let now = service::sync_int(property(request, "now"))?
+  let wire = property(request, "wire")
+  let expires = service::sync_int(property(wire, "expires"))?
+  if !service::valid_sync_id(id) || !service::remote_approval_live(expires as UInt64, now) { return Ok(.JNull) }
+  let signed = property(request, "signed")
+  let plan = browser_approval_plan(vault, keys, request)?
+  let item = property(plan, "item")
+  let options = list(plan, "options")
+  let payload : json::JsonValue = .JObj([
+    json::field("wire", wire), json::field("signed", signed),
+    json::field("item", item), json::field("options", .JArr(options)),
+  ])
+  let value = BrowserApproval::{ payload, expires }
+  if !browser_approvals.with_lock(fn(inbox : service::ApprovalInbox[BrowserApproval]) { inbox.offer(id, value) }) {
+    return Ok(.JNull)
+  }
+
+  let action = text(plan, "action")
+  let (event, answer, reuse) : (json::JsonValue, json::JsonValue, Bool) = if action == "prompt" {
+    let prompt = match signed {
+      .JObj(fields) => {
+        fields.push(json::field("requested", .JStr(text(item, "id"))))
+        fields.push(json::field("options", .JArr(options)))
+        json::JsonValue::JObj(fields)
+      }
+      _ => return Err("Invalid signed approval summary"),
+    }
+    (.JObj([json::field("event", .JStr("prompt")), json::field("prompt", prompt)]), .JNull, false)
+  } else {
+    let reuse = action == "reuse"
+    let selected : Array[json::JsonValue] = if reuse { [.JStr(text(item, "id"))] } else { [] }
+    (.JNull, .JObj([
+      json::field("id", .JStr(id)), json::field("allow", .JBool(action != "deny")),
+      json::field("selected", .JArr(selected)),
+    ]), reuse)
+  }
+  Ok(.JObj([
+    json::field("delay", .JInt((expires - now) * 1000L)), json::field("event", event),
+    json::field("answer", answer), json::field("reuse", .JBool(reuse)),
+  ]))
+}
+
+fn authorization_decision(
+  vault : String, keys : core::VaultKeys, request : json::JsonValue,
+) -> Result[Bytes, String] {
+  let approval = property(request, "approval")
+  let command = property(request, "command")
+  let signed = property(approval, "signed")
+  let allow = json::as_bool(property(command, "allow")).unwrap_or(false)
+  let status = text(signed, "operation") == "status"
+  if !allow || status {
+    return Ok(json::stringify(.JObj([json::field("allow", .JBool(allow))])).to_bytes())
+  }
+  let original = property(approval, "item")
+  let requested = text(original, "id")
+  let fields = approval_fields(signed)
+  let allowed : Array[String] = []
+  for item in list(approval, "options") { allowed.push(text(item, "id")) }
+  let selected : Array[String] = []
+  for item in list(command, "selected") { if item is .JStr(value) { selected.push(value) } }
+  let entries : Array[core::SecretEntry] = []
+  let ciphertexts : Map[String, String] = Map::new()
+  for record in list(request, "entries") {
+    let id = text(record, "id")
+    let ciphertext = text(record, "ciphertext")
+    ciphertexts.set(id, ciphertext)
+    entries.push(open_entry(vault, keys, id, ciphertext)?)
+  }
+  let selection : core::SelectionMode = if allowed.length() > 1 { .Multiple } else { .Fixed }
+  let authorized = service::validate_approval_selection(entries, allowed.to_imm(), requested, fields, selection, selected.to_imm())?
+  let effective = authorized[0]
+  guard service::resolve_item(entries, requested, true) is Some(current) else { return Err("Requested item changed") }
+  if current.trashed || current.auth_method != effective.auth_method ||
+    !service::has_blob_fields(current, fields) ||
+    (!json::as_bool(property(signed, "by_id")).unwrap_or(false) && current.name != text(signed, "item")) {
+    return Err("Requested item changed")
+  }
+  let blobs : Array[json::JsonValue] = []
+  for key in fields {
+    for field in effective.fields {
+      if field.key == key && field.value is .BlobReference(blob) { blobs.push(.JStr(blob)); break }
+    }
+  }
+  let records : Array[json::JsonValue] = []
+  for item in authorized {
+    records.push(.JObj([json::field("id", .JStr(item.id)), json::field("name", .JStr(item.name))]))
+  }
+  let (action, field_names) = service::approved_read_activity(text(signed, "agent"), fields)
+  let operation = if json::as_bool(property(request, "reuse")).unwrap_or(false) { "grant-renew" } else { "grant-save" }
+  let grant : json::JsonValue = .JObj([
+    json::field("operation", .JStr(operation)), json::field("item", .JStr(effective.id)),
+    json::field("agent", property(signed, "fingerprint")), json::field("name", property(signed, "agent")),
+    json::field("description", property(signed, "description")), json::field("reason", property(signed, "reason")),
+    json::field("fields", property(signed, "fields")), json::field("selected", .JArr(records)),
+  ])
+  let audit : json::JsonValue = .JObj([
+    json::field("item", .JStr(effective.id)), json::field("action", .JStr(action)), json::field("fields", .JStr(field_names)),
+  ])
+  Ok(json::stringify(.JObj([
+    json::field("allow", .JBool(true)), json::field("item_id", .JStr(effective.id)),
+    json::field("item_ciphertext", .JStr(ciphertexts.get(effective.id).unwrap_or(""))),
+    json::field("requested_id", .JStr(requested)),
+    json::field("requested_ciphertext", .JStr(ciphertexts.get(requested).unwrap_or(""))),
+    json::field("grant", grant), json::field("audit", audit), json::field("blobs", .JArr(blobs)),
+  ])).to_bytes())
+}
+
+pub extern "C" fn validate_browser_decision(input : Ptr, size : Int) -> Ptr = "validate_browser_decision" {
+  let body = bytes_from_ptr(input, size).to_string()
+  ptr_free(input)
+  let request = match json::parse(body) { Ok(value) => value; Err(_) => return response(Err("Invalid browser approval decision")) }
+  response(with_active_vault(fn(vault : String, keys : core::VaultKeys) { authorization_decision(vault, keys, request) }))
+}

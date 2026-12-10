@@ -1,0 +1,51 @@
+pub struct SyncVersion {
+  pub timestamp : Int64
+  pub operation : String
+}
+
+// Vault operation IDs are padded ASCII hex of equal length, like the Gleam ordering.
+fn sync_id_after(candidate : String, current : String) -> Bool {
+  for i in 0..<candidate.length() {
+    let left = candidate.code_unit_at(i)
+    let right = current.code_unit_at(i)
+    if left != right { return left > right }
+  }
+  false
+}
+
+pub fn sync_revision_wins(previous : Option[SyncVersion], timestamp : Int64, operation : String) -> Bool {
+  match previous {
+    Some(version) => timestamp > version.timestamp ||
+      (timestamp == version.timestamp && sync_id_after(operation, version.operation))
+    None => true
+  }
+}
+
+pub enum SyncReplay {
+  ResetSnapshot
+  RemoveItem(String)
+  ApplyRemote(String, SyncMutation)
+  ReplayLocalOutbox
+}
+
+pub fn sync_replay_steps(page : SyncPull, missing_blobs : Array[String]) -> Array[SyncReplay] {
+  let steps : Array[SyncReplay] = []
+  if page.snapshot is Some(snapshot) {
+    steps.push(.ResetSnapshot)
+    for tombstone in snapshot.tombstones { steps.push(.RemoveItem(tombstone.0)) }
+  }
+  for item in missing_blobs { steps.push(.RemoveItem(item)) }
+  if page.snapshot is Some(snapshot) {
+    for change in snapshot.changes { steps.push(.ApplyRemote(change.operation, change.mutation)) }
+    steps.push(.ReplayLocalOutbox)
+  }
+  for change in page.changes { steps.push(.ApplyRemote(change.operation, change.mutation)) }
+  steps
+}
+
+pub fn outbox_item(operation : SyncOperation) -> Option[String] {
+  if operation.mutations.is_empty() { return None }
+  match operation.mutations[0] {
+    .Put(item, _, _) | .Link(item, _, _, _) | .Delete(item) => Some(item),
+  }
+}

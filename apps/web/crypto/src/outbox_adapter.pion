@@ -1,0 +1,131 @@
+import "base64"
+import "crypto"
+import "droppass_core" as core
+import "droppass_vault_service" as service
+import "json"
+
+fn indexed_write(key : Array[json::JsonValue], value : Option[Bytes]) -> json::JsonValue {
+  let payload : json::JsonValue = match value { Some(bytes) => .JStr(base64::encode(bytes)); None => .JNull }
+  .JObj([json::field("key", .JArr(key)), json::field("value", payload)])
+}
+
+fn indexed_queue_edits(
+  vault : String, item : String, id : String, timestamp : Int64,
+  changes : Array[json::JsonValue], outbox : Array[json::JsonValue],
+) -> Result[Array[json::JsonValue], String] {
+  if !service::valid_sync_id(item) || !service::valid_sync_id(id) { return Err("Invalid local sync identifier") }
+  let revision = json::stringify(.JObj([
+    json::field("timestamp", .JInt(timestamp)), json::field("operation", .JStr(id)),
+  ])).to_bytes()
+  let mutations : Array[service::SyncMutation] = []
+  let edits : Array[json::JsonValue] = []
+  let mut remove = false
+  for change in changes {
+    let key = list(change, "key")
+    if key.length() < 3 || json::as_str(key[0]) != Some(vault) || json::as_str(key[2]) != Some(item) {
+      return Err("Invalid local sync key")
+    }
+    match (json::as_str(key[1]), json::as_str(property(change, "value"))) {
+      (Some("items"), Some(record)) => {
+        mutations.push(.Put(item, timestamp, binary(record)?.to_imm()))
+        edits.push(indexed_write(indexed_key(vault, "versions", item, Some("")), Some(revision)))
+      }
+      (Some("items"), None) => {
+        mutations.push(.Delete(item))
+        edits.push(indexed_write(indexed_key(vault, "deleted", item, None), Some("1".to_bytes())))
+        remove = true
+      }
+      (Some("blobs"), Some(encoded)) if key.length() == 4 => {
+        let field = service::sync_string(key[3])?
+        let digest = crypto::sha256_hex(binary(encoded)?)
+        mutations.push(.Link(item, field, timestamp, digest))
+        edits.push(indexed_write(indexed_key(vault, "digests", item, Some(field)), Some(digest.to_bytes())))
+        edits.push(indexed_write(indexed_key(vault, "versions", item, Some(field)), Some(revision)))
+      }
+      _ => (),
+    }
+  }
+  if remove {
+    for row in outbox {
+      let record = IndexedRecord::{ key: list(row, "key"), bytes: Some(binary(text(row, "value"))?) }
+      if indexed_outbox(record)? is Some(prior) && service::outbox_item(prior) == Some(item) {
+        edits.push(indexed_write(record.key, None))
+      }
+    }
+  }
+  let operation = service::SyncOperation::{ after: 0L, id, mutations: mutations.to_imm() }
+  let encoded = json::stringify(service::sync_operation_json(operation)).to_bytes()
+  edits.push(indexed_write(indexed_key(vault, "sync", "clock", None), Some(timestamp.to_string().to_bytes())))
+  edits.push(indexed_write([.JStr(vault), .JStr("outbox"), .JInt(timestamp)], Some(encoded)))
+  Ok(edits)
+}
+
+fn indexed_outbox_plan(vault : String, request : json::JsonValue) -> Result[Bytes, String] {
+  if property(request, "cloud") is .JBool(false) { return Ok("[]".to_bytes()) }
+  let previous = service::sync_int(property(request, "clock"))?
+  let timestamp = service::next_sync_timestamp(service::sync_int(property(request, "now"))?, previous)?
+  let edits = indexed_queue_edits(vault, text(request, "item"), text(request, "operation"), timestamp,
+    list(request, "changes"), list(request, "outbox"))?
+  Ok(json::stringify(.JArr(edits)).to_bytes())
+}
+
+fn indexed_attach_plan(vault : String, keys : core::VaultKeys, request : json::JsonValue) -> Result[Bytes, String] {
+  let now = service::sync_int(property(request, "now"))?
+  let mut clock = service::sync_int(property(request, "clock"))?
+  let blobs : Map[String, json::JsonValue] = Map::new()
+  for blob in list(request, "blobs") {
+    let key = list(blob, "key")
+    if key.length() != 4 || json::as_str(key[0]) != Some(vault) || json::as_str(key[1]) != Some("blobs") {
+      return Err("Invalid local blob key")
+    }
+    blobs.set(json::stringify(.JArr(key)), blob)
+  }
+  let all : Array[json::JsonValue] = []
+  for row in list(request, "items") {
+    let key = list(row, "key")
+    if key.length() != 3 || json::as_str(key[0]) != Some(vault) || json::as_str(key[1]) != Some("items") {
+      return Err("Invalid local item key")
+    }
+    let item = service::sync_string(key[2])?
+    let entry = open_entry(vault, keys, item, text(row, "value"))?
+    let changes = [row]
+    for id in service::item_blob_ids(entry) {
+      let key = indexed_key(vault, "blobs", item, Some(id))
+      guard blobs.get(json::stringify(.JArr(key))) is Some(blob) else { return Err("Encrypted vault blob is missing") }
+      changes.push(blob)
+    }
+    clock = service::next_sync_timestamp(now, clock)?
+    for edit in indexed_queue_edits(vault, item, text(row, "operation"), clock, changes, [])? { all.push(edit) }
+  }
+  all.push(indexed_write([.JStr(vault), .JStr("cloud")], Some("1".to_bytes())))
+  Ok(json::stringify(.JArr(all)).to_bytes())
+}
+
+pub extern "C" fn plan_indexed_attach(input : Ptr, size : Int) -> Ptr = "plan_indexed_attach" {
+  let body = bytes_from_ptr(input, size).to_string()
+  ptr_free(input)
+  let request = match json::parse(body) {
+    Ok(value) => value
+    Err(_) => return response(Err("Invalid local vault synchronization request")),
+  }
+  response(with_active_vault(fn(vault : String, keys : core::VaultKeys) { indexed_attach_plan(vault, keys, request) }))
+}
+
+pub extern "C" fn plan_indexed_outbox(input : Ptr, size : Int) -> Ptr = "plan_indexed_outbox" {
+  let body = bytes_from_ptr(input, size).to_string()
+  ptr_free(input)
+  let request = match json::parse(body) { Ok(value) => value; Err(_) => return response(Err("Invalid IndexedDB journal request")) }
+  response(with_active_vault(fn(vault : String, _ : core::VaultKeys) { indexed_outbox_plan(vault, request) }))
+}
+
+pub extern "C" fn verify_ciphertext_blob(input : Ptr, size : Int) -> Ptr = "verify_ciphertext_blob" {
+  let wire = bytes_from_ptr(input, size)
+  ptr_free(input)
+  if size < 64 { return response(Err("Invalid encrypted blob digest")) }
+  let digest = wire.slice(0, 64).to_string()
+  let payload = wire.slice(64, size)
+  if !service::valid_blob_digest(digest) || crypto::sha256_hex(payload) != digest {
+    return response(Err("Encrypted blob digest does not match"))
+  }
+  response(Ok("".to_bytes()))
+}

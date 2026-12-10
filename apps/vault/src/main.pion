@@ -1,3 +1,4 @@
+import "droppass_vault_service" as vault_service
 import "droppass_local_ipc" as ipc
 import "host"
 import "ui"
@@ -16,13 +17,13 @@ fn with_local_app(
   let catalog = load_catalog(world, dir)?
   let settings = load_settings(world, dir)?
   let listener = ipc::listen_local(world, dir)?
-  let state = Mutex::new(Session::{ catalog, settings, vault: None, access: [], capture: None, capture_generation: 0L, capture_cancel: -1, epoch: 0L, last_activity_us: 0L })
+  let state = Mutex::new(Session::{ catalog, settings, runtime: vault_service::VaultSession::new(), access: [], capture: None, capture_generation: 0L, capture_cancel: -1 })
   let provider_pending = Mutex::new(ProviderPending::{ active: false })
   let lock_changed : Channel[Unit] = Channel::new()
   let sync_changed : Channel[Unit] = Channel::new()
   let sync_stream : Mutex[ActiveSyncStream] = Mutex::new(ActiveSyncStream::{ waker: None })
   let remote_requests : Channel[(ActiveSync, String)] = Channel::new()
-  let answers : Mutex[Map[String, DecisionMailbox]] = Mutex::new(Map::new())
+  let answers : Mutex[vault_service::ApprovalInbox[DecisionMailbox]] = Mutex::new(vault_service::ApprovalInbox::new())
   let (worker, ctx) : (ui::Worker[AppCommand, AppEvent], ui::WorkerCtx[AppCommand, AppEvent]) = ui::Worker::pair()
   scope(world, fn(tasks : Scope) -> Unit {
     spawn(tasks, fn() -> Unit {
@@ -56,7 +57,7 @@ fn with_local_app(
               Ok(Some((epoch, method, endpoint, token))) => spawn(tasks, fn() -> Unit {
                 let result = provider_details(world, method, endpoint, token)
                 state.with_lock(fn(session : Session) -> Unit {
-                  if session.epoch == epoch && provider_probe_input(world, dir, session, id) is Ok(Some((_, current_method, _, current_token)))
+                  if session.runtime.generation == epoch && provider_probe_input(world, dir, session, id) is Ok(Some((_, current_method, _, current_token)))
                     && current_method == method && current_token == token {
                     ctx.emit(.ProviderInspection(id, result))
                   }
@@ -70,11 +71,11 @@ fn with_local_app(
             let admitted = provider_pending.with_lock(fn(busy : ProviderPending) -> Bool { let admitted = !busy.active; busy.active = true; admitted })
             if admitted {
               let request = state.with_lock(fn(session : Session) -> Result[(Int64, Int64, Int), String] {
-                if session.vault.is_none() { return Err("Unlock the vault first") }
+                if session.runtime.current.is_none() { return Err("Unlock the vault first") }
                 discard_capture(world, session)
                 let (reader, writer) = ipc::signal_pipe(world)?
                 session.capture_cancel = writer
-                Ok((session.epoch, session.capture_generation, reader))
+                Ok((session.runtime.generation, session.capture_generation, reader))
               })
               if request is Ok((epoch, generation, cancel)) {
                 emit(.CaptureStatus("opening", ""))
@@ -83,7 +84,7 @@ fn with_local_app(
                   ipc::close_peer(world, cancel)
                   provider_pending.with_lock(fn(busy : ProviderPending) -> Unit { busy.active = false })
                   state.with_lock(fn(session : Session) -> Unit {
-                    if session.epoch == epoch && session.capture_generation == generation {
+                    if session.runtime.generation == epoch && session.capture_generation == generation {
                       ipc::close_peer(world, session.capture_cancel)
                       session.capture_cancel = -1
                       match result {
@@ -102,7 +103,7 @@ fn with_local_app(
           }
           .ConnectCodex(name) => {
             let epoch = state.with_lock(fn(session : Session) -> Option[Int64] {
-              if session.vault.is_some() { Some(session.epoch) } else { None }
+              if session.runtime.current.is_some() { Some(session.runtime.generation) } else { None }
             })
             if epoch is Some(expected) {
               let admitted = provider_pending.with_lock(fn(busy : ProviderPending) -> Bool { let admitted = !busy.active; busy.active = true; admitted })
@@ -112,7 +113,7 @@ fn with_local_app(
                   let result = match codex_connected_draft(world, listener.stop_reader) {
                     Err(error) => Err(error)
                     Ok(draft) => state.with_lock(fn(session : Session) -> Result[Unit, String] {
-                      if session.epoch != expected { return Err("The vault changed while Codex was connecting") }
+                      if session.runtime.generation != expected { return Err("The vault changed while Codex was connecting") }
                       let chosen = name.trim()
                       apply_command(world, dir, session, .Save(ItemDraft::{ ..draft, name: if chosen == "" { draft.name } else { chosen } }),
                         fn(event) { ctx.emit(event) })
@@ -158,11 +159,9 @@ fn with_local_app(
     sync_changed.close()
     remote_requests.close()
     state.with_lock(fn(session : Session) -> Unit {
-      session.epoch += 1L
-      answers.with_lock(fn(boxes : Map[String, DecisionMailbox]) -> Unit {
-        for key in boxes.keys() {
-          if boxes.get(key) is Some(mailbox) { mailbox.channel.close() }
-        }
+      session.runtime.generation += 1L
+      answers.with_lock(fn(boxes : vault_service::ApprovalInbox[DecisionMailbox]) -> Unit {
+        for entry in boxes.drain() { entry.1.channel.close() }
       })
     })
     wake_sync_stream(world, sync_stream)

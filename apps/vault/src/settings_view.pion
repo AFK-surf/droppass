@@ -414,6 +414,7 @@ let COMPACT_AGENTS_WIDTH : Double = 980.0
 fn agents_view(
   parent : view::View, worker : ui::Worker[AppCommand, AppEvent],
   rows : signals::Signal[ImmArray[AgentSummary]], close : () -> Unit, open_item : (String) -> Unit,
+  runtime~ : VaultViewRuntime = desktop_view_runtime(),
 ) -> Unit {
   let narrow = fn() -> Bool { parent.window_w() <= COMPACT_AGENTS_WIDTH }
   let narrow_card_width = fn() -> Option[Double] {
@@ -495,7 +496,7 @@ fn agents_view(
                         } size={13.0} line_height={1.5} color=>{ ui::tree_theme().muted } wrap />
                       <DesktopText text=>{
                           let grants = item.get().grants
-                          let suffix = agent_expiry_summary(grants)
+                          let suffix = agent_expiry_summary(grants, runtime)
                           item_count_label(grants.length()) + " authorized" + suffix
                         } size={13.0} color=>{ ui::tree_theme().muted } />
                     </ui::Col>
@@ -528,7 +529,7 @@ fn agents_view(
                     <DesktopText text=>{ item_count_label(item.get().grants.length()) } size={13.0} color=>{ ui::tree_theme().muted } />
                   </ui::Row>
                   group.each(fn() { item.get().grants.to_array() }, fn(entry : GrantSummary) { entry.id },
-                    fn(row : view::View, entry : signals::Signal[GrantSummary]) -> Unit { grant_row(row, worker, entry, open_item) })
+                    fn(row : view::View, entry : signals::Signal[GrantSummary]) -> Unit { grant_row(row, worker, entry, open_item, runtime) })
                 }} />
               </ui::Show>
             </ui::Col>
@@ -541,7 +542,7 @@ fn agents_view(
 #render_thread
 fn grant_row(
   parent : view::View, worker : ui::Worker[AppCommand, AppEvent], entry : signals::Signal[GrantSummary],
-  open_item : (String) -> Unit,
+  open_item : (String) -> Unit, runtime : VaultViewRuntime,
 ) -> Unit {
   let id = entry.untracked().id
   let options = signals::signal(false)
@@ -569,7 +570,7 @@ fn grant_row(
         let _ = controls.row(view::Live::By(fn() { parent.window_w() > COMPACT_AGENTS_WIDTH }))
         <ui::Col in={controls} gap={2.0} pad_x={9.0} pad_y={5.0} radius={6.0} ref_view={settings_subtle_border}>
           <DesktopText text="RE-ASK" size={10.0} weight={600} color=>{ legacy_text_tertiary() } />
-          <DesktopText text=>{ grant_expiry_text(entry.get().expires_at) } size={13.0} wrap />
+          <DesktopText text=>{ grant_expiry_text(entry.get().expires_at, runtime) } size={13.0} wrap />
         </ui::Col>
         <ui::Row in={controls} align={.Middle}>
           <DesktopText text="Change expiry" size={13.0} />
@@ -612,7 +613,7 @@ fn grant_row(
   </ui::Col>
 }
 
-fn agent_expiry_summary(grants : ImmArray[GrantSummary]) -> String {
+fn agent_expiry_summary(grants : ImmArray[GrantSummary], runtime : VaultViewRuntime) -> String {
   let mut earliest : Option[Int64] = None
   for grant in grants {
     match grant.expires_at {
@@ -624,16 +625,16 @@ fn agent_expiry_summary(grants : ImmArray[GrantSummary]) -> String {
     }
   }
   match earliest {
-    Some(_) => " · next ask " + grant_expiry_text(earliest)
+    Some(_) => " · next ask " + grant_expiry_text(earliest, runtime)
     None => ""
   }
 }
 
-fn grant_expiry_text(deadline : Option[Int64]) -> String {
+fn grant_expiry_text(deadline : Option[Int64], runtime : VaultViewRuntime) -> String {
   match deadline {
     None => "Never"
     Some(time) => {
-      let remaining = time - unix_seconds()
+      let remaining = time - runtime.now_seconds()
       if remaining <= 0L { "Expired" }
       else if remaining < SECONDS_PER_MINUTE { "<1 min" }
       else { (remaining / SECONDS_PER_MINUTE).to_string() + " min" }

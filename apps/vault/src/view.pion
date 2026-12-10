@@ -151,14 +151,20 @@ fn gate_input(parent : view::View, field : ui::Field, label : String, secret : B
 }
 
 #render_thread
-fn gate_sync_choices(parent : view::View, cloud : signals::Signal[Bool]) -> Unit {
+fn gate_sync_choices(parent : view::View, cloud : signals::Signal[Bool], form_width~ : Option[() -> Double] = None) -> Unit {
   <ui::Col in={parent} gap={8.0} ref_view={fn(options : view::View) -> Unit {
     let _ = options.row(view::Live::By(fn() { parent.window_w() > 640.0 }))
     <ui::Col in={options} grow={1.0} min_width={0.0} ref_view={fn(local : view::View) -> Unit {
+      if form_width is Some(width) {
+        let _ = local.width(view::Live::By(fn() { Some(if parent.window_w() > 640.0 { (width() - 8.0) / 2.0 } else { width() }) }))
+      }
       gate_mode_button(local, "Local only", "Use this vault only with local agents on this device.",
         fn() { !cloud.get() }, fn() { cloud.set(false) })
     }} />
     <ui::Col in={options} grow={1.0} min_width={0.0} ref_view={fn(sync : view::View) -> Unit {
+      if form_width is Some(width) {
+        let _ = sync.width(view::Live::By(fn() { Some(if parent.window_w() > 640.0 { (width() - 8.0) / 2.0 } else { width() }) }))
+      }
       gate_mode_button(sync, "Enable sync", "Use this vault with all your local and remote agents.",
         fn() { cloud.get() }, fn() { cloud.set(true) })
     }} />
@@ -188,13 +194,17 @@ fn vault_gate(
   parent : view::View, existing : Bool, worker : ui::Worker[AppCommand, AppEvent],
   manage : () -> Unit, touch_id : () -> Bool,
   vaults : signals::Signal[ImmArray[(String, String)]], active : () -> String, idle_minutes : () -> Int,
-  error : signals::Signal[String],
+  error : signals::Signal[String], browser~ : Bool = false,
 ) -> Unit {
   let mode = signals::signal(if existing { "unlock" } else { "create" })
   let cloud = signals::signal(false)
   let master = ui::Field::new()
   let remote_id = ui::Field::new()
   let compact = fn() -> Bool { parent.window_w() <= COMPACT_WIDTH }
+  let form_width = fn() -> Double {
+    let width = gate_shell_width(parent.window_w())
+    if compact() { width } else { (width - 16.0) * (if existing { 0.55 } else { 0.45 }) }
+  }
   let select = fn(next : String) -> Unit {
     master.set("")
     remote_id.set("")
@@ -252,7 +262,7 @@ fn vault_gate(
                 <DesktopText in={header} text={text} size={if narrow { 20.0 } else { 24.0 }} weight={600} line_height={1.1} wrap />
               })
             }} />
-            <DesktopText size={16.0} line_height={1.5} color=>{ ui::tree_theme().muted } wrap text=>{
+            <DesktopText size={if browser { 13.0 } else { 16.0 }} line_height={1.5} color=>{ ui::tree_theme().muted } wrap text=>{
               match mode.get() {
                 "unlock" => "Enter your master password to open the current vault on this device."
                 "connect" => "Use a Vault ID and master password to connect a synced vault on this device."
@@ -280,16 +290,15 @@ fn vault_gate(
         <ui::Col min_width={0.0} shrink={0.0} gap={10.0} pad={13.0} radius={6.0}
           ref_view={fn(form : view::View) -> Unit {
             settings_subtle_border(form)
-            let _ = form.width(view::Live::By(fn() {
-              let width = gate_shell_width(parent.window_w())
-              Some(if compact() { width } else { (width - 16.0) * (if existing { 0.55 } else { 0.45 }) })
-            }))
+            let _ = form.width(view::Live::By(fn() { Some(form_width()) }))
             form.switch_by(fn() { mode.get() }, fn(section : view::View, current : String) -> Unit {
               let _ = section.gap(view::Live::Is(10.0))
               if current == "connect" { gate_input(section, remote_id, "Vault ID", false, fn(_) {}) }
               gate_input(section, master, "Master password", true, submit)
               if current == "connect" { remote_id.focus() } else { master.focus() }
-              if current == "create" { gate_sync_choices(section, cloud) }
+              if current == "create" {
+                gate_sync_choices(section, cloud, form_width=if browser { Some(fn() { form_width() - 26.0 }) } else { None })
+              }
               if current == "unlock" {
                 <ui::Show in={section} when={touch_id}>
                   <DesktopButton label="Unlock with Touch ID" on_press=>{ let _ = worker.send(.UnlockTouchId) } />
@@ -428,8 +437,8 @@ fn collection_name(filter : ItemFilter) -> String {
   }
 }
 
-fn detail_relative_time(timestamp : Int64) -> String {
-  let minutes = (unix_seconds() - timestamp) / 60L
+fn detail_relative_time(timestamp : Int64, runtime : VaultViewRuntime) -> String {
+  let minutes = (runtime.now_seconds() - timestamp) / 60L
   if minutes < 1L { return "just now" }
   let (count, unit) = if minutes < 60L { (minutes, "minute") }
     else if minutes < 1440L { (minutes / 60L, "hour") }
@@ -450,13 +459,13 @@ fn field_label_upper(label : String) -> String {
 
 #render_thread
 fn detail_field_value(
-  parent : view::View, field : DisplayField, item_id : String,
+  parent : view::View, field : DisplayField, item_id : String, runtime : VaultViewRuntime,
   reveal : signals::Signal[Option[(FieldReadDestination, String, String, String)]],
 ) -> Unit {
   let value = fn() -> (String, Bool) {
     if field.kind == "website_auth" { return (safe_website_preview(field.preview), false) }
     match field.value {
-      Some(displayed) => (if field.kind == "date" { detail_date_display(displayed) } else { displayed }, false)
+      Some(displayed) => (if field.kind == "date" { detail_date_display(displayed, runtime) } else { displayed }, false)
       None => {
         if field.kind == "file" {
           (if field.preview == "" { "File attachment" } else { field.preview }, false)
@@ -538,6 +547,7 @@ fn item_icon_color(item : ItemSummary, opacity : Int) -> Int64 {
 fn item_detail(
   parent : view::View, worker : ui::Worker[AppCommand, AppEvent], item : ItemSummary,
   reveal : signals::Signal[Option[(FieldReadDestination, String, String, String)]], records : signals::Signal[ImmArray[AgentSummary]], activity : signals::Signal[(String, ImmArray[ActivityEvent])], inspection : signals::Signal[(String, Option[Result[ProviderDetails, String]])], edit : () -> Unit, clear : () -> Unit,
+  runtime : VaultViewRuntime,
 ) -> Unit {
   let service = item_icon_service(item)
   let codex_icon = codex_item_icon(item)
@@ -545,7 +555,7 @@ fn item_detail(
     Some(method) => method.service + " · " + method.name
     None => if item.url == "" { "Custom · Custom Secret" } else { service.name + " · Account Login" }
   }
-  let inspect = match desktop_auth_method(item.auth_method) {
+  let inspect = runtime.privileged_http && match desktop_auth_method(item.auth_method) {
     Some(method) => provider_probe_endpoint(method.id).is_some()
     None => false
   }
@@ -561,23 +571,25 @@ fn item_detail(
     }}>
     <ui::Row gap={8.0} align={.Middle} ref_view={fn(toolbar : view::View) -> Unit {
       <ui::Show in={toolbar} when={compact} children={fn(back : view::View) -> Unit {
-        let _ = headless::button(back, fn() { "Back to list" }, fn(_) { clear() },
-          fn(button : view::View, _ : headless::Button) -> Unit {
-            let _ = button.center().min_height(view::Live::Is(Some(28.0)))
-              .padding(view::Live::Is((8.0, 0.0, 8.0, 0.0)))
-            <DesktopText in={button} text="Back to list" size={13.0} weight={500} color=>{ ui::tree_theme().muted } />
-          })
+        detail_toolbar_action(back, "Back to list", clear)
       }} />
       <ui::Spacer in={toolbar} />
-      if !item.trashed { detail_toolbar_action(toolbar, "Edit", edit, icon="Pencil") }
-    }}>
-      <ui::Show when=>{ item.trashed }>
-        <DesktopButton label="Restore" on_press=>{ modify(.Trash(false)); clear() } />
-        <ui::Show when=>{ !confirming.get() }>
-          <DesktopButton label="Delete Forever" on_press=>{ confirming.set(true) } />
-        </ui::Show>
-      </ui::Show>
-    </ui::Row>
+      if item.trashed {
+        <ui::Row in={toolbar} gap={6.0} align={.Middle} ref_view={fn(actions : view::View) -> Unit {
+          detail_toolbar_action(actions, "Restore", fn() { modify(.Trash(false)); clear() })
+          <ui::Show in={actions} when=>{ !confirming.get() } children={fn(delete : view::View) -> Unit {
+            detail_toolbar_action(delete, "Delete Forever", fn() {
+              match runtime.confirm_delete {
+                Some(confirm) => if confirm() { modify(.Delete); clear() }
+                None => confirming.set(true)
+              }
+            }, danger=true)
+          }} />
+        }} />
+      } else {
+        detail_toolbar_action(toolbar, "Edit", edit, icon="Pencil")
+      }
+    }} />
     <ui::Scroll children={fn(content : view::View) -> Unit {
       <ui::Col in={content} gap={12.0} ref_view={fn(body : view::View) -> Unit {
         let _ = body.width(view::Live::By(fn() {
@@ -603,7 +615,7 @@ fn item_detail(
             fn() { modify(.Favorite(!item.favorite)) }, filled=item.favorite)
         }} />
         if item.auth_method == Some("openai-codex-oauth") {
-          <ui::Col ref_view={fn(usage : view::View) -> Unit { codex_detail_usage(usage, item) }} />
+          <ui::Col ref_view={fn(usage : view::View) -> Unit { codex_detail_usage(usage, item, runtime) }} />
         }
         <ui::Col bg_by=>{ ui::tree_theme().border }
           ref_view={fn(rule : view::View) -> Unit { let _ = rule.height(view::Live::Is(Some(1.0))) }} />
@@ -629,7 +641,7 @@ fn item_detail(
                       <DesktopText in={link} text={target} size={13.0} line_height={1.45} color=>{ ui::tree_theme().accent } wrap />
                     })
                 } else {
-                  detail_field_value(actions, field, item.id, reveal)
+                  detail_field_value(actions, field, item.id, runtime, reveal)
                 }
                 let hovering = fn() { actions.pointer_within() || parent.window_w() <= COMPACT_WIDTH }
                 <ui::Row in={actions} gap={2.0} ref_view={fn(controls : view::View) -> Unit {
@@ -703,7 +715,7 @@ fn item_detail(
                     <ui::Col grow={1.0} min_width={0.0}>
                       <DesktopText text={grant.reason} size={12.0} color=>{ ui::tree_theme().muted } wrap />
                     </ui::Col>
-                    <DesktopText text={"used " + detail_relative_time(grant.last_used_at)} size={11.0} color=>{ legacy_text_tertiary() } />
+                    <DesktopText text={"used " + detail_relative_time(grant.last_used_at, runtime)} size={11.0} color=>{ legacy_text_tertiary() } />
                   </ui::Row>
                 </ui::Col>
               }
@@ -739,7 +751,7 @@ fn item_detail(
                   }
                   <ui::Row in={event} gap={8.0} align={.Middle}>
                     <DesktopText text={row.action} size={12.0} wrap />
-                    <DesktopText text={detail_relative_time(row.time)} size={11.0} color=>{ legacy_text_tertiary() } />
+                    <DesktopText text={detail_relative_time(row.time, runtime)} size={11.0} color=>{ legacy_text_tertiary() } />
                   </ui::Row>
                   if row.fields != "" {
                     <DesktopText in={event} text={row.fields} size={11.0} color=>{ legacy_text_tertiary() } />
@@ -755,7 +767,7 @@ fn item_detail(
           }}>
             <ui::Col bg_by={legacy_border_subtle}
               ref_view={fn(rule : view::View) -> Unit { let _ = rule.height(view::Live::Is(Some(1.0))) }} />
-            <DesktopText text={"Last edited " + detail_relative_time(item.updated_at)} size={11.0} color=>{ legacy_text_tertiary() } />
+            <DesktopText text={"Last edited " + detail_relative_time(item.updated_at, runtime)} size={11.0} color=>{ legacy_text_tertiary() } />
           </ui::Col>
         </ui::Show>
       </ui::Col>
@@ -944,6 +956,7 @@ fn vault_content(
   reveal : signals::Signal[Option[(FieldReadDestination, String, String, String)]], vault_name : () -> String, vault_id : () -> String, filter : signals::Signal[ItemFilter], active : signals::Signal[String],
   manage : () -> Unit, settings : () -> Unit, agents : () -> Unit, setup : () -> Unit, sync_status : () -> (String, String),
   initial_method~ : String = "",
+  runtime~ : VaultViewRuntime = desktop_view_runtime(),
 ) -> Unit {
   let editing = signals::signal(initial_method != "")
   let inline_draft = signals::signal(false)
@@ -1103,8 +1116,8 @@ fn vault_content(
         }, fn(node : view::View, state : (Option[ItemSummary], Bool)) -> Unit {
           let _ = node.fill()
           match state {
-            (Some(item), true) => editor(node, worker, editing, draft_inspection, connections, Some(item), inline_draft, reveal)
-            (Some(item), false) => item_detail(node, worker, item, reveal, records, activity, inspection, fn() { editing.set(true); reveal.set(None) }, clear)
+            (Some(item), true) => editor(node, worker, editing, draft_inspection, connections, Some(item), inline_draft, reveal, runtime=runtime)
+            (Some(item), false) => item_detail(node, worker, item, reveal, records, activity, inspection, fn() { editing.set(true); reveal.set(None) }, clear, runtime)
             _ => {
               <ui::Col in={node} fill center>
                 <ui::Col pad={16.0} radius={8.0} bg_by=>{ ui::tree_theme().bg }>
@@ -1161,12 +1174,12 @@ fn vault_content(
           .says(view::Live::Is(Some(view::said(.Button, label="Dismiss new secret"))))
           .on_press(fn() { editing.set(false) })
       }} />
-      editor(overlay, worker, editing, draft_inspection, connections, None, inline_draft, reveal, initial_method=initial_method)
+      editor(overlay, worker, editing, draft_inspection, connections, None, inline_draft, reveal, initial_method=initial_method, runtime=runtime)
     }} />
 }
 
 #render_thread
-fn build_view(root : view::View, worker : ui::Worker[AppCommand, AppEvent]) -> Unit {
+pub fn build_view(root : view::View, worker : ui::Worker[AppCommand, AppEvent], runtime~ : VaultViewRuntime = desktop_view_runtime()) -> Unit {
   let filter = signals::signal(ItemFilter::All)
   let active_item = signals::signal("")
   let activity : signals::Signal[(String, ImmArray[ActivityEvent])] = signals::signal(("", []))
@@ -1240,7 +1253,7 @@ fn build_view(root : view::View, worker : ui::Worker[AppCommand, AppEvent]) -> U
 
   let present = fn(pending : Prompt) -> Unit {
     prompt.set(Some(pending))
-    if ui::windows_here() {
+    if runtime.native_approval_window && ui::windows_here() {
       let window = ui::window_open_spec(ui::WindowSpec::new(
         what=pending.request_id, title="Droppass Authorization", w=440.0, h=620.0,
       ))
@@ -1376,7 +1389,7 @@ fn build_view(root : view::View, worker : ui::Worker[AppCommand, AppEvent]) -> U
               <DesktopText text="Opening vault…" />
             </ui::Col>
           },
-          "vault" => vault_content(node, worker, items, agents, activity, inspection, draft_inspection, connections, reveal, vault_name, vault_id, filter, active_item, open_manager, open_settings, open_agents, open_setup, current_sync),
+          "vault" => vault_content(node, worker, items, agents, activity, inspection, draft_inspection, connections, reveal, vault_name, vault_id, filter, active_item, open_manager, open_settings, open_agents, open_setup, current_sync, runtime=runtime),
           "agents" | "settings" => {
             let is_unlocked = unlocked.untracked()
             <ui::Row in={node} fill>
@@ -1394,13 +1407,17 @@ fn build_view(root : view::View, worker : ui::Worker[AppCommand, AppEvent]) -> U
                     filter.set(.All)
                     active_item.set(id)
                     agents_open.set(false)
-                  })
+                  }, runtime=runtime)
                 }
               }} />
             </ui::Row>
           },
-          "locked" => vault_gate(node, true, worker, open_settings, fn() { touch_id.get() }, vaults, vault_id, fn() { settings.get().auto_lock_minutes }, error),
-          "new" => vault_gate(node, false, worker, open_settings, fn() { false }, vaults, vault_id, fn() { settings.get().auto_lock_minutes }, error),
+          "locked" | "new" => {
+            let browser = runtime.confirm_delete.is_some()
+            if browser { let _ = node.height(view::Live::By(fn() { Some(node.window_h()) })) }
+            vault_gate(node, stage == "locked", worker, open_settings, fn() { touch_id.get() }, vaults, vault_id,
+              fn() { settings.get().auto_lock_minutes }, error, browser=browser)
+          },
           _ => match prompt.untracked() {
             Some(pending) => approval_dialog(node, pending, answer)
             None => ()

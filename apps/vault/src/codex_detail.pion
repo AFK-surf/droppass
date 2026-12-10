@@ -19,22 +19,22 @@ fn field_seconds(item : ItemSummary, key : String) -> Int64 {
   date_seconds(item_inline_field(item, key)).unwrap_or(0L)
 }
 
-fn remaining_reset_label(reset : Int64) -> String {
+fn remaining_reset_label(reset : Int64, now : Int64) -> String {
   if reset <= 0L { return "" }
-  let seconds = reset - unix_seconds()
+  let seconds = reset - now
   if seconds <= 0L { return "now" }
   if seconds < 60L { return "<1m" }
   short_date_distance(seconds)
 }
 
-fn codex_combined_date(timestamp : Int64) -> String {
-  let relative = remaining_reset_label(timestamp)
+fn codex_combined_date(timestamp : Int64, runtime : VaultViewRuntime) -> String {
+  let relative = remaining_reset_label(timestamp, runtime.now_seconds())
   if relative == "" { return "" }
-  let absolute = local_absolute_date(timestamp, false)
+  let absolute = runtime.absolute_date(timestamp, false)
   if absolute == "" { relative } else { relative + " · " + absolute }
 }
 
-fn codex_detail_window(item : ItemSummary, key : String, fallback : String) -> (String, String, String) {
+fn codex_detail_window(item : ItemSummary, key : String, fallback : String, runtime : VaultViewRuntime) -> (String, String, String) {
   let used = item_inline_field(item, key + "_used_percent")
   let span = field_seconds(item, key + "_window_seconds")
   let (label, percent) = match json::parse(used) {
@@ -42,7 +42,7 @@ fn codex_detail_window(item : ItemSummary, key : String, fallback : String) -> (
     Ok(.JFloat(value)) => codex_quota_label(value, span, fallback)
     _ => (fallback, "")
   }
-  (label, percent, codex_combined_date(field_seconds(item, key + "_reset_at")))
+  (label, percent, codex_combined_date(field_seconds(item, key + "_reset_at"), runtime))
 }
 
 #render_thread
@@ -58,11 +58,11 @@ fn codex_usage_cell(parent : view::View, row : (String, String, String)) -> Unit
 }
 
 #render_thread
-fn codex_detail_usage(parent : view::View, item : ItemSummary) -> Unit {
+fn codex_detail_usage(parent : view::View, item : ItemSummary, runtime : VaultViewRuntime) -> Unit {
   let balance = item_inline_field(item, "credits_balance")
   let last = field_seconds(item, "last_usage_sync_at")
-  let primary = codex_detail_window(item, "primary", "5h")
-  let secondary = codex_detail_window(item, "secondary", "Weekly")
+  let primary = codex_detail_window(item, "primary", "5h", runtime)
+  let secondary = codex_detail_window(item, "secondary", "Weekly", runtime)
   if balance == "" && last <= 0L && primary.1 == "" && primary.2 == "" && secondary.1 == "" && secondary.2 == "" { return }
   let cells : Array[(String, String, String)] = []
   for row in [("Credits", balance, ""), primary, secondary] {
@@ -76,7 +76,7 @@ fn codex_detail_usage(parent : view::View, item : ItemSummary) -> Unit {
       <DesktopText text="usage" size={11.0} color=>{ legacy_text_tertiary() } />
       <ui::Spacer />
       if last > 0L {
-        <DesktopText text={field_label_upper("Synced " + codex_combined_date(last))} size={10.0} weight={600} tracking={0.08} color=>{ legacy_text_tertiary() } />
+        <DesktopText text={field_label_upper("Synced " + codex_combined_date(last, runtime))} size={10.0} weight={600} tracking={0.08} color=>{ legacy_text_tertiary() } />
       }
     </ui::Row>
     <ui::Col ref_view={fn(grid : view::View) -> Unit {

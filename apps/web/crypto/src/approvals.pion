@@ -1,0 +1,141 @@
+import "base64"
+import "cbor"
+import "droppass_core" as core
+import "droppass_vault_service" as service
+import "json"
+
+fn signed_request(id : String, keys : core::VaultKeys, request : json::JsonValue) -> Result[(Bytes, core::RemotePacket, core::RemoteTranscript), String] {
+  let now = json::as_int(property(request, "now")).unwrap_or(0L)
+  let expires = json::as_int(property(request, "expires")).unwrap_or(0L)
+  if expires < 0L || !service::remote_approval_live(expires as UInt64, now) {
+    return Err("Remote approval expired")
+  }
+  let request_id = text(request, "request_id")
+  let data = binary(text(request, "bootstrap"))?
+  let bootstrap = match core::local_wire_decode(data) {
+    Ok(.Array(parts)) if parts.length() == 6 => parts
+    _ => return Err("Invalid vault signing record"),
+  }
+  let seed = core::open_bootstrap_signing_seed(id, keys, bootstrap[4])?
+  let ciphertext = binary(text(request, "packet"))?
+  let plain = match core::open_remote_packet(id, request_id, expires as UInt64, seed, ciphertext) {
+    Ok(data) => data
+    Err(_) => return Err("Could not authenticate the encrypted remote request"),
+  }
+  let packet = match core::decode_remote_packet(plain) {
+    Ok(value) => value
+    Err(_) => return Err("Invalid signed remote request"),
+  }
+  let signed = match core::verify_remote_transcript(packet.transcript, packet.signature, packet.agent_key) {
+    Ok(value) => value
+    Err(_) => return Err("Invalid signed remote approval"),
+  }
+  if signed.vault_id != id || signed.request_id != request_id || signed.expires_at != expires as UInt64 {
+    return Err("The signed request targets a different vault or request")
+  }
+  Ok((seed, packet, signed))
+}
+
+fn approval_summary(packet : core::RemotePacket, signed : core::RemoteTranscript) -> Result[Bytes, String] {
+  let fields : Array[json::JsonValue] = []
+  let (operation, item, by_id) = match signed.request.operation {
+    .Status => ("status", "", false)
+    .Metadata(item, by_id) => ("metadata", item, by_id)
+    .Blob(item, keys) => {
+      for key in keys { fields.push(.JStr(key)) }
+      ("blob", item, true)
+    }
+  }
+  Ok(json::stringify(.JObj([
+    json::field("id", .JStr(signed.request_id)),
+    json::field("agent", .JStr(signed.request.agent_name)),
+    json::field("fingerprint", .JStr(core::agent_fingerprint(packet.agent_key))),
+    json::field("description", .JStr(signed.request.agent_description)),
+    json::field("reason", .JStr(signed.request.reason)),
+    json::field("operation", .JStr(operation)),
+    json::field("item", .JStr(item)), json::field("by_id", .JBool(by_id)),
+    json::field("fields", .JArr(fields)),
+    json::field("read_records", .JBool(operation != "status")),
+  ])).to_bytes())
+}
+
+fn selected_entry(id : String, keys : core::VaultKeys, request : json::JsonValue, target : String, by_id : Bool) -> Result[core::SecretEntry, String] {
+  let item = open_entry(id, keys, text(request, "item_id"), text(request, "item_ciphertext"))?
+  if item.trashed { return Err("The selected item is in Trash") }
+  if if by_id { item.id == target } else { item.name == target } { return Ok(item) }
+  let original = open_entry(id, keys, text(request, "requested_id"), text(request, "requested_ciphertext"))?
+  if original.trashed || (if by_id { original.id != target } else { original.name != target }) ||
+    item.auth_method.is_none() || item.auth_method != original.auth_method {
+    return Err("The selected item no longer matches the request")
+  }
+  Ok(item)
+}
+
+fn approved_value(id : String, keys : core::VaultKeys, request : json::JsonValue, operation : core::LocalOperation) -> Result[cbor::CborValue, String] {
+  match operation {
+    .Status => Ok(.Text("Vault unlocked"))
+    .Metadata(target, by_id) => Ok(core::entry_value(selected_entry(id, keys, request, target, by_id)?))
+    .Blob(target, fields) => {
+      let item = selected_entry(id, keys, request, target, true)?
+      let supplied = property(request, "blob_ciphertexts")
+      let values : Array[cbor::CborValue] = []
+      for key in fields {
+        let mut blob = ""
+        for field in item.fields {
+          if field.key == key && field.value is .BlobReference(id) { blob = id; break }
+        }
+        if blob == "" { return Err("Requested field does not exist") }
+        let ciphertext = text(supplied, blob)
+        values.push(.Array([.Text(key), .Bytes(open_bytes(id, keys, .Blob, item.id, blob, ciphertext)?)]))
+      }
+      Ok(.Array(values))
+    }
+  }
+}
+
+fn approval_reply(id : String, keys : core::VaultKeys, request : json::JsonValue) -> Result[Bytes, String] {
+  let (seed, packet, signed) = signed_request(id, keys, request)?
+  let decision = if property(request, "allow") is .JBool(true) {
+    approved_value(id, keys, request, signed.request.operation)
+  } else { Err("Authorization denied or expired") }
+  let value : cbor::CborValue = match decision {
+    Ok(data) => .Array([.Text("ok"), data])
+    Err(message) => .Array([.Text("error"), .Text(message)])
+  }
+  let plain = match core::local_wire_encode(value) {
+    Ok(data) => data
+    Err(_) => return Err("Could not encode the approval"),
+  }
+  let random = binary(text(request, "random"))?
+  if random.length() != 64 + core::RECORD_NONCE_BYTES { return Err("Invalid approval randomness") }
+  let secured = match core::seal_remote_response(signed, packet.transcript, packet.signature, seed, plain,
+    random.slice(0, 32), random.slice(32, 64), random.slice(64, random.length())) {
+    Ok(value) => value
+    Err(_) => return Err("Could not sign and encrypt remote approval"),
+  }
+  match core::encode_remote_envelope(secured) {
+    Ok(packet) => Ok(packet)
+    Err(_) => Err("Could not encode the encrypted approval")
+  }
+}
+
+fn approval_command(input : Ptr, size : Int, reply : Bool) -> Ptr {
+  let body = bytes_from_ptr(input, size).to_string()
+  ptr_free(input)
+  let request = match json::parse(body) { Ok(value) => value; Err(_) => return response(Err("Invalid approval request")) }
+  response(with_active_vault(fn(id : String, keys : core::VaultKeys) -> Result[Bytes, String] {
+    if reply { approval_reply(id, keys, request) }
+    else {
+      let (_, packet, signed) = signed_request(id, keys, request)?
+      approval_summary(packet, signed)
+    }
+  }))
+}
+
+pub extern "C" fn open_approval(input : Ptr, size : Int) -> Ptr = "open_approval" {
+  approval_command(input, size, false)
+}
+
+pub extern "C" fn answer_approval(input : Ptr, size : Int) -> Ptr = "answer_approval" {
+  approval_command(input, size, true)
+}

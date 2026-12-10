@@ -1,0 +1,115 @@
+import "droppass_vault_service" as service
+import "json"
+
+fn commit_browser_vault(session : service::VaultSession[BrowserVault], request : json::JsonValue) -> Result[Unit, String] {
+  staged_vault.with_lock(fn(staging : BrowserVaultStaging) -> Result[Unit, String] {
+    guard staging.candidate is Some(vault) else { return Err("No vault is ready to install") }
+    staging.candidate = None
+    vault.cloud = json::as_bool(property(request, "cloud")).unwrap_or(false)
+    session.install(vault, 0L)
+    Ok(())
+  })
+}
+
+fn browser_session(session : service::VaultSession[BrowserVault], request : json::JsonValue) -> Result[Bytes, String] {
+  let kind = text(request, "kind")
+  if kind == "load" { configure_approvals(request)? }
+  if kind == "commit" { commit_browser_vault(session, request)? }
+  let snapshot = match session.current {
+    None if kind == "status" || kind == "load" || kind == "transport" => json::JsonValue::JNull
+    None => return Err("Unlock the vault first")
+    Some(vault) if kind == "transport" && !vault.cloud => .JNull
+    Some(vault) => {
+      match kind {
+        "status" | "load" | "commit" | "transport" => ()
+        "cloud" => vault.cloud = true
+        "sync_result" => vault.sync_error = text(request, "error")
+        _ => return Err("Invalid browser session event"),
+      }
+      .JObj([
+        json::field("id", .JStr(vault.id)),
+        json::field("bearer", .JStr(vault.bearer)),
+        json::field("cloud", .JBool(vault.cloud)),
+        json::field("syncError", .JStr(vault.sync_error)),
+      ])
+    }
+  }
+  Ok(json::stringify(snapshot).to_bytes())
+}
+
+pub extern "C" fn vault_browser_session(input : Ptr, size : Int) -> Ptr = "vault_browser_session" {
+  let body = bytes_from_ptr(input, size).to_string()
+  ptr_free(input)
+  let request = match json::parse(body) {
+    Ok(value) => value
+    Err(_) => return response(Err("Invalid browser session event")),
+  }
+  response(active_vault.with_lock(fn(session : service::VaultSession[BrowserVault]) { browser_session(session, request) }))
+}
+
+fn browser_setup_plan(request : json::JsonValue) -> Result[Bytes, String] {
+  let setup : service::VaultSetup = match text(request, "kind") {
+    "create" => .Create(false)
+    "create-cloud" => .Create(true)
+    "connect" => .Connect(text(request, "id").trim())
+    "unlock" => .Unlock(text(request, "id"), json::as_bool(property(request, "cloud")).unwrap_or(false))
+    _ => return Err("Invalid vault setup command"),
+  }
+  let plan = service::plan_vault_setup(setup)?
+  let (source, id) = match plan.source {
+    .Generate => ("generate", "")
+    .Download(id) => ("download", id)
+    .ReadLocal(id) => ("read-local", id),
+  }
+  Ok(json::stringify(.JObj([
+    json::field("source", .JStr(source)), json::field("id", .JStr(id)),
+    json::field("cloud", .JBool(plan.cloud)), json::field("register", .JBool(plan.register)),
+    json::field("persist", .JBool(plan.persist)), json::field("synchronize", .JBool(plan.synchronize)),
+  ])).to_bytes())
+}
+
+pub extern "C" fn vault_setup_plan(input : Ptr, size : Int) -> Ptr = "vault_setup_plan" {
+  let body = bytes_from_ptr(input, size).to_string()
+  ptr_free(input)
+  let request = match json::parse(body) {
+    Ok(value) => value
+    Err(_) => return response(Err("Invalid vault setup command")),
+  }
+  response(browser_setup_plan(request))
+}
+
+fn browser_command_effect(session : service::VaultSession[BrowserVault], request : json::JsonValue) -> Result[Bytes, String] {
+  let command = text(request, "kind")
+  let effect = match command {
+    "load" => "load"
+    "touch" => "touch"
+    "create" | "create-cloud" | "connect" => "open"
+    "unlock" => "open-saved"
+    "lock" => "lock"
+    "decide" => "respond"
+    _ => {
+      guard session.current is Some(vault) else { return Err("Unlock the vault first") }
+      match command {
+        "enable-sync" => if vault.cloud { "register" } else { "register-and-attach" }
+        "sync" => "sync"
+        "read" => "read"
+        "activity" => "activity"
+        "grant-list" | "grant-revoke-agent" | "grant-revoke" | "grant-expire" => "authorizations"
+        "save" | "favorite" | "trash" => "write"
+        "delete" => "erase"
+        _ => return Err("Unsupported vault command"),
+      }
+    }
+  }
+  Ok(json::stringify(.JStr(effect)).to_bytes())
+}
+
+pub extern "C" fn vault_command_effect(input : Ptr, size : Int) -> Ptr = "vault_command_effect" {
+  let body = bytes_from_ptr(input, size).to_string()
+  ptr_free(input)
+  let request = match json::parse(body) {
+    Ok(value) => value
+    Err(_) => return response(Err("Invalid browser vault command")),
+  }
+  response(active_vault.with_lock(fn(session : service::VaultSession[BrowserVault]) { browser_command_effect(session, request) }))
+}

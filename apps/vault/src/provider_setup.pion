@@ -164,12 +164,13 @@ fn provider_setup_view(
   parent : view::View, worker : ui::Worker[AppCommand, AppEvent],
   method : DesktopAuthMethod, config : ProviderSetup, name : ui::Field, token : ui::Field,
   back : () -> Unit, close : () -> Unit, inspection : DraftInspectionView,
+  privileged_http~ : Bool = true,
 ) -> Unit {
   let identifier = ui::Field::new()
   let github = method.id == "github-pat"
   let classic = signals::signal(false)
   let request : signals::Signal[Int] = signals::signal(0)
-  let can_validate = provider_probe_endpoint(method.id).is_some()
+  let can_validate = privileged_http && provider_probe_endpoint(method.id).is_some()
   let result = fn() -> Option[Result[String, String]] {
     match inspection.result.get() {
       Some((id, value)) if id == request.get() => Some(value)
@@ -263,7 +264,13 @@ fn provider_setup_view(
         let label = if !github { "Open setup page" }
           else if use_classic { "Create Personal Access Token (Classic) on GitHub" }
           else { "Create Fine-grained Token on GitHub" }
-        connection_link(link, label, "ExternalLink", fn() { let _ = worker.send(.OpenProviderSetup(method.id, use_classic)) })
+        connection_link(link, label, "ExternalLink", fn() {
+          if privileged_http {
+            let _ = worker.send(.OpenProviderSetup(method.id, use_classic))
+          } else {
+            let _ = ui::open_url(provider_setup_url(method, use_classic))
+          }
+        })
       })
     }} />
     <ui::Col gap={5.0} ref_view={fn(row : view::View) -> Unit {

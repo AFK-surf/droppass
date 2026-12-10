@@ -1,4 +1,5 @@
 import "cbor"
+import "droppass_vault_service" as vault_service
 import "droppass_core" as core
 import "droppass_local_ipc" as ipc
 import "ui"
@@ -10,23 +11,21 @@ extern "C" fn unix_seconds() -> Int64 = "droppass_unix_seconds"
 struct Session {
   mut catalog : VaultCatalog
   mut settings : DesktopSettings
-  mut vault : Option[UnlockedVault]
-  mut access : Array[LocalGrant]
+  runtime : vault_service::VaultSession[UnlockedVault]
+  mut access : Array[core::AuthorizationRecord]
   mut capture : Option[ItemDraft]
   mut capture_generation : Int64
   mut capture_cancel : Int
-  mut epoch : Int64
-  mut last_activity_us : Int64
 }
 
 #derive(Eq)
-enum FieldReadDestination {
+pub enum FieldReadDestination {
   Detail
   Editor
   Clipboard
 }
 
-enum AppCommand {
+pub enum AppCommand {
   Load
   Unlock(String)
   UnlockTouchId
@@ -61,7 +60,7 @@ enum AppCommand {
 }
 
 #derive(Eq)
-struct Prompt {
+pub struct Prompt {
   request_id : String
   agent : String
   agent_fingerprint : String
@@ -78,7 +77,7 @@ struct Prompt {
 }
 
 #derive(Eq)
-struct PromptItem {
+pub struct PromptItem {
   id : String
   name : String
   icon : String
@@ -116,7 +115,7 @@ struct AgentSummary {
 }
 
 #derive(Eq)
-struct DisplayField {
+pub struct DisplayField {
   key : String
   label : String
   kind : String
@@ -125,7 +124,7 @@ struct DisplayField {
 }
 
 #derive(Eq)
-struct ItemSummary {
+pub struct ItemSummary {
   id : String
   auth_method : Option[String]
   name : String
@@ -138,14 +137,14 @@ struct ItemSummary {
   fields : ImmArray[DisplayField]
 }
 
-enum ItemChange {
+pub enum ItemChange {
   Edit(ItemDraft)
   Favorite(Bool)
   Trash(Bool)
   Delete
 }
 
-enum AppEvent {
+pub enum AppEvent {
   VaultReady(Bool, Bool)
   SyncStatus(String, String)
   Vaults(String, ImmArray[(String, String)])
@@ -166,7 +165,7 @@ enum AppEvent {
   Finished(String)
 }
 
-enum Decision {
+pub enum Decision {
   Allow(String, ImmArray[String])
   Deny(String)
 }
@@ -211,12 +210,10 @@ fn installed_session(
   let grants = load_grants(world, dir, vault)?
   let synced = sync_server_for(world, dir)?.is_some()
   refresh(world, dir, vault, emit)?
-  session.epoch += 1L
   discard_capture(world, session)
-  session.vault = Some(vault)
+  session.runtime.install(vault, clock_monotonic_us())
   session.access = grants
   emit(.Agents(summarize_agents(grants)))
-  session.last_activity_us = clock_monotonic_us()
   emit(.SyncStatus(if synced { "SYNCING" } else { "LOCAL ONLY" }, ""))
   emit(.VaultReady(true, true))
   Ok(())
@@ -245,9 +242,8 @@ fn discard_capture(world : World, session : Session) -> Unit {
 }
 
 fn clear_session(world : World, session : Session, emit : (AppEvent) -> Unit) -> Unit {
-  session.epoch += 1L
   discard_capture(world, session)
-  session.vault = None
+  session.runtime.clear()
   session.access = []
   emit(.Items([]))
   emit(.Agents([]))
@@ -280,7 +276,7 @@ fn apply_command(
       emit(.SettingsLoaded(session.settings))
       emit_catalog(session.catalog, emit)
       emit(.TouchIdAvailable(touch_id_available(world, session.catalog.active)))
-      emit(.VaultReady(session.catalog.active != "", session.vault is Some(_)))
+      emit(.VaultReady(session.catalog.active != "", session.runtime.current is Some(_)))
     }
     .Create(name, password) => {
       let (catalog, vault) = add_local_vault(world, root, session.catalog, name, password)?
@@ -291,45 +287,32 @@ fn apply_command(
       prepare_touch_id(world, vault, emit)
     }
     .LoadActivity(item) => {
-      if session.vault is Some(vault) {
+      if session.runtime.current is Some(vault) {
         let dir = active_directory(root, session)?
         emit(.ActivityLoaded(item, load_activity(world, dir, vault, item)?))
       }
     }
     .LoadAgents => emit(.Agents(summarize_agents(session.access))),
-    .RevokeAgent(agent) => change_grants(world, root, session, emit, fn(record : LocalGrant) {
-      if record.grant.agent == agent { None } else { Some(record) }
-    })?
-    .RevokeGrant(id) => change_grants(world, root, session, emit, fn(record : LocalGrant) {
-      if record.id == id { None } else { Some(record) }
-    })?
+    .RevokeAgent(agent) => change_grants(world, root, session, emit, .RevokeAgent(agent))?
+    .RevokeGrant(id) => change_grants(world, root, session, emit, .RevokeGrant(id))?
     .ExpireGrant(id, choice) => {
       let now = unix_seconds()
       if now < 0L { return Err("Could not read the system clock") }
-      let deadline = match choice {
-        None => Some(now)
-        Some(minutes) => {
-          if !supported_timeout(minutes) { return Err("Invalid authorization expiry") }
-          grant_expiry(now, minutes)
-        }
-      }
-      change_grants(world, root, session, emit, fn(record : LocalGrant) {
-        if record.id != id { return Some(record) }
-        Some(LocalGrant::{ ..record, grant: core::Grant::{ ..record.grant, expires_at: deadline } })
-      })?
+      let deadline = vault_service::approval_expiry_choice(now, choice)?
+      change_grants(world, root, session, emit, .SetExpiry(id, deadline))?
     }
     .Settings(settings) => {
       session.settings = save_settings(world, root, settings)?
-      session.last_activity_us = clock_monotonic_us()
+      session.runtime.touch(clock_monotonic_us())
       emit(.SettingsLoaded(session.settings))
     }
     .RenameVault(name) => {
-      if session.vault.is_none() { return Err("Unlock the vault first") }
+      if session.runtime.current.is_none() { return Err("Unlock the vault first") }
       session.catalog = rename_local_vault(world, root, session.catalog, name)?
       emit_catalog(session.catalog, emit)
     }
     .RemoveVault(confirmation) => {
-      if session.vault.is_none() { return Err("Unlock the vault first") }
+      if session.runtime.current.is_none() { return Err("Unlock the vault first") }
       let next = remove_local_vault(world, root, session.catalog, confirmation)?
       session.catalog = next
       clear_session(world, session, emit)
@@ -354,16 +337,16 @@ fn apply_command(
       prepare_touch_id(world, vault, emit)
     }
     .Save(draft) => {
-      let vault = match session.vault { Some(vault) => vault; None => return Err("Unlock the vault first") }
+      let vault = match session.runtime.current { Some(vault) => vault; None => return Err("Unlock the vault first") }
       let dir = active_directory(root, session)?
       let _ = save_item(world, dir, vault, draft, None)?
-      session.last_activity_us = clock_monotonic_us()
+      session.runtime.touch(clock_monotonic_us())
       refresh(world, dir, vault, emit)?
     }
     .ModifyItem(id, change) => {
-      let vault = match session.vault { Some(vault) => vault; None => return Err("Unlock the vault first") }
+      let vault = match session.runtime.current { Some(vault) => vault; None => return Err("Unlock the vault first") }
       let dir = active_directory(root, session)?
-      let entry = match resolve_item(list_items(world, dir, vault)?, id, true) {
+      let entry = match vault_service::resolve_item(list_items(world, dir, vault)?, id, true) {
         Some(item) => item
         None => return Err("Item not found")
       }
@@ -373,34 +356,34 @@ fn apply_command(
         .Trash(trashed) => update_item(world, dir, vault, core::SecretEntry::{ ..entry, trashed })?
         .Delete => delete_item(world, dir, vault, entry)?
       }
-      session.last_activity_us = clock_monotonic_us()
+      session.runtime.touch(clock_monotonic_us())
       refresh(world, dir, vault, emit)?
     }
     .ExportAttachment(id, field, folder) => {
-      let vault = match session.vault { Some(vault) => vault; None => return Err("Unlock the vault first") }
+      let vault = match session.runtime.current { Some(vault) => vault; None => return Err("Unlock the vault first") }
       let dir = active_directory(root, session)?
-      let entry = match resolve_item(list_items(world, dir, vault)?, id, true) {
+      let entry = match vault_service::resolve_item(list_items(world, dir, vault)?, id, true) {
         Some(item) => item
         None => return Err("Item not found")
       }
       export_attachment(world, dir, vault, entry, field, folder)?
-      session.last_activity_us = clock_monotonic_us()
+      session.runtime.touch(clock_monotonic_us())
     }
     .ReadItemField(id, field, destination) => {
-      let vault = match session.vault { Some(vault) => vault; None => return Err("Unlock the vault first") }
+      let vault = match session.runtime.current { Some(vault) => vault; None => return Err("Unlock the vault first") }
       let dir = active_directory(root, session)?
-      let entry = match resolve_item(list_items(world, dir, vault)?, id, true) {
+      let entry = match vault_service::resolve_item(list_items(world, dir, vault)?, id, true) {
         Some(item) => item
         None => return Err("Item not found")
       }
       let value = read_field(world, dir, vault, entry, field)?.to_string()
-      session.last_activity_us = clock_monotonic_us()
+      session.runtime.touch(clock_monotonic_us())
       if destination is .Clipboard { emit(.CopyItemField(value)) }
       else { emit(.ItemField(destination, id, field, value)) }
     }
     .Decide(_) | .UnlockTouchId => return Err("Unexpected command"),
     .Lock => clear_session(world, session, emit)
-    .Touch => if session.vault is Some(_) { session.last_activity_us = clock_monotonic_us() }
+    .Touch => if session.runtime.current is Some(_) { session.runtime.touch(clock_monotonic_us()) }
   }
   Ok(())
 }
@@ -414,33 +397,30 @@ fn prompt_touch_id(
   world : World, root : String, state : Mutex[Session], emit : (AppEvent) -> Unit,
 ) -> Result[Unit, String] {
   let (epoch, id, dir) = state.with_lock(fn(session : Session) -> Result[(Int64, String, String), String] {
-    if session.vault.is_some() { return Err("Vault is already unlocked") }
-    Ok((session.epoch, session.catalog.active, active_directory(root, session)?))
+    if session.runtime.current.is_some() { return Err("Vault is already unlocked") }
+    Ok((session.runtime.generation, session.catalog.active, active_directory(root, session)?))
   })?
   let vault = unlock_touch_id(world, dir, id)?
   state.with_lock(fn(session : Session) -> Result[Unit, String] {
-    if session.epoch != epoch { return Err("Vault changed during Touch ID unlock") }
+    if session.runtime.generation != epoch { return Err("Vault changed during Touch ID unlock") }
     installed_session(world, dir, session, vault, emit)
   })
 }
 
 fn change_grants(
   world : World, root : String, session : Session, emit : (AppEvent) -> Unit,
-  change : (LocalGrant) -> Option[LocalGrant],
+  change : vault_service::GrantChange,
 ) -> Result[Unit, String] {
-  let vault = match session.vault { Some(vault) => vault; None => return Err("Vault locked") }
+  let vault = match session.runtime.current { Some(vault) => vault; None => return Err("Vault locked") }
   let dir = active_directory(root, session)?
-  let mut kept : Array[LocalGrant] = []
-  for record in session.access {
-    if change(record) is Some(next) { kept.push(next) }
-  }
+  let kept = vault_service::edit_grants(session.access, change)
   save_grants(world, dir, vault, kept)?
   session.access = kept
   emit(.Agents(summarize_agents(kept)))
   Ok(())
 }
 
-fn summarize_agents(access : Array[LocalGrant]) -> ImmArray[AgentSummary] {
+pub fn summarize_agents(access : Array[core::AuthorizationRecord]) -> ImmArray[AgentSummary] {
   let mut agents : Array[AgentSummary] = []
   let seen : Map[String, Int] = Map::new()
   for record in access {
@@ -473,31 +453,6 @@ fn summarize_agents(access : Array[LocalGrant]) -> ImmArray[AgentSummary] {
   agents.to_imm()
 }
 
-fn sort_field_keys(fields : Array[String]) -> Array[String] {
-  let mut sorted : Array[String] = []
-  for field in fields { sorted.push(field) }
-  sorted.sort()
-  sorted
-}
-
-fn has_blob_fields(entry : core::SecretEntry, fields : Array[String]) -> Bool {
-  for key in fields {
-    let mut found = false
-    for field in entry.fields {
-      if field.key == key && field.value is .BlobReference(_) { found = true }
-    }
-    if !found { return false }
-  }
-  true
-}
-
-fn resolve_item(entries : Array[core::SecretEntry], filter : String, by_id : Bool) -> Option[core::SecretEntry] {
-  for entry in entries {
-    if (by_id && entry.id == filter) || (!by_id && entry.name == filter) { return Some(entry) }
-  }
-  None
-}
-
 fn read_approved(
   world : World, dir : String, vault : UnlockedVault, item : core::SecretEntry, fields : Array[String],
 ) -> Result[cbor::CborValue, String] {
@@ -507,19 +462,9 @@ fn read_approved(
   Ok(.Array(result))
 }
 
-fn grant_expiry(now : Int64, minutes : Int) -> Option[Int64] {
-  if minutes == 0 { None } else { Some(now + minutes.to_int64() * SECONDS_PER_MINUTE) }
-}
-
-fn grant_value(agent : String, grant_scope : core::GrantScope, now : Int64, minutes : Int) -> core::Grant {
-  core::Grant::{ agent, grant_scope, expires_at: grant_expiry(now, minutes), last_used_at: now }
-}
-
 fn read_activity(name : String, fields : Array[String], time : Int64) -> ActivityEvent {
-  ActivityEvent::{
-    time, action: name + (if fields.is_empty() { " viewed metadata" } else { " accessed credentials" }),
-    fields: fields.join(", "),
-  }
+  let (action, field_names) = vault_service::approved_read_activity(name, fields)
+  ActivityEvent::{ time, action, fields: field_names }
 }
 
 fn begin_request(
@@ -527,40 +472,30 @@ fn begin_request(
   events : ui::WorkerCtx[AppCommand, AppEvent], remote~ : Option[(String, String)] = None,
 ) -> Result[RequestStage, String] {
   if request.operation is .Status {
-    let status = if session.vault is Some(_) { "Vault unlocked" }
+    let status = if session.runtime.current is Some(_) { "Vault unlocked" }
     else if session.catalog.active != "" { "Vault locked" }
     else { "Vault has not been created" }
     return Ok(.Result(encode(.Text(status))?.to_imm()))
   }
-  let vault = match session.vault { Some(vault) => vault; None => return Err("Unlock the vault to approve this request") }
+  let vault = match session.runtime.current { Some(vault) => vault; None => return Err("Unlock the vault to approve this request") }
   let dir = active_directory(root, session)?
-  let (filter, by_id, fields) = match request.operation {
-    .Metadata(value, by_id) => (value, by_id, []),
-    .Blob(value, fields) => (value, true, sort_field_keys(fields)),
-    .Status => return Err("Invalid request"),
-  }
   let entries = list_items(world, dir, vault)?
-  session.last_activity_us = clock_monotonic_us()
-  let item = match resolve_item(entries, filter, by_id) {
-    Some(item) => item
-    None => return Err("Item not found")
-  }
-  if item.trashed { return Err("Item not found") }
-  if !has_blob_fields(item, fields) { return Err("Requested field does not exist") }
+  session.runtime.touch(clock_monotonic_us())
   let now = unix_seconds()
-  if now < 0L { return Err("Could not read the system clock") }
-  let mut reusable : Array[core::Grant] = []
-  for record in session.access { reusable.push(record.grant) }
-  let grant = if fields.length() == 0 { core::metadata_grant(reusable, agent, item.id, now) }
-  else { core::blob_grant(reusable, agent, item.id, fields, now) }
-  match grant {
-    Some(index) => {
+  let plan = vault_service::plan_approval(request.operation, entries, session.access, agent, now, fn(method_id) {
+    match desktop_auth_method(method_id) { Some(method) => method.selection == .Multiple; None => false }
+  })?
+  let item = plan.item
+  let fields = plan.fields
+  let candidates : Array[PromptItem] = []
+  match plan.route {
+    .Reuse(index) => {
       let result = read_approved(world, dir, vault, item, fields)?
-      let mut grants : Array[LocalGrant] = []
+      let mut grants : Array[core::AuthorizationRecord] = []
       for i in 0 ..< session.access.length() {
         let current = session.access[i]
         grants.push(if i == index {
-          LocalGrant::{ ..current, grant: grant_value(agent, current.grant.grant_scope, now, session.settings.approval_minutes) }
+          vault_service::renew_approval(current, now, session.settings.approval_minutes)
         } else { current })
       }
       save_grants(world, dir, vault, grants, activity=Some((item.id, read_activity(request.agent_name, fields, now))))?
@@ -569,18 +504,11 @@ fn begin_request(
       events.emit(.Agents(summarize_agents(grants)))
       return Ok(.Result(encode(result)?.to_imm()))
     }
-    None => ()
-  }
-  let mut candidates : Array[PromptItem] = [prompt_item(item)]
-  let mut selection : core::SelectionMode = .Fixed
-  if desktop_auth_method(item.auth_method) is Some(method) && method.selection == .Multiple {
-    for entry in entries {
-      if !entry.trashed && entry.id != item.id && entry.auth_method == item.auth_method && has_blob_fields(entry, fields) {
-        candidates.push(prompt_item(entry))
-      }
+    .Prompt(options) => {
+      for candidate in options { candidates.push(prompt_item(candidate)) }
     }
-    if candidates.length() > 1 { selection = .Multiple }
   }
+  let selection : core::SelectionMode = if candidates.length() > 1 { .Multiple } else { .Fixed }
   let (request_id, device_name) = match remote {
     Some((id, _)) => (id, "Cloud relay")
     None => (random_id(world)?, match os::hostname(world) { Ok(name) => name; Err(_) => "This device" }),
@@ -592,55 +520,39 @@ fn begin_request(
     description: request.agent_description, reason: request.reason, requested: item.id,
     field_names: fields.join(", "), selection, options: candidates.to_imm(),
   }
-  Ok(.Pending(Approval::{ epoch: session.epoch, fields: fields.to_imm(), pending: prompt }))
+  Ok(.Pending(Approval::{ epoch: session.runtime.generation, fields: fields.to_imm(), pending: prompt }))
 }
 
 fn complete_request(
   world : World, root : String, session : Session, approval : Approval, selected : ImmArray[String],
   events : ui::WorkerCtx[AppCommand, AppEvent],
 ) -> Result[ImmBytes, String] {
-  if session.epoch != approval.epoch { return Err("Vault changed while approval was pending") }
-  let vault = match session.vault { Some(vault) => vault; None => return Err("Vault locked") }
+  if session.runtime.generation != approval.epoch { return Err("Vault changed while approval was pending") }
+  let vault = match session.runtime.current { Some(vault) => vault; None => return Err("Vault locked") }
   let dir = active_directory(root, session)?
-  if selected.length() == 0 { return Err("Select at least one item") }
-  if approval.pending.selection is .Fixed && selected != [approval.pending.requested] {
-    return Err("This approval names a single item")
-  }
   let entries = list_items(world, dir, vault)?
-  session.last_activity_us = clock_monotonic_us()
+  session.runtime.touch(clock_monotonic_us())
   let fields = approval.fields.to_array()
-  let mut granted : Array[core::SecretEntry] = []
-  for id in selected {
-    let mut eligible = false
-    for option in approval.pending.options { if option.id == id { eligible = true } }
-    if !eligible { return Err("Selected item was not offered") }
-    match resolve_item(entries, id, true) {
-      Some(item) => {
-        if item.trashed || !has_blob_fields(item, fields) { return Err("Selected item changed") }
-        granted.push(item)
-      }
-      None => return Err("Selected item is no longer available")
-    }
-  }
+  let allowed_ids : Array[String] = []
+  for option in approval.pending.options { allowed_ids.push(option.id) }
+  let granted = vault_service::validate_approval_selection(entries, allowed_ids.to_imm(), approval.pending.requested,
+    fields, approval.pending.selection, selected)?
   let result = read_approved(world, dir, vault, granted[0], fields)?
   let now = unix_seconds()
   if now < 0L { return Err("Could not read the system clock") }
-  let mut grants : Array[LocalGrant] = []
+  let mut grants : Array[core::AuthorizationRecord] = []
   for current in session.access { grants.push(current) }
+  let pending = approval.pending
+  let principal = vault_service::ApprovalPrincipal::{
+    fingerprint: pending.agent_fingerprint, name: pending.agent, description: pending.description,
+    device: pending.device_name, caller: pending.caller_executable, reason: pending.reason,
+  }
   for item in granted {
-    let grant_scope : core::GrantScope = if approval.fields.length() == 0 { .Metadata(item.id) } else { .Blob(item.id, fields.to_imm()) }
-    let pending = approval.pending
-    let mut index = -1
-    for i in 0 ..< grants.length() {
-      if grants[i].grant.agent == pending.agent_fingerprint && grants[i].grant.grant_scope == grant_scope { index = i }
-    }
-    let id = if index >= 0 { grants[index].id } else { random_id(world)? }
-    let next = LocalGrant::{
-      grant: grant_value(pending.agent_fingerprint, grant_scope, now, session.settings.approval_minutes),
-      name: pending.agent, description: pending.description, device: pending.device_name,
-      id, item_name: item.name, reason: pending.reason, caller: pending.caller_executable,
-    }
-    if index >= 0 { grants[index] = next } else { grants.push(next) }
+    let grant_scope = vault_service::approval_grant_scope(item.id, fields)
+    let new_id = if vault_service::approval_grant_index(grants, principal.fingerprint, grant_scope).is_some() {
+      ""
+    } else { random_id(world)? }
+    vault_service::set_approval_grant(grants, principal, item.id, item.name, fields, new_id, now, session.settings.approval_minutes)
   }
   let used_item = granted[0].id
   save_grants(world, dir, vault, grants, activity=Some((used_item, read_activity(approval.pending.agent, fields, now))))?
@@ -671,17 +583,16 @@ fn receive_request(world : World, fd : Int, stop : Int) -> Result[(String, core:
   }
 }
 
-fn send_decision(world : World, pending : Mutex[Map[String, DecisionMailbox]], decision : Decision) -> Bool {
+fn send_decision(world : World, pending : Mutex[vault_service::ApprovalInbox[DecisionMailbox]], decision : Decision) -> Bool {
   let id = match decision {
     .Allow(id, _) => id
     .Deny(id) => id
   }
-  pending.with_lock(fn(boxes : Map[String, DecisionMailbox]) -> Bool {
+  pending.with_lock(fn(boxes : vault_service::ApprovalInbox[DecisionMailbox]) -> Bool {
     // At most one answer is forwarded. Closing the pipe is ordered with
     // notification by this same lock, so a descriptor cannot be reused here.
-    match boxes.get(id) {
+    match boxes.take(id) {
       Some(mailbox) => {
-        boxes.remove(id)
         mailbox.channel.send(decision) && ipc::notify(world, mailbox.writer)
       }
       None => true
@@ -705,21 +616,19 @@ fn wait_for_approval(
 }
 
 fn request_approval(
-  world : World, dir : String, fd : Int, stop : Int, state : Mutex[Session], pending : Mutex[Map[String, DecisionMailbox]],
+  world : World, dir : String, fd : Int, stop : Int, state : Mutex[Session], pending : Mutex[vault_service::ApprovalInbox[DecisionMailbox]],
   approval : Approval, events : ui::WorkerCtx[AppCommand, AppEvent],
 ) -> Result[ImmBytes, String] {
   let (reader, writer) = ipc::signal_pipe(world)?
   let mailbox = DecisionMailbox::{ channel: Channel::new(), reader, writer }
   let id = approval.pending.request_id
-  let registered = pending.with_lock(fn(boxes : Map[String, DecisionMailbox]) -> Bool {
-    if boxes.get(id) is Some(_) { return false }
-    boxes.set(id, mailbox)
-    true
+  let registered = pending.with_lock(fn(boxes : vault_service::ApprovalInbox[DecisionMailbox]) -> Bool {
+    boxes.offer(id, mailbox)
   })
   let reply = if registered {
     events.emit(.Prompt(approval.pending))
     let result = wait_for_approval(world, dir, fd, stop, state, mailbox, approval, events)
-    pending.with_lock(fn(boxes : Map[String, DecisionMailbox]) -> Unit { let _ = boxes.remove(id) })
+    pending.with_lock(fn(boxes : vault_service::ApprovalInbox[DecisionMailbox]) -> Unit { let _ = boxes.take(id) })
     events.emit(.Finished(id))
     result
   } else { Err("Duplicate approval request") }
@@ -730,7 +639,7 @@ fn request_approval(
 }
 
 fn serve_peer(
-  world : World, dir : String, fd : Int, stop : Int, state : Mutex[Session], answers : Mutex[Map[String, DecisionMailbox]],
+  world : World, dir : String, fd : Int, stop : Int, state : Mutex[Session], answers : Mutex[vault_service::ApprovalInbox[DecisionMailbox]],
   events : ui::WorkerCtx[AppCommand, AppEvent],
 ) -> Result[Unit, String] {
   let (agent, request) = receive_request(world, fd, stop)?
@@ -753,7 +662,7 @@ fn serve_peer(
 }
 
 fn serve(
-  world : World, dir : String, listener : ipc::Listener, state : Mutex[Session], answers : Mutex[Map[String, DecisionMailbox]],
+  world : World, dir : String, listener : ipc::Listener, state : Mutex[Session], answers : Mutex[vault_service::ApprovalInbox[DecisionMailbox]],
   events : ui::WorkerCtx[AppCommand, AppEvent],
 ) -> Unit {
   scope(world, fn(peers : Scope) -> Unit {
@@ -774,14 +683,15 @@ fn run_auto_lock(
 ) -> Unit {
   while true {
     let wait_ms = state.with_lock(fn(session : Session) -> Option[Int64] {
-      if session.vault.is_none() || session.settings.auto_lock_minutes == 0 { return None }
-      let inactive_ms = (clock_monotonic_us() - session.last_activity_us) / 1000L
-      let deadline_ms = session.settings.auto_lock_minutes.to_int64() * SECONDS_PER_MINUTE * 1000L
-      if inactive_ms >= deadline_ms {
-        clear_session(world, session, fn(event) { events.emit(event) })
-        on_lock()
-        None
-      } else { Some(deadline_ms - inactive_ms) }
+      match session.runtime.idle(session.settings.auto_lock_minutes, clock_monotonic_us()) {
+        .NoTimer => None
+        .Wait(remaining) => Some(remaining)
+        .Lock => {
+          clear_session(world, session, fn(event) { events.emit(event) })
+          on_lock()
+          None
+        }
+      }
     })
     match wait_ms {
       None => if changed.recv().is_none() { return }
@@ -799,7 +709,7 @@ fn connect_cloud_vault(
 ) -> Result[Unit, String] {
   let (epoch, server) = state.with_lock(fn(session : Session) -> Result[(Int64, String), String] {
     if lookup_vault(session.catalog, id).is_some() { return Err("This vault is already on this device") }
-    Ok((session.epoch, session.settings.sync_server))
+    Ok((session.runtime.generation, session.settings.sync_server))
   })?
   let (descriptor, vault) = stage_cloud_vault(world, root, server, id, password)?
   install_synced_vault(world, root, state, epoch, descriptor, vault, emit)
@@ -810,7 +720,7 @@ fn install_synced_vault(
   descriptor : LocalVault, vault : UnlockedVault, emit : (AppEvent) -> Unit,
 ) -> Result[Unit, String] {
   state.with_lock(fn(session : Session) -> Result[Unit, String] {
-    if session.epoch != epoch { return Err("The active vault changed during cloud setup") }
+    if session.runtime.generation != epoch { return Err("The active vault changed during cloud setup") }
     let catalog = add_vault_descriptor(world, root, session.catalog, descriptor)?
     session.catalog = catalog
     clear_session(world, session, emit)
@@ -824,7 +734,7 @@ fn install_synced_vault(
 fn create_synced_vault(
   world : World, root : String, state : Mutex[Session], password : String, emit : (AppEvent) -> Unit,
 ) -> Result[Unit, String] {
-  let (epoch, server) = state.with_lock(fn(session : Session) { (session.epoch, session.settings.sync_server) })
+  let (epoch, server) = state.with_lock(fn(session : Session) { (session.runtime.generation, session.settings.sync_server) })
   let (id, signing_seed) = vault_signing_identity(world)?
   let descriptor = LocalVault::{ id, name: "My Vault", legacy_dir: false }
   let dir = ipc::ensure_private_dir(world, local_vault_dir(root, descriptor))?
@@ -846,7 +756,7 @@ fn enable_vault_sync(world : World, dir : String, vault : UnlockedVault, server 
 
 fn enable_active_sync(world : World, root : String, state : Mutex[Session]) -> Result[Unit, String] {
   let (epoch, dir, client, bootstrap) = state.with_lock(fn(session : Session) -> Result[(Int64, String, SyncClient, ImmBytes), String] {
-    let vault = match session.vault { Some(vault) => vault; None => return Err("Unlock the vault first") }
+    let vault = match session.runtime.current { Some(vault) => vault; None => return Err("Unlock the vault first") }
     let dir = active_directory(root, session)?
     let server = match sync_server_for(world, dir)? { Some(server) => server; None => session.settings.sync_server }
     let client = sync_client(server, vault)?
@@ -854,11 +764,11 @@ fn enable_active_sync(world : World, root : String, state : Mutex[Session]) -> R
       Some(bytes) => bytes.to_imm()
       None => return Err("Vault bootstrap is missing")
     }
-    Ok((session.epoch, dir, client, bootstrap))
+    Ok((session.runtime.generation, dir, client, bootstrap))
   })?
   sync_register(world, client, bootstrap.to_bytes())?
   state.with_lock(fn(session : Session) -> Result[Unit, String] {
-    if session.epoch == epoch && session.vault is Some(vault) {
+    if session.runtime.generation == epoch && session.runtime.current is Some(vault) {
       return sync_attach_existing(world, dir, vault, client.base)
     }
     Err("The active vault changed during cloud setup")
@@ -866,9 +776,9 @@ fn enable_active_sync(world : World, root : String, state : Mutex[Session]) -> R
 }
 
 fn codex_refresh_target(world : World, root : String, session : Session, id : String) -> Result[(String, UnlockedVault, core::SecretEntry), String] {
-  let vault = match session.vault { Some(value) => value; None => return Err("Unlock the vault first") }
+  let vault = match session.runtime.current { Some(value) => value; None => return Err("Unlock the vault first") }
   let dir = active_directory(root, session)?
-  match resolve_item(list_items(world, dir, vault)?, id, true) {
+  match vault_service::resolve_item(list_items(world, dir, vault)?, id, true) {
     Some(entry) if !entry.trashed => {
       if desktop_auth_method(entry.auth_method) is Some(method) && method.id == "openai-codex-oauth" {
         Ok((dir, vault, entry))
@@ -882,7 +792,7 @@ fn save_codex_refresh(
   world : World, root : String, session : Session, id : String, epoch : Int64, token : String,
   renewed : ImmArray[FieldDraft], emit : (AppEvent) -> Unit,
 ) -> Result[Unit, String] {
-  if session.epoch != epoch { return Err("The vault changed while Codex was refreshing") }
+  if session.runtime.generation != epoch { return Err("The vault changed while Codex was refreshing") }
   let (dir, vault, entry) = codex_refresh_target(world, root, session, id)?
   if read_field(world, dir, vault, entry, "refresh_token")?.to_string() != token {
     return Err("The Codex credential changed while refreshing")

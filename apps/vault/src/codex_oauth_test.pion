@@ -112,8 +112,8 @@ fn verify_codex_refresh_persistence(
 ) -> Result[Unit, String] {
   let root = ipc::ensure_private_dir(world, path)?
   let (catalog, vault) = add_local_vault(world, root, load_catalog(world, root)?, "Codex fixture", "local fixture passphrase")?
-  let session = Session::{ catalog, vault: Some(vault), settings: desktop_defaults(), access: [],
-    epoch: 1L, last_activity_us: 0L, capture: None, capture_generation: 0L, capture_cancel: -1 }
+  let session = Session::{ catalog, settings: desktop_defaults(), access: [],
+    runtime: vault_service::VaultSession::{ current: Some(vault), generation: 1L, idle_generation: 0L, last_activity_us: 0L }, capture: None, capture_generation: 0L, capture_cancel: -1 }
   let dir = active_directory(root, session)?
   let entry = save_item(world, dir, vault, ItemDraft::{
     auth_method: Some("openai-codex-oauth"), name: "Fixture Codex", url: "https://platform.openai.com/", tags: ["fixture"],
@@ -125,7 +125,7 @@ fn verify_codex_refresh_persistence(
     ],
   }, None)?
   let edits = codex_refreshed_fields(renewed, Some(usage))
-  save_codex_refresh(world, root, session, entry.id, session.epoch, initial.refresh, edits, fn(_) {})?
+  save_codex_refresh(world, root, session, entry.id, session.runtime.generation, initial.refresh, edits, fn(_) {})?
   let (_, _, current) = codex_refresh_target(world, root, session, entry.id)?
   let access = read_field(world, dir, vault, current, "access_token")?.to_string()
   let refresh = read_field(world, dir, vault, current, "refresh_token")?.to_string()
@@ -133,7 +133,7 @@ fn verify_codex_refresh_persistence(
   debug_assert(access == renewed.access && refresh == "rotated-refresh" && identity == initial.identity.unwrap_or(""),
     "refresh commits rotated encrypted tokens and keeps the existing ID token")
   debug_assert(current.name == "Fixture Codex" && current.tags == ["fixture"], "refresh preserves metadata")
-  debug_assert(save_codex_refresh(world, root, session, entry.id, session.epoch, initial.refresh, edits, fn(_) {}).is_err(),
+  debug_assert(save_codex_refresh(world, root, session, entry.id, session.runtime.generation, initial.refresh, edits, fn(_) {}).is_err(),
     "a stale refresh cannot overwrite newer credentials")
   Ok(())
 }

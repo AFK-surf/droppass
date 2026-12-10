@@ -1,0 +1,188 @@
+import "droppass_core" as core
+import "droppass_vault" as vault
+import "host_web"
+import "json"
+import "ui"
+import "view"
+
+fn browser_now_milliseconds() -> Int64 {
+  match json::parse(ui::env("droppass:now-milliseconds")) {
+    Ok(.JInt(seconds)) => seconds
+    _ => 0L
+  }
+}
+
+fn browser_absolute_date(timestamp : Int64, year : Bool) -> String {
+  ui::env("droppass:date:" + timestamp.to_string() + (if year { ":year" } else { "" }))
+}
+
+extern "C" fn post_browser_message(channel : Ptr, channel_size : Int64, body : Ptr, body_size : Int64) -> Unit = "mb_web_post"
+
+fn browser_authorizations(records : Array[json::JsonValue]) -> Array[core::AuthorizationRecord] {
+  let decoded : Array[core::AuthorizationRecord] = []
+  for record in records {
+    let fields : Array[String] = []
+    for value in json::as_arr(property(record, "fields")).unwrap_or([]) {
+      if value is .JStr(field) { fields.push(field) }
+    }
+    let item = text(record, "item")
+    let grant_scope : core::GrantScope = if item == "" { .MetadataList }
+      else if fields.is_empty() { .Metadata(item) } else { .Blob(item, fields.to_imm()) }
+    decoded.push(core::AuthorizationRecord::{
+      id: text(record, "id"), item_name: text(record, "item_name"), reason: text(record, "reason"), caller: "",
+      grant: core::Grant::{ agent: text(record, "agent"), grant_scope,
+        expires_at: json::as_int(property(record, "expires_at")), last_used_at: json::as_int(property(record, "last_used_at")).unwrap_or(0L) },
+      name: text(record, "name"), description: text(record, "description"), device: "Cloud relay",
+    })
+  }
+  decoded
+}
+
+fn apply_reply(reply : json::JsonValue, emit : (vault::AppEvent) -> Unit) -> Unit {
+  if json::obj_get(reply, "error") is Some(.JStr(message)) {
+    emit(.Error(message))
+    return
+  }
+  match text(reply, "event") {
+    "finished" => { emit(.Finished(text(reply, "id"))); return }
+    "prompt" => {
+      let prompt = property(reply, "prompt")
+      let requested = text(prompt, "requested")
+      let fields : Array[String] = []
+      for field in json::as_arr(property(prompt, "fields")).unwrap_or([]) {
+        if field is .JStr(key) { fields.push(key) }
+      }
+      let options : Array[vault::PromptItem] = []
+      for option in json::as_arr(property(prompt, "options")).unwrap_or([]) {
+        options.push(vault::PromptItem::{
+          id: text(option, "id"), name: text(option, "name"), icon: text(option, "icon"), caption: "",
+        })
+      }
+      emit(.Prompt(vault::Prompt::{
+        request_id: text(prompt, "id"), agent: text(prompt, "agent"), agent_fingerprint: text(prompt, "fingerprint"),
+        device_name: "Cloud relay", remote: true, caller_pid: -1, caller_executable: "",
+        description: text(prompt, "description"), reason: text(prompt, "reason"), field_names: fields.join(", "),
+        requested, selection: if options.length() > 1 { core::SelectionMode::Multiple } else { core::SelectionMode::Fixed },
+        options: options.to_imm(),
+      }))
+      return
+    }
+    _ => ()
+  }
+  let result = property(reply, "result")
+  if property(result, "ignored") is .JBool(true) { return }
+  if property(result, "authorizations") is .JArr(records) {
+    emit(.Agents(vault::summarize_agents(browser_authorizations(records))))
+    return
+  }
+  if property(result, "activity") is .JObj(_) {
+    let activity = property(result, "activity")
+    let rows : Array[vault::ActivityEvent] = []
+    for row in json::as_arr(property(activity, "rows")).unwrap_or([]) {
+      rows.push(vault::ActivityEvent::{ time: json::as_int(property(row, "time")).unwrap_or(0L),
+        action: text(row, "action"), fields: text(row, "fields") })
+    }
+    emit(.ActivityLoaded(text(activity, "id"), rows.to_imm()))
+    return
+  }
+  if property(result, "field") is .JStr(value) {
+    let item = text(result, "item")
+    let field = text(result, "key")
+    match text(result, "destination") {
+      "clipboard" => emit(.CopyItemField(value))
+      "editor" => emit(.ItemField(.Editor, item, field, value))
+      _ => emit(.ItemField(.Detail, item, field, value))
+    }
+    return
+  }
+  let id = json::as_str(json::obj_get(result, "id").unwrap_or(.JNull)).unwrap_or("")
+  let unlocked = json::as_bool(json::obj_get(result, "unlocked").unwrap_or(.JNull)).unwrap_or(false)
+  let entries : ImmArray[(String, String)] = if id == "" { [] } else { [(id, "My Vault")] }
+  emit(.Vaults(id, entries))
+  let cloud = json::as_bool(json::obj_get(result, "cloud").unwrap_or(.JNull)).unwrap_or(false)
+  let sync_error = text(result, "syncError")
+  let sync_state = if sync_error != "" { "SYNC ERROR" } else if cloud { "SYNCED" } else { "LOCAL ONLY" }
+  emit(.SyncStatus(sync_state, sync_error))
+  if property(result, "items") is .JArr(entries) {
+    let items : Array[vault::ItemSummary] = []
+    for entry in entries { items.push(item_summary(entry)) }
+    emit(.Items(items.to_imm()))
+  } else if !unlocked { emit(.Items([])) }
+  emit(.VaultReady(id != "", unlocked))
+}
+
+fn browser_commands() -> ui::Worker[vault::AppCommand, vault::AppEvent] {
+  let callbacks : Map[Int64, (vault::AppEvent) -> Unit] = Map([])
+  let mut push : Option[(vault::AppEvent) -> Unit] = None
+  let mut next = 0L
+  ui::on_message("droppass:reply", fn(message : String, _ : Option[Bytes]) -> Unit {
+    guard json::parse(message) is Ok(reply) else { return }
+    if json::obj_get(reply, "request") is Some(.JInt(request)) {
+      guard callbacks.get(request) is Some(emit) else { return }
+      let _ = callbacks.remove(request)
+      apply_reply(reply, emit)
+    } else if push is Some(emit) { apply_reply(reply, emit) }
+  })
+  ui::Worker::inline(fn(command : vault::AppCommand, emit : (vault::AppEvent) -> Unit) -> Unit {
+    if command is .Load { push = Some(emit) }
+    let args = match item_command(command) {
+      Some(args) => args
+      None => {
+        let (kind, password, id) = match command {
+          .Load => ("load", "", "")
+          .Create(_, password) => ("create", password, "")
+          .CreateSynced(password) => ("create-cloud", password, "")
+          .ConnectVault(id, password) => ("connect", password, id)
+          .EnableSync => ("enable-sync", "", "")
+          .SyncNow => ("sync", "", "")
+          .Unlock(password) => ("unlock", password, "")
+          .Lock => ("lock", "", "")
+          .Touch => ("touch", "", "")
+          .LoadActivity(id) => ("activity", "", id)
+          .LoadAgents => ("grant-list", "", "")
+          .RevokeAgent(id) => ("grant-revoke-agent", "", id)
+          .RevokeGrant(id) => ("grant-revoke", "", id)
+          .ExpireGrant(id, _) => ("grant-expire", "", id)
+          _ => { emit(.Error("This vault command is not implemented in the browser yet")); return }
+        }
+        [json::field("kind", .JStr(kind)), json::field("id", .JStr(id)), json::field("password", .JStr(password))]
+      }
+    }
+    if command is .ExpireGrant(_, choice) {
+      args.push(json::field("minutes", match choice { Some(minutes) => .JInt(minutes.to_int64()); None => .JNull }))
+    }
+    if command is .Load {
+      let methods : Array[json::JsonValue] = []
+      for method in vault::multiple_approval_methods() { methods.push(.JStr(method)) }
+      args.push(json::field("multiple_approval_methods", .JArr(methods)))
+      args.push(json::field("approval_minutes", .JInt(vault::default_approval_minutes().to_int64())))
+    }
+    next = next + 1L
+    callbacks.set(next, emit)
+    args.push(json::field("request", .JInt(next)))
+    let body = json::stringify(.JObj(args))
+    let channel = "droppass:command"
+    post_browser_message(str_data_ptr(channel), channel.length().to_int64(), str_data_ptr(body), body.length().to_int64())
+  })
+}
+
+pub fn browser_view_runtime() -> vault::VaultViewRuntime {
+  vault::VaultViewRuntime::{
+    now_seconds: fn() { browser_now_milliseconds() / 1000L },
+    now_milliseconds: browser_now_milliseconds,
+    absolute_date: browser_absolute_date,
+    embedded_browser_auth: false,
+    native_oauth_callback: false,
+    privileged_http: false,
+    native_approval_window: false,
+    confirm_delete: Some(fn() { ui::env("droppass:confirm-delete") == "yes" }),
+  }
+}
+
+pub fn main() -> Unit {
+  host_web::install()
+  let runtime = browser_view_runtime()
+  ui::run("Droppass", fn(root : view::View) {
+    vault::build_view(root, browser_commands(), runtime=runtime)
+  }, theme=fn() { vault::legacy_theme(ui::system_dark_now()) })
+}

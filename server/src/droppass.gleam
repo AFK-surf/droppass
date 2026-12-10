@@ -3,6 +3,7 @@ import droppass/remote_relay
 import droppass/sync_events
 import droppass/sync_http
 import droppass/sync_compaction
+import droppass/web_http
 import envoy
 import gleam/bit_array
 import gleam/bytes_tree
@@ -13,6 +14,7 @@ import gleam/http/request
 import gleam/http/response
 import gleam/int
 import gleam/io
+import gleam/option.{None, Some}
 import gleam/otp/static_supervisor as supervisor
 import gleam/result
 import mist
@@ -79,23 +81,20 @@ fn init() -> Result(Nil, String) {
       },
       secret,
     )
+  let web_root = envoy.get("DROPPASS_WEB_ROOT") |> result.unwrap("")
   let handler = fn(req: request.Request(mist.Connection)) {
     case req.method, request.path_segments(req) {
-      Get, ["v1", "vaults", vault, "events"] -> {
+      Get, ["v1", "vaults", vault, "events"] ->
         case sync_http.valid_id(vault) {
           False -> plain_error(400, "{\"error\":\"invalid_vault_id\"}")
-          True ->
-            case sync_http.authorize(req, storage, vault) {
-              Ok(_) -> sync_events.websocket(req, bus, storage, vault)
-              Error(rejection) ->
-                plain_error(
-                  rejection.status,
-                  "{\"error\":\"websocket_unavailable\"}",
-                )
-            }
+          True -> sync_events.websocket(req, bus, storage, vault)
         }
-      }
       _, ["v1", "vaults", vault, "blob", item, digest] -> blob_http.handle(req, storage, vault, item, digest)
+      Get, path if web_root != "" ->
+        case web_http.serve(web_root, path) {
+          Some(page) -> page
+          None -> http(req)
+        }
       _, _ -> http(req)
     }
   }

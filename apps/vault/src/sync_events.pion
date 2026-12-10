@@ -1,8 +1,8 @@
 import "ui"
 import "base64"
+import "droppass_vault_service" as vault_service
 import "dial"
 import "fetch"
-import "json"
 import "net"
 import "tls"
 import "websocket" as ws
@@ -97,6 +97,12 @@ fn write_sync_stream(world : World, stream : SyncEventStream, bytes : Bytes) -> 
   if written != bytes.length() { Err("Could not write to the sync event connection") } else { Ok(()) }
 }
 
+fn sync_frame_mask(world : World) -> Result[UInt, String] {
+  let bytes = random_bytes(world, 4)?
+  Ok((bytes[0].to_int() as UInt) << 24 | (bytes[1].to_int() as UInt) << 16 |
+    (bytes[2].to_int() as UInt) << 8 | (bytes[3].to_int() as UInt))
+}
+
 fn upgrade_sync_stream(
   world : World, stream : SyncEventStream, url : fetch::Url, bearer : String,
 ) -> Result[ws::Decoder, String] {
@@ -105,8 +111,7 @@ fn upgrade_sync_stream(
     Ok(headers) => headers
     Err(_) => return Err("Invalid sync event URL")
   }
-  let request = headers.slice(0, headers.length() - 2) + "Authorization: Bearer " + bearer + "\r\n\r\n"
-  write_sync_stream(world, stream, request.to_bytes())?
+  write_sync_stream(world, stream, headers.to_bytes())?
   let response = StringBuilder::new()
   let deadline = clock_monotonic_us() + SYNC_HTTP_TIMEOUT_MS.to_int64() * 1000L
   while true {
@@ -121,6 +126,7 @@ fn upgrade_sync_stream(
         let rest = header_end + 4
         match ws::verify_server_handshake(raw.slice(0, rest), key, []) {
           Ok(_) => {
+            write_sync_stream(world, stream, ws::encode_frame(ws::Frame::text(bearer, Some(sync_frame_mask(world)?))))?
             let decoder = ws::Decoder::new(.Client, 125)
             if raw.length() > rest { decoder.feed(raw.slice(rest, raw.length()).to_bytes()) }
             return Ok(decoder)
@@ -134,13 +140,6 @@ fn upgrade_sync_stream(
   Err("The sync event connection timed out")
 }
 
-fn sync_event_head(message : String) -> Result[Int64, String] {
-  match json::parse(message) {
-    Ok(value) => sync_int(sync_key(value, "head"))
-    Err(_) => Err("Invalid vault synchronization event"),
-  }
-}
-
 struct ActiveSync {
   epoch : Int64
   dir : String
@@ -149,15 +148,15 @@ struct ActiveSync {
 
 fn sync_target(world : World, root : String, state : Mutex[Session]) -> Result[Option[ActiveSync], String] {
   state.with_lock(fn(session : Session) -> Result[Option[ActiveSync], String] {
-    let vault = match session.vault { Some(vault) => vault; None => return Ok(None) }
+    let vault = match session.runtime.current { Some(vault) => vault; None => return Ok(None) }
     let dir = active_directory(root, session)?
     let server = match sync_server_for(world, dir)? { Some(server) => server; None => return Ok(None) }
-    Ok(Some(ActiveSync::{ epoch: session.epoch, dir, client: sync_client(server, vault)? }))
+    Ok(Some(ActiveSync::{ epoch: session.runtime.generation, dir, client: sync_client(server, vault)? }))
   })
 }
 
 fn sync_epoch(session : Session, target : ActiveSync) -> Result[UnlockedVault, String] {
-  if session.epoch == target.epoch && session.vault is Some(vault) { return Ok(vault) }
+  if session.runtime.generation == target.epoch && session.runtime.current is Some(vault) { return Ok(vault) }
   Err("The active vault changed")
 }
 
@@ -186,31 +185,34 @@ fn exchange_active_sync(
     })
   }
   let before = cursor()?
-  pull()?
+  let mut step : vault_service::SyncStep = .PullBefore
   while true {
-    let pending = state.with_lock(fn(session : Session) -> Result[Option[(String, SyncOperation)], String] {
-      let _ = sync_epoch(session, target)?
-      sync_first_pending(world, target.dir)
-    })?
-    match pending {
-      None => break
-      Some((key, operation)) => {
-        if !upload_operation_blobs(world, state, target, operation)? { continue }
-        match sync_push(world, target.client, operation) {
-          Ok(_) => (),
-          Err(failure) => {
-            if failure.code != "tombstoned" { return Err(failure.message) }
-            pull()?
-          }
-        }
+    let result : vault_service::SyncResult = match step {
+      .PullBefore | .PullAfter | .PullOnTombstone(_) => {
+        pull()?
+        .Pulled
+      }
+      .ReadPending => .Pending(state.with_lock(fn(session : Session) -> Result[Option[(String, vault_service::SyncOperation)], String] {
+        let _ = sync_epoch(session, target)?
+        sync_first_pending(world, target.dir)
+      })?)
+      .Prepare(_, operation) => .Prepared(upload_operation_blobs(world, state, target, operation)?)
+      .Append(_, operation) => match sync_push(world, target.client, operation) {
+        Ok(_) => .Appended
+        Err(failure) if failure.code == "tombstoned" => .Tombstoned
+        Err(failure) => return Err(failure.message)
+      }
+      .Acknowledge(key) => {
         state.with_lock(fn(session : Session) -> Result[Unit, String] {
           let _ = sync_epoch(session, target)?
           sync_ack(world, target.dir, key)
         })?
+        .Acknowledged
       }
+      .Complete => break
     }
+    step = vault_service::advance_sync(step, result)?
   }
-  pull()?
   state.with_lock(fn(session : Session) -> Result[Int64, String] {
     let vault = sync_epoch(session, target)?
     let through = sync_cursor(world, target.dir)?
@@ -221,25 +223,28 @@ fn exchange_active_sync(
 }
 
 fn upload_operation_blobs(
-  world : World, state : Mutex[Session], target : ActiveSync, operation : SyncOperation,
+  world : World, state : Mutex[Session], target : ActiveSync, operation : vault_service::SyncOperation,
 ) -> Result[Bool, String] {
-  for mutation in operation.mutations {
-    if mutation is .Link(item, id, _, digest) {
-      if remote_blob_present(world, target.client, item, digest)? { continue }
-      let bytes = state.with_lock(fn(session : Session) -> Result[Option[ImmBytes], String] {
-        let _ = sync_epoch(session, target)?
-        with_db(world, target.dir, fn(db : Ptr) -> Result[Option[ImmBytes], String] {
-          if sync_has_tombstone(db, item)? { return Ok(None) }
-          match read_encrypted_blob(db, id)? {
-            Some(bytes) => Ok(Some(bytes.to_imm()))
-            None => Err("A pending synchronized blob is missing locally"),
-          }
-        })
-      })?
-      match bytes {
-        Some(ciphertext) => upload_sync_blob(world, target.client, item, digest, ciphertext.to_bytes())?,
-        None => return Ok(false),
-      }
+  for blob in vault_service::sync_blob_uploads(operation) {
+    let item = blob.item
+    let id = blob.id
+    let digest = blob.digest
+    if remote_blob_present(world, target.client, item, digest)? { continue }
+    let bytes = state.with_lock(fn(session : Session) -> Result[Option[ImmBytes], String] {
+      let _ = sync_epoch(session, target)?
+      with_db(world, target.dir, fn(db : Ptr) -> Result[Option[ImmBytes], String] {
+        let tombstoned = sync_has_tombstone(db, item)?
+        let record = if tombstoned { None } else { read_encrypted_blob(db, id)? }
+        if !vault_service::sync_requires_blob(record.is_some(), tombstoned)? { return Ok(None) }
+        match record {
+          Some(bytes) => Ok(Some(bytes.to_imm()))
+          None => Err("A pending synchronized blob is missing locally"),
+        }
+      })
+    })?
+    match bytes {
+      Some(ciphertext) => upload_sync_blob(world, target.client, item, digest, ciphertext.to_bytes())?,
+      None => return Ok(false),
     }
   }
   Ok(true)
@@ -250,7 +255,7 @@ fn watch_sync_events(
   state : Mutex[Session], target : ActiveSync, wake : Channel[Unit], approvals : Channel[(ActiveSync, String)], events : ui::WorkerCtx[AppCommand, AppEvent],
 ) -> Result[Unit, String] {
   let mut cursor = exchange_active_sync(world, state, target, events)?
-  while state.with_lock(fn(session : Session) { session.epoch == target.epoch }) {
+  while state.with_lock(fn(session : Session) { session.runtime.generation == target.epoch }) {
     match wake.try_recv() {
       Ok(None) => return Ok(())
       Ok(Some(_)) => {
@@ -264,22 +269,13 @@ fn watch_sync_events(
       match decoder.next_message() {
         Ok(None) => break
         Ok(Some(.Text(message))) => {
-          match json::parse(message) {
-            Ok(value) => match sync_key(value, "approval") {
-              .JStr(id) => { let _ = approvals.send((target, id)) }
-              _ => {
-                let announced = sync_event_head(message)?
-                if announced > head { head = announced }
-              }
-            }
-            Err(_) => return Err("Invalid vault synchronization event"),
+          match vault_service::parse_vault_notice(message)? {
+            .Approval(id) => { let _ = approvals.send((target, id)) }
+            .Head(announced) => if announced > head { head = announced },
           }
         }
         Ok(Some(.Ping(payload))) => {
-          let mask = random_bytes(world, 4)?
-          let key = (mask[0].to_int() as UInt) << 24 | (mask[1].to_int() as UInt) << 16 |
-            (mask[2].to_int() as UInt) << 8 | (mask[3].to_int() as UInt)
-          write_sync_stream(world, stream, ws::encode_frame(ws::Frame::pong(payload, Some(key))))?
+          write_sync_stream(world, stream, ws::encode_frame(ws::Frame::pong(payload, Some(sync_frame_mask(world)?))))?
         }
         Ok(Some(.Pong(_))) => (),
         Ok(Some(.Close(_))) => return Err("The sync event connection closed"),
@@ -308,13 +304,13 @@ fn run_sync_worker(
             continue
           }
           Err(message) => state.with_lock(fn(session : Session) -> Unit {
-            if session.epoch == target.epoch { events.emit(.SyncStatus("OFFLINE", message)) }
+            if session.runtime.generation == target.epoch { events.emit(.SyncStatus("OFFLINE", message)) }
           }),
         }
       }
       Err(_) => (),
     }
-    match wake.recv_timeout(1000L) {
+    match wake.recv_timeout(vault_service::SYNC_RECONNECT_MS) {
       Ok(None) => return
       _ => (),
     }

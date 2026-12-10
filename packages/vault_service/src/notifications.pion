@@ -1,0 +1,60 @@
+import "json"
+
+pub enum VaultNotice {
+  Approval(String)
+  Head(Int64)
+}
+
+pub fn parse_vault_notice(message : String) -> Result[VaultNotice, String] {
+  let value = match json::parse(message) {
+    Ok(value) => value
+    Err(_) => return Err("Invalid vault synchronization event"),
+  }
+  match sync_key(value, "approval") {
+    .JStr(id) if valid_sync_id(id) => Ok(.Approval(id))
+    .JNull => Ok(.Head(sync_int(sync_key(value, "head"))?))
+    _ => Err("Invalid vault synchronization event"),
+  }
+}
+
+pub enum NotificationEvent {
+  Enable
+  Disable
+  Closed(Int64)
+  RetryElapsed(Int64)
+}
+
+pub enum NotificationEffect {
+  Ignore
+  Connect(Int64)
+  Stop
+  Wait(Int64, Int64)
+}
+
+pub struct NotificationWatch {
+  mut generation : Int64
+  mut enabled : Bool
+}
+
+pub fn NotificationWatch::new() -> NotificationWatch {
+  NotificationWatch::{ generation: 0L, enabled: false }
+}
+
+pub fn NotificationWatch::advance(self : NotificationWatch, event : NotificationEvent) -> NotificationEffect {
+  match event {
+    .Enable => {
+      if self.enabled { return .Ignore }
+      self.enabled = true
+      self.generation += 1L
+      .Connect(self.generation)
+    }
+    .Disable => {
+      self.enabled = false
+      self.generation += 1L
+      .Stop
+    }
+    .Closed(generation) if self.enabled && self.generation == generation => .Wait(generation, SYNC_RECONNECT_MS)
+    .RetryElapsed(generation) if self.enabled && self.generation == generation => .Connect(generation)
+    _ => .Ignore
+  }
+}

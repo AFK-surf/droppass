@@ -44,7 +44,7 @@ jobs:
             ~/.cache/pion/git
           key: pion-cas-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-${{ hashFiles('pion.lock', '**/pion.toml', '**/*.pion', '**/*.c') }}
           restore-keys: pion-cas-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-
-      - name: Validate core and native apps
+      - name: Validate core, native apps and browser entries
         env:
           PION_CACHE_DIR: ${{ runner.temp }}/droppass-pion-cas
         run: |
@@ -52,9 +52,14 @@ jobs:
           export PION_QBE="$PWD/.pion/out/qbe"
           export PION_RT_LIB="$PWD/.pion/out/libpionrt.a"
           .pion/out/pionc2 test packages/core
+          .pion/out/pionc2 test packages/vault_service
           .pion/out/pionc2 check --target wasm32 packages/core
           .pion/out/pionc2 check apps/cli
           .pion/out/pionc2 check apps/vault/shots
+          .pion/out/pionc2 check --target wasm32 apps/web
+          .pion/out/pionc2 check --target wasm32 apps/web/crypto
+          .pion/out/pionc2 check --target wasm32 apps/web/shots
+          for module in apps/web/web/*.mjs scripts/web-*.mjs; do node --check "$module"; done
       - name: Report elapsed time
         if: always()
         run: |

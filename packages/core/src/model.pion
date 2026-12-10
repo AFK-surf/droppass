@@ -102,3 +102,17 @@ pub fn envelope_from_value(value : cbor::CborValue) -> Result[Envelope, LocalWir
   if values.length() != 2 { return Err(.InvalidMessage) }
   Ok(Envelope::{ nonce: wire_bytes(values[0])?, ciphertext: wire_bytes(values[1])? })
 }
+
+pub fn sensitive_field(kind : String) -> Bool {
+  match kind {
+    "file" | "password" | "api_key" | "token" | "totp" | "ssh_key" | "website_auth" => true
+    _ => false
+  }
+}
+
+pub fn password_preview(value : String) -> String {
+  let length = value.length()
+  if length == 0 { "" }
+  else if length <= 8 { length.to_string() + " characters" }
+  else { value.slice(0, 4) + "..." + value.slice(length - 4, length) }
+}

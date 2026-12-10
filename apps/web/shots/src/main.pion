@@ -1,0 +1,23 @@
+import "droppass_vault" as vault
+import "droppass_web" as web
+import "host_web"
+import "signals"
+import "ui"
+import "view"
+
+extern "C" fn post_reference(channel : Ptr, channel_size : Int64, body : Ptr, body_size : Int64) -> Unit = "mb_web_post"
+
+pub fn main() -> Unit {
+  host_web::install()
+  let runtime = web::browser_view_runtime()
+  ui::run("Droppass reference", fn(root : view::View) {
+    let state = signals::signal(ui::env("droppass:reference-state"))
+    let compact = ui::env("droppass:reference-compact") == "yes"
+    ui::on_message("droppass:reference-state", fn(page : String, _ : Option[Bytes]) { state.set(page) })
+    root.switch_by(fn() { state.get() }, fn(panel : view::View, page : String) {
+      vault::reference_view(panel, page, compact, runtime=runtime)
+      let channel = "droppass:reference-ready"
+      post_reference(str_data_ptr(channel), channel.length().to_int64(), str_data_ptr(page), page.length().to_int64())
+    })
+  }, theme=fn() { vault::legacy_theme(ui::system_dark_now()) })
+}

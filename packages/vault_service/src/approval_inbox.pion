@@ -1,0 +1,42 @@
+import "droppass_core" as core
+
+pub fn approval_receipt_expired(deadline : UInt64, now : Int64) -> Bool {
+  now >= 0L && deadline <= now as UInt64
+}
+
+pub fn remote_approval_live(deadline : UInt64, now : Int64) -> Bool {
+  now >= 0L && !approval_receipt_expired(deadline, now) &&
+    deadline - (now as UInt64) <= core::REMOTE_APPROVAL_SECONDS
+}
+
+pub struct ApprovalInbox[T] {
+  entries : Map[String, T]
+}
+
+pub fn ApprovalInbox::new[T]() -> ApprovalInbox[T] {
+  ApprovalInbox::{ entries: Map::new() }
+}
+
+pub fn ApprovalInbox::offer[T](self : ApprovalInbox[T], id : String, value : T) -> Bool {
+  if self.entries.get(id).is_some() { return false }
+  self.entries.set(id, value)
+  true
+}
+
+pub fn ApprovalInbox::contains[T](self : ApprovalInbox[T], id : String) -> Bool {
+  self.entries.get(id).is_some()
+}
+
+pub fn ApprovalInbox::take[T](self : ApprovalInbox[T], id : String) -> Option[T] {
+  let value = self.entries.get(id)
+  let _ = self.entries.remove(id)
+  value
+}
+
+pub fn ApprovalInbox::drain[T](self : ApprovalInbox[T]) -> Array[(String, T)] {
+  let values : Array[(String, T)] = []
+  for id in self.entries.keys() {
+    if self.take(id) is Some(value) { values.push((id, value)) }
+  }
+  values
+}

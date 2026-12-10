@@ -1,0 +1,17 @@
+test "a sync snapshot replays pending local changes before its trailing log" {
+  let snapshot = SyncSnapshot::{
+    through: 4L, tombstones: [("deleted", 3L)], changes: [
+      SyncChange::{ sequence: 4L, operation: "snapshot", mutation: .Delete("snapshot-item") },
+    ],
+  }
+  let page = SyncPull::{ head: 5L, through: 5L, snapshot: Some(snapshot), changes: [
+    SyncChange::{ sequence: 5L, operation: "tail", mutation: .Delete("tail-item") },
+  ] }
+  let steps = sync_replay_steps(page, [])
+  debug_assert(steps.length() == 5, "all snapshot steps are present")
+  debug_assert(steps[0] is .ResetSnapshot, "discard stale local revisions first")
+  debug_assert(steps[1] is .RemoveItem("deleted"), "tombstones prevent resurrection")
+  debug_assert(steps[2] is .ApplyRemote("snapshot", _), "apply the compacted records")
+  debug_assert(steps[3] is .ReplayLocalOutbox, "restore unacknowledged local operations")
+  debug_assert(steps[4] is .ApplyRemote("tail", _), "apply the newer server log last")
+}

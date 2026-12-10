@@ -1,0 +1,57 @@
+pub enum SyncStep {
+  PullBefore
+  ReadPending
+  Prepare(String, SyncOperation)
+  Append(String, SyncOperation)
+  PullOnTombstone(String)
+  Acknowledge(String)
+  PullAfter
+  Complete
+}
+
+pub enum SyncResult {
+  Pulled
+  Pending(Option[(String, SyncOperation)])
+  Prepared(Bool)
+  Appended
+  Tombstoned
+  Acknowledged
+}
+
+// Every step describes an effect an adapter performs. Its result drives the
+// next step for both synchronous native I/O and asynchronous browser I/O.
+pub fn advance_sync(step : SyncStep, result : SyncResult) -> Result[SyncStep, String] {
+  match (step, result) {
+    (.PullBefore, .Pulled) => Ok(.ReadPending)
+    (.ReadPending, .Pending(None)) => Ok(.PullAfter)
+    (.ReadPending, .Pending(Some((key, operation)))) => Ok(.Prepare(key, operation))
+    (.Prepare(key, _), .Prepared(false)) => Ok(.PullOnTombstone(key))
+    (.Prepare(key, operation), .Prepared(true)) => Ok(.Append(key, operation))
+    (.Append(key, _), .Appended) => Ok(.Acknowledge(key))
+    (.Append(key, _), .Tombstoned) => Ok(.PullOnTombstone(key))
+    (.PullOnTombstone(key), .Pulled) => Ok(.Acknowledge(key))
+    (.Acknowledge(_), .Acknowledged) => Ok(.ReadPending)
+    (.PullAfter, .Pulled) => Ok(.Complete)
+    _ => Err("Unexpected synchronization effect result"),
+  }
+}
+
+pub struct SyncBlobUpload {
+  pub item : String
+  pub id : String
+  pub digest : String
+}
+
+pub fn sync_blob_uploads(operation : SyncOperation) -> Array[SyncBlobUpload] {
+  let uploads : Array[SyncBlobUpload] = []
+  for mutation in operation.mutations {
+    if mutation is .Link(item, id, _, digest) { uploads.push(SyncBlobUpload::{ item, id, digest }) }
+  }
+  uploads
+}
+
+pub fn sync_requires_blob(present : Bool, tombstoned : Bool) -> Result[Bool, String] {
+  if tombstoned { return Ok(false) }
+  if !present { return Err("A pending synchronized blob is missing locally") }
+  Ok(true)
+}

@@ -1,0 +1,79 @@
+import "droppass_vault_service" as service
+import "json"
+
+fn idle_timer(session : service::VaultSession[BrowserVault], request : json::JsonValue) -> Result[Bytes, String] {
+  let now_us = service::sync_int(property(request, "now"))? * 1000L
+  let generation = match text(request, "kind") {
+    "replace" | "touch" => {
+      session.touch(now_us)
+      session.idle_generation
+    }
+    "expired" => service::sync_int(property(request, "generation"))?
+    _ => return Err("Invalid browser timer event"),
+  }
+  let (kind, delay) = if generation != session.idle_generation { ("ignore", 0L) } else {
+    match session.idle(service::DEFAULT_TIMEOUT_MINUTES, now_us) {
+      .NoTimer => ("cancel", 0L)
+      .Wait(delay) => ("arm", delay)
+      .Lock => ("lock", 0L)
+    }
+  }
+  Ok(json::stringify(.JObj([
+    json::field("kind", .JStr(kind)), json::field("delay", .JInt(delay)),
+    json::field("generation", .JInt(generation)),
+  ])).to_bytes())
+}
+
+pub extern "C" fn vault_idle_timer(input : Ptr, size : Int) -> Ptr = "vault_idle_timer" {
+  let body = bytes_from_ptr(input, size).to_string()
+  ptr_free(input)
+  let request = match json::parse(body) { Ok(value) => value; Err(_) => return response(Err("Invalid browser timer event")) }
+  response(active_vault.with_lock(fn(session : service::VaultSession[BrowserVault]) { idle_timer(session, request) }))
+}
+
+let notifications : Mutex[service::NotificationWatch] = Mutex::new(service::NotificationWatch::new())
+
+fn notification_effect(watch : service::NotificationWatch, request : json::JsonValue) -> Result[Bytes, String] {
+  let event : service::NotificationEvent = match text(request, "kind") {
+    "refresh" => {
+      let subscribed = active_vault.with_lock(fn(session : service::VaultSession[BrowserVault]) {
+        match session.current { Some(vault) => vault.cloud; None => false }
+      })
+      if subscribed { .Enable } else { .Disable }
+    }
+    "disable" => .Disable
+    "closed" => .Closed(service::sync_int(property(request, "generation"))?)
+    "elapsed" => .RetryElapsed(service::sync_int(property(request, "generation"))?)
+    _ => return Err("Invalid browser notification event"),
+  }
+  let (kind, generation, delay) = match watch.advance(event) {
+    .Ignore => ("ignore", 0L, 0L)
+    .Stop => ("stop", 0L, 0L)
+    .Connect(generation) => ("connect", generation, 0L)
+    .Wait(generation, delay) => ("wait", generation, delay)
+  }
+  Ok(json::stringify(.JObj([
+    json::field("kind", .JStr(kind)), json::field("generation", .JInt(generation)), json::field("delay", .JInt(delay)),
+  ])).to_bytes())
+}
+
+pub extern "C" fn vault_notification_effect(input : Ptr, size : Int) -> Ptr = "vault_notification_effect" {
+  let body = bytes_from_ptr(input, size).to_string()
+  ptr_free(input)
+  let request = match json::parse(body) { Ok(value) => value; Err(_) => return response(Err("Invalid browser notification event")) }
+  response(notifications.with_lock(fn(watch : service::NotificationWatch) { notification_effect(watch, request) }))
+}
+
+pub extern "C" fn vault_notification_message(input : Ptr, size : Int) -> Ptr = "vault_notification_message" {
+  let message = bytes_from_ptr(input, size).to_string()
+  ptr_free(input)
+  let notice = match service::parse_vault_notice(message) {
+    Ok(value) => value
+    Err(error) => return response(Err(error)),
+  }
+  let fields = match notice {
+    .Approval(id) => [json::field("kind", .JStr("approval")), json::field("id", .JStr(id))]
+    .Head(_) => [json::field("kind", .JStr("sync"))],
+  }
+  response(Ok(json::stringify(.JObj(fields)).to_bytes()))
+}

@@ -1,3 +1,4 @@
+import "droppass_vault_service" as vault_service
 import "droppass_local_ipc" as ipc
 import "proc"
 import "fs"
@@ -281,15 +282,15 @@ fn verify_idle_lock(world : World, catalog : VaultCatalog, vault : UnlockedVault
   let settings = desktop_defaults()
   let idle_us = settings.auto_lock_minutes.to_int64() * SECONDS_PER_MINUTE * 1000000L
   let state = Mutex::new(Session::{
-    catalog, settings, vault: Some(vault), access: [], capture: None, capture_generation: 0L, capture_cancel: -1, epoch: 0L,
-    last_activity_us: clock_monotonic_us() - idle_us,
+    catalog, settings, runtime: vault_service::VaultSession::{ current: Some(vault), generation: 0L, idle_generation: 0L,
+      last_activity_us: clock_monotonic_us() - idle_us }, access: [], capture: None, capture_generation: 0L, capture_cancel: -1,
   })
   let changed : Channel[Unit] = Channel::new()
   let (worker, events) : (ui::Worker[AppCommand, AppEvent], ui::WorkerCtx[AppCommand, AppEvent]) = ui::Worker::pair()
   changed.close()
   run_auto_lock(world, state, changed, events, fn() { () })
   state.with_lock(fn(session : Session) -> Unit {
-    debug_assert(session.vault.is_none() && session.epoch == 1L, "Elapsed idle timeout clears keys and invalidates approvals")
+    debug_assert(session.runtime.current.is_none() && session.runtime.generation == 1L, "Elapsed idle timeout clears keys and invalidates approvals")
   })
   worker.close()
 }
