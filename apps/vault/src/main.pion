@@ -6,29 +6,41 @@ import "view"
 fn with_local_app(
   world : World, dir : String, run : (ui::Worker[AppCommand, AppEvent]) -> Unit,
 ) -> Result[Unit, String] {
+  let catalog = load_catalog(world, dir)?
+  let settings = load_settings(world, dir)?
   let listener = ipc::listen_local(world, dir)?
-  let state = Mutex::new(Session::{ vault: None, access: [], epoch: 0L })
+  let state = Mutex::new(Session::{ catalog, settings, vault: None, access: [], epoch: 0L, last_activity_us: 0L })
+  let lock_changed : Channel[Unit] = Channel::new()
   let answers : Mutex[Map[String, DecisionMailbox]] = Mutex::new(Map::new())
   let (worker, ctx) : (ui::Worker[AppCommand, AppEvent], ui::WorkerCtx[AppCommand, AppEvent]) = ui::Worker::pair()
   scope(world, fn(tasks : Scope) -> Unit {
     spawn(tasks, fn() -> Unit {
       ctx.run_loop(fn(command : AppCommand, emit : (AppEvent) -> Unit) -> Unit {
         match command {
+          .UnlockTouchId => match prompt_touch_id(world, dir, state, emit) {
+            Ok(_) => { let _ = lock_changed.send(()) }
+            Err(error) => emit(.Error(error))
+          }
           .Decide(decision) => {
             if !send_decision(world, answers, decision) { emit(.Error("Could not send the approval answer")) }
           }
           _ => state.with_lock(fn(session : Session) -> Unit {
             match apply_command(world, dir, session, command, emit) {
-              Ok(_) => ()
+              Ok(_) => match command {
+                .Create(_, _) | .Unlock(_) | .SwitchVault(_) | .RemoveVault(_) | .Settings(_) | .Lock => { let _ = lock_changed.send(()) }
+                _ => ()
+              }
               Err(error) => emit(.Error(error))
             }
           }),
         }
       })
     })
+    spawn(tasks, fn() -> Unit { run_auto_lock(state, lock_changed, ctx) })
     spawn(tasks, fn() -> Unit { serve(world, dir, listener, state, answers, ctx) })
     run(worker)
     worker.close()
+    lock_changed.close()
     ipc::stop_local(world, listener)
   })
   ipc::close_listener(world, listener)

@@ -94,11 +94,26 @@ fn all_records(db : Ptr, collection : String) -> Result[Array[(String, Bytes)], 
 }
 
 fn insert_record(db : Ptr, collection : String, id : String, value : Bytes) -> Result[Unit, String] {
-  statement(db, "INSERT INTO records(collection, id, value) VALUES (?, ?, ?)", fn(st : Ptr) -> Result[Unit, String] {
+  write_record(db, "INSERT INTO records(collection, id, value) VALUES (?, ?, ?)", collection, id, value)
+}
+
+fn replace_record(db : Ptr, collection : String, id : String, value : Bytes) -> Result[Unit, String] {
+  write_record(db, "INSERT INTO records(collection, id, value) VALUES (?, ?, ?) ON CONFLICT(collection,id) DO UPDATE SET value=excluded.value", collection, id, value)
+}
+
+fn write_record(db : Ptr, sql : String, collection : String, id : String, value : Bytes) -> Result[Unit, String] {
+  statement(db, sql, fn(st : Ptr) -> Result[Unit, String] {
     if !bind_text(st, 1, collection) || !bind_text(st, 2, id) ||
     c_sql_blob(st, 3, bytes_data_ptr(value), value.length()) == 0 {
       return Err(db_error(db))
     }
+    if c_sql_step(st) != 0 { Err(db_error(db)) } else { Ok(()) }
+  })
+}
+
+fn remove_record(db : Ptr, collection : String, id : String) -> Result[Unit, String] {
+  statement(db, "DELETE FROM records WHERE collection = ? AND id = ?", fn(st : Ptr) -> Result[Unit, String] {
+    if !bind_text(st, 1, collection) || !bind_text(st, 2, id) { return Err(db_error(db)) }
     if c_sql_step(st) != 0 { Err(db_error(db)) } else { Ok(()) }
   })
 }

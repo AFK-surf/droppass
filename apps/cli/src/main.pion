@@ -118,21 +118,41 @@ fn format_entry(world : World, entry : core::SecretEntry, as_json : Bool) -> Res
   if as_json {
     let mut fields : Array[json::JsonValue] = []
     for field in entry.fields {
-      fields.push(.JObj([
+      let mut values : Array[json::JsonField] = [
         json::field("key", .JStr(field.key)),
         json::field("label", .JStr(field.label)),
         json::field("type", .JStr(field.kind)),
-      ]))
+      ]
+      match field.value {
+        .Inline(value) => if value != "" { values.push(json::field("value", .JStr(value))) }
+        .BlobReference(id) => values.push(json::field("blob_id", .JStr(id)))
+      }
+      fields.push(.JObj(values))
     }
+    let mut tags : Array[json::JsonValue] = []
+    for tag in entry.tags { tags.push(.JStr(tag)) }
+    let mut item : Array[json::JsonField] = [
+      json::field("id", .JStr(entry.id)), json::field("name", .JStr(entry.name)),
+      json::field("tags", .JArr(tags)), json::field("fields", .JArr(fields)),
+    ]
+    if entry.url != "" { item.push(json::field("url", .JStr(entry.url))) }
+    if entry.auth_method is Some(method) { item.push(json::field("auth_method", .JStr(method))) }
     return print_line(world, json::stringify(.JObj([
       json::field("status", .JStr("ok")),
-      json::field("secret", .JObj([
-        json::field("id", .JStr(entry.id)), json::field("name", .JStr(entry.name)), json::field("fields", .JArr(fields)),
-      ])),
+      json::field("secret", .JObj(item)),
     ])))
   }
   print_line(world, entry.name + " (" + entry.id + ")")?
-  for field in entry.fields { print_line(world, field.key + " [" + field.kind + "]")? }
+  if entry.url != "" { print_line(world, "URL: " + entry.url)? }
+  if !entry.tags.is_empty() { print_line(world, "Tags: " + entry.tags.to_array().join(", "))? }
+  for field in entry.fields {
+    let label = field.key + " [" + field.kind + "]"
+    let value = match field.value {
+      .Inline(value) => label + ": " + value
+      .BlobReference(_) => label
+    }
+    print_line(world, value)?
+  }
   Ok(())
 }
 

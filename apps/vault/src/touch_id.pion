@@ -1,0 +1,53 @@
+import "droppass_core" as core
+
+extern "C" fn c_touch_capable() -> Int = "droppass_touch_capable"
+extern "C" fn c_touch_available(id : Ptr) -> Int = "droppass_touch_available"
+extern "C" fn c_touch_save(id : Ptr, keys : Ptr, length : Int) -> Int = "droppass_touch_save"
+extern "C" fn c_touch_read(id : Ptr, keys : Ptr, length : Int) -> Int = "droppass_touch_read"
+
+extern "C" fn c_touch_forget(id : Ptr) -> Unit = "droppass_touch_forget"
+
+fn forget_touch_id(world : World, id : String) -> Unit {
+  let _ = world
+  c_touch_forget(str_data_ptr(id))
+}
+
+fn touch_id_available(world : World, id : String) -> Bool {
+  let _ = world
+  id != "" && c_touch_available(str_data_ptr(id)) != 0
+}
+
+fn wipe_key_bundle(data : Bytes) -> Unit {
+  for i in 0 ..< data.length() { data[i] = 0 as Byte }
+}
+
+fn cache_touch_id(world : World, vault : UnlockedVault) -> Unit {
+  if c_touch_capable() == 0 || touch_id_available(world, vault.id) { return }
+  let data = core::export_vault_keys(vault.keys)
+  let _ = c_touch_save(str_data_ptr(vault.id), bytes_data_ptr(data), data.length())
+  wipe_key_bundle(data)
+}
+
+fn unlock_touch_id(world : World, dir : String, id : String) -> Result[UnlockedVault, String] {
+  let record = match bootstrap_record(world, dir)? {
+    Some(bytes) => bytes
+    None => return Err("Vault not found")
+  }
+  let verifier = match decode(record)? {
+    .Array(parts) if parts.length() == 5 => match parts[1] {
+      .Text(stored) if stored == id => parts[4]
+      _ => return Err("Touch ID belongs to another vault")
+    }
+    _ => return Err("Invalid vault bootstrap")
+  }
+  let data = Bytes::new(core::VAULT_KEY_BUNDLE_BYTES)
+  if c_touch_read(str_data_ptr(id), bytes_data_ptr(data), data.length()) == 0 {
+    return Err("Touch ID could not unlock this vault. Use your master password to try again.")
+  }
+  let result = core::import_vault_keys(data)
+  wipe_key_bundle(data)
+  match result {
+    Ok(keys) => validate_vault(UnlockedVault::{ id, keys }, verifier)
+    Err(_) => Err("Invalid Touch ID key bundle")
+  }
+}

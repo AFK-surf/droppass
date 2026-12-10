@@ -1,0 +1,81 @@
+import "cbor"
+import "fs"
+import "fetch"
+
+let DEFAULT_SYNC_SERVER : String = "https://sync.droppass.ai"
+let DEFAULT_TIMEOUT_MINUTES : Int = 5
+let SECONDS_PER_MINUTE : Int64 = 60L
+
+#derive(Eq)
+struct DesktopSettings {
+  appearance : String
+  sync_server : String
+  approval_minutes : Int
+  auto_lock_minutes : Int
+}
+
+fn desktop_defaults() -> DesktopSettings {
+  DesktopSettings::{
+    appearance: "system", sync_server: DEFAULT_SYNC_SERVER,
+    approval_minutes: DEFAULT_TIMEOUT_MINUTES, auto_lock_minutes: DEFAULT_TIMEOUT_MINUTES,
+  }
+}
+
+fn supported_timeout(value : Int) -> Bool {
+  value == 0 || value == DEFAULT_TIMEOUT_MINUTES || value == 15 || value == 60
+}
+
+fn validate_settings(settings : DesktopSettings) -> Result[DesktopSettings, String] {
+  if settings.appearance != "light" && settings.appearance != "dark" && settings.appearance != "system" {
+    return Err("Invalid appearance preference")
+  }
+  if !supported_timeout(settings.approval_minutes) || !supported_timeout(settings.auto_lock_minutes) {
+    return Err("Invalid timeout preference")
+  }
+  let value = settings.sync_server.trim()
+  let server = if value == "" { DEFAULT_SYNC_SERVER } else { value }
+  match fetch::parse_url(server) {
+    Err(error) => Err("Invalid sync server URL: " + error)
+    Ok(url) => {
+      let fragment = server.index_of("#")
+      let normalized = if url.has_userinfo {
+        if fragment < 0 { server } else { server.slice(0, fragment) }
+      } else { fetch::url_to_string(url) }
+      Ok(DesktopSettings::{ ..settings, sync_server: normalized })
+    }
+  }
+}
+
+fn load_settings(world : World, dir : String) -> Result[DesktopSettings, String] {
+  let encoded = match fs::read_file(world, dir + "/settings.cbor") {
+    Ok(bytes) => bytes
+    Err(error) if error.kind is .NotFound => return Ok(desktop_defaults())
+    Err(error) => return Err(error.message)
+  }
+  match decode(encoded)? {
+    .Array(parts) if parts.length() == 4 => match (parts[0], parts[1], parts[2], parts[3]) {
+      (.Text(appearance), .Text(sync_server), .Unsigned(approval), .Unsigned(auto_lock)) => {
+        let approval_minutes = approval as Int
+        let auto_lock_minutes = auto_lock as Int
+        if (approval_minutes as UInt64) != approval || (auto_lock_minutes as UInt64) != auto_lock {
+          return Err("Invalid timeout preference")
+        }
+        validate_settings(DesktopSettings::{ appearance, sync_server, approval_minutes, auto_lock_minutes })
+      }
+      _ => Err("Invalid desktop settings")
+    }
+    _ => Err("Invalid desktop settings")
+  }
+}
+
+fn save_settings(world : World, dir : String, settings : DesktopSettings) -> Result[DesktopSettings, String] {
+  let next = validate_settings(settings)?
+  let bytes = encode(.Array([
+    .Text(next.appearance), .Text(next.sync_server),
+    .Unsigned(next.approval_minutes as UInt64), .Unsigned(next.auto_lock_minutes as UInt64),
+  ]))?
+  match fs::write_atomic(world, dir + "/settings.cbor", bytes) {
+    Ok(_) => Ok(next)
+    Err(error) => Err(error.message)
+  }
+}

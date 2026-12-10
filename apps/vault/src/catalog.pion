@@ -1,0 +1,143 @@
+import "cbor"
+import "droppass_local_ipc" as ipc
+import "fs"
+
+struct LocalVault {
+  id : String
+  name : String
+  legacy_dir : Bool
+}
+
+struct VaultCatalog {
+  active : String
+  vaults : Array[LocalVault]
+}
+
+fn valid_local_id(id : String) -> Bool {
+  let bytes = id.to_bytes()
+  if bytes.length() != ID_RANDOM_BYTES * 2 { return false }
+  for i in 0 ..< bytes.length() {
+    let value = bytes[i].to_int()
+    if !(value >= 48 && value <= 57) && !(value >= 97 && value <= 102) { return false }
+  }
+  true
+}
+
+fn local_vault_dir(root : String, vault : LocalVault) -> String {
+  if vault.legacy_dir { root } else { root + "/vault-" + vault.id }
+}
+
+fn lookup_vault(catalog : VaultCatalog, id : String) -> Option[LocalVault] {
+  for vault in catalog.vaults { if vault.id == id { return Some(vault) } }
+  None
+}
+
+fn load_catalog(world : World, root : String) -> Result[VaultCatalog, String] {
+  let bytes = match fs::read_file(world, root + "/vaults.cbor") {
+    Ok(bytes) => bytes
+    Err(error) if error.kind is .NotFound => {
+      return match bootstrap_record(world, root)? {
+        None => Ok(VaultCatalog::{ active: "", vaults: [] })
+        Some(record) => match decode(record)? {
+          .Array(values) if values.length() == 5 => match values[1] {
+            .Text(id) if valid_local_id(id) =>
+              Ok(VaultCatalog::{ active: id, vaults: [LocalVault::{ id, name: "My Vault", legacy_dir: true }] })
+            _ => Err("Invalid vault identifier")
+          }
+          _ => Err("Invalid vault bootstrap")
+        }
+      }
+    }
+    Err(error) => return Err(error.message)
+  }
+  let (active, rows) = match decode(bytes)? {
+    .Array(parts) if parts.length() == 2 => match (parts[0], parts[1]) {
+      (.Text(active), .Array(rows)) => (active, rows)
+      _ => return Err("Invalid vault catalog")
+    }
+    _ => return Err("Invalid vault catalog")
+  }
+  let mut vaults : Array[LocalVault] = []
+  for row in rows {
+    match row {
+      .Array(parts) if parts.length() == 3 => match (parts[0], parts[1], parts[2]) {
+        (.Text(id), .Text(name), .Bool(legacy_dir)) if valid_local_id(id) => {
+          let descriptor = LocalVault::{ id, name, legacy_dir }
+          match fs::stat(world, local_vault_dir(root, descriptor) + "/vault.sqlite3") {
+            Ok(_) => vaults.push(descriptor)
+            Err(error) if error.kind is .NotFound => ()
+            Err(error) => return Err(error.message)
+          }
+        }
+        _ => return Err("Invalid vault catalog entry")
+      }
+      _ => return Err("Invalid vault catalog entry")
+    }
+  }
+  let result = VaultCatalog::{ active, vaults }
+  if lookup_vault(result, active).is_some() { return Ok(result) }
+  Ok(VaultCatalog::{ active: first_vault(vaults), vaults })
+}
+
+fn first_vault(vaults : Array[LocalVault]) -> String {
+  if vaults.is_empty() { "" } else { vaults[0].id }
+}
+
+fn rename_local_vault(world : World, root : String, catalog : VaultCatalog, name : String) -> Result[VaultCatalog, String] {
+  let label = name.trim()
+  if label == "" { return Err("Enter a vault name") }
+  let mut vaults : Array[LocalVault] = []
+  for item in catalog.vaults {
+    vaults.push(if item.id == catalog.active { LocalVault::{ ..item, name: label } } else { item })
+  }
+  let next = VaultCatalog::{ active: catalog.active, vaults }
+  save_catalog(world, root, next)?
+  Ok(next)
+}
+
+fn remove_local_vault(world : World, root : String, catalog : VaultCatalog, confirmation : String) -> Result[VaultCatalog, String] {
+  let selected = match lookup_vault(catalog, catalog.active) {
+    Some(item) => item
+    None => return Err("Vault not found")
+  }
+  if confirmation.trim() != selected.id { return Err("Type the current vault ID to remove it") }
+  let dir = local_vault_dir(root, selected)
+  match fs::remove_file(world, dir + "/vault.sqlite3") {
+    Ok(_) => ()
+    Err(error) if error.kind is .NotFound => ()
+    Err(error) => return Err(error.message)
+  }
+  forget_touch_id(world, selected.id)
+  let mut vaults : Array[LocalVault] = []
+  for row in catalog.vaults { if row.id != selected.id { vaults.push(row) } }
+  Ok(VaultCatalog::{ active: first_vault(vaults), vaults })
+}
+
+fn save_catalog(world : World, root : String, catalog : VaultCatalog) -> Result[Unit, String] {
+  let mut rows : Array[cbor::CborValue] = []
+  for vault in catalog.vaults {
+    rows.push(.Array([.Text(vault.id), .Text(vault.name), .Bool(vault.legacy_dir)]))
+  }
+  let bytes = encode(.Array([.Text(catalog.active), .Array(rows)]))?
+  match fs::write_atomic(world, root + "/vaults.cbor", bytes) {
+    Ok(_) => Ok(())
+    Err(error) => Err(error.message)
+  }
+}
+
+fn add_local_vault(
+  world : World, root : String, catalog : VaultCatalog, name : String, password : String,
+) -> Result[(VaultCatalog, UnlockedVault), String] {
+  if password == "" { return Err("Enter a master password") }
+  let id = random_id(world)?
+  let label = name.trim()
+  let descriptor = LocalVault::{ id, name: if label == "" { "My Vault" } else { label }, legacy_dir: false }
+  let dir = ipc::ensure_private_dir(world, local_vault_dir(root, descriptor))?
+  let vault = create_vault(world, dir, id, password)?
+  let mut vaults : Array[LocalVault] = []
+  for row in catalog.vaults { vaults.push(row) }
+  vaults.push(descriptor)
+  let next = VaultCatalog::{ active: id, vaults }
+  save_catalog(world, root, next)?
+  Ok((next, vault))
+}

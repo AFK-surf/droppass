@@ -1,0 +1,429 @@
+import "headless"
+import "signals"
+import "ui"
+import "view"
+
+#render_thread
+fn editor(
+  parent : view::View, worker : ui::Worker[AppCommand, AppEvent], editing : signals::Signal[Bool],
+  item : Option[ItemSummary], inline_draft : signals::Signal[Bool], reveal : signals::Signal[Option[(FieldReadDestination, String, String, String)]],
+) -> Unit {
+  let service = signals::signal(if item.is_some() { "Edit Item" } else { "" })
+  let template = signals::signal(if item.is_some() { "edit" } else { "" })
+  let menu = signals::signal(false)
+  let entry = ui::Field::new()
+  let url = ui::Field::new()
+  let tags = ui::Field::new()
+  let fields : Array[(String, String, String, ui::Field, signals::Signal[Option[(String, DraftValue)]])] = []
+  let field_ids : signals::Signal[ImmArray[Int]] = signals::signal([])
+  let add = fn(key : String, kind : String, label : String, initial : String) -> Unit {
+    let mut ids = field_ids.untracked().to_array()
+    ids.push(fields.length())
+    let input = ui::Field::new()
+    input.set(initial)
+    fields.push((key, kind, label, input, signals::signal(None)))
+    field_ids.set(ids.to_imm())
+    menu.set(false)
+  }
+  if item is Some(current) {
+    entry.set(current.name)
+    url.set(current.url)
+    tags.set(current.tags.to_array().join(", "))
+    for field in current.fields { add(field.key, field.kind, field.label, field.value.unwrap_or("")) }
+  }
+  let clear_values = fn() -> Unit {
+    reveal.set(None)
+    for field in fields { field.3.set(""); field.4.set(None) }
+    field_ids.set([])
+  }
+  let save = fn(_ : String) -> Unit {
+    if entry.text().trim() == "" { return }
+    let mut values : Array[FieldDraft] = []
+    for id in field_ids.untracked() {
+      let (key, kind, label, input, picked) = fields[id]
+      let text = input.text()
+      match picked.untracked() {
+        Some((filename, value)) => values.push(FieldDraft::{ key, kind, label: filename, value })
+        None => {
+          if kind == "file" && key == "" { continue }
+          let value : DraftValue = if text == "" && key != "" && sensitive_field(kind) { .Keep } else { .Text(text) }
+          values.push(FieldDraft::{ key, kind, label, value })
+        }
+      }
+    }
+    let mut labels : Array[String] = []
+    for part in tags.text().split(",") {
+      let value = part.trim()
+      if value != "" && !labels.contains(value) { labels.push(value) }
+    }
+    let draft = ItemDraft::{ name: entry.text(), url: url.text(), tags: labels.to_imm(), fields: values.to_imm() }
+    let _ = worker.send(match item {
+      Some(current) => .ModifyItem(current.id, .Edit(draft))
+      None => .Save(draft)
+    })
+    clear_values()
+    inline_draft.set(false)
+    editing.set(false)
+  }
+  let creating = item.is_none()
+  let close = fn() -> Unit { clear_values(); inline_draft.set(false); editing.set(false) }
+  let inline = fn() -> Bool { !creating || inline_draft.get() }
+  let compact = fn() -> Bool { parent.window_w() <= COMPACT_WIDTH }
+  <ui::Col in={parent} gap={8.0} bg_by=>{ if inline() { legacy_primary() } else { legacy_elevated() } }
+    ref_view={fn(card : view::View) -> Unit {
+      let _ = card.padding(view::Live::By(fn() {
+        if inline() {
+          (16.0, if compact() { 12.0 } else { 48.0 }, 16.0, 24.0)
+        } else {
+          let pad = if compact() { 13.0 } else { 17.0 }
+          (pad, pad, pad, pad)
+        }
+      })).clips(view::Live::Is(true)).corners(view::Live::By(fn() {
+        if inline() { None } else { Some((8.0, 8.0, if compact() { 0.0 } else { 8.0 }, if compact() { 0.0 } else { 8.0 })) }
+      }))
+      if creating {
+        let _ = card.over_at(view::Live::By(fn() {
+          let w = parent.window_w()
+          let h = parent.window_h()
+          if inline() {
+            (Some(if compact() { 0.0 } else { desktop_sidebar_width(w) + desktop_list_width(w) }),
+              Some(0.0), Some(0.0), Some(0.0))
+          } else {
+            let margin = if compact() { (w - min_d(420.0, w - 24.0)) / 2.0 } else { (w - min_d(820.0, w - 48.0)) / 2.0 }
+            if service.get() == "" {
+              let vertical = if compact() { 12.0 } else { (h - min_d(720.0, h - 48.0)) / 2.0 }
+              (Some(margin), Some(vertical), Some(margin), Some(vertical))
+            } else {
+              (Some(margin), None, Some(margin), if compact() { Some(12.0) } else { None })
+            }
+          }
+        })).edge(view::Live::By(fn() {
+          if inline() { (0.0, ui::rgba(0, 0, 0, 0)) }
+          else { (1.0, desktop_neutral(ui::rgba(0, 0, 0, 31), ui::rgba(255, 255, 255, 31))) }
+        })).shadow(view::Live::By(fn() {
+          if inline() { (0.0, 0.0, ui::rgba(0, 0, 0, 0)) }
+          else { (15.0, 8.0, desktop_neutral(ui::rgba(0, 0, 0, 31), ui::rgba(0, 0, 0, 115))) }
+        })).says(view::Live::By(fn() {
+          Some(if inline() { view::said(.Group, label="Secret editor") } else { view::said(.Dialog, label="New Secret") })
+        })).on_press(fn() {})
+      } else { let _ = card.fill() }
+    }}>
+    <ui::Show when=>{ creating && template.get() == "" && parent.window_w() <= COMPACT_WIDTH }>
+      <ui::Row align={.Middle} ref_view={fn(handle : view::View) -> Unit {
+        let _ = handle.margin(view::Live::Is((0.0, 0.0, 0.0, 4.0)))
+      }}>
+        <ui::Spacer />
+        <ui::Col width={36.0} height={4.0} radius={2.0}
+          bg_by=>{ desktop_neutral(ui::rgba(0, 0, 0, 31), ui::rgba(255, 255, 255, 31)) } />
+        <ui::Spacer />
+      </ui::Row>
+    </ui::Show>
+    <ui::Row gap={8.0} align={.Middle} ref_view={fn(header : view::View) -> Unit {
+      <ui::Col in={header} grow={1.0} gap={4.0}>
+        <ui::Show when=>{ creating && template.get() == "" }>
+          <DesktopText text=>{ if service.get() == "" { "CREATE" } else { "SERVICE" } }
+            size={10.0} weight={500} color=>{ legacy_text_tertiary() } />
+        </ui::Show>
+        <ui::Show when=>{ !inline() }>
+          <DesktopText text=>{ if service.get() == "" { "New Secret" } else { service.get() } } size={16.0} weight={600} />
+        </ui::Show>
+        <ui::Show when={inline}>
+          <DesktopText text="EDITING" size={10.0} weight={500} color=>{ legacy_text_tertiary() } />
+        </ui::Show>
+      </ui::Col>
+      <ui::Show in={header} when=>{ creating && template.get() == "" }
+        children={fn(actions : view::View) -> Unit {
+          <ui::Row in={actions} gap={8.0} align={.Middle} ref_view={fn(group : view::View) -> Unit {
+            <ui::Show in={group} when=>{ service.get() == "" }>
+              <ui::Col ref_view={fn(action : view::View) -> Unit {
+                let _ = headless::button(action, fn() { "Import 1PUX" }, fn(_) {},
+                  fn(button : view::View, _ : headless::Button) -> Unit {
+                    let _ = button.center().height(view::Live::Is(Some(28.0)))
+                      .padding(view::Live::Is((11.0, 0.0, 11.0, 0.0)))
+                      .corners(view::Live::Is(Some((6.0, 6.0, 6.0, 6.0))))
+                      .ground(view::Live::By(legacy_soft))
+                    settings_card_border(button)
+                    <DesktopText in={button} text="Import 1PUX" size={12.0} weight={500} color=>{ ui::tree_theme().muted } />
+                  }, disabled=fn() { true })
+              }} />
+            </ui::Show>
+            icon_action(group, "Close", "X", 18.0, close, field_control=true)
+          }} />
+        }} />
+      <ui::Show in={header} when=>{ !creating || template.get() != "" }>
+        <ui::Row gap={6.0} ref_view={fn(actions : view::View) -> Unit {
+          detail_toolbar_action(actions, "Cancel", close)
+          detail_toolbar_action(actions, "Save", fn() { save("") }, primary=true, disabled=fn() { entry.text().trim() == "" })
+        }} />
+      </ui::Show>
+    }} />
+    <ui::Col grow={1.0} ref_view={fn(body : view::View) -> Unit {
+      body.switch_by(fn() { (service.get(), template.get()) }, fn(section : view::View, stage : (String, String)) -> Unit {
+        let _ = section.gap(view::Live::By(fn() { if stage.0 == "" && !compact() { 16.0 } else { 12.0 } }))
+        if stage.0 == "" {
+          <DesktopText in={section} text="Start from a service or open a manual secret template." size={13.0} line_height={1.5}
+            color=>{ ui::tree_theme().muted } wrap />
+          <ui::Scroll in={section} children={fn(list : view::View) -> Unit {
+            for group in DESKTOP_SERVICE_GROUPS {
+              let mut services : Array[DesktopService] = []
+              for catalog_entry in DESKTOP_SERVICES {
+                if catalog_entry.category == group.0 { services.push(catalog_entry) }
+              }
+              <ui::Col in={list} gap={8.0} ref_view={fn(group_box : view::View) -> Unit {
+                let _ = group_box.padding(view::Live::Is((0.0, 0.0, 0.0, 16.0)))
+                <DesktopText in={group_box} text={group.1} size={11.0} weight={500} color=>{ legacy_text_tertiary() } />
+              for index in 0 ..< (services.length() + 1) / 2 {
+                <ui::Row in={group_box} gap={8.0} ref_view={fn(row : view::View) -> Unit {
+                  let _ = row.row(view::Live::By(fn() { parent.window_w() > COMPACT_WIDTH }))
+                    .min_width(view::Live::Is(Some(0.0)))
+                  for offset in 0 ..< 2 {
+                    let i = index * 2 + offset
+                    if i < services.length() {
+                      let choice = services[i]
+                      <ui::Col in={row} shrink={0.0} min_width={0.0} ref_view={fn(cell : view::View) -> Unit {
+                        let _ = cell.width(view::Live::By(fn() {
+                          let width = parent.window_w()
+                          Some(if width <= COMPACT_WIDTH { min_d(420.0, width - 24.0) - 26.0 }
+                            else { (min_d(820.0, width - 48.0) - 42.0) / 2.0 })
+                        }))
+                        service_picker_card(cell, choice, fn() {
+                          service.set(choice.name)
+                          url.set(if choice.hosts.is_empty() { "" } else { "https://" + choice.hosts[0] + "/" })
+                          if choice.name == "Custom" { template.set("custom"); inline_draft.set(true) }
+                        })
+                      }} />
+                    }
+                  }
+                }} />
+              }
+              }} />
+            }
+          }} />
+        } else if stage.1 == "" {
+          let provider = desktop_service_named(stage.0)
+          <DesktopText in={section} text="Choose the setup flow or create a plain login secret for this service."
+            size={13.0} color=>{ ui::tree_theme().muted } wrap />
+          <ui::Col in={section} gap={8.0} ref_view={fn(methods : view::View) -> Unit {
+            let _ = methods.row(view::Live::By(fn() { !compact() }))
+              .wraps(view::Live::By(fn() { if compact() { None } else { Some(8.0) } }))
+            let method_width = fn() {
+              let w = parent.window_w()
+              if compact() { min_d(420.0, w - 24.0) - 24.0 } else { (min_d(820.0, w - 48.0) - 40.0) / 2.0 }
+            }
+            for method in DESKTOP_PROVIDER_METHODS {
+              if method.0 == stage.0 {
+                <ui::Col in={methods} shrink={0.0} ref_view={fn(cell : view::View) -> Unit {
+                  let _ = cell.width(view::Live::By(fn() { Some(method_width()) }))
+                  service_picker_card(cell, DesktopService::{ ..provider, name: method.1 }, fn() {},
+                    description=method.2, unavailable=true)
+                }} />
+              }
+            }
+            <ui::Col in={methods} shrink={0.0} ref_view={fn(cell : view::View) -> Unit {
+              let _ = cell.width(view::Live::By(fn() { Some(method_width()) }))
+              service_picker_card(cell, DesktopService::{ ..provider, name: "Account Login", icon: "Key" }, fn() {
+                clear_values()
+                add("", "string", "Username", "")
+                add("", "password", "Password", "")
+                entry.set(stage.0 + " Login")
+                template.set("account")
+                inline_draft.set(true)
+              }, description="Create a username and password secret without an auth method.")
+            }} />
+          }} />
+          <ui::Col in={section} ref_view={fn(foot : view::View) -> Unit {
+            let _ = foot.row(view::Live::By(fn() { !compact() })).lies_along(view::Live::Is(.End))
+            let _ = desktop_button(foot, "Back", fn() { service.set("") })
+          }} />
+        } else {
+          <ui::Row in={section} gap={10.0} align={.Middle} ref_view={fn(name_row : view::View) -> Unit {
+            <ui::Col in={name_row} width={40.0} height={40.0} center radius={6.0} bg_by={legacy_soft}
+              ref_view={fn(frame : view::View) -> Unit {
+                let provider = desktop_service_for_url(signals::untracked(fn() { url.text() }))
+                desktop_icon(frame, provider.icon, 24.0, fn() { desktop_service_color(provider, 255) })
+              }} />
+            <ui::Col in={name_row} grow={1.0} min_width={0.0} ref_view={fn(input : view::View) -> Unit {
+              let _ = input.width(view::Live::By(fn() {
+                let w = parent.window_w()
+                Some(if compact() { w - 82.0 } else { w - desktop_sidebar_width(w) - desktop_list_width(w) - 82.0 })
+              }))
+              settings_input(input, entry, "Item name", fn(_) {})
+            }} />
+          }} />
+          <ui::Col in={section} gap={8.0}>
+            <DesktopText text="auth method" size={11.0} color=>{ legacy_text_tertiary() } />
+            <ui::Row gap={8.0} align={.Middle} pad_x={11.0} min_height={34.0} radius={6.0} ref_view={fn(method : view::View) -> Unit {
+              settings_subtle_border(method)
+              let provider = desktop_service_for_url(signals::untracked(fn() { url.text() }))
+              desktop_icon(method, provider.icon, 16.0, fn() { desktop_service_color(provider, 255) })
+              <DesktopText in={method} text={if stage.1 == "custom" || (item is Some(current) && current.url == "") { "Custom · Custom Secret" }
+                else { "No auth method" }} size={13.0} weight={500} lines={1} />
+            }} />
+          </ui::Col>
+          <DesktopText in={section} text="fields" size={11.0} color=>{ legacy_text_tertiary() } />
+          <ui::Col in={section} radius={6.0} ref_view={fn(list : view::View) -> Unit {
+            settings_card_border(list)
+            list.each(fn() { field_ids.get().to_array() }, fn(id : Int) { id },
+              fn(row : view::View, id : signals::Signal[Int]) -> Unit {
+                let index = id.untracked()
+                let (key, kind, label, field, picked) = fields[index]
+                let visible = signals::signal(false)
+                let item_id = match item { Some(current) => current.id
+                  None => "" }
+                row.reacts(fn() { reveal.get() }, at_start=false, fn(response : Option[(FieldReadDestination, String, String, String)]) -> Unit {
+                  match response {
+                    Some((.Editor, id, field_key, value))
+                      if id == item_id && field_key == key && visible.untracked() && field.text() == "" => field.set(value),
+                    _ => (),
+                  }
+                })
+                <ui::Col in={row} gap={6.0} ref_view={fn(field_row : view::View) -> Unit {
+                  let _ = field_row.padding(view::Live::Is((8.0, 6.0, 8.0, 6.0)))
+                }}>
+                  <ui::Row gap={8.0} align={.Middle} ref_view={fn(header : view::View) -> Unit {
+                    <DesktopText in={header} text={field_label_upper(label)} size={10.0} weight={600} color=>{ legacy_text_tertiary() } />
+                    <ui::Spacer in={header} />
+                    <DesktopText in={header} text={if kind == "string" { "Text" } else if kind == "password" { "Password" } else { kind }}
+                      size={10.0} color=>{ ui::tree_theme().muted } />
+                    icon_action(header, "Remove " + label, "CircleMinus", 16.0, fn() {
+                      field.set("")
+                      picked.set(None)
+                      let mut next : Array[Int] = []
+                      for current in field_ids.untracked() { if current != index { next.push(current) } }
+                      field_ids.set(next.to_imm())
+                    })
+                  }} />
+                  <ui::Col ref_view={fn(input : view::View) -> Unit {
+                    if kind == "file" {
+                      let _ = desktop_button(input, "Choose File", fn() {
+                        let _ = ui::pick(.Files, by_path=true, on_got=fn(files) {
+                          if files.length() > 0 {
+                            let file = files[0]
+                            let value : DraftValue = if file.src == "" { .FileBytes(file.bytes.to_imm()) } else { .FilePath(file.src) }
+                            picked.set(Some((file.name, value)))
+                          }
+                        })
+                      })
+                      <DesktopText in={input} text=>{
+                        match picked.get() {
+                          Some(value) => value.0
+                          None => ""
+                        }
+                      } size={12.0} wrap />
+                    } else {
+                      let hint = if kind == "password" { "Enter password" } else { "Enter value" }
+                      let sensitive = sensitive_field(kind)
+                      let placeholder = if key != "" && sensitive { "••••••••••••" } else { hint }
+                      <ui::Row in={input} align={.Middle} gap={4.0} ref_view={fn(value_row : view::View) -> Unit {
+                        <ui::Col in={value_row} grow={1.0} min_width={0.0} ref_view={fn(wrapper : view::View) -> Unit {
+                          wrapper.switch_by(fn() { visible.get() }, fn(slot : view::View, shown : Bool) -> Unit {
+                            let _ = ui::field(slot, field, placeholder=placeholder, label=if kind == "password" { hint } else { "Enter " + label },
+                                font_size=13.0, line= -1.45, min_lines=1, max_lines=1, mono=true,
+                                secret=sensitive && !shown, colors_by=desktop_field_colors)
+                              .padding(view::Live::Is((8.0, 6.0, 8.0, 6.0)))
+                          })
+                        }} />
+                        if sensitive {
+                          let _ = headless::button(value_row, fn() { if visible.get() { "Hide " + label } else { "Reveal " + label } },
+                            fn(_) {
+                              let showing = !visible.untracked()
+                              visible.set(showing)
+                              if showing && key != "" && item_id != "" && field.text() == "" {
+                                let _ = worker.send(.ReadItemField(item_id, key, .Editor))
+                              } else if !showing { reveal.set(None) }
+                            }, fn(button : view::View, _ : headless::Button) -> Unit {
+                              let _ = button.center().width(view::Live::Is(Some(22.0))).height(view::Live::Is(Some(22.0)))
+                              button.switch_by(fn() { visible.get() }, fn(slot : view::View, shown : Bool) -> Unit {
+                                desktop_icon(slot, if shown { "EyeOff" } else { "Eye" }, 14.0, legacy_text_tertiary)
+                              })
+                            })
+                        }
+                      }} />
+                    }
+                  }} />
+                </ui::Col>
+              })
+          }} />
+          <ui::Col in={section} ref_view={fn(dropdown : view::View) -> Unit {
+            <ui::Row in={dropdown} ref_view={fn(action : view::View) -> Unit {
+              icon_action(action, "add another field", "Plus", 14.0,
+                fn() { menu.set(!menu.untracked()) }, title="add another field")
+            }} />
+            <ui::Show in={dropdown} when=>{ menu.get() } children={fn(overlay : view::View) -> Unit {
+              let _ = overlay.over_at(view::Live::Is((Some(0.0), Some(32.0), None, None)))
+                .width(view::Live::Is(Some(200.0))).height(view::Live::Is(Some(300.0)))
+                .padding(view::Live::Is((4.0, 4.0, 4.0, 4.0)))
+                .corners(view::Live::Is(Some((6.0, 6.0, 6.0, 6.0))))
+                .ground(view::Live::By(legacy_elevated))
+              settings_card_border(overlay)
+              <ui::Scroll in={overlay} children={fn(list : view::View) -> Unit {
+                for option in [
+                  ("string", "Text"), ("url", "URL"), ("email", "Email"), ("file", "File"), ("password", "Password"),
+                  ("api_key", "API Key"), ("token", "Token"), ("totp", "One-Time Password"),
+                  ("ssh_key", "SSH Key"), ("json", "JSON"), ("note", "Note"), ("date", "Date"),
+                ] {
+                  let _ = headless::button(list, fn() { option.1 }, fn(_) { add("", option.0, if option.0 == "totp" { "TOTP" } else { option.1 }, "") },
+                    fn(button : view::View, _ : headless::Button) -> Unit {
+                      let _ = button.padding(view::Live::Is((8.0, 6.0, 8.0, 6.0)))
+                      <DesktopText in={button} text={option.1} size={13.0} />
+                    })
+                }
+              }} />
+            }} />
+          }} />
+          <ui::Col in={section} gap={8.0}>
+            <DesktopText text="primary url" size={11.0} color=>{ legacy_text_tertiary() } />
+            <ui::Col pad={9.0} radius={6.0} bg_by={legacy_soft} ref_view={fn(input : view::View) -> Unit {
+              settings_subtle_border(input)
+              settings_input(input, url, "https://...", fn(_) {})
+            }} />
+          </ui::Col>
+          <ui::Col in={section} gap={8.0} ref_view={fn(tag_section : view::View) -> Unit {
+            <DesktopText in={tag_section} text="Tags" size={11.0} color=>{ legacy_text_tertiary() } />
+            settings_input(tag_section, tags, "tag1, tag2, tag3", fn(_) {})
+          }} />
+          if item is Some(current) {
+            <ui::Col in={section} gap={12.0} ref_view={fn(danger : view::View) -> Unit {
+              <ui::Col in={danger} height={1.0} bg_by={legacy_border_subtle} />
+              <ui::Row in={danger} ref_view={fn(actions : view::View) -> Unit {
+                detail_toolbar_action(actions, "Move to Trash", fn() {
+                  let _ = worker.send(.ModifyItem(current.id, .Trash(true)))
+                  clear_values()
+                  editing.set(false)
+                }, icon="Trash2", danger=true)
+              }} />
+            }} />
+          }
+        }
+      })
+    }} />
+  </ui::Col>
+}
+
+#render_thread
+fn service_picker_card(
+  parent : view::View, service : DesktopService, choose : () -> Unit,
+  description~ : String = "Choose a flow or create an account login", unavailable~ : Bool = false,
+) -> Unit {
+  let name = service.name
+  let _ = headless::button(parent, fn() { name }, fn(_) { choose() }, fn(card : view::View, _ : headless::Button) -> Unit {
+    let _ = card.min_height(view::Live::Is(Some(68.0))).padding(view::Live::Is((13.0, 13.0, 13.0, 13.0)))
+      .lies_along(view::Live::By(fn() { if parent.window_w() <= COMPACT_WIDTH { .Start } else { .Middle } }))
+      .corners(view::Live::Is(Some((6.0, 6.0, 6.0, 6.0))))
+      .edge(view::Live::By(fn() { (1.0, legacy_border_subtle()) }))
+    <ui::Row in={card} gap={10.0} align={.Middle} ref_view={fn(row : view::View) -> Unit {
+      <ui::Col in={row} width={28.0} height={28.0} center radius={4.0} bg_by={legacy_soft}
+        ref_view={fn(frame : view::View) -> Unit { desktop_icon(frame, service.icon, 18.0, fn() { desktop_service_color(service, 255) }) }} />
+      <ui::Col in={row} grow={1.0} min_width={0.0} gap={3.0}
+        ref_view={fn(copy : view::View) -> Unit { let _ = copy.padding(view::Live::Is((0.0, 0.0, 6.0, 0.0))) }}>
+        <DesktopText text={name} size={13.0} weight={600} />
+        <DesktopText text={description} size={12.0} line_height={1.35} color=>{ ui::tree_theme().muted } lines={1} />
+      </ui::Col>
+      <ui::Col in={row} width={26.0} height={26.0} center
+        ref_view={fn(add : view::View) -> Unit {
+          let _ = add.margin(view::Live::Is((6.0, 0.0, 0.0, 0.0)))
+          desktop_icon(add, "Plus", 16.0, fn() { ui::tree_theme().muted })
+        }} />
+    }} />
+  }, disabled=fn() { unavailable })
+}
