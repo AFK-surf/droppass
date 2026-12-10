@@ -193,8 +193,16 @@ register. Repeated uses of the same setting in one file share a row.
 | `server/test/s3_sync.py` | `deadline 20` | Existing guard for compaction and S3 object deletion. |
 | `server/test/s3_sync.py` | `timeout 2` | Existing per-connection Redis fixture guard. |
 | `server/test/s3_sync.py` | `deadline 5` | Existing guard for the Redis subscription fixture. |
+| `.github/workflows/windows-validation.yml` | `timeout-minutes 3` | Pion single-job hard deadline for manual Windows verification. |
+| `.github/workflows/windows-validation.yml` | `actions/checkout 11d5960a326750d5838078e36cf38b85af677262` | Same immutable checkout action as CI. |
+| `.github/workflows/windows-validation.yml` | `msys2/setup-msys2 3c51bf698df1e37b2261f53cb67797b97761185c` | Same UCRT64 environment action as the pinned Pion compiler's Windows bootstrap. |
 
 The single-instance integration fixture uses 6,000,000 plaintext fixture bytes
 whose Base64 representation and JSON envelope cross the removed Wisp cap. Its
 custom Argon2 fixture uses 8,192 KiB, two passes and one lane to exercise
 non-default values while retaining the protocol's 32-byte derived key.
+
+Manual Windows IPC validation uses the same Pion revision as CI. The
+`windows-latest` image, UCRT64 setup and 60-second warning follow the pinned
+Pion Windows workflow. The checked-out target ref supplies the integration
+script, which uses the runner's loopback and private temporary directory.
