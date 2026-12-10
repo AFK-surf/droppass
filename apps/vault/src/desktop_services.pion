@@ -1,3 +1,4 @@
+import "droppass_core" as core
 import "fetch"
 import "ui"
 
@@ -75,24 +76,202 @@ fn desktop_service_color(service : DesktopService, alpha : Int) -> Int64 {
 }
 
 
-// Provider method names and descriptions shown by the legacy Add Item dialog.
-let DESKTOP_PROVIDER_METHODS : ImmArray[(String, String, String)] = [
-  ("OpenAI", "Codex OAuth", "Connect a Codex account and store OAuth tokens plus usage metadata."),
-  ("OpenAI", "OpenAI Credentials", "Create or paste an OpenAI API key."),
-  ("Anthropic", "Anthropic Credentials", "Create or paste an Anthropic API key."),
-  ("Linear", "Linear Credentials", "Create or paste a Linear API key."),
-  ("Notion", "Notion Credentials", "Create or paste a Notion integration token."),
-  ("Vercel", "Vercel Credentials", "Create or paste a Vercel API token."),
-  ("Sentry", "Sentry Credentials", "Create or paste a Sentry auth token."),
-  ("GitHub", "GitHub Access", "Create or paste a GitHub personal access token."),
-  ("Slack", "Slack Access", "Create or paste a Slack bot token."),
-  ("Google Calendar", "OAuth Client Credentials", "Store Google Calendar OAuth client credentials."),
-  ("AWS", "Access Keys", "Store an AWS access key pair."),
-  ("Website", "Website Secret", "Store a login, password, or any custom fields for a website."),
-  ("Custom", "Custom Secret", "Start with a blank secret and add your own fields."),
+struct DesktopAuthMethod {
+  id : String
+  service : String
+  name : String
+  description : String
+  selection : core::SelectionMode
+  prompt_icon : Option[String]
+  legacy_ids : ImmArray[String]
+  field_keys : ImmArray[String]
+  token_field_key : String
+  default_url : String
+}
+
+let DESKTOP_PROVIDER_METHODS : ImmArray[DesktopAuthMethod] = [
+  DesktopAuthMethod::{ id: "openai-codex-oauth", service: "OpenAI", name: "Codex OAuth",
+    description: "Connect a Codex account and store OAuth tokens plus usage metadata.", selection: .Multiple, prompt_icon: Some("SquareTerminal"),
+    legacy_ids: ["codex-oauth"], field_keys: ["email", "plan_type", "account_id", "issuer", "client_id", "id_token", "access_token", "refresh_token", "expires_at", "usage_summary", "last_usage_sync_at", "has_credits", "credits_balance", "primary_used_percent", "primary_reset_at", "primary_window_seconds", "secondary_used_percent", "secondary_reset_at", "secondary_window_seconds"],
+    token_field_key: "access_token", default_url: "https://platform.openai.com/" },
+  DesktopAuthMethod::{ id: "openai-api-key", service: "OpenAI", name: "OpenAI Credentials",
+    description: "Create or paste an OpenAI API key.", selection: .Fixed, prompt_icon: None,
+    legacy_ids: ["openai-guided"], field_keys: ["key_name", "api_key"],
+    token_field_key: "api_key", default_url: "https://platform.openai.com/api-keys" },
+  DesktopAuthMethod::{ id: "openai-cookie", service: "OpenAI", name: "OpenAI Browser Login",
+    description: "Sign in with the built-in browser and save cookies and localStorage.", selection: .Fixed, prompt_icon: None,
+    legacy_ids: [], field_keys: ["storage_state"],
+    token_field_key: "storage_state", default_url: "https://platform.openai.com/api-keys" },
+  DesktopAuthMethod::{ id: "anthropic-api-key", service: "Anthropic", name: "Anthropic Credentials",
+    description: "Create or paste an Anthropic API key.", selection: .Fixed, prompt_icon: None,
+    legacy_ids: ["anthropic-guided"], field_keys: ["key_name", "api_key"],
+    token_field_key: "api_key", default_url: "https://console.anthropic.com/account/keys" },
+  DesktopAuthMethod::{ id: "anthropic-cookie", service: "Anthropic", name: "Anthropic Browser Login",
+    description: "Sign in with the built-in browser and save cookies and localStorage.", selection: .Fixed, prompt_icon: None,
+    legacy_ids: [], field_keys: ["storage_state"],
+    token_field_key: "storage_state", default_url: "https://console.anthropic.com/account/keys" },
+  DesktopAuthMethod::{ id: "linear-api-key", service: "Linear", name: "Linear Credentials",
+    description: "Create or paste a Linear API key.", selection: .Fixed, prompt_icon: None,
+    legacy_ids: ["linear-guided"], field_keys: ["user_name", "api_key"],
+    token_field_key: "api_key", default_url: "https://linear.app/settings/account/security" },
+  DesktopAuthMethod::{ id: "linear-cookie", service: "Linear", name: "Linear Browser Login",
+    description: "Sign in with the built-in browser and save cookies and localStorage.", selection: .Fixed, prompt_icon: None,
+    legacy_ids: [], field_keys: ["storage_state"],
+    token_field_key: "storage_state", default_url: "https://linear.app/settings/account/security" },
+  DesktopAuthMethod::{ id: "notion-integration-token", service: "Notion", name: "Notion Credentials",
+    description: "Create or paste a Notion integration token.", selection: .Fixed, prompt_icon: None,
+    legacy_ids: ["notion-guided"], field_keys: ["integration_name", "token"],
+    token_field_key: "token", default_url: "https://www.notion.so/profile/integrations/internal" },
+  DesktopAuthMethod::{ id: "notion-cookie", service: "Notion", name: "Notion Browser Login",
+    description: "Sign in with the built-in browser and save cookies and localStorage.", selection: .Fixed, prompt_icon: None,
+    legacy_ids: [], field_keys: ["storage_state"],
+    token_field_key: "storage_state", default_url: "https://www.notion.so/profile/integrations/internal" },
+  DesktopAuthMethod::{ id: "vercel-api-token", service: "Vercel", name: "Vercel Credentials",
+    description: "Create or paste a Vercel API token.", selection: .Fixed, prompt_icon: None,
+    legacy_ids: ["vercel-guided"], field_keys: ["token_name", "api_token"],
+    token_field_key: "api_token", default_url: "https://vercel.com/account/tokens" },
+  DesktopAuthMethod::{ id: "vercel-cookie", service: "Vercel", name: "Vercel Browser Login",
+    description: "Sign in with the built-in browser and save cookies and localStorage.", selection: .Fixed, prompt_icon: None,
+    legacy_ids: [], field_keys: ["storage_state"],
+    token_field_key: "storage_state", default_url: "https://vercel.com/account/tokens" },
+  DesktopAuthMethod::{ id: "sentry-auth-token", service: "Sentry", name: "Sentry Credentials",
+    description: "Create or paste a Sentry auth token.", selection: .Fixed, prompt_icon: None,
+    legacy_ids: ["sentry-guided"], field_keys: ["token_name", "auth_token"],
+    token_field_key: "auth_token", default_url: "https://sentry.io/settings/account/api/auth-tokens/" },
+  DesktopAuthMethod::{ id: "sentry-cookie", service: "Sentry", name: "Sentry Browser Login",
+    description: "Sign in with the built-in browser and save cookies and localStorage.", selection: .Fixed, prompt_icon: None,
+    legacy_ids: [], field_keys: ["storage_state"],
+    token_field_key: "storage_state", default_url: "https://sentry.io/settings/account/api/auth-tokens/" },
+  DesktopAuthMethod::{ id: "github-pat", service: "GitHub", name: "GitHub Access",
+    description: "Create or paste a GitHub personal access token.", selection: .Fixed, prompt_icon: None,
+    legacy_ids: ["github-guided"], field_keys: ["username", "token_type", "access_token"],
+    token_field_key: "access_token", default_url: "https://github.com/" },
+  DesktopAuthMethod::{ id: "github-cookie", service: "GitHub", name: "GitHub Browser Login",
+    description: "Sign in with the built-in browser and save cookies and localStorage.", selection: .Fixed, prompt_icon: None,
+    legacy_ids: [], field_keys: ["storage_state"],
+    token_field_key: "storage_state", default_url: "https://github.com/login" },
+  DesktopAuthMethod::{ id: "slack-bot-token", service: "Slack", name: "Slack Access",
+    description: "Create or paste a Slack bot token.", selection: .Fixed, prompt_icon: None,
+    legacy_ids: ["slack-guided"], field_keys: ["team_name", "bot_token"],
+    token_field_key: "bot_token", default_url: "https://api.slack.com/apps" },
+  DesktopAuthMethod::{ id: "slack-cookie", service: "Slack", name: "Slack Browser Login",
+    description: "Sign in with the built-in browser and save cookies and localStorage.", selection: .Fixed, prompt_icon: None,
+    legacy_ids: [], field_keys: ["storage_state"],
+    token_field_key: "storage_state", default_url: "https://api.slack.com/apps" },
+  DesktopAuthMethod::{ id: "google-calendar-oauth-client", service: "Google Calendar", name: "OAuth Client Credentials",
+    description: "Store Google Calendar OAuth client credentials.", selection: .Fixed, prompt_icon: None,
+    legacy_ids: ["google-calendar-guided"], field_keys: ["email", "client_id", "client_secret", "access_token", "refresh_token", "expires_at"],
+    token_field_key: "client_secret", default_url: "https://console.cloud.google.com/apis/credentials" },
+  DesktopAuthMethod::{ id: "google-calendar-cookie", service: "Google Calendar", name: "Google Browser Login",
+    description: "Sign in with the built-in browser and save cookies and localStorage.", selection: .Fixed, prompt_icon: None,
+    legacy_ids: [], field_keys: ["storage_state"],
+    token_field_key: "storage_state", default_url: "https://console.cloud.google.com/apis/credentials" },
+  DesktopAuthMethod::{ id: "aws-access-keys", service: "AWS", name: "Access Keys",
+    description: "Store an AWS access key pair.", selection: .Fixed, prompt_icon: None,
+    legacy_ids: ["aws-guided"], field_keys: ["key_name", "access_key_id", "secret_access_key"],
+    token_field_key: "secret_access_key", default_url: "https://console.aws.amazon.com/iam/home#/security_credentials" },
+  DesktopAuthMethod::{ id: "aws-cookie", service: "AWS", name: "AWS Browser Login",
+    description: "Sign in with the built-in browser and save cookies and localStorage.", selection: .Fixed, prompt_icon: None,
+    legacy_ids: [], field_keys: ["storage_state"],
+    token_field_key: "storage_state", default_url: "https://console.aws.amazon.com/iam/home#/security_credentials" },
+  DesktopAuthMethod::{ id: "xiaohongshu-cookie", service: "小红书", name: "Cookie Login",
+    description: "Sign in with the built-in browser and save cookies and localStorage.", selection: .Fixed, prompt_icon: None,
+    legacy_ids: [], field_keys: ["storage_state"],
+    token_field_key: "storage_state", default_url: "https://www.xiaohongshu.com/" },
+  DesktopAuthMethod::{ id: "x-cookie", service: "X", name: "Cookie Login",
+    description: "Sign in with the built-in browser and save cookies and localStorage.", selection: .Fixed, prompt_icon: None,
+    legacy_ids: [], field_keys: ["storage_state"],
+    token_field_key: "storage_state", default_url: "https://x.com/" },
+  DesktopAuthMethod::{ id: "bilibili-cookie", service: "Bilibili", name: "Cookie Login",
+    description: "Sign in with the built-in browser and save cookies and localStorage.", selection: .Fixed, prompt_icon: None,
+    legacy_ids: [], field_keys: ["storage_state"],
+    token_field_key: "storage_state", default_url: "https://www.bilibili.com/" },
+  DesktopAuthMethod::{ id: "instagram-cookie", service: "Instagram", name: "Cookie Login",
+    description: "Sign in with the built-in browser and save cookies and localStorage.", selection: .Fixed, prompt_icon: None,
+    legacy_ids: [], field_keys: ["storage_state"],
+    token_field_key: "storage_state", default_url: "https://www.instagram.com/" },
+  DesktopAuthMethod::{ id: "weibo-cookie", service: "微博", name: "Cookie Login",
+    description: "Sign in with the built-in browser and save cookies and localStorage.", selection: .Fixed, prompt_icon: None,
+    legacy_ids: [], field_keys: ["storage_state"],
+    token_field_key: "storage_state", default_url: "https://weibo.com/" },
+  DesktopAuthMethod::{ id: "tiktok-cookie", service: "TikTok", name: "Cookie Login",
+    description: "Sign in with the built-in browser and save cookies and localStorage.", selection: .Fixed, prompt_icon: None,
+    legacy_ids: [], field_keys: ["storage_state"],
+    token_field_key: "storage_state", default_url: "https://www.tiktok.com/" },
+  DesktopAuthMethod::{ id: "douyin-cookie", service: "抖音", name: "Cookie Login",
+    description: "Sign in with the built-in browser and save cookies and localStorage.", selection: .Fixed, prompt_icon: None,
+    legacy_ids: [], field_keys: ["storage_state"],
+    token_field_key: "storage_state", default_url: "https://www.douyin.com/" },
+  DesktopAuthMethod::{ id: "website-manual", service: "Website", name: "Website Secret",
+    description: "Store a login, password, or any custom fields for a website.", selection: .Fixed, prompt_icon: None,
+    legacy_ids: [], field_keys: [],
+    token_field_key: "", default_url: "" },
+  DesktopAuthMethod::{ id: "website-cookie", service: "Website", name: "Browser Login",
+    description: "Capture browser login state for any website.", selection: .Fixed, prompt_icon: None,
+    legacy_ids: ["generic-browser-auth"], field_keys: ["storage_state"],
+    token_field_key: "storage_state", default_url: "" },
+  DesktopAuthMethod::{ id: "generic-manual", service: "Custom", name: "Custom Secret",
+    description: "Start with a blank secret and add your own fields.", selection: .Fixed, prompt_icon: None,
+    legacy_ids: [], field_keys: [],
+    token_field_key: "", default_url: "" },
 ]
 
 fn desktop_service_named(name : String) -> DesktopService {
   for service in DESKTOP_SERVICES { if service.name == name { return service } }
   DESKTOP_SERVICES[DESKTOP_SERVICES.length() - 1]
+}
+
+fn desktop_auth_method(id : Option[String]) -> Option[DesktopAuthMethod] {
+  if id is Some(value) {
+    for method in DESKTOP_PROVIDER_METHODS {
+      if method.id == value { return Some(method) }
+      for alias in method.legacy_ids { if alias == value { return Some(method) } }
+    }
+  }
+  None
+}
+
+fn auth_method_field_kind(key : String) -> String {
+  match key {
+    "api_key" | "secret_access_key" => "api_key"
+    "api_token" | "token" | "auth_token" | "access_token" | "refresh_token" | "id_token" | "bot_token" | "client_secret" => "token"
+    "email" => "email"
+    "expires_at" => "date"
+    "issuer" => "url"
+    "storage_state" => "website_auth"
+    _ => "string"
+  }
+}
+
+fn auth_method_field_label(key : String, method~ : String = "") -> String {
+  if method == "github-pat" && key == "access_token" { return "Personal Access Token" }
+  if method == "google-calendar-oauth-client" && key == "email" { return "Google Account" }
+  match key {
+    "api_key" => "API Key"
+    "api_token" => "API Token"
+    "key_name" => "Key Name"
+    "user_name" => "User"
+    "integration_name" => "Integration Name"
+    "token_name" => "Token Name"
+    "token" => "Integration Token"
+    "auth_token" => "Auth Token"
+    "username" => "Username"
+    "token_type" => "Token Type"
+    "access_token" => "Access Token"
+    "refresh_token" => "Refresh Token"
+    "team_name" => "Workspace"
+    "bot_token" => "Bot Token"
+    "email" => "Email"
+    "client_id" => "OAuth Client ID"
+    "client_secret" => "OAuth Client Secret"
+    "expires_at" => "Token Expires At"
+    "storage_state" => "Storage State"
+    "id_token" => "ID Token"
+    "issuer" => "Issuer"
+    "plan_type" => "Plan"
+    "account_id" => "Account ID"
+    "access_key_id" => "Access Key ID"
+    "secret_access_key" => "Secret Access Key"
+    _ => key
+  }
 }

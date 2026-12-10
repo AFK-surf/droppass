@@ -94,3 +94,22 @@ The local slice introduces no item-count quota or field-size preference. CBOR de
 | Collection token | 32 random bytes, separate from agent and vault identity. It prevents unintended collection from an honest relay and grants no decrypting capability. |
 
 The result subscription uses a 32-character base64url prefix of the SHA-256 hash of the vault-scoped Redis key. This fits the same RESP channel envelope as vault sync; it is a wake-up identifier, and collection still checks the separate receipt and durable state.
+
+### Codex OAuth
+
+| Constant | Value | Why |
+| --- | --- | --- |
+| PKCE verifier entropy | 32 random bytes | RFC 7636 recommends 32 octets, encoded into a 43-character URL-safe verifier and hashed with S256. |
+| Public OAuth client and callback | `app_EMoamEEZ73f0CkXaXp7hrann`, `127.0.0.1:1455/auth/callback` | The callback must match the URI registered for the legacy public client. The listener binds loopback only. Values come from the legacy Codex provider. |
+| Authorization deadline | 300,000 ms | Gives the user the same five-minute browser authorization window as the legacy provider and limits the lifetime of the loopback listener. |
+| Issuer and usage route | `https://auth.openai.com`, `https://chatgpt.com/backend-api/wham/usage` | Provider endpoints carried over from the legacy integration. Local fixture routes are injected into the transport test. |
+
+### Provider setup and browser capture
+
+| Constant | Value and source | Why |
+| --- | --- | --- |
+| Validation scheduling | 800 ms after the last edit, 8 characters for the generic credential forms, 10 for GitHub in [provider_setup.pion](apps/vault/src/provider_setup.pion). | Preserves the legacy form’s debounce and threshold for sending a draft to its fixed provider endpoint. The thresholds never determine whether a credential can be saved. |
+| Capture session | 32 random bytes, encoded as 64 hex characters in [browser_capture.pion](apps/vault/src/browser_capture.pion). | Matches the Farview capture protocol. A fresh token proves each child belongs to the session without a reusable credential or process-argument secret. |
+| Farview startup | Reuses the desktop network startup budget and limits the initial JSON port report to 10 KiB in [browser_capture.pion](apps/vault/src/browser_capture.pion). | A missing or malformed initial port report fails startup. Interactive browsing and the authenticated storageState response use the process lifecycle and cancellation channel. |
+| Capture reads | 65,536 bytes per read in [browser_capture.pion](apps/vault/src/browser_capture.pion). | Matches the transfer chunk used for desktop blob I/O and does not limit the state document size. |
+| Quota windows and layout | Weekly, daily and hourly divisors derive from seconds per unit. Fallback labels are 5h and Weekly. The detail grid switches to one column at 720 px in [codex_detail.pion](apps/vault/src/codex_detail.pion). | The legacy Codex provider expresses windows in seconds, with the same fallback labels and detail grid breakpoint. |

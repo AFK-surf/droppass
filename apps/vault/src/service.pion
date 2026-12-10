@@ -12,6 +12,9 @@ struct Session {
   mut settings : DesktopSettings
   mut vault : Option[UnlockedVault]
   mut access : Array[LocalGrant]
+  mut capture : Option[ItemDraft]
+  mut capture_generation : Int64
+  mut capture_cancel : Int
   mut epoch : Int64
   mut last_activity_us : Int64
 }
@@ -41,6 +44,13 @@ enum AppCommand {
   RevokeAgent(String)
   RevokeGrant(String)
   ExpireGrant(String, Option[Int])
+  ConnectCodex(String)
+  InspectProvider(String)
+  InspectDraft(Int, String, String)
+  OpenProviderSetup(String, Bool)
+  CaptureBrowser(String, String)
+  SaveCapture(String)
+  DiscardCapture
   Save(ItemDraft)
   ModifyItem(String, ItemChange)
   ReadItemField(String, String, FieldReadDestination)
@@ -76,7 +86,11 @@ struct PromptItem {
 }
 
 fn prompt_item(entry : core::SecretEntry) -> PromptItem {
-  let icon = if entry.auth_method == Some("openai-codex-oauth") { "SquareTerminal" } else { desktop_service_for_url(entry.url).icon }
+  let fallback = desktop_service_for_url(entry.url).icon
+  let icon = match desktop_auth_method(entry.auth_method) {
+    Some(method) => method.prompt_icon.unwrap_or(fallback)
+    None => fallback
+  }
   PromptItem::{ id: entry.id, name: entry.name, icon, caption: "" }
 }
 
@@ -113,6 +127,7 @@ struct DisplayField {
 #derive(Eq)
 struct ItemSummary {
   id : String
+  auth_method : Option[String]
   name : String
   url : String
   tags : ImmArray[String]
@@ -140,6 +155,10 @@ enum AppEvent {
   Items(ImmArray[ItemSummary])
   ActivityLoaded(String, ImmArray[ActivityEvent])
   ActivityChanged(String)
+  ProviderInspection(String, Result[ProviderDetails, String])
+  DraftInspection(Int, Result[String, String])
+  CaptureStatus(String, String)
+  CodexStatus(String, String)
   ItemField(FieldReadDestination, String, String, String)
   CopyItemField(String)
   Error(String)
@@ -178,7 +197,7 @@ fn refresh(world : World, dir : String, vault : UnlockedVault, emit : (AppEvent)
       fields.push(DisplayField::{ key: field.key, label: field.label, kind: field.kind, preview: field.preview, value })
     }
     items.push(ItemSummary::{
-      id: entry.id, name: entry.name, url: entry.url, tags: entry.tags,
+      id: entry.id, auth_method: entry.auth_method, name: entry.name, url: entry.url, tags: entry.tags,
       favorite: entry.favorite, trashed: entry.trashed, created_at: entry.created_at, updated_at: entry.updated_at, fields: fields.to_imm(),
     })
   }
@@ -193,6 +212,7 @@ fn installed_session(
   let synced = sync_server_for(world, dir)?.is_some()
   refresh(world, dir, vault, emit)?
   session.epoch += 1L
+  discard_capture(world, session)
   session.vault = Some(vault)
   session.access = grants
   emit(.Agents(summarize_agents(grants)))
@@ -215,8 +235,18 @@ fn emit_catalog(catalog : VaultCatalog, emit : (AppEvent) -> Unit) -> Unit {
   emit(.Vaults(catalog.active, vaults.to_imm()))
 }
 
-fn clear_session(session : Session, emit : (AppEvent) -> Unit) -> Unit {
+fn discard_capture(world : World, session : Session) -> Unit {
+  session.capture_generation += 1L
+  session.capture = None
+  if session.capture_cancel >= 0 {
+    ipc::close_peer(world, session.capture_cancel)
+    session.capture_cancel = -1
+  }
+}
+
+fn clear_session(world : World, session : Session, emit : (AppEvent) -> Unit) -> Unit {
   session.epoch += 1L
+  discard_capture(world, session)
   session.vault = None
   session.access = []
   emit(.Items([]))
@@ -229,7 +259,23 @@ fn apply_command(
   world : World, root : String, session : Session, command : AppCommand, emit : (AppEvent) -> Unit,
 ) -> Result[Unit, String] {
   match command {
-    .ConnectVault(_, _) | .CreateSynced(_) | .EnableSync | .SyncNow => return Err("This command requires the sync worker"),
+    .InspectDraft(_, _, _) | .InspectProvider(_) | .ConnectCodex(_) | .CaptureBrowser(_, _) | .ConnectVault(_, _) | .CreateSynced(_) | .EnableSync | .SyncNow => return Err("This command requires the sync worker"),
+    .OpenProviderSetup(id, classic) => {
+      if desktop_auth_method(Some(id)) is Some(method) && method.default_url.starts_with("https://") {
+        open_provider_browser(world, provider_setup_url(method, classic))?
+      }
+    }
+    .DiscardCapture => {
+      discard_capture(world, session)
+      emit(.CaptureStatus("", ""))
+    }
+    .SaveCapture(name) => {
+      let draft = match session.capture { Some(value) => value; None => return Err("Capture login state first") }
+      let chosen = name.trim()
+      apply_command(world, root, session, .Save(ItemDraft::{ ..draft, name: if chosen == "" { draft.name } else { chosen } }), emit)?
+      session.capture = None
+      emit(.CaptureStatus("", ""))
+    }
     .Load => {
       emit(.SettingsLoaded(session.settings))
       emit_catalog(session.catalog, emit)
@@ -239,7 +285,7 @@ fn apply_command(
     .Create(name, password) => {
       let (catalog, vault) = add_local_vault(world, root, session.catalog, name, password)?
       session.catalog = catalog
-      clear_session(session, emit)
+      clear_session(world, session, emit)
       emit_catalog(catalog, emit)
       installed_session(world, active_directory(root, session)?, session, vault, emit)?
       prepare_touch_id(world, vault, emit)
@@ -286,7 +332,7 @@ fn apply_command(
       if session.vault.is_none() { return Err("Unlock the vault first") }
       let next = remove_local_vault(world, root, session.catalog, confirmation)?
       session.catalog = next
-      clear_session(session, emit)
+      clear_session(world, session, emit)
       emit_catalog(next, emit)
       emit(.TouchIdAvailable(touch_id_available(world, next.active)))
       save_catalog(world, root, next)?
@@ -297,7 +343,7 @@ fn apply_command(
       let catalog = VaultCatalog::{ active: id, vaults: session.catalog.vaults }
       save_catalog(world, root, catalog)?
       session.catalog = catalog
-      clear_session(session, emit)
+      clear_session(world, session, emit)
       emit_catalog(catalog, emit)
       emit(.TouchIdAvailable(touch_id_available(world, id)))
     }
@@ -323,7 +369,7 @@ fn apply_command(
       }
       match change {
         .Edit(draft) => { let _ = save_item(world, dir, vault, draft, Some(entry))? }
-        .Favorite(favorite) => update_item(world, dir, vault, core::SecretEntry::{ ..entry, favorite })?
+        .Favorite(favorite) => update_item(world, dir, vault, core::SecretEntry::{ ..entry, favorite }, record_update=true)?
         .Trash(trashed) => update_item(world, dir, vault, core::SecretEntry::{ ..entry, trashed })?
         .Delete => delete_item(world, dir, vault, entry)?
       }
@@ -353,7 +399,7 @@ fn apply_command(
       else { emit(.ItemField(destination, id, field, value)) }
     }
     .Decide(_) | .UnlockTouchId => return Err("Unexpected command"),
-    .Lock => clear_session(session, emit)
+    .Lock => clear_session(world, session, emit)
     .Touch => if session.vault is Some(_) { session.last_activity_us = clock_monotonic_us() }
   }
   Ok(())
@@ -526,10 +572,8 @@ fn begin_request(
     None => ()
   }
   let mut candidates : Array[PromptItem] = [prompt_item(item)]
-  // Plain account/custom credentials keep their requested item. The legacy
-  // catalog enables multiple alternatives for Codex OAuth.
   let mut selection : core::SelectionMode = .Fixed
-  if item.auth_method == Some("openai-codex-oauth") {
+  if desktop_auth_method(item.auth_method) is Some(method) && method.selection == .Multiple {
     for entry in entries {
       if !entry.trashed && entry.id != item.id && entry.auth_method == item.auth_method && has_blob_fields(entry, fields) {
         candidates.push(prompt_item(entry))
@@ -726,7 +770,7 @@ fn serve(
 }
 
 fn run_auto_lock(
-  state : Mutex[Session], changed : Channel[Unit], events : ui::WorkerCtx[AppCommand, AppEvent], on_lock : () -> Unit,
+  world : World, state : Mutex[Session], changed : Channel[Unit], events : ui::WorkerCtx[AppCommand, AppEvent], on_lock : () -> Unit,
 ) -> Unit {
   while true {
     let wait_ms = state.with_lock(fn(session : Session) -> Option[Int64] {
@@ -734,7 +778,7 @@ fn run_auto_lock(
       let inactive_ms = (clock_monotonic_us() - session.last_activity_us) / 1000L
       let deadline_ms = session.settings.auto_lock_minutes.to_int64() * SECONDS_PER_MINUTE * 1000L
       if inactive_ms >= deadline_ms {
-        clear_session(session, fn(event) { events.emit(event) })
+        clear_session(world, session, fn(event) { events.emit(event) })
         on_lock()
         None
       } else { Some(deadline_ms - inactive_ms) }
@@ -769,7 +813,7 @@ fn install_synced_vault(
     if session.epoch != epoch { return Err("The active vault changed during cloud setup") }
     let catalog = add_vault_descriptor(world, root, session.catalog, descriptor)?
     session.catalog = catalog
-    clear_session(session, emit)
+    clear_session(world, session, emit)
     emit_catalog(catalog, emit)
     installed_session(world, local_vault_dir(root, descriptor), session, vault, emit)?
     prepare_touch_id(world, vault, emit)
@@ -819,4 +863,37 @@ fn enable_active_sync(world : World, root : String, state : Mutex[Session]) -> R
     }
     Err("The active vault changed during cloud setup")
   })
+}
+
+fn codex_refresh_target(world : World, root : String, session : Session, id : String) -> Result[(String, UnlockedVault, core::SecretEntry), String] {
+  let vault = match session.vault { Some(value) => value; None => return Err("Unlock the vault first") }
+  let dir = active_directory(root, session)?
+  match resolve_item(list_items(world, dir, vault)?, id, true) {
+    Some(entry) if !entry.trashed => {
+      if desktop_auth_method(entry.auth_method) is Some(method) && method.id == "openai-codex-oauth" {
+        Ok((dir, vault, entry))
+      } else { Err("Codex account not found") }
+    }
+    _ => Err("Codex account not found"),
+  }
+}
+
+fn save_codex_refresh(
+  world : World, root : String, session : Session, id : String, epoch : Int64, token : String,
+  renewed : ImmArray[FieldDraft], emit : (AppEvent) -> Unit,
+) -> Result[Unit, String] {
+  if session.epoch != epoch { return Err("The vault changed while Codex was refreshing") }
+  let (dir, vault, entry) = codex_refresh_target(world, root, session, id)?
+  if read_field(world, dir, vault, entry, "refresh_token")?.to_string() != token {
+    return Err("The Codex credential changed while refreshing")
+  }
+  let fields = renewed.to_array()
+  for field in entry.fields {
+    let mut replaced = false
+    for updated in renewed { if updated.key == field.key { replaced = true; break } }
+    if !replaced { fields.push(FieldDraft::{ key: field.key, kind: field.kind, label: field.label, value: .Keep }) }
+  }
+  let draft = ItemDraft::{ auth_method: entry.auth_method, name: entry.name, url: entry.url, tags: entry.tags, fields: fields.to_imm() }
+  let _ = save_item(world, dir, vault, draft, Some(entry))?
+  refresh(world, dir, vault, emit)
 }

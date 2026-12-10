@@ -11,8 +11,8 @@ pub fn reference_view(root : view::View, page : String, compact : Bool) -> Unit 
   let filter_fixture = page == "favorites" || page == "tags" || page == "trash-detail" || page == "delete-confirmation" || page == "collections" || page == "setup-agent"
   let fixture_tags : ImmArray[String] = if filter_fixture { ["Example tag"] } else { [] }
   let samples : ImmArray[ItemSummary] = [
-    ItemSummary::{ id: "other-item", name: "Example GitHub", url: "https://github.com", tags: [], favorite: false, trashed: false, created_at: fixture_time, updated_at: fixture_time, fields: [DisplayField::{ key: "password", label: "Password", kind: "password", preview: "exam...only", value: None }] },
-    ItemSummary::{ id: "example-item", name: "Example workspace", url: "",
+    ItemSummary::{ auth_method: None, id: "other-item", name: "Example GitHub", url: "https://github.com", tags: [], favorite: false, trashed: false, created_at: fixture_time, updated_at: fixture_time, fields: [DisplayField::{ key: "password", label: "Password", kind: "password", preview: "exam...only", value: None }] },
+    ItemSummary::{ auth_method: None, id: "example-item", name: "Example workspace", url: "",
       tags: fixture_tags, favorite: filter_fixture && page != "setup-agent", trashed: false, created_at: fixture_time - 1L, updated_at: fixture_time, fields: [DisplayField::{ key: "password", label: "Password", kind: "password", preview: "exam...only", value: None }] },
   ]
   let items : signals::Signal[ImmArray[ItemSummary]] = signals::signal(
@@ -28,19 +28,46 @@ pub fn reference_view(root : view::View, page : String, compact : Bool) -> Unit 
     ActivityEvent::{ time: fixture_time, action: "Updated", fields: "" },
     ActivityEvent::{ time: fixture_time - 1L, action: "Created", fields: "" },
   ]))
+  let inspection : signals::Signal[(String, Option[Result[ProviderDetails, String]])] = signals::signal(("", None))
+
+  let draft_inspection = draft_inspection_view()
+  let connections = provider_connection_view()
   let records : signals::Signal[ImmArray[AgentSummary]] = signals::signal([])
   let id = "8c44b96A"
   let local_sync = fn() { ("LOCAL ONLY", "") }
   let _ = root.ground(view::Live::By(fn() { ui::tree_theme().bg }))
+  if page.starts_with("auth-detail-") || page.starts_with("auth-list-") {
+    let showing_detail = page.starts_with("auth-detail-")
+    let prefix = if showing_detail { "auth-detail-" } else { "auth-list-" }
+    if desktop_auth_method(Some(page.slice(prefix.length(), page.length()))) is Some(method) {
+      let entry = reference_method_item(method, fixture_time)
+      activity.set((entry.id, [ActivityEvent::{ time: fixture_time, action: "Created", fields: "" }]))
+      if provider_probe_endpoint(method.id).is_some() {
+        inspection.set((entry.id, Some(Ok(reference_provider_info(method.id)))))
+      }
+      vault_content(root, worker, signals::signal([entry]), records, activity, inspection, draft_inspection, connections, reveal,
+        fn() { "My Vault" }, fn() { id }, signals::signal(ItemFilter::All),
+        signals::signal(if showing_detail { entry.id } else { "" }), fn() {}, fn() {}, fn() {}, fn() {}, local_sync)
+    }
+    return
+  }
+  if page.starts_with("auth-method-") {
+    vault_content(root, worker, empty, records, activity, inspection, draft_inspection, connections, reveal,
+      fn() { "My Vault" }, fn() { id }, signals::signal(ItemFilter::All), signals::signal(""),
+      fn() {}, fn() {}, fn() {}, fn() {}, local_sync, initial_method=page.slice(12, page.length()))
+    return
+  }
   match page {
     "create-vault" => vault_gate(root, false, worker, fn() {}, fn() { false }, signals::signal([]), fn() { "" }, fn() { DEFAULT_TIMEOUT_MINUTES }, signals::signal(""))
     "locked-vault" => vault_gate(root, true, worker, fn() {}, fn() { false }, signals::signal([(id, "My Vault")]), fn() { id }, fn() { DEFAULT_TIMEOUT_MINUTES }, signals::signal(""))
-    "empty-vault" => vault_content(root, worker, empty, records, activity, signals::signal(None), fn() { "My Vault" }, fn() { id }, signals::signal(ItemFilter::All), signals::signal(""), fn() {}, fn() {}, fn() {}, fn() {}, local_sync)
-    "items" | "item-detail" | "item-edit" | "favorites" | "tags" | "collections" => vault_content(root, worker, items, records, activity, reveal, fn() { "My Vault" }, fn() { id }, signals::signal(ItemFilter::All), signals::signal(""), fn() {}, fn() {}, fn() {}, fn() {}, local_sync)
+    "empty-vault" => vault_content(root, worker, empty, records, activity, inspection, draft_inspection, connections, signals::signal(None), fn() { "My Vault" }, fn() { id }, signals::signal(ItemFilter::All), signals::signal(""), fn() {}, fn() {}, fn() {}, fn() {}, local_sync)
+    "items" | "item-detail" | "item-edit" | "favorites" | "tags" | "collections" => vault_content(root, worker, items, records, activity, inspection, draft_inspection, connections, reveal, fn() { "My Vault" }, fn() { id }, signals::signal(ItemFilter::All), signals::signal(""), fn() {}, fn() {}, fn() {}, fn() {}, local_sync)
     "trash" | "trash-detail" | "delete-confirmation" =>
-      vault_content(root, worker, trash, records, activity, reveal, fn() { "My Vault" }, fn() { id }, signals::signal(ItemFilter::All), signals::signal(""), fn() {}, fn() {}, fn() {}, fn() {}, local_sync)
-    "service-picker" | "service-method" | "add-account" | "add-custom" | "field-menu" =>
-      vault_content(root, worker, empty, records, activity, reveal, fn() { "My Vault" }, fn() { id },
+      vault_content(root, worker, trash, records, activity, inspection, draft_inspection, connections, reveal, fn() { "My Vault" }, fn() { id }, signals::signal(ItemFilter::All), signals::signal(""), fn() {}, fn() {}, fn() {}, fn() {}, local_sync)
+    "service-picker" | "service-method" | "add-account" | "add-custom" | "field-menu"
+    | "provider-openai" | "provider-anthropic" | "provider-linear" | "provider-notion" | "provider-vercel" | "provider-sentry"
+    | "provider-github" | "provider-slack" | "provider-aws" | "provider-google-calendar" =>
+      vault_content(root, worker, empty, records, activity, inspection, draft_inspection, connections, reveal, fn() { "My Vault" }, fn() { id },
         signals::signal(ItemFilter::All), signals::signal(""), fn() {}, fn() {}, fn() {}, fn() {}, local_sync)
     "agents" | "agents-populated" | "settings" | "danger-zone" | "vault-manager" | "create-form" | "connect-form" => {
       <ui::Row in={root} fill>
@@ -72,10 +99,10 @@ pub fn reference_view(root : view::View, page : String, compact : Bool) -> Unit 
     "setup-agent" => {
       let showing = signals::signal(!compact)
       if compact {
-        vault_content(root, worker, items, records, activity, reveal, fn() { "My Vault" }, fn() { id },
+        vault_content(root, worker, items, records, activity, inspection, draft_inspection, connections, reveal, fn() { "My Vault" }, fn() { id },
           signals::signal(ItemFilter::Favorites), signals::signal(""), fn() {}, fn() {}, fn() {}, fn() { showing.set(true) }, local_sync)
       } else {
-        vault_content(root, worker, trash, records, activity, reveal, fn() { "My Vault" }, fn() { id },
+        vault_content(root, worker, trash, records, activity, inspection, draft_inspection, connections, reveal, fn() { "My Vault" }, fn() { id },
           signals::signal(ItemFilter::Trash), signals::signal("example-item"), fn() {}, fn() {}, fn() {}, fn() {}, local_sync)
       }
       <ui::Show in={root} when=>{ showing.get() } children={fn(modal : view::View) -> Unit {
@@ -107,4 +134,66 @@ pub fn reference_view(root : view::View, page : String, compact : Bool) -> Unit 
     }, fn(_) {})
     _ => ()
   }
+}
+
+fn reference_provider_info(method : String) -> ProviderDetails {
+  let blank = ProviderDetails::{ display_name: "Fixture account", subtitle: "", expiration: "", groups: [] }
+  match method {
+    "openai-api-key" | "anthropic-api-key" => ProviderDetails::{ ..blank, display_name: "API Key", subtitle: "2 models available",
+      groups: [("", ["fixture-model-a", "fixture-model-b"])] }
+    "linear-api-key" => ProviderDetails::{ ..blank, subtitle: "lin@example.com", groups: [("Teams", ["Design"])] }
+    "notion-integration-token" => ProviderDetails::{ ..blank, display_name: "Fixture integration", subtitle: "Test space · 1 pages connected",
+      groups: [("Capabilities", ["Read content", "Read users"])] }
+    "vercel-api-token" => ProviderDetails::{ ..blank, display_name: "fixture-vercel", subtitle: "lin@example.com", groups: [("Scopes", ["Team access"])] }
+    "sentry-auth-token" => ProviderDetails::{ ..blank, display_name: "Fixture Sentry", subtitle: "lin@example.com", groups: [("Scopes", ["project:read"])] }
+    "github-pat" => ProviderDetails::{ ..blank, display_name: "fixture-user", subtitle: "Classic token · No expiration", groups: [("Scopes", ["repo", "read:user"])] }
+    _ => blank
+  }
+}
+
+fn reference_method_value(key : String, time : Int64) -> String {
+  match key {
+    "email" => "lin@example.com"
+    "plan_type" => "pro"
+    "account_id" => "fixture-account"
+    "expires_at" => (time + 86400L).to_string()
+    "issuer" => "https://auth.openai.com"
+    "client_id" => "fixture-client"
+    "token_type" => "fine-grained"
+    "usage_summary" => "5h 75% · Weekly 80%"
+    "primary_used_percent" => "25"
+    "primary_window_seconds" => "18000"
+    "primary_reset_at" => (time + 7200L).to_string()
+    "secondary_used_percent" => "20"
+    "secondary_window_seconds" => "604800"
+    "secondary_reset_at" => (time + 604800L).to_string()
+    "last_usage_sync_at" => time.to_string()
+    "has_credits" => "true"
+    "credits_balance" => "7"
+    _ => "Fixture account",
+  }
+}
+
+fn reference_method_item(method : DesktopAuthMethod, time : Int64) -> ItemSummary {
+  let fields : Array[DisplayField] = []
+  let address = if method.default_url == "" && method.service == "Website" { "https://example.com/login" } else { method.default_url }
+  if method.field_keys.length() == 0 {
+    fields.push(DisplayField::{ key: "username", label: "Username", kind: "string", value: Some("lin@example.com"), preview: "" })
+  }
+  for key in method.field_keys {
+    let kind = auth_method_field_kind(key)
+    let preview = if kind == "website_auth" { "1 cookies · 1 localStorage · example.com" }
+      else if sensitive_field(kind) { "fixt...cret" }
+      else { "" }
+    let value = if sensitive_field(kind) { None } else { Some(reference_method_value(key, time)) }
+    fields.push(DisplayField::{ key, label: auth_method_field_label(key, method=method.id), kind, value, preview })
+  }
+  ItemSummary::{ auth_method: Some(method.id), id: "example-item", name: "Fixture account", url: address, tags: [],
+    favorite: false, trashed: false, created_at: time, updated_at: time, fields: fields.to_imm() }
+}
+
+pub fn reference_method_pages(prefix : String) -> ImmArray[String] {
+  let pages : Array[String] = []
+  for method in DESKTOP_PROVIDER_METHODS { pages.push(prefix + method.id) }
+  pages.to_imm()
 }

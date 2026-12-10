@@ -1,0 +1,55 @@
+import "droppass_local_ipc" as ipc
+import "fs"
+import "ui"
+
+test "native Farview capture persists isolated state as a vault blob" (world : World) {
+  if env_get(world, "DROPPASS_CAPTURE_FIXTURE_URL") is Some(address) {
+    let path = env_get(world, "DROPPASS_DATA_DIR").unwrap_or("")
+    debug_assert(path != "", "capture integration uses a private fixture directory")
+    let root = match ipc::ensure_private_dir(world, path) { Ok(value) => value; Err(message) => panic(message) }
+    let password = "isolated capture fixture passphrase"
+    match with_local_app(world, root, fn(worker : ui::Worker[AppCommand, AppEvent]) -> Unit {
+      let _ = worker.send(.Create("Capture fixture", password))
+      wait_for_sync_event(world, worker, "Fixture vault opened", fn(event) { event is .VaultReady(true, true) })
+      let _ = worker.send(.CaptureBrowser("website-cookie", address))
+      wait_for_sync_event(world, worker, "Browser capture completed", fn(event) { event is .CaptureStatus("saved", "") })
+      let (dir, vault) = match reopen_fixture_vault(world, root, password) { Ok(value) => value; Err(message) => panic(message) }
+      let before = match list_items(world, dir, vault) { Ok(value) => value; Err(message) => panic(message) }
+      debug_assert(before.length() == 0, "browser save awaits the Droppass confirmation")
+      let _ = worker.send(.SaveCapture(""))
+      wait_for_synced_item(world, worker, "127.0.0.1")
+      let _ = worker.send(.CaptureBrowser("website-cookie", address))
+      wait_for_sync_event(world, worker, "Second Browser is opening", fn(event) { event is .CaptureStatus("opening", "") })
+      let _ = worker.send(.DiscardCapture)
+      let _ = worker.send(.Lock)
+      wait_for_sync_event(world, worker, "Vault locked during capture", fn(event) { event is .VaultReady(true, false) })
+    }) {
+      Ok(_) => ()
+      Err(message) => panic(message)
+    }
+    let (dir, vault) = match reopen_fixture_vault(world, root, password) { Ok(value) => value; Err(message) => panic(message) }
+    let items = match list_items(world, dir, vault) { Ok(value) => value; Err(message) => panic(message) }
+    debug_assert(items.length() == 1, "discarding a second capture preserves only the confirmed item")
+    let blob = match received_value(world, dir, vault, "127.0.0.1", "storage_state") {
+      Ok(value) => value
+      Err(message) => panic(message)
+    }
+    let state = blob.to_string()
+    debug_assert(state.contains("fixture-secret") && state.contains("fixture-storage"), "vault decryption recovers both browser state types")
+    let preview = website_auth_summary(state)
+    debug_assert(preview.contains("1 cookies") && preview.contains("1 localStorage") && preview.contains("127.0.0.1"),
+      "browser summary reports counts and origin without exposing values")
+    debug_assert(!preview.contains("fixture-secret") && !preview.contains("fixture-storage"), "summary never contains captured values")
+    let ciphertext = match fs::read_file(world, dir + "/vault.sqlite3") {
+      Ok(value) => value
+      Err(_) => panic("could not read the fixture SQLite file")
+    }
+    debug_assert(!ciphertext.to_string().contains("fixture-secret"), "raw SQLite does not carry the captured cookie")
+    match fs::read_dir(world, root) {
+      Ok(entries) => {
+        for entry in entries { debug_assert(!entry.name.starts_with("capture-"), "temporary profile was removed") }
+      }
+      Err(_) => panic("could not read the fixture root")
+    }
+  }
+}

@@ -8,13 +8,16 @@ fn signal_sync_change(world : World, changed : Channel[Unit], active : Mutex[Act
   wake_sync_stream(world, active)
 }
 
+struct ProviderPending { mut active : Bool }
+
 fn with_local_app(
   world : World, dir : String, run : (ui::Worker[AppCommand, AppEvent]) -> Unit,
 ) -> Result[Unit, String] {
   let catalog = load_catalog(world, dir)?
   let settings = load_settings(world, dir)?
   let listener = ipc::listen_local(world, dir)?
-  let state = Mutex::new(Session::{ catalog, settings, vault: None, access: [], epoch: 0L, last_activity_us: 0L })
+  let state = Mutex::new(Session::{ catalog, settings, vault: None, access: [], capture: None, capture_generation: 0L, capture_cancel: -1, epoch: 0L, last_activity_us: 0L })
+  let provider_pending = Mutex::new(ProviderPending::{ active: false })
   let lock_changed : Channel[Unit] = Channel::new()
   let sync_changed : Channel[Unit] = Channel::new()
   let sync_stream : Mutex[ActiveSyncStream] = Mutex::new(ActiveSyncStream::{ waker: None })
@@ -37,6 +40,93 @@ fn with_local_app(
             Ok(_) => { let _ = lock_changed.send(()); signal_sync_change(world, sync_changed, sync_stream) }
             Err(error) => emit(.Error(error))
           }
+          .InspectDraft(request, method, token) => {
+            if provider_probe_endpoint(method) is Some(endpoint) {
+              spawn(tasks, fn() -> Unit {
+                let result = inspect_provider(world, method, endpoint, token)
+                ctx.emit(.DraftInspection(request, result))
+              })
+            }
+          }
+          .InspectProvider(id) => {
+            let probe = state.with_lock(fn(session : Session) -> Result[Option[(Int64, String, String, String)], String] {
+              provider_probe_input(world, dir, session, id)
+            })
+            match probe {
+              Ok(Some((epoch, method, endpoint, token))) => spawn(tasks, fn() -> Unit {
+                let result = provider_details(world, method, endpoint, token)
+                state.with_lock(fn(session : Session) -> Unit {
+                  if session.epoch == epoch && provider_probe_input(world, dir, session, id) is Ok(Some((_, current_method, _, current_token)))
+                    && current_method == method && current_token == token {
+                    ctx.emit(.ProviderInspection(id, result))
+                  }
+                })
+              })
+              Ok(None) => ()
+              Err(error) => emit(.ProviderInspection(id, Err(error)))
+            }
+          }
+          .CaptureBrowser(id, address) => {
+            let admitted = provider_pending.with_lock(fn(busy : ProviderPending) -> Bool { let admitted = !busy.active; busy.active = true; admitted })
+            if admitted {
+              let request = state.with_lock(fn(session : Session) -> Result[(Int64, Int64, Int), String] {
+                if session.vault.is_none() { return Err("Unlock the vault first") }
+                discard_capture(world, session)
+                let (reader, writer) = ipc::signal_pipe(world)?
+                session.capture_cancel = writer
+                Ok((session.epoch, session.capture_generation, reader))
+              })
+              if request is Ok((epoch, generation, cancel)) {
+                emit(.CaptureStatus("opening", ""))
+                spawn(tasks, fn() -> Unit {
+                  let result = capture_provider_draft(world, dir, id, address, listener.stop_reader, cancel)
+                  ipc::close_peer(world, cancel)
+                  provider_pending.with_lock(fn(busy : ProviderPending) -> Unit { busy.active = false })
+                  state.with_lock(fn(session : Session) -> Unit {
+                    if session.epoch == epoch && session.capture_generation == generation {
+                      ipc::close_peer(world, session.capture_cancel)
+                      session.capture_cancel = -1
+                      match result {
+                        Ok(Some(draft)) => { session.capture = Some(draft); ctx.emit(.CaptureStatus("saved", "")) }
+                        Ok(None) => ctx.emit(.CaptureStatus("", ""))
+                        Err(error) => ctx.emit(.CaptureStatus("error", error))
+                      }
+                    }
+                  })
+                })
+              } else {
+                provider_pending.with_lock(fn(busy : ProviderPending) -> Unit { busy.active = false })
+                if request is Err(error) { emit(.CaptureStatus("error", error)) }
+              }
+            } else { emit(.CaptureStatus("error", "A provider connection is already open")) }
+          }
+          .ConnectCodex(name) => {
+            let epoch = state.with_lock(fn(session : Session) -> Option[Int64] {
+              if session.vault.is_some() { Some(session.epoch) } else { None }
+            })
+            if epoch is Some(expected) {
+              let admitted = provider_pending.with_lock(fn(busy : ProviderPending) -> Bool { let admitted = !busy.active; busy.active = true; admitted })
+              if admitted {
+                emit(.CodexStatus("opening", "Waiting for Codex sign-in to complete..."))
+                spawn(tasks, fn() -> Unit {
+                  let result = match codex_connected_draft(world, listener.stop_reader) {
+                    Err(error) => Err(error)
+                    Ok(draft) => state.with_lock(fn(session : Session) -> Result[Unit, String] {
+                      if session.epoch != expected { return Err("The vault changed while Codex was connecting") }
+                      let chosen = name.trim()
+                      apply_command(world, dir, session, .Save(ItemDraft::{ ..draft, name: if chosen == "" { draft.name } else { chosen } }),
+                        fn(event) { ctx.emit(event) })
+                    })
+                  }
+                  provider_pending.with_lock(fn(busy : ProviderPending) -> Unit { busy.active = false })
+                  match result {
+                    Ok(_) => { ctx.emit(.CodexStatus("saved", "")); signal_sync_change(world, sync_changed, sync_stream) }
+                    Err(error) => ctx.emit(.CodexStatus("error", error))
+                  }
+                })
+              } else { emit(.CodexStatus("error", "A provider connection is already open")) }
+            } else { emit(.CodexStatus("error", "Unlock the vault first")) }
+          }
           .SyncNow => { signal_sync_change(world, sync_changed, sync_stream) }
           .EnableSync => match enable_active_sync(world, dir, state) {
             Ok(_) => { emit(.SyncStatus("SYNCING", "")); signal_sync_change(world, sync_changed, sync_stream) }
@@ -49,7 +139,7 @@ fn with_local_app(
             match apply_command(world, dir, session, command, emit) {
               Ok(_) => match command {
                 .Create(_, _) | .Unlock(_) | .SwitchVault(_) | .RemoveVault(_) | .Settings(_) | .Lock => { let _ = lock_changed.send(()); signal_sync_change(world, sync_changed, sync_stream) }
-                .Save(_) | .ModifyItem(_, _) => { signal_sync_change(world, sync_changed, sync_stream) }
+                .Save(_) | .SaveCapture(_) | .ModifyItem(_, _) => { signal_sync_change(world, sync_changed, sync_stream) }
                 _ => ()
               }
               Err(error) => emit(.Error(error))
@@ -60,7 +150,7 @@ fn with_local_app(
     })
     spawn(tasks, fn() -> Unit { run_sync_worker(world, dir, state, sync_changed, sync_stream, remote_requests, ctx) })
     spawn(tasks, fn() -> Unit { serve_remote_requests(world, dir, remote_requests, state, answers, ctx) })
-    spawn(tasks, fn() -> Unit { run_auto_lock(state, lock_changed, ctx, fn() { signal_sync_change(world, sync_changed, sync_stream) }) })
+    spawn(tasks, fn() -> Unit { run_auto_lock(world, state, lock_changed, ctx, fn() { signal_sync_change(world, sync_changed, sync_stream) }) })
     spawn(tasks, fn() -> Unit { serve(world, dir, listener, state, answers, ctx) })
     run(worker)
     worker.close()

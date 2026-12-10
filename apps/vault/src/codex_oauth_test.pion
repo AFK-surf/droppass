@@ -1,0 +1,139 @@
+import "base64"
+import "crypto"
+import "droppass_local_ipc" as ipc
+import "fetch"
+import "url"
+
+test "Codex exchanges and refreshes tokens against a loopback issuer" (world : World) {
+  match env_get(world, "DROPPASS_CODEX_TEST_ISSUER") {
+    None => ()
+    Some(issuer) => {
+      let redirect = "http://127.0.0.1:1455/auth/callback"
+      let auth = match codex_authorization(world, issuer, "fixture-client", redirect) { Ok(value) => value; Err(message) => panic(message) }
+      let query = url::QueryParams::parse(auth.authorize_url.split("?")[1])
+      debug_assert(query.get("state") == Some(auth.state), "authorization carries callback state")
+      let challenge = base64::url_encode_no_pad(crypto::sha256(auth.verifier.to_bytes()))
+      debug_assert(query.get("code_challenge") == Some(challenge), "authorization uses the S256 verifier")
+      let code = match codex_callback_code("/auth/callback?state=" + auth.state + "&code=fixture-code", auth.state) {
+        Ok(value) => value
+        Err(message) => panic(message)
+      }
+      let tokens = match codex_exchange(world, issuer, "fixture-client", redirect, auth.verifier, code) { Ok(value) => value; Err(message) => panic(message) }
+      debug_assert(tokens.access == "initial-access" && tokens.identity == Some("fixture-identity"), "exchange decodes all tokens")
+      let refreshed = match codex_refresh(world, issuer, "fixture-client", tokens.refresh) { Ok(value) => value; Err(message) => panic(message) }
+      debug_assert(refreshed.access == "fresh-access" && refreshed.refresh == "rotated-refresh", "refresh decodes a rotated token")
+      let usage = match codex_usage(world, issuer + "/backend-api/wham/usage", refreshed.access, Some("fixture-account")) {
+        Ok(value) => value
+        Err(message) => panic(message)
+      }
+      debug_assert(usage.summary == "5h 75%", "usage builds the list subtitle")
+
+    }
+  }
+}
+
+test "Codex accepts only one code bound to the active loopback state" {
+  debug_assert(codex_callback_code("/auth/callback?state=fixture&code=a%2Bb", "fixture") == Ok("a+b"), "decodes the callback code")
+  debug_assert(codex_callback_code("/auth/callback?state=other&code=a", "fixture") is Err(_), "rejects another attempt's state")
+  debug_assert(codex_callback_code("/auth/callback?state=fixture&state=other&code=a", "fixture") is Err(_), "rejects ambiguous state")
+  debug_assert(codex_callback_code("/auth/callback?state=fixture&code=a&code=b", "fixture") is Err(_), "rejects ambiguous code")
+  debug_assert(codex_callback_code("/other?state=fixture&code=a", "fixture") is Err(_), "rejects any other route")
+}
+
+test "Codex loopback listener rejects wrong state then accepts the active callback" (world : World) {
+  let listener = tcp_listen(world, "127.0.0.1", 0)
+  debug_assert(listener >= 0, "opens a private loopback listener")
+  let port = tcp_local_port(world, listener)
+  scope(world, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let base = "http://127.0.0.1:" + port.to_string() + "/auth/callback"
+      let wrong = fetch::request("GET", base + "?state=wrong&code=ignored")
+      fetch::allow_http(wrong)
+      match fetch::send(world, wrong) {
+        Ok(response) => debug_assert(response.status == 400, "rejects the wrong state over the socket")
+        Err(_) => panic("could not reach the callback")
+      }
+      let valid = fetch::request("GET", base + "?state=fixture&code=accepted")
+      fetch::allow_http(valid)
+      match fetch::send(world, valid) {
+        Ok(response) => debug_assert(response.status == 200, "acknowledges the accepted callback")
+        Err(_) => panic("could not reach the callback")
+      }
+    })
+    let code = codex_listen_for_code(world, listener, "fixture", 5000)
+    tcp_close(world, listener)
+    debug_assert(code == Ok("accepted"), "accepts only the active state")
+  })
+}
+
+test "Codex connects through a browser callback and reads usage from the local issuer" (world : World) {
+  if env_get(world, "DROPPASS_CODEX_TEST_ISSUER") is Some(issuer) {
+    scope(world, fn(s : Scope) -> Unit {
+      let launch = fn(link : String) -> Result[Unit, String] {
+        let params = url::QueryParams::parse(link.split("?")[1])
+        let redirect = params.get("redirect_uri").unwrap_or("")
+        let state = params.get("state").unwrap_or("")
+        spawn(s, fn() -> Unit {
+          let callback = fetch::request("GET", redirect + "?state=" + state + "&code=fixture-code")
+          fetch::allow_http(callback)
+          match fetch::send(world, callback) {
+            Ok(response) => debug_assert(response.status == 200, "loopback accepts the issuer redirect")
+            Err(_) => panic("could not reach the callback")
+          }
+        })
+        Ok(())
+      }
+      let tokens = match codex_connect(world, issuer, "fixture-client", 0, 5000, launch) {
+        Ok(value) => value
+        Err(message) => panic(message)
+      }
+      let refreshed = match codex_refresh(world, issuer, "fixture-client", tokens.refresh) {
+        Ok(value) => value
+        Err(message) => panic(message)
+      }
+      let usage = match codex_usage(world, issuer + "/backend-api/wham/usage", refreshed.access, Some("fixture-account")) {
+        Ok(value) => value
+        Err(message) => panic(message)
+      }
+      debug_assert(usage.summary == "5h 75%", "connect, refresh and usage succeed as one flow")
+      if env_get(world, "DROPPASS_CODEX_FIXTURE_DIR") is Some(root) {
+        match verify_codex_refresh_persistence(world, root, tokens, refreshed, usage) {
+          Ok(_) => ()
+          Err(error) => panic(error)
+        }
+      }
+    })
+  }
+}
+
+
+fn verify_codex_refresh_persistence(
+  world : World, path : String, initial : CodexTokens, renewed : CodexTokens, usage : CodexUsage,
+) -> Result[Unit, String] {
+  let root = ipc::ensure_private_dir(world, path)?
+  let (catalog, vault) = add_local_vault(world, root, load_catalog(world, root)?, "Codex fixture", "local fixture passphrase")?
+  let session = Session::{ catalog, vault: Some(vault), settings: desktop_defaults(), access: [],
+    epoch: 1L, last_activity_us: 0L, capture: None, capture_generation: 0L, capture_cancel: -1 }
+  let dir = active_directory(root, session)?
+  let entry = save_item(world, dir, vault, ItemDraft::{
+    auth_method: Some("openai-codex-oauth"), name: "Fixture Codex", url: "https://platform.openai.com/", tags: ["fixture"],
+    fields: [
+      codex_field("access_token", "token", "Access Token", initial.access),
+      codex_field("refresh_token", "token", "Refresh Token", initial.refresh),
+      codex_field("id_token", "token", "ID Token", initial.identity.unwrap_or("")),
+      codex_field("note", "string", "Note", "keep this"),
+    ],
+  }, None)?
+  let edits = codex_refreshed_fields(renewed, Some(usage))
+  save_codex_refresh(world, root, session, entry.id, session.epoch, initial.refresh, edits, fn(_) {})?
+  let (_, _, current) = codex_refresh_target(world, root, session, entry.id)?
+  let access = read_field(world, dir, vault, current, "access_token")?.to_string()
+  let refresh = read_field(world, dir, vault, current, "refresh_token")?.to_string()
+  let identity = read_field(world, dir, vault, current, "id_token")?.to_string()
+  debug_assert(access == renewed.access && refresh == "rotated-refresh" && identity == initial.identity.unwrap_or(""),
+    "refresh commits rotated encrypted tokens and keeps the existing ID token")
+  debug_assert(current.name == "Fixture Codex" && current.tags == ["fixture"], "refresh preserves metadata")
+  debug_assert(save_codex_refresh(world, root, session, entry.id, session.epoch, initial.refresh, edits, fn(_) {}).is_err(),
+    "a stale refresh cannot overwrite newer credentials")
+  Ok(())
+}

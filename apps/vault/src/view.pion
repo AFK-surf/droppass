@@ -361,6 +361,28 @@ fn trash_count(items : ImmArray[ItemSummary]) -> Int {
 }
 
 fn item_subtitle(item : ItemSummary) -> String {
+  if item.auth_method.is_some() {
+    for field in item.fields {
+      if field.key == "usage_summary" && field.value is Some(value) && value != "" { return value }
+    }
+    if item.auth_method == Some("openai-codex-oauth") {
+      let labels : Array[String] = []
+      for key in ["email", "plan_type"] {
+        for field in item.fields {
+          if field.key == key && field.value is Some(value) && value != "" { labels.push(value) }
+        }
+      }
+      if labels.length() > 0 { return labels.join(" · ") }
+    }
+    if desktop_auth_method(item.auth_method) is Some(method) {
+      for field in item.fields {
+        if field.kind == "website_auth" { return safe_website_preview(field.preview) }
+        if field.value is Some(value) && value != "" { return value }
+      }
+      for field in item.fields { if field.preview != "" { return field.preview } }
+      return method.service
+    }
+  }
   let service = desktop_service_for_url(item.url)
   if service.name != "Custom" { return service.name }
   for field in item.fields {
@@ -432,8 +454,9 @@ fn detail_field_value(
   reveal : signals::Signal[Option[(FieldReadDestination, String, String, String)]],
 ) -> Unit {
   let value = fn() -> (String, Bool) {
+    if field.kind == "website_auth" { return (safe_website_preview(field.preview), false) }
     match field.value {
-      Some(displayed) => (displayed, false)
+      Some(displayed) => (if field.kind == "date" { detail_date_display(displayed) } else { displayed }, false)
       None => {
         if field.kind == "file" {
           (if field.preview == "" { "File attachment" } else { field.preview }, false)
@@ -446,7 +469,7 @@ fn detail_field_value(
       }
     }
   }
-  let monospace = field.value.is_none() || ["file", "password", "api_key", "token", "totp", "ssh_key", "json"].contains(field.kind)
+  let monospace = (field.value.is_none() && field.kind != "website_auth") || ["file", "password", "api_key", "token", "totp", "ssh_key", "json"].contains(field.kind)
   <ui::Col in={parent} grow={1.0} min_width={0.0} ref_view={fn(label : view::View) -> Unit {
     let _ = label.words_runs(view::Live::By(fn() {
       let (displayed, masked) = value()
@@ -464,11 +487,69 @@ fn detail_field_value(
 }
 
 #render_thread
+fn provider_details_panel(parent : view::View, info : ProviderDetails) -> Unit {
+  let _ = parent.gap(view::Live::Is(8.0)).radius(view::Live::Is(6.0))
+    .padding(view::Live::Is((10.0, 8.0, 10.0, 8.0))).margin(view::Live::Is((0.0, 8.0, 0.0, 0.0)))
+  settings_subtle_border(parent)
+  <ui::Col in={parent} gap={2.0}>
+    <DesktopText text={info.display_name} size={13.0} weight={600} lines={1} />
+    if info.subtitle != "" {
+      <DesktopText text={info.subtitle} size={11.0} color=>{ ui::tree_theme().muted } wrap />
+    }
+    if info.expiration != "" {
+      <DesktopText text={"Expires " + info.expiration} size={11.0} color=>{ ui::tree_theme().muted } wrap />
+    }
+  </ui::Col>
+  for group in info.groups {
+    if group.1.length() == 0 { continue }
+    <ui::Col in={parent} gap={4.0}>
+      if group.0 != "" {
+        <DesktopText text={field_label_upper(group.0)} size={10.0} weight={600} tracking={0.08} color=>{ legacy_text_tertiary() } />
+      }
+      <ui::Row gap={4.0} ref_view={fn(row : view::View) -> Unit {
+        let _ = row.wraps(view::Live::Is(Some(4.0))).min_width(view::Live::Is(Some(0.0)))
+        for tag in group.1 {
+          <ui::Col in={row} pad_x={6.0} min_height={16.0} center radius={4.0} bg_by={legacy_tertiary}>
+            <DesktopText text={tag} size={10.0} color=>{ ui::tree_theme().muted } />
+          </ui::Col>
+        }
+      }} />
+    </ui::Col>
+  }
+}
+
+fn item_icon_service(item : ItemSummary) -> DesktopService {
+  if desktop_auth_method(item.auth_method) is Some(method) { return desktop_service_named(method.service) }
+  desktop_service_for_url(item.url)
+}
+
+fn codex_item_icon(item : ItemSummary) -> Bool {
+  if desktop_auth_method(item.auth_method) is Some(method) { return method.id == "openai-codex-oauth" }
+  false
+}
+
+#render_thread
+fn item_icon_color(item : ItemSummary, opacity : Int) -> Int64 {
+  if codex_item_icon(item) { ui::rgba(124, 124, 255, if opacity == 255 { opacity } else { 0 }) }
+  else { desktop_service_color(item_icon_service(item), opacity) }
+}
+
+#render_thread
 fn item_detail(
   parent : view::View, worker : ui::Worker[AppCommand, AppEvent], item : ItemSummary,
-  reveal : signals::Signal[Option[(FieldReadDestination, String, String, String)]], records : signals::Signal[ImmArray[AgentSummary]], activity : signals::Signal[(String, ImmArray[ActivityEvent])], edit : () -> Unit, clear : () -> Unit,
+  reveal : signals::Signal[Option[(FieldReadDestination, String, String, String)]], records : signals::Signal[ImmArray[AgentSummary]], activity : signals::Signal[(String, ImmArray[ActivityEvent])], inspection : signals::Signal[(String, Option[Result[ProviderDetails, String]])], edit : () -> Unit, clear : () -> Unit,
 ) -> Unit {
-  let service = desktop_service_for_url(item.url)
+  let service = item_icon_service(item)
+  let codex_icon = codex_item_icon(item)
+  let method_label = match desktop_auth_method(item.auth_method) {
+    Some(method) => method.service + " · " + method.name
+    None => if item.url == "" { "Custom · Custom Secret" } else { service.name + " · Account Login" }
+  }
+  let inspect = match desktop_auth_method(item.auth_method) {
+    Some(method) => provider_probe_endpoint(method.id).is_some()
+    None => false
+  }
+  if inspect { let _ = worker.send(.InspectProvider(item.id)) }
   let confirming = signals::signal(false)
   let modify = fn(change : ItemChange) -> Unit { let _ = worker.send(.ModifyItem(item.id, change)) }
   let compact = fn() -> Bool { parent.window_w() <= COMPACT_WIDTH }
@@ -506,19 +587,24 @@ fn item_detail(
         }))
       }}>
         <ui::Row gap={12.0} ref_view={fn(header : view::View) -> Unit {
-          <ui::Col in={header} center radius={6.0} bg_by=>{ desktop_service_color(service, 26) } ref_view={fn(frame : view::View) -> Unit {
-            let _ = frame.width(view::Live::Is(Some(40.0))).height(view::Live::Is(Some(40.0))).edge(view::Live::By(fn() { (1.0, ui::tree_theme().border) }))
-            desktop_icon(frame, service.icon, 24.0, fn() { desktop_service_color(service, 255) })
+          <ui::Col in={header} center radius={6.0} bg_by=>{ item_icon_color(item, 26) } ref_view={fn(frame : view::View) -> Unit {
+            let _ = frame.width(view::Live::Is(Some(40.0))).height(view::Live::Is(Some(40.0)))
+            if !codex_icon { let _ = frame.edge(view::Live::By(fn() { (1.0, ui::tree_theme().border) })) }
+            desktop_icon(frame, if codex_icon { "SquareTerminal" } else { service.icon }, if codex_icon { 42.0 } else { 24.0 },
+              fn() { item_icon_color(item, 255) })
           }} />
           <ui::Col in={header} gap={4.0}>
             <DesktopText text={item.name} size={16.0} weight={600} wrap />
-            <DesktopText text={if item.url == "" { "Custom · Custom Secret" } else { service.name + " · Account Login" }}
+            <DesktopText text={method_label}
               size={12.0} color=>{ ui::tree_theme().muted } wrap />
           </ui::Col>
           <ui::Spacer in={header} />
           icon_action(header, if item.favorite { "Unfavorite" } else { "Favorite" }, "Star", 18.0,
             fn() { modify(.Favorite(!item.favorite)) }, filled=item.favorite)
         }} />
+        if item.auth_method == Some("openai-codex-oauth") {
+          <ui::Col ref_view={fn(usage : view::View) -> Unit { codex_detail_usage(usage, item) }} />
+        }
         <ui::Col bg_by=>{ ui::tree_theme().border }
           ref_view={fn(rule : view::View) -> Unit { let _ = rule.height(view::Live::Is(Some(1.0))) }} />
         <ui::Col radius={6.0} ref_view={fn(list : view::View) -> Unit {
@@ -526,6 +612,7 @@ fn item_detail(
             .padding(view::Live::Is((1.0, 1.0, 1.0, 1.0)))
             .edge(view::Live::By(fn() { (1.0, legacy_border_subtle()) }))
           for field in item.fields {
+            if item.auth_method == Some("openai-codex-oauth") && codex_usage_field(field.key) { continue }
             <ui::Col in={list} gap={2.0} ref_view={fn(row : view::View) -> Unit {
               let _ = row.padding(view::Live::By(fn() {
                 let inset = if compact() { 12.0 } else { 8.0 }
@@ -534,7 +621,16 @@ fn item_detail(
             }}>
               <DesktopText text={field_label_upper(field.label)} size={10.0} weight={600} tracking={0.08} color=>{ legacy_text_tertiary() } />
               <ui::Row gap={8.0} align={.Middle} ref_view={fn(actions : view::View) -> Unit {
-                detail_field_value(actions, field, item.id, reveal)
+                let target = field.value.unwrap_or("")
+                if field.kind == "url" && (target.starts_with("https://") || target.starts_with("http://")) {
+                  let _ = headless::button(actions, fn() { target }, fn(_) { let _ = ui::open_url(target) },
+                    fn(link : view::View, _ : headless::Button) -> Unit {
+                      let _ = link.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                      <DesktopText in={link} text={target} size={13.0} line_height={1.45} color=>{ ui::tree_theme().accent } wrap />
+                    })
+                } else {
+                  detail_field_value(actions, field, item.id, reveal)
+                }
                 let hovering = fn() { actions.pointer_within() || parent.window_w() <= COMPACT_WIDTH }
                 <ui::Row in={actions} gap={2.0} ref_view={fn(controls : view::View) -> Unit {
                   let _ = controls.alpha(view::Live::By(fn() { if hovering() { 1.0 } else { 0.0 } }))
@@ -547,7 +643,7 @@ fn item_detail(
                     })
                   } />
                 } else {
-                  if field.value.is_none() {
+                  if field.value.is_none() && field.kind != "website_auth" {
                     icon_action(controls, "Reveal or hide " + field.label, "Eye", 14.0, fn() {
                       match reveal.untracked() {
                         Some((.Detail, id, key, _)) if id == item.id && key == field.key => reveal.set(None),
@@ -567,6 +663,22 @@ fn item_detail(
             </ui::Col>
           }
         }} />
+        if inspect {
+          <ui::Col gap={6.0} ref_view={fn(panel : view::View) -> Unit {
+            panel.switch_by(fn() { inspection.get() }, fn(content : view::View, state : (String, Option[Result[ProviderDetails, String]])) -> Unit {
+              let _ = content.gap(view::Live::Is(6.0))
+              match state {
+                (id, Some(Ok(info))) if id == item.id => provider_details_panel(content, info)
+                (id, Some(Err(error))) if id == item.id => {
+                  <DesktopText in={content} text={error} size={13.0} color=>{ ui::tree_theme().muted } wrap />
+                }
+                _ => {
+                  <DesktopText in={content} text="Checking key..." size={13.0} color=>{ ui::tree_theme().muted } />
+                }
+              }
+            })
+          }} />
+        }
         <ui::Show when=>{ !item.tags.is_empty() }>
           <ui::Col gap={8.0}>
             <DesktopText text="tags" size={11.0} weight={500} color=>{ legacy_text_tertiary() } />
@@ -826,10 +938,14 @@ fn compact_list_button(parent : view::View, label : String, press : () -> Unit, 
 fn vault_content(
   parent : view::View, worker : ui::Worker[AppCommand, AppEvent], items : signals::Signal[ImmArray[ItemSummary]], records : signals::Signal[ImmArray[AgentSummary]],
   activity : signals::Signal[(String, ImmArray[ActivityEvent])],
+  inspection : signals::Signal[(String, Option[Result[ProviderDetails, String]])],
+  draft_inspection : DraftInspectionView,
+  connections : ProviderConnectionView,
   reveal : signals::Signal[Option[(FieldReadDestination, String, String, String)]], vault_name : () -> String, vault_id : () -> String, filter : signals::Signal[ItemFilter], active : signals::Signal[String],
   manage : () -> Unit, settings : () -> Unit, agents : () -> Unit, setup : () -> Unit, sync_status : () -> (String, String),
+  initial_method~ : String = "",
 ) -> Unit {
-  let editing = signals::signal(false)
+  let editing = signals::signal(initial_method != "")
   let inline_draft = signals::signal(false)
   let search = ui::Field::new()
   let browsing = signals::signal(false)
@@ -937,7 +1053,8 @@ fn vault_content(
           fn(item : ItemSummary) { item.id },
           fn(row : view::View, item : signals::Signal[ItemSummary]) -> Unit {
             let value = item.untracked()
-            let service = desktop_service_for_url(value.url)
+            let service = item_icon_service(value)
+            let codex_icon = codex_item_icon(value)
             let row_selected = fn() { if compact() { compact_selected.get() == value.id } else { active.get() == value.id } }
             let _ = headless::button(row, fn() { item.get().name }, fn(_) {
               clear()
@@ -955,9 +1072,9 @@ fn vault_content(
                     (1.0, if row_selected() { ui::rgba(94, 106, 210, 77) } else { ui::rgba(0, 0, 0, 0) })
                   }))
                 <ui::Row in={button} gap={10.0} align={.Middle}>
-                  <ui::Col width={28.0} height={28.0} center radius={4.0} bg_by=>{ desktop_service_color(desktop_service_for_url(item.get().url), 26) }
+                  <ui::Col width={28.0} height={28.0} center radius={4.0} bg_by=>{ item_icon_color(item.get(), 26) }
                     ref_view={fn(icon : view::View) -> Unit {
-                      desktop_icon(icon, service.icon, 18.0, fn() { desktop_service_color(desktop_service_for_url(item.get().url), 255) })
+                      desktop_icon(icon, if codex_icon { "SquareTerminal" } else { service.icon }, if codex_icon { 28.0 } else { 18.0 }, fn() { item_icon_color(item.get(), 255) })
                     }} />
                   <ui::Col grow={1.0} min_width={0.0} gap={2.0}>
                     <DesktopText text=>{ item.get().name } size={13.0} weight={500} lines={1} />
@@ -986,8 +1103,8 @@ fn vault_content(
         }, fn(node : view::View, state : (Option[ItemSummary], Bool)) -> Unit {
           let _ = node.fill()
           match state {
-            (Some(item), true) => editor(node, worker, editing, Some(item), inline_draft, reveal)
-            (Some(item), false) => item_detail(node, worker, item, reveal, records, activity, fn() { editing.set(true); reveal.set(None) }, clear)
+            (Some(item), true) => editor(node, worker, editing, draft_inspection, connections, Some(item), inline_draft, reveal)
+            (Some(item), false) => item_detail(node, worker, item, reveal, records, activity, inspection, fn() { editing.set(true); reveal.set(None) }, clear)
             _ => {
               <ui::Col in={node} fill center>
                 <ui::Col pad={16.0} radius={8.0} bg_by=>{ ui::tree_theme().bg }>
@@ -1044,7 +1161,7 @@ fn vault_content(
           .says(view::Live::Is(Some(view::said(.Button, label="Dismiss new secret"))))
           .on_press(fn() { editing.set(false) })
       }} />
-      editor(overlay, worker, editing, None, inline_draft, reveal)
+      editor(overlay, worker, editing, draft_inspection, connections, None, inline_draft, reveal, initial_method=initial_method)
     }} />
 }
 
@@ -1053,6 +1170,10 @@ fn build_view(root : view::View, worker : ui::Worker[AppCommand, AppEvent]) -> U
   let filter = signals::signal(ItemFilter::All)
   let active_item = signals::signal("")
   let activity : signals::Signal[(String, ImmArray[ActivityEvent])] = signals::signal(("", []))
+  let inspection : signals::Signal[(String, Option[Result[ProviderDetails, String]])] = signals::signal(("", None))
+  let draft_inspection = draft_inspection_view()
+  let connections = provider_connection_view()
+  root.reacts(fn() { active_item.get() }, at_start=false, fn(id : String) { inspection.set((id, None)) })
   let load_active_activity = fn(id : String) -> Unit {
     activity.set((id, []))
     if id != "" { let _ = worker.send(.LoadActivity(id)) }
@@ -1198,6 +1319,10 @@ fn build_view(root : view::View, worker : ui::Worker[AppCommand, AppEvent]) -> U
           reveal.set(Some((destination, id, field, value)))
         },
         .CopyItemField(value) => ui::clipboard_set_then(value, fn(_) {})
+        .CaptureStatus(status, message) => connections.capture.set((status, message))
+        .CodexStatus(status, message) => connections.codex.set((status, message))
+        .DraftInspection(id, result) => if draft_inspection.counter.untracked() == id { draft_inspection.result.set(Some((id, result))) },
+        .ProviderInspection(id, result) => if active_item.untracked() == id { inspection.set((id, Some(result))) },
         .ActivityLoaded(id, rows) => if active_item.untracked() == id {
           activity.set((id, rows))
         },
@@ -1251,7 +1376,7 @@ fn build_view(root : view::View, worker : ui::Worker[AppCommand, AppEvent]) -> U
               <DesktopText text="Opening vault…" />
             </ui::Col>
           },
-          "vault" => vault_content(node, worker, items, agents, activity, reveal, vault_name, vault_id, filter, active_item, open_manager, open_settings, open_agents, open_setup, current_sync),
+          "vault" => vault_content(node, worker, items, agents, activity, inspection, draft_inspection, connections, reveal, vault_name, vault_id, filter, active_item, open_manager, open_settings, open_agents, open_setup, current_sync),
           "agents" | "settings" => {
             let is_unlocked = unlocked.untracked()
             <ui::Row in={node} fill>

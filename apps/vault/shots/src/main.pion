@@ -13,14 +13,31 @@ pub fn main(world : World) -> Int {
     let label = if dark { "dark" } else { "light" }
     for size in [("wide", 1280.0, 900.0), ("compact", 390.0, 844.0)] {
       let (layout, w, h) = size
-      for page in ["create-vault", "locked-vault", "empty-vault", "items", "item-detail", "item-edit",
+      let pages : Array[String] = ["create-vault", "locked-vault", "empty-vault", "items", "item-detail", "item-edit",
         "agents", "agents-populated", "settings", "setup-agent", "vault-manager", "authorization", "authorization-remote", "authorization-choice",
         "favorites", "tags", "trash", "trash-detail", "delete-confirmation", "collections",
         "create-form", "connect-form", "danger-zone", "service-picker", "service-method", "add-account", "add-custom", "field-menu",
-        "authorization-details"] {
+        "authorization-details", "provider-openai", "provider-anthropic", "provider-linear", "provider-notion", "provider-vercel", "provider-sentry", "provider-github", "provider-slack", "provider-aws", "provider-google-calendar"]
+      for category in ["auth-method-", "auth-detail-", "auth-list-"] {
+        if prefix.starts_with(category) {
+          for page in vault::reference_method_pages(category) { pages.push(page) }
+        }
+      }
+      for page in pages {
         if !page.starts_with(prefix) || (layout == "wide" && page == "collections") { continue }
         let browse = if layout == "compact" { "tap =Collections\n" } else { "" }
         let script = match page {
+          "provider-openai" => "tap =New Item\ntap =OpenAI\ntap =OpenAI Credentials"
+          "provider-anthropic" => "tap =New Item\ntap =Anthropic\ntap =Anthropic Credentials"
+          "provider-linear" => "tap =New Item\ntap =Linear\ntap =Linear Credentials"
+          "provider-notion" => "tap =New Item\ntap =Notion\ntap =Notion Credentials"
+          "provider-vercel" => "tap =New Item\ntap =Vercel\ntap =Vercel Credentials"
+          "provider-sentry" => "tap =New Item\ntap =Sentry\ntap =Sentry Credentials"
+          "provider-github" => "tap =New Item\ntap =GitHub\ntap =GitHub Access"
+          "provider-slack" => "tap =New Item\ntap =Slack\ntap =Slack Access"
+          "provider-aws" => "tap =New Item\ntap =AWS\ntap =Access Keys"
+          "provider-google-calendar" if layout == "compact" => "tap =New Item\nwheel 560\ntap =Google Calendar\ntap =OAuth Client Credentials"
+          "provider-google-calendar" => "tap =New Item\ntap =Google Calendar\ntap =OAuth Client Credentials"
           "service-picker" => "tap =New Item"
           "item-detail" => "tap =Example workspace"
           "item-edit" => "tap =Example workspace\ntap =Edit"
