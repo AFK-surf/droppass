@@ -1,0 +1,180 @@
+import "droppass_local_ipc" as ipc
+import "proc"
+import "ui"
+import "view"
+
+let E2E_BUDGET_MS : Int = 10000
+
+fn wait_visible(t : ui::Tester, text : String) -> (Int, Double, Double) {
+  let end = clock_monotonic_us() + E2E_BUDGET_MS.to_int64() * 1000L
+  while clock_monotonic_us() < end {
+    t.stepped()
+    t.draw()
+    t.frame(ms=16.0)
+    match t.find(text) {
+      Some(point) => return (0, point.0, point.1)
+      None => ()
+    }
+    for beside in t.windows_beside() {
+      let mut found : Option[(Double, Double)] = None
+      t.in_window(beside.0, fn() { found = t.find(text) })
+      match found {
+        Some(point) => return (beside.0, point.0, point.1)
+        None => ()
+      }
+    }
+  }
+  panic("Did not render: " + text + "\n" + t.semantics_dump())
+}
+
+fn click_text(t : ui::Tester, text : String) -> Unit {
+  let (window, x, y) = wait_visible(t, text)
+  t.in_window(window, fn() {
+    t.press_at(x, y)
+    t.release(x, y)
+  })
+
+}
+
+fn cli_start(world : World, binary : String, dir : String, args : Array[String]) -> proc::Child {
+  let argv : Array[String] = [binary]
+  for arg in args { argv.push(arg) }
+  let opts = proc::SpawnOptions::{ ..proc::spawn_options(), stdin: .Null, stdout: .Pipe, stderr: .Pipe }
+  opts.env_set.set("DROPPASS_DATA_DIR", dir)
+  match proc::start(world, argv, opts) {
+    Ok(child) => child
+    Err(error) => panic(error.message)
+  }
+}
+
+fn cli_result(world : World, child : proc::Child) -> (Int, String, String) {
+  let output = match proc::child_communicate(world, child, Bytes::new(0), E2E_BUDGET_MS) {
+    Ok(output) => output
+    Err(error) => panic(error.message)
+  }
+  if output.timed_out {
+    let _ = proc::child_kill_tree(world, child)
+    proc::child_close(world, child)
+    panic("CLI did not finish")
+  }
+  let status = match proc::child_wait(world, child) {
+    Ok(status) => status.shell_code()
+    Err(error) => panic(error.message)
+  }
+  proc::child_close(world, child)
+  (status, output.stdout.to_string().trim(), output.stderr.to_string().trim())
+}
+
+fn add_fixture(t : ui::Tester, name : String, password : String) -> Unit {
+  click_text(t, "New Item")
+  click_text(t, "Item name")
+  t.type_text(name)
+  click_text(t, "Password")
+  t.type_text(password)
+  click_text(t, "Save")
+  let _ = wait_visible(t, name)
+}
+
+fn verify_concurrent_requests(world : World, binary : String, dir : String, t : ui::Tester) -> Unit {
+  add_fixture(t, "Concurrent A", "fixture a")
+  add_fixture(t, "Concurrent B", "fixture b")
+  let idle = match ipc::connect_local(world, dir) { Ok(fd) => fd; Err(error) => panic(error) }
+  let a = cli_start(world, binary, dir, ["get", "Concurrent A", "--json"])
+  let _ = wait_visible(t, "View details for \"Concurrent A\"")
+
+  let status = cli_start(world, binary, dir, ["status"])
+  let (status_code, status_output, _) = cli_result(world, status)
+  debug_assert(status_code == 0 && status_output == "Vault unlocked", "status bypasses pending and idle connections")
+
+  let cached = cli_start(world, binary, dir, ["get", "Example workspace", "--fields", "password", "--json"])
+  let (cached_code, cached_output, cached_error) = cli_result(world, cached)
+  debug_assert(cached_code == 0 && cached_output.contains("fixture item value") && cached_error == "", "authorized reads bypass pending approvals")
+
+  let b = cli_start(world, binary, dir, ["get", "Concurrent B", "--json"])
+  match proc::child_read_stderr_timeout(world, b, 128, E2E_BUDGET_MS) {
+    Ok(.Data(data)) => debug_assert(data.to_string().contains("Waiting for approval"), "B reached the pending state")
+    _ => panic("B never reached the pending state"),
+  }
+  click_text(t, "Allow")
+  let (a_code, a_output, a_error) = cli_result(world, a)
+  debug_assert(a_code == 0 && a_output.contains("Concurrent A"), a_error)
+  let _ = wait_visible(t, "View details for \"Concurrent B\"")
+  debug_assert(proc::child_try_wait(world, b) is Ok(None), "A's approval cannot release B")
+  click_text(t, "Deny")
+  let (b_code, b_output, b_error) = cli_result(world, b)
+  debug_assert(b_code != 0 && b_output == "" && b_error.contains("Authorization denied"), b_error)
+  ipc::close_peer(world, idle)
+}
+
+fn exercise_vault(world : World, binary : String, dir : String, t : ui::Tester) -> Unit {
+  click_text(t, "Master password")
+  t.type_text("example-vault-password")
+  click_text(t, "Create Vault")
+  add_fixture(t, "Example workspace", "fixture item value")
+
+  let connected = cli_start(world, binary, dir, [
+    "connect", "local", "--agent-name", "Fixture Agent", "--agent-description", "Reads an example item",
+  ])
+  let (connected_status, _, connected_error) = cli_result(world, connected)
+  debug_assert(connected_status == 0, connected_error)
+
+  let abandoned = cli_start(world, binary, dir, ["get", "Example workspace", "--json"])
+  let _ = wait_visible(t, "View details for")
+  match proc::child_kill_tree(world, abandoned) {
+    Ok(_) => (),
+    Err(error) => panic(error.message),
+  }
+  let (abandoned_status, _, _) = cli_result(world, abandoned)
+  debug_assert(abandoned_status != 0, "abandoned client exits")
+  let status_after_cancel = cli_start(world, binary, dir, ["status"])
+  let (status_code, status_output, _) = cli_result(world, status_after_cancel)
+  debug_assert(status_code == 0 && status_output == "Vault unlocked", "closed CLI request cannot block the listener")
+
+  let denied = cli_start(world, binary, dir, ["get", "Example workspace", "--fields", "password", "--json"])
+  click_text(t, "Deny")
+  let (denied_status, denied_output, denied_error) = cli_result(world, denied)
+  debug_assert(denied_status != 0 && denied_output == "" && denied_error.contains("Authorization denied"), denied_error)
+
+  let allowed = cli_start(world, binary, dir, ["get", "Example workspace", "--fields", "password", "--json"])
+  let _ = wait_visible(t, "View details for")
+  click_text(t, "Allow")
+  let _ = wait_visible(t, "Read sensitive field")
+  click_text(t, "Allow")
+  let (allowed_status, allowed_output, allowed_error) = cli_result(world, allowed)
+  debug_assert(allowed_status == 0 && allowed_output == "{\"password\":\"fixture item value\"}", allowed_error)
+
+  let reused = cli_start(world, binary, dir, ["get", "Example workspace", "--fields", "password", "--json"])
+  let (reused_status, reused_output, reused_error) = cli_result(world, reused)
+  debug_assert(reused_status == 0 && reused_output == allowed_output && reused_error == "", reused_error)
+
+  verify_concurrent_requests(world, binary, dir, t)
+
+  click_text(t, "Lock Vault")
+  let _ = wait_visible(t, "Unlock with Password")
+  let locked = cli_start(world, binary, dir, ["get", "Example workspace", "--fields", "password", "--json"])
+  let (locked_status, locked_output, locked_error) = cli_result(world, locked)
+  debug_assert(locked_status != 0 && locked_output == "" && locked_error.contains("Unlock the vault"), locked_error)
+
+  click_text(t, "Master password")
+  t.type_text("example-vault-password")
+  click_text(t, "Unlock with Password")
+  let _ = wait_visible(t, "Example workspace")
+}
+
+test "native CLI to Invar approval and SQLite vault" (world : World) {
+  let binary = match env_get(world, "DROPPASS_E2E_CLI") { Some(path) => path; None => panic("Use scripts/local-e2e.sh") }
+  debug_assert(env_get(world, "DROPPASS_DATA_DIR").is_some(), "Fixture directory is missing")
+  let dir = match ipc::private_data_dir(world) { Ok(path) => path; Err(error) => panic(error) }
+  let result = with_local_app(world, dir, fn(worker : ui::Worker[AppCommand, AppEvent]) -> Unit {
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit { build_view(root, worker) },
+      w=1280.0, h=900.0, windows_beside=true, theme=fn() { legacy_theme(false) },
+    )
+    exercise_vault(world, binary, dir, t)
+    t.dispose()
+  })
+  match result {
+    Ok(_) => ()
+    Err(error) => panic(error)
+  }
+}

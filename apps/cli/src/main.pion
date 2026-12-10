@@ -1,0 +1,220 @@
+import "cbor"
+import "droppass_core" as core
+import "droppass_local_ipc" as ipc
+import "json"
+import "os"
+
+let USAGE : String = "Usage: droppass connect local --agent-name NAME --agent-description DESCRIPTION\n       droppass status\n       droppass get NAME [--fields FIELD,FIELD]\n       droppass get --id ID [--fields FIELD,FIELD]"
+let VERSION : String = "0.1.0"
+
+struct Arguments {
+  mut command : String
+  mut target : String
+  mut id : String
+  mut fields : String
+  mut agent_name : String
+  mut agent_description : String
+  mut json : Bool
+}
+
+fn args(world : World) -> Result[Arguments, String] {
+  let argv = args_get(world)
+  let parsed = Arguments::{ command: "", target: "", id: "", fields: "", agent_name: "", agent_description: "", json: false }
+  let mut i = 1
+  while i < argv.length() {
+    let arg = argv[i]
+    if arg == "--help" || arg == "-h" {
+      parsed.command = "help"
+      return Ok(parsed)
+    }
+    if arg == "--json" {
+      parsed.json = true
+      i += 1
+      continue
+    }
+    if arg == "--id" || arg == "--fields" || arg == "--agent-name" || arg == "--agent-description" {
+      i += 1
+      if i >= argv.length() || argv[i].starts_with("--") { return Err("Missing value for " + arg) }
+      match arg {
+        "--id" => parsed.id = argv[i]
+        "--fields" => parsed.fields = argv[i]
+        "--agent-name" => parsed.agent_name = argv[i]
+        _ => parsed.agent_description = argv[i]
+      }
+    } else if arg.starts_with("-") {
+      return Err("Unknown option " + arg)
+    } else if parsed.command == "" {
+      parsed.command = arg
+    } else if parsed.target == "" {
+      parsed.target = arg
+    } else {
+      return Err("Unexpected argument " + arg)
+    }
+    i += 1
+  }
+  Ok(parsed)
+}
+
+fn wire_error() -> String { "The vault sent an invalid local response" }
+
+fn exchange(world : World, dir : String, identity : AgentIdentity, request : core::LocalRequest) -> Result[cbor::CborValue, String] {
+  let fd = ipc::connect_local(world, dir)?
+  let result = exchange_connected(world, fd, identity, request)
+  ipc::close_peer(world, fd)
+  result
+}
+
+fn exchange_connected(world : World, fd : Int, identity : AgentIdentity, request : core::LocalRequest) -> Result[cbor::CborValue, String] {
+  let (public_key, private_key) = match core::generate_agent_identity(identity.seed) {
+    Ok(pair) => pair
+    Err(_) => return Err("Invalid CLI agent key")
+  }
+  ipc::send_message(world, fd, "handshake", [.Bytes(public_key)])?
+  let (ack, values) = ipc::receive_message(world, fd)?
+  if ack != "handshake_ack" || values.length() != 1 { return Err(wire_error()) }
+  let challenge = match values[0] {
+    .Bytes(challenge) => challenge
+    _ => return Err(wire_error())
+  }
+  let bytes = match core::encode_local_request(request) {
+    Ok(bytes) => bytes
+    Err(_) => return Err("Could not encode CLI request")
+  }
+  let signature = match core::sign_local_request(challenge, bytes, private_key) {
+    Ok(signature) => signature
+    Err(_) => return Err("Could not sign CLI request")
+  }
+  ipc::send_message(world, fd, "request", [.Bytes(bytes), .Bytes(signature)])?
+  let (pending, result) = core::local_message_names(request.operation)
+  let (first, first_values) = ipc::receive_message(world, fd)?
+  let response = if first == pending {
+    if first_values.length() != 0 { return Err(wire_error()) }
+    let _ = os::stderr_write_str(world, "Waiting for approval…\n")
+    ipc::receive_message(world, fd)?
+  } else {
+    (first, first_values)
+  }
+  let (kind, data) = response
+  if kind != result || data.length() != 2 { return Err(wire_error()) }
+  match (data[0], data[1]) {
+    (.Text("ok"), value) => Ok(value)
+    (.Text("error"), .Text(message)) => Err(message)
+    _ => Err(wire_error())
+  }
+}
+
+fn request(identity : AgentIdentity, operation : core::LocalOperation, reason : String) -> core::LocalRequest {
+  core::LocalRequest::{ agent_name: identity.name, agent_description: identity.description, reason, operation }
+}
+
+fn print_line(world : World, text : String) -> Result[Unit, String] {
+  match os::stdout_write_str(world, text + "\n") {
+    Ok(_) => Ok(())
+    Err(error) => Err(error.message)
+  }
+}
+
+fn format_entry(world : World, entry : core::SecretEntry, as_json : Bool) -> Result[Unit, String] {
+  if as_json {
+    let mut fields : Array[json::JsonValue] = []
+    for field in entry.fields {
+      fields.push(.JObj([
+        json::field("key", .JStr(field.key)),
+        json::field("label", .JStr(field.label)),
+        json::field("type", .JStr(field.kind)),
+      ]))
+    }
+    return print_line(world, json::stringify(.JObj([
+      json::field("status", .JStr("ok")),
+      json::field("secret", .JObj([
+        json::field("id", .JStr(entry.id)), json::field("name", .JStr(entry.name)), json::field("fields", .JArr(fields)),
+      ])),
+    ])))
+  }
+  print_line(world, entry.name + " (" + entry.id + ")")?
+  for field in entry.fields { print_line(world, field.key + " [" + field.kind + "]")? }
+  Ok(())
+}
+
+fn format_fields(world : World, value : cbor::CborValue, as_json : Bool) -> Result[Unit, String] {
+  let fields = match value { .Array(fields) => fields; _ => return Err(wire_error()) }
+  let mut output : Array[json::JsonField] = []
+  for field in fields {
+    let pair = match field { .Array(pair) => pair; _ => return Err(wire_error()) }
+    if pair.length() != 2 { return Err(wire_error()) }
+    match (pair[0], pair[1]) {
+      (.Text(key), .Bytes(bytes)) => {
+        if as_json { output.push(json::field(key, .JStr(bytes.to_string()))) }
+        else { print_line(world, key + ": " + bytes.to_string())? }
+      }
+      _ => return Err(wire_error())
+    }
+  }
+  if as_json { return print_line(world, json::stringify(.JObj(output))) }
+  Ok(())
+}
+
+fn run_get(world : World, dir : String, identity : AgentIdentity, flags : Arguments) -> Result[Unit, String] {
+  if (flags.target == "") == (flags.id == "") { return Err("Specify one item name or --id") }
+  let query = if flags.id == "" { flags.target } else { flags.id }
+  let mut effective = flags.id
+  if flags.fields == "" || effective == "" {
+    let reason = if flags.id == "" { "View details for " + json::stringify(.JStr(query)) } else { "View item details" }
+    let response = exchange(world, dir, identity, request(identity, .Metadata(query, effective != ""), reason))?
+    let entry = match core::entry_from_value(response) {
+      Ok(entry) => entry
+      Err(_) => return Err(wire_error())
+    }
+    if flags.fields == "" { return format_entry(world, entry, flags.json) }
+    effective = entry.id
+  }
+  let fields = flags.fields.split(",")
+  for field in fields { if field == "" { return Err("Field names must not be empty") } }
+  let reason = if fields.length() == 1 { "Read sensitive field " + json::stringify(.JStr(fields[0])) }
+  else { "Read " + fields.length().to_string() + " sensitive fields" }
+  let value = exchange(world, dir, identity, request(identity, .Blob(effective, fields), reason))?
+  format_fields(world, value, flags.json)
+}
+
+fn run(world : World, flags : Arguments) -> Result[Unit, String] {
+  match flags.command {
+    "help" | "" => return print_line(world, USAGE),
+    "version" => return print_line(world, VERSION),
+    "connect" | "status" | "get" => (),
+    _ => return Err("Unknown command " + flags.command),
+  }
+  let dir = ipc::private_data_dir(world)?
+  let path = dir + "/agent.cbor"
+  let identity = if flags.command == "connect" {
+    if flags.target != "local" { return Err("Use connect local") }
+    register_identity(world, dir, path, flags.agent_name, flags.agent_description)?
+  } else {
+    match read_identity(world, path)? {
+      Some(identity) => identity
+      None => return Err("Connect this agent to the local vault first")
+    }
+  }
+  if flags.command == "get" { return run_get(world, dir, identity, flags) }
+  let result = exchange(world, dir, identity, request(identity, .Status, "Check vault status"))?
+  match result {
+    .Text(status) => {
+      if flags.json { print_line(world, json::stringify(.JObj([json::field("status", .JStr(status))]))) }
+      else { print_line(world, status) }
+    }
+    _ => Err(wire_error())
+  }
+}
+
+pub fn main(world : World) -> Int {
+  let result = match args(world) {
+    Ok(parsed) => run(world, parsed)
+    Err(error) => Err(error)
+  }
+  match result {
+    Ok(_) => 0
+    Err(error) => {
+      let _ = os::stderr_write_str(world, error + "\n")
+      1
+    }
+  }
+}

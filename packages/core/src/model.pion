@@ -1,0 +1,77 @@
+import "cbor"
+
+pub enum FieldValue {
+  Inline(String)
+  BlobReference(String)
+}
+
+pub struct Field {
+  pub key : String
+  pub label : String
+  pub kind : String
+  pub value : FieldValue
+}
+
+pub struct SecretEntry {
+  pub id : String
+  pub name : String
+  pub auth_method : Option[String]
+  pub fields : Array[Field]
+}
+
+fn field_value(field : Field) -> cbor::CborValue {
+  let payload : cbor::CborValue = match field.value {
+    .Inline(text) => .Array([.Text("inline"), .Text(text)])
+    .BlobReference(id) => .Array([.Text("blob"), .Text(id)])
+  }
+  .Array([.Text(field.key), .Text(field.label), .Text(field.kind), payload])
+}
+
+fn field_from_value(value : cbor::CborValue) -> Result[Field, LocalWireError] {
+  let values = wire_array(value)?
+  if values.length() != 4 { return Err(.InvalidMessage) }
+  let payload = wire_array(values[3])?
+  if payload.length() != 2 { return Err(.InvalidMessage) }
+  let data = wire_text(payload[1])?
+  let field : FieldValue = match wire_text(payload[0])? {
+    "inline" => .Inline(data)
+    "blob" => .BlobReference(data)
+    _ => return Err(.InvalidMessage)
+  }
+  Ok(Field::{
+    key: wire_text(values[0])?,
+    label: wire_text(values[1])?,
+    kind: wire_text(values[2])?,
+    value: field,
+  })
+}
+
+pub fn entry_value(entry : SecretEntry) -> cbor::CborValue {
+  let mut fields : Array[cbor::CborValue] = []
+  for field in entry.fields { fields.push(field_value(field)) }
+  let method : cbor::CborValue = match entry.auth_method { Some(method) => .Text(method); None => .Null }
+  .Array([.Text(entry.id), .Text(entry.name), method, .Array(fields)])
+}
+
+pub fn entry_from_value(value : cbor::CborValue) -> Result[SecretEntry, LocalWireError] {
+  let values = wire_array(value)?
+  if values.length() != 4 { return Err(.InvalidMessage) }
+  let mut fields : Array[Field] = []
+  for field in wire_array(values[3])? { fields.push(field_from_value(field)?) }
+  let auth_method = match values[2] {
+    .Text(method) => Some(method)
+    .Null => None
+    _ => return Err(.InvalidMessage)
+  }
+  Ok(SecretEntry::{ id: wire_text(values[0])?, name: wire_text(values[1])?, auth_method, fields })
+}
+
+pub fn envelope_value(record : Envelope) -> cbor::CborValue {
+  .Array([.Bytes(record.nonce), .Bytes(record.ciphertext)])
+}
+
+pub fn envelope_from_value(value : cbor::CborValue) -> Result[Envelope, LocalWireError] {
+  let values = wire_array(value)?
+  if values.length() != 2 { return Err(.InvalidMessage) }
+  Ok(Envelope::{ nonce: wire_bytes(values[0])?, ciphertext: wire_bytes(values[1])? })
+}

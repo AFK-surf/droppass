@@ -1,0 +1,26 @@
+import "cbor"
+import "droppass_core" as core
+
+pub fn send_message(
+  world : World, fd : Int, kind : String, values : Array[cbor::CborValue], stop : Int = NO_STOP,
+) -> Result[Unit, String] {
+  match core::local_wire_encode(.Array([.Text(kind), .Array(values)])) {
+    Ok(data) => write_frame(world, fd, data, stop=stop)
+    Err(_) => Err("Could not encode local message")
+  }
+}
+
+pub fn receive_message(
+  world : World, fd : Int, stop : Int = NO_STOP,
+) -> Result[(String, Array[cbor::CborValue]), String] {
+  let bytes = read_frame(world, fd, stop=stop)?
+  let root = match core::local_wire_decode(bytes) {
+    Ok(.Array(root)) => root
+    _ => return Err("Invalid local message")
+  }
+  if root.length() != 2 { return Err("Invalid local message") }
+  match (root[0], root[1]) {
+    (.Text(kind), .Array(values)) => Ok((kind, values))
+    _ => Err("Invalid local message")
+  }
+}

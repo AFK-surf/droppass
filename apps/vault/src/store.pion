@@ -1,0 +1,181 @@
+import "cbor"
+import "droppass_core" as core
+import "rand"
+
+let BOOTSTRAP_PROFILE : UInt64 = 1UL
+let ID_RANDOM_BYTES : Int = 16
+
+struct UnlockedVault {
+  id : String
+  keys : core::VaultKeys
+}
+
+fn encode(value : cbor::CborValue) -> Result[Bytes, String] {
+  match core::local_wire_encode(value) {
+    Ok(bytes) => Ok(bytes)
+    Err(_) => Err("Could not encode vault data")
+  }
+}
+
+fn decode(bytes : Bytes) -> Result[cbor::CborValue, String] {
+  match core::local_wire_decode(bytes) {
+    Ok(value) => Ok(value)
+    Err(_) => Err("Invalid vault data")
+  }
+}
+
+fn random_bytes(world : World, size : Int) -> Result[Bytes, String] {
+  match rand::random_bytes(world, size) {
+    Ok(bytes) => Ok(bytes)
+    Err(_) => Err("Could not read the system random generator")
+  }
+}
+
+fn random_id(world : World) -> Result[String, String] {
+  match rand::random_hex(world, ID_RANDOM_BYTES) {
+    Ok(id) => Ok(id)
+    Err(_) => Err("Could not generate a random identifier")
+  }
+}
+
+fn derive_keys(password : String, salt : Bytes, kdf : core::VaultKdf) -> Result[core::VaultKeys, String] {
+  match core::derive_vault_keys(password.to_bytes(), salt, kdf) {
+    Ok(keys) => Ok(keys)
+    Err(_) => Err("Could not derive vault keys")
+  }
+}
+
+fn seal(
+  world : World, vault : UnlockedVault, kind : core::RecordKind, item : String, field : String, bytes : Bytes,
+) -> Result[core::Envelope, String] {
+  let nonce = random_bytes(world, core::RECORD_NONCE_BYTES)?
+  match core::seal_record(vault.keys, vault.id, kind, item, field, nonce, bytes) {
+    Ok(envelope) => Ok(envelope)
+    Err(_) => Err("Could not encrypt vault data")
+  }
+}
+
+fn decrypt(
+  vault : UnlockedVault, kind : core::RecordKind, item : String, field : String, envelope : core::Envelope,
+) -> Result[Bytes, String] {
+  match core::open_record(vault.keys, vault.id, kind, item, field, envelope) {
+    Ok(bytes) => Ok(bytes)
+    Err(_) => Err("Could not authenticate vault data")
+  }
+}
+
+fn create_vault(world : World, dir : String, password : String) -> Result[UnlockedVault, String] {
+  if password == "" { return Err("Enter a master password") }
+  let id = random_id(world)?
+  let salt = random_bytes(world, core::VAULT_SALT_BYTES)?
+  let kdf = core::new_vault_kdf()
+  let keys = derive_keys(password, salt, kdf)?
+  let vault = UnlockedVault::{ id, keys }
+  let check = seal(world, vault, .Check, "", "", Bytes::new(0))?
+  let bootstrap = encode(.Array([.Unsigned(BOOTSTRAP_PROFILE), .Text(id), .Bytes(salt), core::vault_kdf_value(kdf), core::envelope_value(check)]))?
+  with_db(world, dir, fn(db : Ptr) -> Result[UnlockedVault, String] {
+    insert_record(db, "vault", "bootstrap", bootstrap)?
+    Ok(vault)
+  })
+}
+
+fn bootstrap_record(world : World, dir : String) -> Result[Option[Bytes], String] {
+  with_db(world, dir, fn(db : Ptr) -> Result[Option[Bytes], String] {
+    read_record(db, "vault", "bootstrap")
+  })
+}
+
+fn unlock_vault(world : World, dir : String, password : String) -> Result[UnlockedVault, String] {
+  let bytes = match bootstrap_record(world, dir)? {
+    Some(bytes) => bytes
+    None => return Err("Create a vault before unlocking")
+  }
+  let values = match decode(bytes)? {
+    .Array(values) => values
+    _ => return Err("Invalid vault bootstrap")
+  }
+  if values.length() != 5 { return Err("Invalid vault bootstrap") }
+  match values[0] {
+    .Unsigned(version) => if version != BOOTSTRAP_PROFILE { return Err("Unsupported vault format") }
+    _ => return Err("Invalid vault bootstrap")
+  }
+  let id = match values[1] { .Text(id) => id; _ => return Err("Invalid vault identifier") }
+  let salt = match values[2] { .Bytes(salt) => salt; _ => return Err("Invalid vault salt") }
+  let kdf = match core::vault_kdf_from_value(values[3]) {
+    Ok(kdf) => kdf
+    Err(_) => return Err("Invalid vault key derivation parameters")
+  }
+  let keys = derive_keys(password, salt, kdf)?
+  let vault = UnlockedVault::{ id, keys }
+  let check = match core::envelope_from_value(values[4]) {
+    Ok(check) => check
+    Err(_) => return Err("Invalid vault verifier")
+  }
+  match decrypt(vault, .Check, "", "", check) {
+    Ok(_) => Ok(vault)
+    Err(_) => Err("Incorrect master password or damaged vault")
+  }
+}
+
+fn save_item(
+  world : World, dir : String, vault : UnlockedVault, name : String, password : String,
+) -> Result[core::SecretEntry, String] {
+  if name.trim() == "" || password == "" { return Err("Enter an item name and password") }
+  let id = random_id(world)?
+  let blob_id = random_id(world)?
+  let fields = [core::Field::{ key: "password", label: "Password", kind: "password", value: .BlobReference(blob_id) }]
+  let entry = core::SecretEntry::{ id, name, auth_method: None, fields }
+  let metadata = seal(world, vault, .Metadata, id, "", encode(core::entry_value(entry))?)?
+  let blob = seal(world, vault, .Blob, id, blob_id, password.to_bytes())?
+  let metadata_bytes = encode(core::envelope_value(metadata))?
+  let blob_bytes = encode(core::envelope_value(blob))?
+  with_db(world, dir, fn(db : Ptr) -> Result[core::SecretEntry, String] {
+    transaction(db, fn() -> Result[core::SecretEntry, String] {
+      insert_record(db, "entries", id, metadata_bytes)?
+      insert_record(db, "blobs", blob_id, blob_bytes)?
+      Ok(entry)
+    })
+  })
+}
+
+fn open_envelope(vault : UnlockedVault, kind : core::RecordKind, item : String, field : String, bytes : Bytes) -> Result[Bytes, String] {
+  let envelope = match core::envelope_from_value(decode(bytes)?) {
+    Ok(data) => data
+    Err(_) => return Err("Invalid encrypted record")
+  }
+  decrypt(vault, kind, item, field, envelope)
+}
+
+fn list_items(world : World, dir : String, vault : UnlockedVault) -> Result[Array[core::SecretEntry], String] {
+  with_db(world, dir, fn(db : Ptr) -> Result[Array[core::SecretEntry], String] {
+    let mut entries : Array[core::SecretEntry] = []
+    for record in all_records(db, "entries")? {
+      let (id, bytes) = record
+      let value = decode(open_envelope(vault, .Metadata, id, "", bytes)?)?
+      match core::entry_from_value(value) {
+        Ok(entry) => entries.push(entry)
+        Err(_) => return Err("Invalid secret entry")
+      }
+    }
+    Ok(entries)
+  })
+}
+
+fn read_field(
+  world : World, dir : String, vault : UnlockedVault, entry : core::SecretEntry, field : String,
+) -> Result[Bytes, String] {
+  for candidate in entry.fields {
+    if candidate.key == field {
+      match candidate.value {
+        .Inline(_) => return Err("Requested field is not a blob")
+        .BlobReference(blob) => return with_db(world, dir, fn(db : Ptr) -> Result[Bytes, String] {
+          match read_record(db, "blobs", blob)? {
+            Some(bytes) => open_envelope(vault, .Blob, entry.id, blob, bytes)
+            None => Err("Encrypted field is missing")
+          }
+        })
+      }
+    }
+  }
+  Err("Requested field does not exist")
+}

@@ -1,0 +1,345 @@
+import "droppass_core" as core
+import "kit"
+import "signals"
+import "ui"
+import "view"
+
+pub fn legacy_theme(dark : Bool) -> ui::Theme {
+  let accent = ui::rgba(94, 106, 210, 255)
+  if dark {
+    return ui::Theme::{
+      ..ui::Theme::dark(),
+      bg: ui::rgba(20, 20, 22, 255),
+      surface: ui::rgba(24, 24, 27, 255),
+      fg: ui::rgba(238, 238, 240, 255),
+      muted: ui::rgba(161, 161, 170, 255),
+      border: ui::rgba(255, 255, 255, 18),
+      accent,
+      accent_bg: ui::rgba(34, 35, 53, 255),
+      sidebar: ui::rgba(14, 14, 16, 255),
+    }
+  }
+  ui::Theme::{
+    ..ui::Theme::light(),
+    bg: ui::rgba(245, 245, 247, 255),
+    surface: ui::rgba(255, 255, 255, 255),
+    fg: ui::rgba(24, 24, 27, 255),
+    muted: ui::rgba(82, 82, 91, 255),
+    border: ui::rgba(0, 0, 0, 21),
+    accent,
+    accent_bg: ui::rgba(238, 240, 253, 255),
+    sidebar: ui::rgba(242, 242, 244, 255),
+  }
+}
+
+#render_thread
+fn text_input(parent : view::View, fld : ui::Field, hint : String, secret : Bool, submit : (String) -> Unit) -> Unit {
+  let _ = ui::field(parent, fld, placeholder=hint, label=hint, min_lines=1, max_lines=1, secret=secret, submitted=submit)
+  .min_height(view::Live::Is(Some(36.0)))
+  .padding(view::Live::Is((12.0, 8.0, 12.0, 8.0)))
+  .ground(view::Live::By(fn() -> Int64 { ui::tree_theme().surface }))
+  .corners(view::Live::Is(Some((8.0, 8.0, 8.0, 8.0))))
+  .edge(view::Live::By(fn() -> (Double, Int64) {
+    (1.0, if fld.focused() { ui::tree_theme().accent } else { ui::tree_theme().border })
+  }))
+}
+
+#render_thread
+fn vault_gate(parent : view::View, existing : Bool, worker : ui::Worker[AppCommand, AppEvent]) -> Unit {
+  let master = ui::Field::new()
+  let submit = fn(_ : String) -> Unit {
+    let value = master.text()
+    master.set("")
+    let _ = worker.send(if existing { .Unlock(value) } else { .Create(value) })
+  }
+  let title = if existing { "Unlock your vault" } else { "Create a new vault" }
+  let copy = if existing { "Enter your master password to open the current vault on this device." }
+  else { "Set a master password to create a local vault on this device." }
+  let action = if existing { "Unlock with Password" } else { "Create Vault" }
+  <ui::Col in={parent} fill center pad={28.0}>
+    <ui::Row width={800.0} max_width={800.0} shrink={1.0} gap={24.0} align={.Middle}>
+      <ui::Col width={388.0} min_width={0.0} shrink={1.0} gap={8.0}>
+        <ui::Text text={title} size={24.0} weight={700} wrap />
+        <ui::Text text={copy} size={14.0} color=>{ ui::tree_theme().muted } wrap />
+      </ui::Col>
+      <ui::Col width={388.0} min_width={0.0} shrink={1.0} gap={12.0} ref_view={fn(v : view::View) -> Unit {
+        text_input(v, master, "Master password", true, submit)
+        let _ = kit::button(v, action, fn() { submit(master.text()) }, primary=true, disabled=fn() { master.text() == "" }).words_centered(view::Live::Is(true))
+      }} />
+    </ui::Row>
+  </ui::Col>
+}
+
+#render_thread
+fn editor(parent : view::View, worker : ui::Worker[AppCommand, AppEvent], editing : signals::Signal[Bool]) -> Unit {
+  let entry = ui::Field::new()
+  let secret = ui::Field::new()
+  let save = fn(_ : String) -> Unit {
+    if entry.text().trim() == "" || secret.text() == "" { return }
+    let password = secret.text()
+    secret.set("")
+    let _ = worker.send(.Save(entry.text(), password))
+    editing.set(false)
+  }
+  <ui::Col in={parent} gap={12.0} pad={20.0}>
+    <ui::Text text="New Secret" size={20.0} weight={600} />
+    <ui::Col gap={8.0} ref_view={fn(v : view::View) -> Unit {
+      text_input(v, entry, "Item name", false, fn(_) {})
+      text_input(v, secret, "Password", true, save)
+    }} />
+    <ui::Row gap={8.0}>
+      <kit::Button label="Cancel" on_press=>{ secret.set(""); editing.set(false) } />
+      <kit::Button label="Save" primary on_press=>{ save(secret.text()) } />
+    </ui::Row>
+  </ui::Col>
+}
+
+#render_thread
+fn vault_content(
+  parent : view::View, worker : ui::Worker[AppCommand, AppEvent],
+  items : signals::Signal[ImmArray[(String, String)]],
+) -> Unit {
+  let editing = signals::signal(false)
+  let active = signals::signal("")
+  <ui::Row in={parent} fill>
+    <ui::Col width={240.0} shrink={0.0} pad={16.0} gap={12.0} bg_by=>{ ui::tree_theme().sidebar }>
+      <ui::Text text="My Vault" size={16.0} weight={600} />
+      <ui::Text text="All Items" size={13.0} />
+      <ui::Spacer />
+      <kit::Button label="Lock Vault" on_press=>{ let _ = worker.send(.Lock) } />
+    </ui::Col>
+    <ui::Col width={300.0} shrink={0.0} pad={12.0} gap={8.0}>
+      <ui::Row align={.Middle} gap={8.0}>
+        <ui::Text text="Items" size={17.0} weight={600} />
+        <ui::Spacer />
+        <kit::Button label="New Item" on_press=>{ editing.set(true) } />
+      </ui::Row>
+      <ui::Show when=>{ items.get().is_empty() }>
+        <ui::Text text="No items found" size={13.0} color=>{ ui::tree_theme().muted } />
+      </ui::Show>
+      <ui::Scroll children={fn(v : view::View) -> Unit {
+        v.each(
+          fn() -> Array[(String, String)] { items.get().to_array() },
+          fn(item : (String, String)) -> String { item.0 },
+          fn(row : view::View, item : signals::Signal[(String, String)]) -> Unit {
+            let value = item.untracked()
+            let _ = kit::button(row, value.1, fn() { editing.set(false); active.set(value.1) })
+          },
+          at_once=true,
+        )
+      }} />
+    </ui::Col>
+    <ui::Col grow={1.0} bg_by=>{ui::tree_theme().surface}
+      ref_view={fn(v : view::View) -> Unit {
+        v.switch_by(fn() { editing.get() }, fn(node : view::View, is_editing : Bool) -> Unit {
+          let _ = node.fill()
+          if is_editing {
+            editor(node, worker, editing)
+          } else {
+            <ui::Col in={node} fill center>
+              <ui::Text text=>{ if active.get() == "" { "Select an item to view details" } else { active.get() } } size={14.0} />
+            </ui::Col>
+          }
+        })
+      }} />
+  </ui::Row>
+}
+
+let SHIELD_PATH : String = "M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"
+
+#render_thread
+fn approval_dialog(parent : view::View, prompt : Prompt, answer : (Decision) -> Unit) -> Unit {
+  let selected : signals::Signal[ImmArray[String]] = signals::signal([prompt.requested])
+  let details = signals::signal(false)
+  let title = if prompt.field_names == "" { "Authorization Request" } else { "Credential Access" }
+  <ui::Col in={parent} fill center pad={20.0} bg_by=>{ ui::tree_theme().bg }>
+    <ui::Col max_width={380.0} width={380.0} shrink={1.0} radius={12.0} gap={12.0} pad={16.0}
+      bg_by=>{ ui::tree_theme().surface }
+      ref_view={fn(v : view::View) -> Unit {
+        let _ = v.shadow(view::Live::Is((30.0, 20.0, ui::rgba(0, 0, 0, 61))))
+      }}>
+      <ui::Col align={.Middle} gap={12.0}>
+        <ui::Col width={56.0} height={56.0} center radius={12.0} bg_by=>{ ui::tree_theme().bg }
+          ref_view={fn(v : view::View) -> Unit {
+            let _ = kit::svg_icon(v, SHIELD_PATH, size=32.0, color=view::Live::By(fn() { ui::tree_theme().accent }))
+          }} />
+        <ui::Text text={title} size={18.0} weight={600} />
+      </ui::Col>
+      <ui::Col gap={6.0} pad={12.0} radius={8.0} bg_by=>{ ui::tree_theme().accent_bg }>
+        <ui::Text text="AGENT" size={11.0} weight={600} color=>{ ui::tree_theme().accent } />
+        <ui::Text text={prompt.agent} size={22.0} weight={700} wrap />
+        <ui::Text text={prompt.description} size={14.0} wrap />
+      </ui::Col>
+      <ui::Col gap={8.0} pad={12.0} radius={8.0} bg_by=>{ ui::tree_theme().bg }>
+        <ui::Text text="REQUEST" size={11.0} weight={600} />
+        <ui::Text text={prompt.reason} size={18.0} weight={600} wrap />
+        <ui::Col gap={4.0} ref_view={fn(v : view::View) -> Unit {
+          if prompt.selection is .Fixed {
+            let _ = ui::Text(v, text=prompt.options[0].1, size=14.0)
+          } else {
+            let hint = if prompt.selection is .Multiple { "Select one or more items to allow." } else { "Select the item to allow." }
+            let _ = ui::Text(v, text=hint, size=13.0, wrap=true)
+            for option in prompt.options {
+              let (id, name) = option
+              let label = if id == prompt.requested { name + " (Requested)" } else { name }
+              let _ = kit::checkbox(v, label, fn() -> Bool { selected.get().contains(id) }, fn(_ : Bool) -> Unit {
+                selected.set(core::change_selection(selected.untracked(), id, prompt.selection))
+              })
+            }
+          }
+        }} />
+      </ui::Col>
+      <ui::Col gap={8.0} pad={12.0} radius={8.0} bg_by=>{ ui::tree_theme().bg }>
+        <ui::Row>
+          <ui::Text text="App" size={13.0} color=>{ ui::tree_theme().muted } />
+          <ui::Spacer />
+          <ui::Text text="Droppass CLI" size={13.0} />
+        </ui::Row>
+        <ui::Row>
+          <ui::Text text="From" size={13.0} color=>{ ui::tree_theme().muted } />
+          <ui::Spacer />
+          <ui::Text text="This device" size={13.0} />
+        </ui::Row>
+        <kit::Button label="More details" on_press=>{ details.set(!details.untracked()) } />
+        <ui::Show when=>{ details.get() }>
+          <ui::Col gap={4.0}>
+            <ui::Text text="Agent fingerprint" size={13.0} color=>{ ui::tree_theme().muted } />
+            <ui::Text text={prompt.agent_fingerprint} size={11.0} wrap />
+            <ui::Text text={prompt.field_names} size={13.0} wrap />
+          </ui::Col>
+        </ui::Show>
+      </ui::Col>
+      <ui::Row gap={8.0} align={.Middle}>
+        <ui::Col grow={1.0} ref_view={fn(v : view::View) -> Unit {
+          let _ = kit::button(v, "Deny", fn() { answer(.Deny(prompt.request_id)) })
+          .fill().words_centered(view::Live::Is(true))
+        }} />
+        <ui::Col grow={1.0} ref_view={fn(v : view::View) -> Unit {
+          let _ = kit::button(v, "Allow", fn() {
+            answer(.Allow(prompt.request_id, selected.untracked()))
+          }, primary=true, disabled=fn() { selected.get().is_empty() }).fill().words_centered(view::Live::Is(true))
+        }} />
+      </ui::Row>
+    </ui::Col>
+  </ui::Col>
+}
+
+#render_thread
+fn build_view(root : view::View, worker : ui::Worker[AppCommand, AppEvent]) -> Unit {
+  let exists = signals::signal(false)
+  let ready = signals::signal(false)
+  let unlocked = signals::signal(false)
+  let error = signals::signal("")
+  let items : signals::Signal[ImmArray[(String, String)]] = signals::signal([])
+  let prompt : signals::Signal[Option[Prompt]] = signals::signal(None)
+
+  let approval_window = signals::signal(0)
+  let queue : Array[Prompt] = []
+
+  let present = fn(pending : Prompt) -> Unit {
+    prompt.set(Some(pending))
+    if ui::windows_here() {
+      let window = ui::window_open_spec(ui::WindowSpec::new(
+        what=pending.request_id, title="Droppass Authorization", w=440.0, h=620.0,
+      ))
+      approval_window.set(window)
+      if window > 0 { let _ = ui::window_front_here(window) }
+    }
+  }
+  let close_approval = fn() -> Unit {
+    let window = approval_window.untracked()
+    approval_window.set(0)
+    prompt.set(None)
+    if window > 0 { ui::window_close_here(window) }
+    if queue.length() > 0 { present(queue.remove(0)) }
+  }
+  let answer = fn(decision : Decision) -> Unit {
+    close_approval()
+    let _ = worker.send(.Decide(decision))
+  }
+  ui::set_window_tree(fn(_ : Int, what : String) -> (view::View) -> Unit {
+    fn(window_root : view::View) -> Unit {
+      match prompt.untracked() {
+        Some(pending) => if pending.request_id == what { approval_dialog(window_root, pending, answer) }
+        None => ()
+      }
+    }
+  })
+  ui::when_window_closed(fn(window : Int) -> Unit {
+    if window == approval_window.untracked() {
+      approval_window.set(0)
+      match prompt.untracked() {
+        Some(pending) => answer(.Deny(pending.request_id))
+        None => ()
+      }
+    }
+  })
+
+  worker.bind(fn(event : AppEvent) -> Unit {
+    match event {
+      .VaultReady(initialized, locked_open) => {
+        exists.set(initialized)
+        unlocked.set(locked_open)
+        ready.set(true)
+        error.set("")
+      }
+      .Items(values) => ui::answered_from_outside(fn() -> Unit {
+        items.set(values)
+        error.set("")
+      })
+      .Error(message) => error.set(message)
+      .Prompt(pending) => {
+        if prompt.untracked().is_none() { present(pending) }
+        else { queue.push(pending) }
+      }
+      .Finished(id) => match prompt.untracked() {
+        Some(pending) if id == pending.request_id => close_approval()
+        _ => {
+          for i in 0..<queue.length() {
+            if queue[i].request_id == id {
+              let _ = queue.remove(i)
+              break
+            }
+          }
+        }
+      }
+    }
+  })
+  let _ = worker.send(.Load)
+  let _ = root.ground(view::Live::By(fn() { ui::tree_theme().bg }))
+  <ui::Col in={root} fill>
+    <ui::Col grow={1.0} ref_view={fn(v : view::View) -> Unit {
+      v.switch_by(fn() -> String {
+        match prompt.get() {
+          Some(pending) if approval_window.get() <= 0 => pending.request_id
+          _ => {
+            if !ready.get() { "loading" }
+            else if unlocked.get() { "vault" }
+            else if exists.get() { "locked" }
+            else { "new" }
+          }
+        }
+      }, fn(node : view::View, stage : String) -> Unit {
+        match stage {
+          "loading" => {
+            <ui::Col in={node} fill center>
+              <ui::Text text="Opening vault…" />
+            </ui::Col>
+          },
+          "vault" => vault_content(node, worker, items),
+          "locked" => vault_gate(node, true, worker),
+          "new" => vault_gate(node, false, worker),
+          _ => match prompt.untracked() {
+            Some(pending) => approval_dialog(node, pending, answer)
+            None => ()
+          },
+        }
+      })
+    }} />
+    <ui::Show when=>{ error.get() != "" }>
+      <ui::Col pad={12.0}>
+        <ui::Text text={error} size={14.0} color=>{ ui::tree_theme().danger } wrap />
+      </ui::Col>
+    </ui::Show>
+  </ui::Col>
+}

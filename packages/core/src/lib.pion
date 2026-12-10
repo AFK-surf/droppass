@@ -1,6 +1,90 @@
-// Approval scopes are distinct. A metadata grant cannot authorize a blob read.
-pub enum Scope {
-    MetadataList
-    Metadata
-    Blob
+// Vault-wide metadata grants cover item metadata; blob grants require an exact match.
+#derive(Eq)
+pub enum GrantScope {
+  MetadataList
+  Metadata(String)
+  Blob(String, ImmArray[String])
+}
+
+pub struct Grant {
+  pub agent : String
+  pub grant_scope : GrantScope
+  pub expires_at : Option[Int64]
+  pub last_used_at : Int64
+}
+
+pub enum MetadataAccess {
+  Ask
+  All
+  Selected(Array[String])
+}
+
+fn active(grant : Grant, agent : String, now : Int64) -> Bool {
+  if grant.agent != agent { return false }
+  match grant.expires_at {
+    Some(deadline) => now < deadline
+    None => true
+  }
+}
+
+pub fn metadata_access(grants : Array[Grant], agent : String, now : Int64) -> MetadataAccess {
+  let mut items : Array[String] = []
+  for grant in grants {
+    if active(grant, agent, now) {
+      match grant.grant_scope {
+        .MetadataList => return MetadataAccess::All
+        .Metadata(id) => items.push(id)
+        .Blob(_, _) => ()
+      }
+    }
+  }
+  if items.length() == 0 { MetadataAccess::Ask }
+  else { MetadataAccess::Selected(items) }
+}
+
+pub fn metadata_grant(grants : Array[Grant], agent : String, id : String, now : Int64) -> Option[Int] {
+  let mut item_grant : Option[Int] = None
+  for i in 0 ..< grants.length() {
+    let grant = grants[i]
+    if active(grant, agent, now) {
+      match grant.grant_scope {
+        .MetadataList => return Some(i)
+        .Metadata(item) => {
+          if item == id { item_grant = Some(i) }
+        }
+        .Blob(_, _) => ()
+      }
+    }
+  }
+  item_grant
+}
+
+// Field keys are canonicalized before becoming part of a scope.
+pub fn blob_grant(grants : Array[Grant], agent : String, id : String, fields : Array[String], now : Int64) -> Option[Int] {
+  let requested = GrantScope::Blob(id, fields.to_imm())
+  for i in 0 ..< grants.length() {
+    let grant = grants[i]
+    if active(grant, agent, now) && grant.grant_scope == requested { return Some(i) }
+  }
+  None
+}
+
+#derive(Eq)
+pub enum SelectionMode {
+  Fixed
+  Single
+  Multiple
+}
+
+pub fn change_selection(selected : ImmArray[String], item : String, mode : SelectionMode) -> ImmArray[String] {
+  match mode {
+    .Fixed => selected
+    .Single => [item]
+    .Multiple => {
+      let mut next : Array[String] = []
+      if !selected.contains(item) { next.push(item) }
+      for current in selected { if current != item { next.push(current) } }
+      next.to_imm()
+    }
+  }
 }

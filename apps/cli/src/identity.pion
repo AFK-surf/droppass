@@ -1,0 +1,117 @@
+import "cbor"
+import "droppass_core" as core
+import "fs"
+import "ioerr"
+import "rand"
+
+struct AgentIdentity {
+  name : String
+  description : String
+  seed : Bytes
+}
+
+fn read_identity(world : World, path : String) -> Result[Option[AgentIdentity], String] {
+  let file = match fs::open_read(world, path) {
+    Ok(file) => file
+    Err(error) => {
+      if error.kind is .NotFound { return Ok(None) }
+      return Err(error.message)
+    }
+  }
+  let result = read_identity_file(world, file)
+  let _ = fs::close(world, file)
+  result
+}
+
+fn read_identity_file(world : World, file : fs::File) -> Result[Option[AgentIdentity], String] {
+  let meta = match fs::file_metadata(world, file) {
+    Ok(meta) => meta
+    Err(error) => return Err(error.message)
+  }
+  if (meta.mode & 0x3F) != 0 || !(meta.kind is .File) {
+    return Err("Agent identity must be a private regular file")
+  }
+  let length = meta.size.to_int()
+  if length <= 0 || length.to_int64() != meta.size { return Err("Invalid agent identity") }
+  let data = Bytes::new(length)
+  let mut received = 0
+  while received < length {
+    match fs::read(world, file, length - received) {
+      Ok(.Data(bytes)) => {
+        bytes.blit_to(data, 0, received, bytes.length())
+        received += bytes.length()
+      }
+      Ok(.Eof) => return Err("Incomplete agent identity")
+      Err(error) => return Err(error.message)
+    }
+  }
+  let values = match core::local_wire_decode(data) {
+    Ok(.Array(values)) => values
+    _ => return Err("Invalid agent identity")
+  }
+  if values.length() != 3 { return Err("Invalid agent identity") }
+  match (values[0], values[1], values[2]) {
+    (.Text(name), .Text(description), .Bytes(seed)) => {
+      if seed.length() != core::AGENT_SEED_BYTES { return Err("Invalid agent key") }
+      Ok(Some(AgentIdentity::{ name, description, seed }))
+    }
+    _ => Err("Invalid agent identity")
+  }
+}
+
+fn register_identity(world : World, dir : String, path : String, name : String, description : String) -> Result[AgentIdentity, String] {
+  let lock_path = dir + "/agent.lock"
+  let options = fs::OpenOptions::{ ..fs::open_options(), write: true, create: true, mode: 0x180 }
+  let lock = match fs::open(world, lock_path, options) {
+    Ok(file) => file
+    Err(error) => return Err(error.message)
+  }
+  let result = match fs::lock(world, lock) {
+    Ok(_) => register_locked(world, dir, path, name, description)
+    Err(error) => Err(error.message)
+  }
+  let _ = fs::close(world, lock)
+  result
+}
+
+fn register_locked(world : World, dir : String, path : String, name : String, description : String) -> Result[AgentIdentity, String] {
+  match read_identity(world, path)? {
+    Some(identity) => return Ok(identity)
+    None => ()
+  }
+  if name.trim() == "" || description.trim() == "" {
+    return Err("First connect requires --agent-name and --agent-description")
+  }
+  let seed = match rand::random_bytes(world, core::AGENT_SEED_BYTES) {
+    Ok(seed) => seed
+    Err(error) => return Err(error.message)
+  }
+  let bytes = match core::local_wire_encode(.Array([.Text(name), .Text(description), .Bytes(seed)])) {
+    Ok(data) => data
+    Err(_) => return Err("Could not encode agent identity")
+  }
+  let temp = match fs::create_temp(world, dir, "agent-key-") {
+    Ok(file) => file
+    Err(error) => return Err(error.message)
+  }
+  let result = write_identity(world, temp, path, bytes)
+  if result is Err(_) { let _ = fs::remove_file(world, temp.path) }
+  result?
+  Ok(AgentIdentity::{ name, description, seed })
+}
+
+fn write_identity(world : World, temp : fs::File, path : String, data : Bytes) -> Result[Unit, String] {
+  let written = match fs::write_all(world, temp, data) {
+    Ok(_) => fs::sync(world, temp)
+    Err(error) => Err(error)
+  }
+  let closed = fs::close(world, temp)
+  match (written, closed) {
+    (Ok(_), Ok(_)) => match fs::rename(world, temp.path, path) {
+      Ok(_) => Ok(())
+      Err(error) => Err(error.message)
+    }
+    (Err(error), _) => Err(error.message)
+    (_, Err(error)) => Err(error.message)
+  }
+}

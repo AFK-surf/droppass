@@ -1,0 +1,37 @@
+test "vault metadata covers item metadata and leaves blobs gated" {
+  let grants = [
+    Grant::{ agent: "agent", grant_scope: .MetadataList, expires_at: Some(20L), last_used_at: 10L },
+    Grant::{ agent: "agent", grant_scope: .Blob("item", ["password"]), expires_at: Some(20L), last_used_at: 10L },
+  ]
+  match metadata_access(grants, "agent", 19L) {
+    .All => ()
+    _ => debug_assert(false, "list grant should cover all metadata")
+  }
+  debug_assert(metadata_grant(grants, "agent", "item", 19L) == Some(0), "list grant should cover item")
+  debug_assert(blob_grant(grants, "agent", "item", ["password"], 19L) == Some(1), "exact blob grant")
+  debug_assert(blob_grant(grants, "agent", "item", ["password", "token"], 19L) == None, "distinct field set")
+  debug_assert(blob_grant(grants, "agent", "another-item", ["password"], 19L) == None, "distinct item")
+  debug_assert(blob_grant(grants, "another-agent", "item", ["password"], 19L) == None, "distinct agent")
+  debug_assert(blob_grant(grants, "agent", "item", ["password"], 20L) == None, "deadline is exclusive")
+}
+
+test "item metadata grants filter list and do not authorize other items" {
+  let grants = [
+    Grant::{ agent: "agent", grant_scope: .Metadata("item"), expires_at: None, last_used_at: 10L },
+    Grant::{ agent: "another-agent", grant_scope: .MetadataList, expires_at: None, last_used_at: 10L },
+  ]
+  match metadata_access(grants, "agent", 11L) {
+    .Selected(ids) => debug_assert(ids == ["item"], "only the granted item is visible")
+    _ => debug_assert(false, "list should be limited by the grant")
+  }
+  debug_assert(metadata_grant(grants, "agent", "other", 11L) == None, "item grants are exact")
+}
+
+test "the last selected alternate is the effective item" {
+  let initial : ImmArray[String] = ["requested"]
+  let selected = change_selection(initial, "alternate", .Multiple)
+  debug_assert(selected == ["alternate", "requested"], "latest selection first")
+  debug_assert(change_selection(selected, "alternate", .Multiple) == initial, "toggle removes only the active item")
+  debug_assert(change_selection(initial, "alternate", .Single) == ["alternate"], "replace the only selection")
+  debug_assert(change_selection(initial, "alternate", .Fixed) == initial, "fixed requests cannot change items")
+}

@@ -1,0 +1,50 @@
+import "droppass_local_ipc" as ipc
+import "host"
+import "ui"
+import "view"
+
+fn with_local_app(
+  world : World, dir : String, run : (ui::Worker[AppCommand, AppEvent]) -> Unit,
+) -> Result[Unit, String] {
+  let listener = ipc::listen_local(world, dir)?
+  let state = Mutex::new(Session::{ vault: None, access: [], epoch: 0L })
+  let answers : Mutex[Map[String, DecisionMailbox]] = Mutex::new(Map::new())
+  let (worker, ctx) : (ui::Worker[AppCommand, AppEvent], ui::WorkerCtx[AppCommand, AppEvent]) = ui::Worker::pair()
+  scope(world, fn(tasks : Scope) -> Unit {
+    spawn(tasks, fn() -> Unit {
+      ctx.run_loop(fn(command : AppCommand, emit : (AppEvent) -> Unit) -> Unit {
+        match command {
+          .Decide(decision) => {
+            if !send_decision(world, answers, decision) { emit(.Error("Could not send the approval answer")) }
+          }
+          _ => state.with_lock(fn(session : Session) -> Unit {
+            match apply_command(world, dir, session, command, emit) {
+              Ok(_) => ()
+              Err(error) => emit(.Error(error))
+            }
+          }),
+        }
+      })
+    })
+    spawn(tasks, fn() -> Unit { serve(world, dir, listener, state, answers, ctx) })
+    run(worker)
+    worker.close()
+    ipc::stop_local(world, listener)
+  })
+  ipc::close_listener(world, listener)
+  Ok(())
+}
+
+pub fn main(world : World) -> Int {
+  host::install()
+  let result = match ipc::private_data_dir(world) {
+    Err(error) => Err(error)
+    Ok(dir) => with_local_app(world, dir, fn(worker : ui::Worker[AppCommand, AppEvent]) -> Unit {
+      ui::run("droppass", fn(root : view::View) -> Unit { build_view(root, worker) }, theme=fn() { legacy_theme(ui::system_dark_now()) })
+    })
+  }
+  match result {
+    Ok(_) => 0
+    Err(error) => { io_println(world, error); 1 }
+  }
+}
