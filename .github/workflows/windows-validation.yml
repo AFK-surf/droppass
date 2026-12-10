@@ -1,0 +1,66 @@
+name: Validate Windows IPC
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag, or commit to validate
+        required: true
+        default: main
+
+permissions:
+  contents: read
+
+jobs:
+  windows-ipc:
+    runs-on: windows-latest
+    timeout-minutes: 3
+    steps:
+      - name: Record start
+        shell: pwsh
+        run: |
+          $epoch = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+          "JOB_START_EPOCH=$epoch" >> $env:GITHUB_ENV
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: AFK-surf/pion
+          ref: 0fdfa5699427b3e9aaa39ac91f7d421e529d51b0
+          path: .pion
+          persist-credentials: false
+      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2
+        with:
+          msystem: UCRT64
+          update: false
+          cache: false
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-python
+            mingw-w64-ucrt-x86_64-sqlite3
+            gzip
+            diffutils
+      - name: Bootstrap Pion
+        shell: msys2 {0}
+        working-directory: .pion
+        run: sh scripts/test-windows.sh --bootstrap-only
+      - name: Run Windows IPC and approval integration
+        shell: msys2 {0}
+        run: |
+          set -eu
+          export PION_SRC="$PWD/.pion"
+          export PION_QBE="$PION_SRC/out/qbe.exe"
+          export PION_RT_LIB="$PION_SRC/out/libpionrt.a"
+          export PIONC="$PION_SRC/out/pionc_win.exe"
+          bash scripts/windows-ipc-e2e.sh
+      - name: Report elapsed time
+        if: always()
+        shell: pwsh
+        run: |
+          $elapsed = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [int64]$env:JOB_START_EPOCH
+          Write-Host "Elapsed: ${elapsed}s"
+          if ($elapsed -gt 60) {
+            Write-Host "::warning title=CI duration > 60s::Windows validation took ${elapsed}s"
+          }
