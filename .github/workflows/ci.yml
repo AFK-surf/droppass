@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  PION_REV: 0fdfa5699427b3e9aaa39ac91f7d421e529d51b0
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Record start
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: pion
+        with:
+          path: .pion/out
+          key: pion-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-${{ hashFiles('scripts/bootstrap-pion.sh') }}
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: steps.pion.outputs.cache-hit != 'true'
+        with:
+          repository: AFK-surf/pion
+          ref: ${{ env.PION_REV }}
+          path: .pion
+          persist-credentials: false
+      - name: Bootstrap Pion
+        if: steps.pion.outputs.cache-hit != 'true'
+        run: bash scripts/bootstrap-pion.sh .pion
+      - name: Validate native and Wasm32 core
+        run: |
+          export PION_QBE="$PWD/.pion/out/qbe"
+          export PION_RT_LIB="$PWD/.pion/out/libpionrt.a"
+          .pion/out/pionc2 check packages/core
+          .pion/out/pionc2 check --target wasm32 packages/core
+      - name: Report elapsed time
+        if: always()
+        run: |
+          elapsed=$(($(date +%s) - JOB_START_EPOCH))
+          echo "Elapsed: ${elapsed}s"
+          if [ "$elapsed" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::CI took ${elapsed}s"
+          fi
