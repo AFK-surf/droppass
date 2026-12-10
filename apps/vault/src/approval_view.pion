@@ -1,0 +1,193 @@
+import "droppass_core" as core
+import "headless"
+import "signals"
+import "ui"
+import "view"
+
+#render_thread
+fn approval_item_card(
+  parent : view::View, item : PromptItem, requested : Bool, selected : () -> Bool, toggle : () -> Unit,
+) -> Unit {
+  let _ = headless::button(parent, fn() { item.name }, fn(_) { toggle() },
+    fn(card : view::View, state : headless::Button) -> Unit {
+      let _ = card
+        .min_height(view::Live::Is(Some(38.0)))
+        .padding(view::Live::Is((10.0, 8.0, 10.0, 8.0)))
+        .corners(view::Live::Is(Some((8.0, 8.0, 8.0, 8.0))))
+        .ground(view::Live::By(fn() {
+          if selected() { ui::rgba(94, 106, 210, 31) }
+          else if state.hovered() { desktop_neutral(ui::rgba(240, 240, 242, 128), ui::rgba(39, 39, 42, 128)) }
+          else { desktop_neutral(ui::rgba(255, 255, 255, 194), ui::rgba(20, 20, 22, 194)) }
+        }))
+        .edge(view::Live::By(fn() {
+          let border = if selected() {
+            desktop_neutral(ui::rgba(87, 98, 194, 138), ui::rgba(103, 114, 213, 137))
+          } else { desktop_neutral(ui::rgba(0, 0, 0, 17), ui::rgba(255, 255, 255, 15)) }
+          (1.0, border)
+        }))
+      <ui::Row in={card} gap={10.0} align={.Middle}>
+        <ui::Col width={32.0} height={32.0} center radius={6.0}
+          ref_view={fn(icon : view::View) -> Unit {
+            if item.icon == "SquareTerminal" {
+              desktop_icon(icon, item.icon, 28.0, fn() { ui::rgba(124, 124, 255, 255) })
+            } else {
+              let _ = icon.edge(view::Live::By(fn() { (1.0, ui::tree_theme().border) }))
+              desktop_icon(icon, item.icon, 18.0, fn() { ui::tree_theme().accent })
+            }
+          }} />
+        <ui::Col grow={1.0} min_width={0.0} gap={2.0}>
+          <ui::Col ref_view={fn(title : view::View) -> Unit {
+            if requested { let _ = title.padding(view::Live::Is((0.0, 0.0, 80.0, 0.0))) }
+            <DesktopText in={title} text={item.name} size={13.0} weight={500} lines={1} />
+          }} />
+          <ui::Show when=>{ item.caption != "" }>
+            <DesktopText text={item.caption} size={12.0} color=>{ ui::tree_theme().muted } lines={1} />
+          </ui::Show>
+        </ui::Col>
+      </ui::Row>
+      if requested {
+        <ui::Col in={card} radius={999.0} pad_x={8.0} pad_y={2.0} bg_by=>{ ui::rgba(201, 133, 51, 41) }
+          ref_view={fn(badge : view::View) -> Unit {
+            let _ = badge.over_at(view::Live::Is((None, Some(8.0), Some(10.0), None)))
+          }}>
+          <DesktopText text="Requested" size={11.0} weight={600} color=>{ ui::rgba(201, 133, 51, 255) } />
+        </ui::Col>
+      }
+    })
+}
+
+#render_thread
+fn approval_dialog(parent : view::View, prompt : Prompt, answer : (Decision) -> Unit) -> Unit {
+  let selected : signals::Signal[ImmArray[String]] = signals::signal([prompt.requested])
+  let details = signals::signal(false)
+  let title = if prompt.field_names == "" { "Authorization Request" } else { "Credential Access" }
+  <ui::Scroll in={parent} children={fn(page : view::View) -> Unit {
+    <ui::Col in={page} center pad={20.0} bg_by=>{ desktop_neutral(ui::rgba(245, 245, 247, 255), ui::rgba(14, 14, 16, 255)) }
+      ref_view={fn(frame : view::View) -> Unit {
+        let _ = frame.min_height(view::Live::By(fn() { Some(parent.window_h()) }))
+      }}>
+      <ui::Col max_width={380.0} shrink={1.0} radius={12.0} gap={12.0} pad={17.0}
+        bg_by=>{ desktop_neutral(ui::rgba(254, 254, 254, 255), ui::rgba(20, 20, 22, 235)) }
+        ref_view={fn(v : view::View) -> Unit {
+          let _ = v.width(view::Live::By(fn() { Some(min_d(380.0, parent.window_w() - 40.0)) }))
+          let _ = v.edge(view::Live::By(fn() { (1.0, ui::tree_theme().border) }))
+            .shadow(view::Live::Is((30.0, 20.0, ui::rgba(0, 0, 0, 61))))
+        }}>
+        <ui::Col align={.Middle} gap={28.0}>
+          <ui::Col width={56.0} height={56.0} center radius={12.0} bg_by={legacy_secondary}
+            ref_view={fn(v : view::View) -> Unit {
+              desktop_icon(v, "Shield", 32.0, fn() { ui::tree_theme().accent })
+            }} />
+          <DesktopText text={title} size={16.0} weight={600} />
+        </ui::Col>
+        <ui::Col gap={6.0} pad={13.0} radius={8.0}
+          bg_by=>{ desktop_neutral(ui::rgba(238, 239, 250, 255), ui::rgba(30, 31, 42, 255)) }
+          ref_view={fn(agent : view::View) -> Unit {
+            let _ = agent.edge(view::Live::By(fn() {
+              (1.0, desktop_neutral(ui::rgba(79, 89, 176, 91), ui::rgba(141, 151, 221, 89)))
+            }))
+          }}>
+          <DesktopText text="AGENT" size={11.0} weight={600} tracking={0.08} color=>{ ui::tree_theme().accent } />
+          <DesktopText text={prompt.agent} size={22.0} weight={700} wrap />
+          <DesktopText text={prompt.description} size={14.0} line_height={1.5} wrap />
+        </ui::Col>
+        <ui::Col gap={8.0} pad={12.0} radius={8.0} bg_by={legacy_secondary}>
+          <DesktopText text="REQUEST" size={11.0} weight={600} tracking={0.08} />
+          <DesktopText text={prompt.reason} size={18.0} weight={600} line_height={1.3} wrap />
+          <ui::Col gap={8.0} ref_view={fn(v : view::View) -> Unit {
+            if prompt.selection is .Fixed {
+              let _ = DesktopText(v, text=prompt.options[0].name, size=14.0)
+            } else {
+              let hint = if prompt.selection is .Multiple { "Select one or more items to allow." } else { "Select the item to allow." }
+              <DesktopText in={v} text={hint} size={12.0} line_height={1.45} color=>{ ui::tree_theme().muted } wrap />
+              for option in prompt.options {
+                let id = option.id
+                approval_item_card(v, option, id == prompt.requested, fn() { selected.get().contains(id) }, fn() {
+                  selected.set(core::change_selection(selected.untracked(), id, prompt.selection))
+                })
+              }
+            }
+          }} />
+        </ui::Col>
+        <ui::Col gap={8.0} pad={12.0} radius={8.0} bg_by={legacy_secondary}>
+          <ui::Row>
+            <DesktopText text="App" size={12.0} color=>{ ui::tree_theme().muted } />
+            <ui::Spacer />
+            <DesktopText text="Droppass CLI" size={12.0} />
+          </ui::Row>
+          <ui::Row>
+            <DesktopText text="From" size={12.0} color=>{ ui::tree_theme().muted } />
+            <ui::Spacer />
+            <DesktopText text={prompt.device_name} size={12.0} />
+          </ui::Row>
+          <ui::Show when=>{ prompt.caller_executable != "" || prompt.caller_pid > 0 || prompt.field_names != "" }>
+            <ui::Col gap={4.0} ref_view={fn(section : view::View) -> Unit {
+              let _ = section.padding(view::Live::Is((0.0, 2.0, 0.0, 0.0)))
+              <ui::Col in={section} height={1.0} bg_by=>{ ui::tree_theme().border } />
+              let _ = headless::button(section, fn() { "More details" }, fn(_) { details.set(!details.untracked()) },
+                fn(summary : view::View, _ : headless::Button) -> Unit {
+                  <ui::Row in={summary} align={.Middle} gap={6.0}>
+                    <DesktopText text="More details" size={12.0} color=>{ ui::tree_theme().muted } />
+                    <ui::Spacer />
+                    <DesktopText text=>{ if details.get() { "−" } else { "+" } } size={12.0} color=>{ ui::tree_theme().muted } />
+                  </ui::Row>
+                })
+            }} />
+          </ui::Show>
+          <ui::Show when=>{ details.get() }>
+            <ui::Col gap={8.0}>
+              <ui::Show when=>{ prompt.caller_executable != "" }>
+                <ui::Row gap={8.0}>
+                  <DesktopText text="Executable" size={12.0} color=>{ ui::tree_theme().muted } />
+                  <ui::Spacer />
+                  <DesktopText text={prompt.caller_executable} size={12.0} mono wrap />
+                </ui::Row>
+              </ui::Show>
+              <ui::Show when=>{ prompt.caller_pid > 0 }>
+                <ui::Row gap={8.0}>
+                  <DesktopText text="Process ID" size={12.0} color=>{ ui::tree_theme().muted } />
+                  <ui::Spacer />
+                  <DesktopText text={prompt.caller_pid.to_string()} size={12.0} mono />
+                </ui::Row>
+              </ui::Show>
+              <ui::Show when=>{ prompt.field_names != "" }>
+                <ui::Row gap={8.0}>
+                  <DesktopText text="Fields" size={12.0} color=>{ ui::tree_theme().muted } />
+                  <ui::Spacer />
+                  <DesktopText text={prompt.field_names} size={12.0} wrap />
+                </ui::Row>
+              </ui::Show>
+            </ui::Col>
+          </ui::Show>
+        </ui::Col>
+        <ui::Row gap={8.0} align={.Middle}>
+          <ui::Col grow={1.0} ref_view={fn(v : view::View) -> Unit {
+            approval_button(v, "Deny", fn() { answer(.Deny(prompt.request_id)) })
+          }} />
+          <ui::Col grow={1.0} ref_view={fn(v : view::View) -> Unit {
+            approval_button(v, "Allow", fn() {
+              answer(.Allow(prompt.request_id, selected.untracked()))
+            }, primary=true, disabled=fn() { selected.get().is_empty() })
+          }} />
+        </ui::Row>
+      </ui::Col>
+    </ui::Col>
+  }} />
+}
+
+#render_thread
+fn approval_button(
+  parent : view::View, label : String, press : () -> Unit, primary~ : Bool = false,
+  disabled~ : () -> Bool = fn() { false },
+) -> Unit {
+  let _ = headless::button(parent, fn() { label }, fn(_) { press() }, fn(button : view::View, _ : headless::Button) -> Unit {
+    let _ = button.center().min_height(view::Live::Is(Some(38.0)))
+      .padding(view::Live::Is((14.0, 0.0, 14.0, 0.0)))
+      .corners(view::Live::Is(Some((6.0, 6.0, 6.0, 6.0))))
+      .ground(view::Live::By(fn() { if primary { ui::tree_theme().accent } else { legacy_secondary() } }))
+      .alpha(view::Live::By(fn() { if disabled() { 0.5 } else { 1.0 } }))
+    if !primary { settings_card_border(button) }
+    <DesktopText in={button} text={label} size={13.0} weight={600}
+      color=>{ if primary { ui::rgba(255, 255, 255, 255) } else { ui::tree_theme().fg } } />
+  }, disabled=disabled)
+}

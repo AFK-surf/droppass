@@ -1,40 +1,30 @@
-import "droppass_core" as core
 import "kit"
+import "headless"
+import "http"
 import "signals"
+import "text"
 import "ui"
 import "view"
 
-pub fn legacy_theme(dark : Bool) -> ui::Theme {
-  let accent = ui::rgba(94, 106, 210, 255)
-  if dark {
-    return ui::Theme::{
-      ..ui::Theme::dark(),
-      bg: ui::rgba(20, 20, 22, 255),
-      surface: ui::rgba(24, 24, 27, 255),
-      fg: ui::rgba(238, 238, 240, 255),
-      muted: ui::rgba(161, 161, 170, 255),
-      border: ui::rgba(255, 255, 255, 18),
-      accent,
-      accent_bg: ui::rgba(34, 35, 53, 255),
-      sidebar: ui::rgba(14, 14, 16, 255),
-    }
-  }
-  ui::Theme::{
-    ..ui::Theme::light(),
-    bg: ui::rgba(245, 245, 247, 255),
-    surface: ui::rgba(255, 255, 255, 255),
-    fg: ui::rgba(24, 24, 27, 255),
-    muted: ui::rgba(82, 82, 91, 255),
-    border: ui::rgba(0, 0, 0, 21),
-    accent,
-    accent_bg: ui::rgba(238, 240, 253, 255),
-    sidebar: ui::rgba(242, 242, 244, 255),
-  }
+let COMPACT_WIDTH : Double = 860.0
+let NARROW_DESKTOP_WIDTH : Double = 1180.0
+
+fn desktop_sidebar_width(window_width : Double) -> Double {
+  if window_width <= NARROW_DESKTOP_WIDTH { 220.0 } else { 240.0 }
+}
+
+fn desktop_list_width(window_width : Double) -> Double {
+  if window_width <= NARROW_DESKTOP_WIDTH { 280.0 } else { 300.0 }
+}
+
+fn desktop_field_colors() -> (Int64, Int64, Int64) {
+  let theme = ui::tree_theme()
+  (theme.fg, legacy_text_tertiary(), theme.accent)
 }
 
 #render_thread
 fn text_input(parent : view::View, fld : ui::Field, hint : String, secret : Bool, submit : (String) -> Unit) -> Unit {
-  let _ = ui::field(parent, fld, placeholder=hint, label=hint, min_lines=1, max_lines=1, secret=secret, submitted=submit)
+  let _ = ui::field(parent, fld, placeholder=hint, label=hint, min_lines=1, max_lines=1, secret=secret, colors_by=desktop_field_colors, submitted=submit)
   .min_height(view::Live::Is(Some(36.0)))
   .padding(view::Live::Is((12.0, 8.0, 12.0, 8.0)))
   .ground(view::Live::By(fn() -> Int64 { ui::tree_theme().surface }))
@@ -45,192 +35,1060 @@ fn text_input(parent : view::View, fld : ui::Field, hint : String, secret : Bool
 }
 
 #render_thread
-fn vault_gate(parent : view::View, existing : Bool, worker : ui::Worker[AppCommand, AppEvent]) -> Unit {
+fn gate_mode_button(
+  parent : view::View, label : String, description : String, selected : () -> Bool, choose : () -> Unit,
+) -> Unit {
+  let _ = headless::button(parent, fn() { label }, fn(_) { choose() },
+    fn(node : view::View, state : headless::Button) -> Unit {
+      let _ = node
+        .padding(view::Live::Is((11.0, 11.0, 11.0, 11.0)))
+        .corners(view::Live::Is(Some((6.0, 6.0, 6.0, 6.0))))
+        .ground(view::Live::By(fn() { if selected() { ui::rgba(94, 106, 210, 20) }
+          else if state.hovered() { legacy_soft() }
+          else { ui::rgba(0, 0, 0, 0) } }))
+        .edge(view::Live::By(fn() { (1.0, if selected() { ui::rgba(94, 106, 210, 102) } else { legacy_border_subtle() }) }))
+      <ui::Col in={node} gap={4.0}>
+        <DesktopText text={label} size={13.0} weight={600} line_height={1.4} />
+        <DesktopText text={description} size={12.0} line_height={1.45} color=>{ if selected() { ui::tree_theme().fg } else { ui::tree_theme().muted } } wrap />
+      </ui::Col>
+    })
+}
+
+fn nav_icon(label : String) -> String {
+  match label {
+    "All Items" => "List"
+    "Favorites" => "Star"
+    "Agents" => "Key"
+    "Settings" => "Settings"
+    "Trash" => "Trash2"
+    _ => "Tag"
+  }
+}
+
+#render_thread
+fn nav_button(
+  parent : view::View, label : String, active : () -> Bool, press : () -> Unit,
+  compact~ : () -> Bool = fn() { false },
+) -> Unit {
+  let _ = headless::button(parent, fn() { label }, fn(_) { press() },
+    fn(node : view::View, _ : headless::Button) -> Unit {
+      let _ = node
+        .padding(view::Live::By(fn() { if compact() { (9.0, 9.0, 9.0, 9.0) } else { (8.0, 6.0, 8.0, 6.0) } }))
+        .grow(view::Live::By(fn() { if compact() { 1.0 } else { 0.0 } }))
+        .edge(view::Live::By(fn() { (1.0, if compact() { ui::tree_theme().border } else { ui::rgba(0, 0, 0, 0) }) }))
+        .corners(view::Live::Is(Some((6.0, 6.0, 6.0, 6.0))))
+        .ground(view::Live::By(fn() {
+          if compact() { legacy_secondary() }
+          else if active() { desktop_neutral(ui::rgba(227, 227, 229, 255), ui::rgba(29, 29, 31, 255)) }
+          else { ui::tree_theme().sidebar }
+        }))
+      <ui::Row in={node} align={.Middle} gap={8.0} ref_view={fn(row : view::View) -> Unit {
+        let path = nav_icon(label)
+        if path != "" { desktop_icon(row, path, 16.0, fn() { ui::tree_theme().muted }) }
+        <DesktopText in={row} text={label} size={13.0} weight={500} color=>{ if active() { ui::tree_theme().fg } else { ui::tree_theme().muted } } />
+      }} />
+    })
+}
+
+fn gate_shell_width(w : Double) -> Double {
+  min_d(800.0, w - (if w <= COMPACT_WIDTH { 32.0 } else { 56.0 }))
+}
+
+#render_thread
+fn vault_choices(
+  parent : view::View, worker : ui::Worker[AppCommand, AppEvent], vaults : signals::Signal[ImmArray[(String, String)]],
+  active : () -> String, idle_minutes : () -> Int, compact : () -> Bool, gate~ : Bool = true,
+) -> Unit {
+  <ui::Col in={parent} gap={8.0} ref_view={fn(list : view::View) -> Unit {
+    let _ = list.width(view::Live::By(fn() {
+      let width = gate_shell_width(parent.window_w())
+      if gate { Some(if compact() { width } else { (width - 16.0) * 0.55 }) } else { None }
+    }))
+    if gate { <DesktopText in={list} text="AVAILABLE VAULTS" size={16.0} weight={600} tracking={0.08} color=>{ ui::tree_theme().muted } /> }
+    list.each(fn() { vaults.get().to_array() }, fn(row : (String, String)) { row.0 },
+      fn(cell : view::View, row : signals::Signal[(String, String)]) -> Unit {
+        let id = row.untracked().0
+        let _ = headless::button(cell, fn() { row.get().1 }, fn(_) { let _ = worker.send(.SwitchVault(id)) },
+          fn(card : view::View, _ : headless::Button) -> Unit {
+            let _ = card.padding(view::Live::By(fn() {
+              if compact() { (11.0, 11.0, 11.0, 11.0) } else { (10.0, 10.0, 10.0, 10.0) }
+            })).gap(view::Live::Is(6.0))
+              .corners(view::Live::Is(Some((6.0, 6.0, 6.0, 6.0))))
+              .ground(view::Live::By(fn() { if active() == id { ui::rgba(94, 106, 210, 20) } else { ui::rgba(0, 0, 0, 0) } }))
+              .edge(view::Live::By(fn() { (1.0, if active() == id { ui::rgba(94, 106, 210, 102) } else { ui::tree_theme().border }) }))
+            <ui::Row in={card} gap={8.0} ref_view={fn(header : view::View) -> Unit {
+              let _ = header.row(view::Live::By(fn() { !compact() }))
+                .padding(view::Live::Is((0.0, 0.0, 34.0, 0.0)))
+              <ui::Col in={header} grow={1.0} gap={4.0}>
+                <DesktopText text_by=>{ row.get().1 } size={if gate { 16.0 } else { 14.0 }} weight={600} />
+                <DesktopText text={id} mono size={13.0} lines={1} />
+              </ui::Col>
+              <ui::Row in={header} min_height={20.0} pad_x={7.0} align={.Middle}>
+                <DesktopText text=>{ if active() == id { "CURRENT" } else { "LOCKED" } }
+                  size={10.0} weight={600} color=>{ if active() == id { ui::tree_theme().accent } else { legacy_text_tertiary() } } />
+              </ui::Row>
+            }} />
+            <ui::Row in={card} gap={8.0} ref_view={fn(meta : view::View) -> Unit {
+              let _ = meta.row(view::Live::By(fn() { !compact() })).lies_along(view::Live::Is(.Between))
+              <DesktopText in={meta} text=>{
+                  let minutes = idle_minutes()
+                  if minutes == 0 { "Auto-lock · Never" } else { "Auto-lock · " + minutes.to_string() + " min" }
+                } size={12.0} color=>{ ui::tree_theme().muted } />
+              <DesktopText in={meta} text="Local only" size={12.0} color=>{ ui::tree_theme().muted } />
+            }} />
+          }, disabled=fn() { active() == id })
+        <ui::Col in={cell} ref_view={fn(copy : view::View) -> Unit {
+          let _ = copy.over_at(view::Live::Is((None, Some(4.0), Some(4.0), None)))
+          icon_action(copy, "Copy Vault ID", "Copy", 14.0, fn() { ui::clipboard_set_then(id, fn(_) {}) })
+        }} />
+      })
+  }} />
+}
+
+#render_thread
+fn gate_input(parent : view::View, field : ui::Field, label : String, secret : Bool, submit : (String) -> Unit) -> Unit {
+  legacy_input_frame(parent, field, label, submit, 32.0, 10.0, secret)
+}
+
+#render_thread
+fn gate_sync_choices(parent : view::View, cloud : signals::Signal[Bool]) -> Unit {
+  <ui::Col in={parent} gap={8.0} ref_view={fn(options : view::View) -> Unit {
+    let _ = options.row(view::Live::By(fn() { parent.window_w() > 640.0 }))
+    <ui::Col in={options} grow={1.0} min_width={0.0} ref_view={fn(local : view::View) -> Unit {
+      gate_mode_button(local, "Local only", "Use this vault only with local agents on this device.",
+        fn() { !cloud.get() }, fn() { cloud.set(false) })
+    }} />
+    <ui::Col in={options} grow={1.0} min_width={0.0} ref_view={fn(sync : view::View) -> Unit {
+      gate_mode_button(sync, "Enable sync", "Use this vault with all your local and remote agents.",
+        fn() { cloud.get() }, fn() { cloud.set(true) })
+    }} />
+  }} />
+  <ui::Show in={parent} when=>{ cloud.get() }>
+    <DesktopText text="You'll get a Vault ID after setup. Save it so you can connect this vault on other devices."
+      size={13.0} color=>{ ui::tree_theme().muted } wrap />
+  </ui::Show>
+}
+
+#render_thread
+fn gate_submit(parent : view::View, action : String, submit : () -> Unit, disabled : () -> Bool) -> Unit {
+  let _ = headless::button(parent, fn() { action }, fn(_) { submit() },
+    fn(button : view::View, _ : headless::Button) -> Unit {
+      let _ = button.center().min_height(view::Live::Is(Some(32.0)))
+        .corners(view::Live::Is(Some((6.0, 6.0, 6.0, 6.0))))
+        .ground(view::Live::By(fn() { if disabled() { legacy_canvas() } else { ui::tree_theme().accent } }))
+        .alpha(view::Live::By(fn() { if disabled() { 0.5 } else { 1.0 } }))
+      settings_card_border(button)
+      <DesktopText in={button} text={action} size={13.0} weight={600}
+        color=>{ if disabled() { ui::tree_theme().fg } else { ui::rgba(255, 255, 255, 255) } } />
+    }, disabled=disabled)
+}
+
+#render_thread
+fn vault_gate(
+  parent : view::View, existing : Bool, worker : ui::Worker[AppCommand, AppEvent],
+  manage : () -> Unit, touch_id : () -> Bool,
+  vaults : signals::Signal[ImmArray[(String, String)]], active : () -> String, idle_minutes : () -> Int,
+) -> Unit {
+  let mode = signals::signal(if existing { "unlock" } else { "create" })
+  let cloud = signals::signal(false)
+  let error = signals::signal("")
   let master = ui::Field::new()
+  let remote_id = ui::Field::new()
+  let compact = fn() -> Bool { parent.window_w() <= COMPACT_WIDTH }
+  let select = fn(next : String) -> Unit {
+    master.set("")
+    remote_id.set("")
+    error.set("")
+    mode.set(next)
+  }
   let submit = fn(_ : String) -> Unit {
     let value = master.text()
+    if value == "" { return }
+    let current = mode.untracked()
+    if current == "connect" && remote_id.text().trim() == "" { return }
     master.set("")
-    let _ = worker.send(if existing { .Unlock(value) } else { .Create(value) })
+    if current == "connect" || (current == "create" && cloud.untracked()) {
+      error.set("Could not connect to the sync server")
+    } else {
+      let _ = worker.send(if current == "unlock" { .Unlock(value) } else { .Create("", value) })
+    }
   }
-  let title = if existing { "Unlock your vault" } else { "Create a new vault" }
-  let copy = if existing { "Enter your master password to open the current vault on this device." }
-  else { "Set a master password to create a local vault on this device." }
-  let action = if existing { "Unlock with Password" } else { "Create Vault" }
-  <ui::Col in={parent} fill center pad={28.0}>
-    <ui::Row width={800.0} max_width={800.0} shrink={1.0} gap={24.0} align={.Middle}>
-      <ui::Col width={388.0} min_width={0.0} shrink={1.0} gap={8.0}>
-        <ui::Text text={title} size={24.0} weight={700} wrap />
-        <ui::Text text={copy} size={14.0} color=>{ ui::tree_theme().muted } wrap />
+  <ui::Col in={parent} fill center bg_by={legacy_canvas}>
+    <ui::Col gap={20.0} ref_view={fn(shell : view::View) -> Unit {
+      let _ = shell.width(view::Live::By(fn() {
+        Some(gate_shell_width(parent.window_w()))
+      }))
+    }}>
+      <ui::Row>
+        <ui::Spacer />
+        <ui::Col ref_view={fn(action : view::View) -> Unit {
+          let _ = headless::button(action, fn() { "Settings" }, fn(_) { manage() }, fn(button : view::View, _ : headless::Button) -> Unit {
+            let _ = button.center().min_height(view::Live::Is(Some(24.0)))
+            <DesktopText in={button} text="Settings" size={15.0} color=>{ ui::tree_theme().muted } />
+          })
+        }} />
+      </ui::Row>
+      <ui::Col gap={16.0} ref_view={fn(panel : view::View) -> Unit {
+        let _ = panel.row(view::Live::By(fn() { !compact() })).align_items(.Start)
+          .wraps(view::Live::By(fn() { if compact() { None } else { Some(16.0) } }))
+        if existing { vault_choices(panel, worker, vaults, active, idle_minutes, compact) }
+      }}>
+        <ui::Col min_width={0.0} shrink={0.0} gap={10.0} pad={13.0} radius={6.0}
+          ref_view={fn(card : view::View) -> Unit {
+            settings_subtle_border(card)
+            let _ = card.width(view::Live::By(fn() {
+              let width = gate_shell_width(parent.window_w())
+              Some(if compact() { width } else { (width - 16.0) * (if existing { 0.45 } else { 0.55 }) })
+            }))
+          }}>
+          <ui::Col gap={6.0}>
+            <ui::Col ref_view={fn(title : view::View) -> Unit {
+              title.switch_by(fn() { (mode.get(), compact()) }, fn(header : view::View, state : (String, Bool)) -> Unit {
+                let (current, narrow) = state
+                let text = match current { "unlock" => "Unlock your vault"; "connect" => "Connect an existing vault"; _ => "Create a new vault" }
+                <DesktopText in={header} text={text} size={if narrow { 20.0 } else { 24.0 }} weight={600} line_height={1.1} wrap />
+              })
+            }} />
+            <DesktopText size={16.0} line_height={1.5} color=>{ ui::tree_theme().muted } wrap text=>{
+              match mode.get() {
+                "unlock" => "Enter your master password to open the current vault on this device."
+                "connect" => "Use a Vault ID and master password to connect a synced vault on this device."
+                _ => "Set a master password, then choose whether this vault stays local or syncs across agents."
+              }
+            } />
+          </ui::Col>
+          <ui::Row gap={4.0} pad={3.0} radius={6.0} bg_by={legacy_tertiary}
+            ref_view={fn(tabs : view::View) -> Unit {
+              settings_subtle_border(tabs)
+              for tab in [("unlock", "Unlock Vault"), ("create", "Create"), ("connect", "Connect")] {
+                let (key, label) = tab
+                if key == "unlock" && !existing { continue }
+                let _ = headless::button(tabs, fn() { label }, fn(_) { select(key) },
+                  fn(button : view::View, _ : headless::Button) -> Unit {
+                    let _ = button.center().grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_height(view::Live::Is(Some(28.0)))
+                      .corners(view::Live::Is(Some((4.0, 4.0, 4.0, 4.0))))
+                      .ground(view::Live::By(fn() { if mode.get() == key { legacy_primary() } else { legacy_tertiary() } }))
+                    <DesktopText in={button} text={label} size={12.0} weight={600}
+                      color=>{ if mode.get() == key { ui::tree_theme().fg } else { ui::tree_theme().muted } } />
+                  })
+              }
+            }} />
+        </ui::Col>
+        <ui::Col min_width={0.0} shrink={0.0} gap={10.0} pad={13.0} radius={6.0}
+          ref_view={fn(form : view::View) -> Unit {
+            settings_subtle_border(form)
+            let _ = form.width(view::Live::By(fn() {
+              let width = gate_shell_width(parent.window_w())
+              Some(if compact() { width } else { (width - 16.0) * (if existing { 0.55 } else { 0.45 }) })
+            }))
+            form.switch_by(fn() { mode.get() }, fn(section : view::View, current : String) -> Unit {
+              let _ = section.gap(view::Live::Is(10.0))
+              if current == "connect" { gate_input(section, remote_id, "Vault ID", false, fn(_) {}) }
+              gate_input(section, master, "Master password", true, submit)
+              if current == "connect" { remote_id.focus() } else { master.focus() }
+              if current == "create" { gate_sync_choices(section, cloud) }
+              if current == "unlock" {
+                <ui::Show in={section} when={touch_id}>
+                  <DesktopButton label="Unlock with Touch ID" on_press=>{ let _ = worker.send(.UnlockTouchId) } />
+                </ui::Show>
+              }
+              let action = match current { "unlock" => "Unlock with Password"; "connect" => "Connect Vault"; _ => "Create Vault" }
+              let disabled = fn() { master.text() == "" || (current == "connect" && remote_id.text().trim() == "") }
+              gate_submit(section, action, fn() { submit("") }, disabled)
+              <ui::Show in={section} when=>{ error.get() != "" }>
+                <DesktopText text=>{ error.get() } color=>{ ui::tree_theme().danger } size={13.0} wrap />
+              </ui::Show>
+            })
+          }} />
       </ui::Col>
-      <ui::Col width={388.0} min_width={0.0} shrink={1.0} gap={12.0} ref_view={fn(v : view::View) -> Unit {
-        text_input(v, master, "Master password", true, submit)
-        let _ = kit::button(v, action, fn() { submit(master.text()) }, primary=true, disabled=fn() { master.text() == "" }).words_centered(view::Live::Is(true))
+    </ui::Col>
+  </ui::Col>
+}
+
+fn min_d(a : Double, b : Double) -> Double { if a < b { a } else { b } }
+
+fn find_item(items : ImmArray[ItemSummary], id : String) -> Option[ItemSummary] {
+  for item in items { if item.id == id { return Some(item) } }
+  None
+}
+
+#derive(Eq)
+enum ItemFilter {
+  All
+  Favorites
+  Trash
+  Tag(String)
+}
+
+fn filter_items(items : ImmArray[ItemSummary], filter : ItemFilter, term : String) -> Array[ItemSummary] {
+  let query = http::ascii_lower(term.trim())
+  let mut visible : Array[ItemSummary] = []
+  for item in items {
+    let category_match = match filter {
+      .Trash => item.trashed
+      .All => !item.trashed
+      .Favorites => !item.trashed && item.favorite
+      .Tag(tag) => !item.trashed && item.tags.contains(tag)
+    }
+    if !category_match { continue }
+    let mut matches = query == "" || http::ascii_lower(item.name).contains(query) || http::ascii_lower(item.url).contains(query)
+    if !matches {
+      for tag in item.tags { if http::ascii_lower(tag).contains(query) { matches = true } }
+    }
+    if matches { visible.push(item) }
+  }
+  visible
+}
+
+fn collection_tags(items : ImmArray[ItemSummary]) -> Array[String] {
+  let mut tags : Array[String] = []
+  for item in items {
+    if !item.trashed {
+      for tag in item.tags { if !tags.contains(tag) { tags.push(tag) } }
+    }
+  }
+  tags.sort()
+  tags
+}
+
+fn trash_count(items : ImmArray[ItemSummary]) -> Int {
+  let mut count = 0
+  for item in items { if item.trashed { count += 1 } }
+  count
+}
+
+fn item_subtitle(item : ItemSummary) -> String {
+  let service = desktop_service_for_url(item.url)
+  if service.name != "Custom" { return service.name }
+  for field in item.fields {
+    if field.value is Some(value) && value != "" { return value }
+  }
+  for field in item.fields { if field.preview != "" { return field.preview } }
+  "Custom"
+}
+
+#render_thread
+fn copy_vault_id(parent : view::View, vault_id : () -> String, size : Double) -> Unit {
+  let copied = signals::signal(false)
+  let _ = headless::button(parent, fn() { "Copy Vault ID" }, fn(_) {
+    ui::clipboard_set_then(signals::untracked(vault_id), fn(ok) { copied.set(ok) })
+  }, fn(button : view::View, _ : headless::Button) -> Unit {
+    <ui::Row in={button} gap={6.0} align={.Middle} ref_view={fn(row : view::View) -> Unit {
+      <DesktopText in={row} size={size} line_height={1.6} mono color=>{ ui::tree_theme().muted } text=>{
+        let id = vault_id()
+        if id.length() <= 8 { id } else { id.slice(0, 8) }
+      } />
+      <ui::Show in={row} when=>{ !copied.get() }>
+        <ui::Col ref_view={fn(icon : view::View) -> Unit {
+          desktop_icon(icon, "Copy", 14.0, fn() { ui::tree_theme().muted })
+        }} />
+      </ui::Show>
+      <ui::Show in={row} when=>{ copied.get() }>
+        <DesktopText text="COPIED" size={10.0} weight={600} color=>{ ui::rgba(43, 145, 100, 255) } />
+      </ui::Show>
+    }} />
+  })
+}
+
+fn item_count_label(count : Int) -> String {
+  count.to_string() + (if count == 1 { " item" } else { " items" })
+}
+
+fn collection_name(filter : ItemFilter) -> String {
+  match filter {
+    .All => "All Items"
+    .Favorites => "Favorites"
+    .Trash => "Trash"
+    .Tag(name) => "Tag: " + name
+  }
+}
+
+fn detail_relative_time(timestamp : Int64) -> String {
+  let minutes = (unix_seconds() - timestamp) / 60L
+  if minutes < 1L { return "just now" }
+  let (count, unit) = if minutes < 60L { (minutes, "minute") }
+    else if minutes < 1440L { (minutes / 60L, "hour") }
+    else { (minutes / 1440L, "day") }
+  count.to_string() + " " + unit + (if count == 1L { "" } else { "s" }) + " ago"
+}
+
+fn field_label_upper(label : String) -> String {
+  let bytes = label.to_bytes()
+  let mut i = 0
+  while i < bytes.length() {
+    let byte = bytes[i].to_int()
+    if byte >= 97 && byte <= 122 { bytes[i] = (byte - 32).to_byte() }
+    i = i + 1
+  }
+  bytes.to_string()
+}
+
+#render_thread
+fn detail_field_value(
+  parent : view::View, field : DisplayField, item_id : String,
+  reveal : signals::Signal[Option[(FieldReadDestination, String, String, String)]],
+) -> Unit {
+  let value = fn() -> (String, Bool) {
+    match field.value {
+      Some(displayed) => (displayed, false)
+      None => {
+        if field.kind == "file" {
+          (if field.preview == "" { "File attachment" } else { field.preview }, false)
+        } else {
+          match reveal.get() {
+            Some((.Detail, id, key, value)) if id == item_id && key == field.key => (value, false),
+            _ => ("••••••••••••••••", true),
+          }
+        }
+      }
+    }
+  }
+  let monospace = field.value.is_none() || ["file", "password", "api_key", "token", "totp", "ssh_key", "json"].contains(field.kind)
+  <ui::Col in={parent} grow={1.0} min_width={0.0} ref_view={fn(label : view::View) -> Unit {
+    let _ = label.words_runs(view::Live::By(fn() {
+      let (displayed, masked) = value()
+      [text::span(displayed, mono=monospace && !masked)]
+    }))
+      .words_look(view::Live::By(fn() {
+        let (_, masked) = value()
+        view::WordsLook::of(13.0, line= -1.45, tracking=if masked { .Points(2.0) } else { .Points(0.0) })
+      }))
+      .ink(view::Live::By(fn() {
+        let (_, masked) = value()
+        if masked { ui::tree_theme().muted } else { ui::tree_theme().fg }
+      }))
+  }} />
+}
+
+#render_thread
+fn item_detail(
+  parent : view::View, worker : ui::Worker[AppCommand, AppEvent], item : ItemSummary,
+  reveal : signals::Signal[Option[(FieldReadDestination, String, String, String)]], records : signals::Signal[ImmArray[AgentSummary]], activity : signals::Signal[(String, ImmArray[ActivityEvent])], edit : () -> Unit, clear : () -> Unit,
+) -> Unit {
+  let service = desktop_service_for_url(item.url)
+  let confirming = signals::signal(false)
+  let modify = fn(change : ItemChange) -> Unit { let _ = worker.send(.ModifyItem(item.id, change)) }
+  let compact = fn() -> Bool { parent.window_w() <= COMPACT_WIDTH }
+  <ui::Col in={parent} fill gap={12.0} bg_by={legacy_primary}
+    ref_view={fn(detail : view::View) -> Unit {
+      let _ = detail.padding(view::Live::By(fn() {
+        if compact() { (16.0, 12.0, 16.0, 20.0) } else { (16.0, 48.0, 16.0, 24.0) }
+      }))
+    }}>
+    <ui::Row gap={8.0} align={.Middle} ref_view={fn(toolbar : view::View) -> Unit {
+      <ui::Show in={toolbar} when={compact} children={fn(back : view::View) -> Unit {
+        let _ = headless::button(back, fn() { "Back to list" }, fn(_) { clear() },
+          fn(button : view::View, _ : headless::Button) -> Unit {
+            let _ = button.center().min_height(view::Live::Is(Some(28.0)))
+              .padding(view::Live::Is((8.0, 0.0, 8.0, 0.0)))
+            <DesktopText in={button} text="Back to list" size={13.0} weight={500} color=>{ ui::tree_theme().muted } />
+          })
       }} />
+      <ui::Spacer in={toolbar} />
+      if !item.trashed { detail_toolbar_action(toolbar, "Edit", edit, icon="Pencil") }
+    }}>
+      <ui::Show when=>{ item.trashed }>
+        <DesktopButton label="Restore" on_press=>{ modify(.Trash(false)); clear() } />
+        <ui::Show when=>{ !confirming.get() }>
+          <DesktopButton label="Delete Forever" on_press=>{ confirming.set(true) } />
+        </ui::Show>
+      </ui::Show>
     </ui::Row>
+    <ui::Scroll children={fn(content : view::View) -> Unit {
+      <ui::Col in={content} gap={12.0} ref_view={fn(body : view::View) -> Unit {
+        let _ = body.width(view::Live::By(fn() {
+          let width = parent.window_w()
+          let pane = if compact() { width } else { width - desktop_sidebar_width(width) - desktop_list_width(width) }
+          Some(pane - 32.0)
+        }))
+      }}>
+        <ui::Row gap={12.0} ref_view={fn(header : view::View) -> Unit {
+          <ui::Col in={header} center radius={6.0} bg_by=>{ desktop_service_color(service, 26) } ref_view={fn(frame : view::View) -> Unit {
+            let _ = frame.width(view::Live::Is(Some(40.0))).height(view::Live::Is(Some(40.0))).edge(view::Live::By(fn() { (1.0, ui::tree_theme().border) }))
+            desktop_icon(frame, service.icon, 24.0, fn() { desktop_service_color(service, 255) })
+          }} />
+          <ui::Col in={header} gap={4.0}>
+            <DesktopText text={item.name} size={16.0} weight={600} wrap />
+            <DesktopText text={if item.url == "" { "Custom · Custom Secret" } else { service.name + " · Account Login" }}
+              size={12.0} color=>{ ui::tree_theme().muted } wrap />
+          </ui::Col>
+          <ui::Spacer in={header} />
+          icon_action(header, if item.favorite { "Unfavorite" } else { "Favorite" }, "Star", 18.0,
+            fn() { modify(.Favorite(!item.favorite)) }, filled=item.favorite)
+        }} />
+        <ui::Col bg_by=>{ ui::tree_theme().border }
+          ref_view={fn(rule : view::View) -> Unit { let _ = rule.height(view::Live::Is(Some(1.0))) }} />
+        <ui::Col radius={6.0} ref_view={fn(list : view::View) -> Unit {
+          let _ = list.margin(view::Live::Is((0.0, 4.0, 0.0, 4.0)))
+            .padding(view::Live::Is((1.0, 1.0, 1.0, 1.0)))
+            .edge(view::Live::By(fn() { (1.0, legacy_border_subtle()) }))
+          for field in item.fields {
+            <ui::Col in={list} gap={2.0} ref_view={fn(row : view::View) -> Unit {
+              let _ = row.padding(view::Live::By(fn() {
+                let inset = if compact() { 12.0 } else { 8.0 }
+                (inset, 6.0, inset, 6.0)
+              }))
+            }}>
+              <DesktopText text={field_label_upper(field.label)} size={10.0} weight={600} tracking={0.08} color=>{ legacy_text_tertiary() } />
+              <ui::Row gap={8.0} align={.Middle} ref_view={fn(actions : view::View) -> Unit {
+                detail_field_value(actions, field, item.id, reveal)
+                let hovering = fn() { actions.pointer_within() || parent.window_w() <= COMPACT_WIDTH }
+                <ui::Row in={actions} gap={2.0} ref_view={fn(controls : view::View) -> Unit {
+                  let _ = controls.alpha(view::Live::By(fn() { if hovering() { 1.0 } else { 0.0 } }))
+                if field.kind == "file" {
+                  <DesktopButton in={controls} label="Save File" on_press=>{
+                    let _ = ui::pick(.Folder, by_path=true, on_got=fn(picked) {
+                      if picked.length() > 0 {
+                        let _ = worker.send(.ExportAttachment(item.id, field.key, picked[0].src))
+                      }
+                    })
+                  } />
+                } else {
+                  if field.value.is_none() {
+                    icon_action(controls, "Reveal or hide " + field.label, "Eye", 14.0, fn() {
+                      match reveal.untracked() {
+                        Some((.Detail, id, key, _)) if id == item.id && key == field.key => reveal.set(None),
+                        _ => { let _ = worker.send(.ReadItemField(item.id, field.key, .Detail)) }
+                      }
+                    }, field_control=true)
+                  }
+                  icon_action(controls, "Copy " + field.label, "Copy", 14.0, fn() {
+                    match field.value {
+                      Some(value) => ui::clipboard_set_then(value, fn(_) {})
+                      None => { let _ = worker.send(.ReadItemField(item.id, field.key, .Clipboard)) }
+                    }
+                  }, field_control=true)
+                }
+                }} />
+              }} />
+            </ui::Col>
+          }
+        }} />
+        <ui::Show when=>{ !item.tags.is_empty() }>
+          <ui::Col gap={8.0}>
+            <DesktopText text="tags" size={11.0} weight={500} color=>{ legacy_text_tertiary() } />
+            <DesktopText text={item.tags.to_array().join(", ")} size={13.0} wrap />
+          </ui::Col>
+        </ui::Show>
+        <ui::Col gap={8.0} ref_view={fn(section : view::View) -> Unit {
+          let _ = section.margin(view::Live::Is((0.0, 0.0, 0.0, 4.0)))
+          <DesktopText in={section} text="authorization records" size={11.0} weight={500} color=>{ legacy_text_tertiary() } />
+          section.switch_by(fn() { records.get() }, fn(list : view::View, agents : ImmArray[AgentSummary]) -> Unit {
+            let mut found = false
+            for agent in agents {
+              for grant in agent.grants {
+                if grant.item_id != item.id { continue }
+                found = true
+                <ui::Col in={list} gap={4.0} pad={8.0} radius={6.0} ref_view={settings_card_border}>
+                  <ui::Row gap={6.0}>
+                    <DesktopText text={agent.name} size={13.0} weight={600} />
+                    <DesktopText text="Local" size={11.0} color=>{ ui::tree_theme().muted } />
+                  </ui::Row>
+                  <ui::Row gap={8.0} align={.Middle}>
+                    <ui::Col grow={1.0} min_width={0.0}>
+                      <DesktopText text={grant.reason} size={12.0} color=>{ ui::tree_theme().muted } wrap />
+                    </ui::Col>
+                    <DesktopText text={"used " + detail_relative_time(grant.last_used_at)} size={11.0} color=>{ legacy_text_tertiary() } />
+                  </ui::Row>
+                </ui::Col>
+              }
+            }
+            if !found {
+              <DesktopText in={list} text="No saved authorizations for this item yet." size={11.0} color=>{ legacy_text_tertiary() } />
+              let _ = list.padding(view::Live::Is((0.0, 0.0, 0.0, 8.0)))
+            }
+          })
+        }} />
+        <ui::Col ref_view={fn(timeline : view::View) -> Unit {
+          timeline.switch_by(fn() {
+            let (id, rows) = activity.get()
+            if id == item.id { rows } else { [] }
+          }, fn(list : view::View, rows : ImmArray[ActivityEvent]) -> Unit {
+            if rows.is_empty() { return }
+            let _ = list.gap(view::Live::Is(8.0))
+            <DesktopText in={list} text="activity" size={11.0} weight={500} color=>{ legacy_text_tertiary() } />
+            <ui::Col in={list} ref_view={fn(events : view::View) -> Unit {
+              for index in 0..<rows.length() {
+                let row = rows[index]
+                <ui::Col in={events} min_height={36.0} gap={2.0} ref_view={fn(event : view::View) -> Unit {
+                  let _ = event.padding(view::Live::Is((20.0, 0.0, 0.0, 8.0)))
+                  <ui::Col in={event} width={8.0} height={8.0} radius={4.0} bg_by={legacy_text_tertiary}
+                    ref_view={fn(dot : view::View) -> Unit {
+                      let _ = dot.over_at(view::Live::Is((Some(3.0), Some(6.0), None, None)))
+                    }} />
+                  if index + 1 < rows.length() {
+                    <ui::Col in={event} width={1.0} bg_by=>{ ui::tree_theme().border }
+                      ref_view={fn(rule : view::View) -> Unit {
+                        let _ = rule.over_at(view::Live::Is((Some(6.0), Some(16.0), None, Some(0.0))))
+                      }} />
+                  }
+                  <ui::Row in={event} gap={8.0} align={.Middle}>
+                    <DesktopText text={row.action} size={12.0} wrap />
+                    <DesktopText text={detail_relative_time(row.time)} size={11.0} color=>{ legacy_text_tertiary() } />
+                  </ui::Row>
+                  if row.fields != "" {
+                    <DesktopText in={event} text={row.fields} size={11.0} color=>{ legacy_text_tertiary() } />
+                  }
+                }} />
+              }
+            }} />
+          })
+        }} />
+        <ui::Show when=>{ item.updated_at > 0L }>
+          <ui::Col gap={12.0} ref_view={fn(footer : view::View) -> Unit {
+            let _ = footer.margin(view::Live::Is((0.0, 4.0, 0.0, 0.0)))
+          }}>
+            <ui::Col bg_by={legacy_border_subtle}
+              ref_view={fn(rule : view::View) -> Unit { let _ = rule.height(view::Live::Is(Some(1.0))) }} />
+            <DesktopText text={"Last edited " + detail_relative_time(item.updated_at)} size={11.0} color=>{ legacy_text_tertiary() } />
+          </ui::Col>
+        </ui::Show>
+      </ui::Col>
+    }} />
+    <ui::Show when=>{ confirming.get() }>
+      <ui::Col center pad={20.0} bg={ui::rgba(0, 0, 0, 51)}
+        ref_view={fn(scrim : view::View) -> Unit {
+          let _ = scrim.over(view::Live::Is(true)).on_press(fn() {})
+        }}>
+        <ui::Col gap={12.0} pad={20.0} radius={12.0} bg_by=>{ ui::tree_theme().surface }
+          ref_view={fn(card : view::View) -> Unit {
+            let _ = card.width(view::Live::By(fn() {
+              Some(min_d(380.0, if parent.window_w() <= COMPACT_WIDTH { parent.window_w() - 40.0 }
+                else { parent.window_w() - desktop_sidebar_width(parent.window_w()) - desktop_list_width(parent.window_w()) - 40.0 }))
+            }))
+          }}>
+          <DesktopText text="Delete Forever" size={17.0} weight={600} />
+          <DesktopText text="This will permanently delete this secret. This action cannot be undone." size={14.0} wrap />
+          <ui::Row gap={8.0}>
+            <DesktopButton label="Cancel" on_press=>{ confirming.set(false) } />
+            <DesktopButton label="Delete Forever" primary on_press=>{ modify(.Delete); clear() } />
+          </ui::Row>
+        </ui::Col>
+      </ui::Col>
+    </ui::Show>
   </ui::Col>
 }
 
 #render_thread
-fn editor(parent : view::View, worker : ui::Worker[AppCommand, AppEvent], editing : signals::Signal[Bool]) -> Unit {
-  let entry = ui::Field::new()
-  let secret = ui::Field::new()
-  let save = fn(_ : String) -> Unit {
-    if entry.text().trim() == "" || secret.text() == "" { return }
-    let password = secret.text()
-    secret.set("")
-    let _ = worker.send(.Save(entry.text(), password))
-    editing.set(false)
-  }
-  <ui::Col in={parent} gap={12.0} pad={20.0}>
-    <ui::Text text="New Secret" size={20.0} weight={600} />
-    <ui::Col gap={8.0} ref_view={fn(v : view::View) -> Unit {
-      text_input(v, entry, "Item name", false, fn(_) {})
-      text_input(v, secret, "Password", true, save)
-    }} />
-    <ui::Row gap={8.0}>
-      <kit::Button label="Cancel" on_press=>{ secret.set(""); editing.set(false) } />
-      <kit::Button label="Save" primary on_press=>{ save(secret.text()) } />
-    </ui::Row>
-  </ui::Col>
+fn app_sidebar(
+  parent : view::View, worker : ui::Worker[AppCommand, AppEvent], items : signals::Signal[ImmArray[ItemSummary]],
+  vault_name : () -> String, vault_id : () -> String, filter : signals::Signal[ItemFilter], view_name : String, compact : () -> Bool,
+  select_filter : (ItemFilter) -> Unit, manage : () -> Unit, settings : () -> Unit, agents : () -> Unit,
+  setup : () -> Unit,
+) -> Unit {
+    <ui::Col in={parent} shrink={0.0} gap={8.0} bg_by=>{ if compact() { legacy_elevated() } else { ui::tree_theme().sidebar } }
+      ref_view={fn(sidebar : view::View) -> Unit {
+        let _ = sidebar.width(view::Live::By(fn() { Some(if compact() { parent.window_w() } else { desktop_sidebar_width(parent.window_w()) }) }))
+           .height(view::Live::By(fn() { if compact() { None } else { Some(parent.window_h()) } }))
+          .padding(view::Live::By(fn() { if compact() { (0.0, 0.0, 0.0, 8.0) } else { (8.0, 8.0, 8.0, 8.0) } }))
+      }}>
+      <ui::Show when=>{ !compact() }><ui::Col height={36.0} /></ui::Show>
+      <ui::Col gap={4.0} ref_view={fn(vault_header : view::View) -> Unit {
+        let _ = vault_header.padding(view::Live::By(fn() { if compact() { (0.0, 0.0, 0.0, 4.0) } else { (4.0, 6.0, 4.0, 7.0) } }))
+      }}>
+        <DesktopText text="CURRENT VAULT" size={10.0} weight={500} color=>{ ui::tree_theme().muted } />
+        <ui::Row align={.Middle} gap={8.0}>
+          <ui::Col gap={4.0} grow={1.0} min_width={0.0}>
+            <DesktopText text_by={vault_name} size={14.0} weight={600} />
+            <ui::Row gap={4.0} align={.Middle}>
+              <ui::Col ref_view={fn(copy : view::View) -> Unit {
+                copy_vault_id(copy, vault_id, 12.0)
+              }} />
+            </ui::Row>
+          </ui::Col>
+          <ui::Col shrink={0.0} ref_view={fn(action : view::View) -> Unit {
+            let _ = headless::button(action, fn() { "Setup Agent" }, fn(_) { setup() },
+              fn(button : view::View, state : headless::Button) -> Unit {
+                let _ = button.center().height(view::Live::Is(Some(24.0)))
+                  .padding(view::Live::Is((0.0, 9.0, 0.0, 9.0)))
+                  .corners(view::Live::Is(Some((6.0, 6.0, 6.0, 6.0))))
+                  .ground(view::Live::By(fn() { if state.hovered() { legacy_tertiary() } else { legacy_soft() } }))
+                settings_card_border(button)
+                <DesktopText in={button} text="Setup Agent" size={11.0} weight={500} />
+              })
+          }} />
+        </ui::Row>
+      </ui::Col>
+      <ui::Col gap={4.0} ref_view={fn(nav : view::View) -> Unit {
+        <ui::Col in={nav} gap={4.0} ref_view={fn(first : view::View) -> Unit {
+          let _ = first.row(view::Live::By(compact))
+          nav_button(first, "All Items", fn() { view_name == "vault" && filter.get() == .All }, fn() { select_filter(.All) }, compact=compact)
+          nav_button(first, "Favorites", fn() { view_name == "vault" && filter.get() == .Favorites }, fn() { select_filter(.Favorites) }, compact=compact)
+        }} />
+        <ui::Col in={nav} gap={4.0} ref_view={fn(second : view::View) -> Unit {
+          let _ = second.row(view::Live::By(compact))
+          nav_button(second, "Agents", fn() { view_name == "agents" }, agents, compact=compact)
+          nav_button(second, "Settings", fn() { view_name == "settings" }, settings, compact=compact)
+        }} />
+      }} />
+      <ui::Show when=>{ !collection_tags(items.get()).is_empty() }>
+        <ui::Row align={.Middle} ref_view={fn(tags : view::View) -> Unit {
+          <DesktopText in={tags} text="TAGS" size={10.0} weight={500} color=>{ legacy_text_tertiary() } />
+          <ui::Spacer in={tags} />
+          desktop_icon(tags, "ChevronDown", 12.0, legacy_text_tertiary)
+        }} />
+      </ui::Show>
+      <ui::Col gap={4.0} ref_view={fn(list : view::View) -> Unit {
+        let _ = list.row(view::Live::By(compact))
+          .wraps(view::Live::By(fn() { if compact() { Some(4.0) } else { None } }))
+        list.each(fn() { collection_tags(items.get()) }, fn(tag : String) { tag },
+          fn(row : view::View, tag : signals::Signal[String]) -> Unit {
+            let label = tag.untracked()
+            let _ = row.width(view::Live::By(fn() { if compact() { Some((parent.window_w() - 4.0) / 2.0) } else { None } }))
+            nav_button(row, label, fn() { filter.get() == .Tag(label) }, fn() { select_filter(.Tag(label)) }, compact=compact)
+          })
+      }} />
+      <ui::Col ref_view={fn(spacer : view::View) -> Unit {
+        let _ = spacer.grow(view::Live::By(fn() { if compact() { 0.0 } else { 1.0 } }))
+          .over(view::Live::By(compact))
+      }} />
+      <ui::Col gap={6.0} pad={11.0} radius={8.0} bg_by={legacy_soft} ref_view={fn(sync : view::View) -> Unit {
+        let _ = sync.margin(view::Live::By(fn() { if compact() { (0.0, 0.0, 0.0, 4.0) } else { (0.0, 0.0, 0.0, 8.0) } }))
+        settings_card_border(sync)
+      }}>
+        <ui::Row align={.Middle} gap={4.0}>
+          <DesktopText text="Sync Status" size={13.0} weight={500} />
+          <ui::Spacer />
+          <DesktopText text="LOCAL ONLY" size={10.0} tracking={0.04} color=>{ legacy_text_tertiary() } />
+        </ui::Row>
+        <DesktopText text="This vault is only stored locally." size={12.0} line_height={1.4} color=>{ ui::tree_theme().muted } wrap />
+        <DesktopText text="Sync will use the server configured in Settings." size={11.0} line_height={1.4} color=>{ legacy_text_tertiary() } wrap />
+        <ui::Col ref_view={fn(action : view::View) -> Unit {
+          let _ = headless::button(action, fn() { "Enable Sync" }, fn(_) {}, fn(button : view::View, _ : headless::Button) -> Unit {
+            let _ = button.center().min_height(view::Live::Is(Some(28.0)))
+              .corners(view::Live::Is(Some((6.0, 6.0, 6.0, 6.0))))
+              .ground(view::Live::By(legacy_tertiary))
+              .edge(view::Live::By(fn() { (1.0, ui::tree_theme().border) }))
+              .alpha(view::Live::Is(0.5))
+            <DesktopText in={button} text="Enable Sync" size={12.0} weight={500} />
+          }, disabled=fn() { true })
+        }} />
+      </ui::Col>
+      <ui::Col ref_view={fn(nav : view::View) -> Unit {
+        let _ = nav.margin(view::Live::By(fn() { if compact() { (0.0, 0.0, 0.0, 0.0) } else { (0.0, 0.0, 0.0, 8.0) } }))
+        let _ = headless::button(nav, fn() { "Trash" }, fn(_) { select_filter(.Trash) },
+          fn(button : view::View, _ : headless::Button) -> Unit {
+            let _ = button.padding(view::Live::By(fn() { if compact() { (9.0, 9.0, 9.0, 9.0) } else { (8.0, 6.0, 8.0, 6.0) } }))
+              .width(view::Live::By(fn() { if compact() { Some((parent.window_w() - 4.0) / 2.0) } else { None } }))
+              .edge(view::Live::By(fn() { (1.0, if compact() { ui::tree_theme().border } else { ui::rgba(0, 0, 0, 0) }) }))
+              .corners(view::Live::Is(Some((6.0, 6.0, 6.0, 6.0))))
+              .ground(view::Live::By(fn() { if compact() { legacy_secondary() } else { ui::tree_theme().sidebar } }))
+            <ui::Row in={button} gap={8.0} align={.Middle} ref_view={fn(row : view::View) -> Unit {
+              desktop_icon(row, "Trash2", 16.0, fn() { ui::tree_theme().muted })
+              <DesktopText in={row} text="Trash" size={13.0} color=>{ ui::tree_theme().muted } />
+              <ui::Spacer in={row} />
+              <ui::Show in={row} when=>{ trash_count(items.get()) > 0 }>
+                <ui::Col radius={4.0} pad={4.0} bg_by={legacy_tertiary}>
+                  <DesktopText text=>{ trash_count(items.get()).to_string() } size={10.0} />
+                </ui::Col>
+              </ui::Show>
+            }} />
+          })
+      }} />
+    </ui::Col>
+}
+
+#render_thread
+fn compact_list_button(parent : view::View, label : String, press : () -> Unit, primary~ : Bool = false) -> Unit {
+  let _ = headless::button(parent, fn() { label }, fn(_) { press() },
+    fn(button : view::View, _ : headless::Button) -> Unit {
+      let _ = button.fill().center().min_height(view::Live::Is(Some(if primary { 28.0 } else { 30.0 })))
+        .corners(view::Live::Is(Some((6.0, 6.0, 6.0, 6.0))))
+        .ground(view::Live::By(fn() { if primary { ui::tree_theme().fg } else { legacy_tertiary() } }))
+      if !primary { settings_card_border(button) }
+      <DesktopText in={button} text={label} size={13.0} weight={500}
+        color=>{ if primary { legacy_primary() } else { ui::tree_theme().fg } } />
+    })
 }
 
 #render_thread
 fn vault_content(
-  parent : view::View, worker : ui::Worker[AppCommand, AppEvent],
-  items : signals::Signal[ImmArray[(String, String)]],
+  parent : view::View, worker : ui::Worker[AppCommand, AppEvent], items : signals::Signal[ImmArray[ItemSummary]], records : signals::Signal[ImmArray[AgentSummary]],
+  activity : signals::Signal[(String, ImmArray[ActivityEvent])],
+  reveal : signals::Signal[Option[(FieldReadDestination, String, String, String)]], vault_name : () -> String, vault_id : () -> String, filter : signals::Signal[ItemFilter], active : signals::Signal[String],
+  manage : () -> Unit, settings : () -> Unit, agents : () -> Unit, setup : () -> Unit,
 ) -> Unit {
   let editing = signals::signal(false)
-  let active = signals::signal("")
+  let inline_draft = signals::signal(false)
+  let search = ui::Field::new()
+  let browsing = signals::signal(false)
+  let compact_selected = signals::signal("")
+  let compact = fn() -> Bool { parent.window_w() <= COMPACT_WIDTH }
+  let detail_open = fn() -> Bool { active.get() != "" }
+  let list_open = fn() -> Bool { !compact() || !detail_open() }
+  let clear = fn() -> Unit { active.set(""); editing.set(false); reveal.set(None) }
+  let select_filter = fn(next : ItemFilter) -> Unit { clear(); compact_selected.set(""); filter.set(next); browsing.set(false) }
   <ui::Row in={parent} fill>
-    <ui::Col width={240.0} shrink={0.0} pad={16.0} gap={12.0} bg_by=>{ ui::tree_theme().sidebar }>
-      <ui::Text text="My Vault" size={16.0} weight={600} />
-      <ui::Text text="All Items" size={13.0} />
-      <ui::Spacer />
-      <kit::Button label="Lock Vault" on_press=>{ let _ = worker.send(.Lock) } />
-    </ui::Col>
-    <ui::Col width={300.0} shrink={0.0} pad={12.0} gap={8.0}>
-      <ui::Row align={.Middle} gap={8.0}>
-        <ui::Text text="Items" size={17.0} weight={600} />
-        <ui::Spacer />
-        <kit::Button label="New Item" on_press=>{ editing.set(true) } />
-      </ui::Row>
-      <ui::Show when=>{ items.get().is_empty() }>
-        <ui::Text text="No items found" size={13.0} color=>{ ui::tree_theme().muted } />
+    <ui::Show when=>{ !compact() }>
+    <ui::Col ref_view={fn(sidebar : view::View) -> Unit {
+      app_sidebar(sidebar, worker, items, vault_name, vault_id, filter, "vault", compact, select_filter,
+        manage, settings, agents, setup)
+    }} />
+    </ui::Show>
+    <ui::Show when={list_open}>
+    <ui::Col pad={12.0} gap={8.0} bg_by=>{ if compact() { legacy_canvas() } else { legacy_primary() } } ref_view={fn(list : view::View) -> Unit {
+      let _ = list
+        .width(view::Live::By(fn() { Some(if compact() { parent.window_w() } else { desktop_list_width(parent.window_w()) }) }))
+        .height(view::Live::By(fn() { Some(parent.window_h()) }))
+    }}>
+      <ui::Show when={compact}>
+        <ui::Col gap={8.0}>
+          <ui::Col gap={4.0}>
+            <DesktopText text="CURRENT VAULT" size={10.0} weight={500} color=>{ legacy_text_tertiary() } />
+            <ui::Row gap={6.0} align={.Middle} ref_view={fn(title : view::View) -> Unit {
+              let _ = headless::button(title, fn() { "Copy Vault ID" }, fn(_) {
+                ui::clipboard_set_then(signals::untracked(vault_id), fn(_) {})
+              }, fn(button : view::View, _ : headless::Button) -> Unit {
+                let _ = button.min_height(view::Live::Is(Some(19.2))).lies_along(view::Live::Is(.Middle))
+                <ui::Row in={button} gap={6.0} align={.Middle} ref_view={fn(line : view::View) -> Unit {
+                  <DesktopText in={line} text_by={vault_name} size={13.0} />
+                  desktop_icon(line, "Copy", 14.0, fn() { ui::tree_theme().muted })
+                }} />
+              })
+            }} />
+          </ui::Col>
+          <ui::Row gap={4.0}>
+            <ui::Col grow={1.0} ref_view={fn(cell : view::View) -> Unit {
+              compact_list_button(cell, "Collections", fn() { browsing.set(true) })
+            }} />
+            <ui::Col grow={1.0} ref_view={fn(cell : view::View) -> Unit {
+              compact_list_button(cell, "Settings", settings)
+            }} />
+          </ui::Row>
+          <ui::Show when=>{ filter.get() != .Trash }>
+            <ui::Col ref_view={fn(cell : view::View) -> Unit {
+              compact_list_button(cell, "New Item", fn() { clear(); editing.set(true) }, primary=true)
+            }} />
+          </ui::Show>
+        </ui::Col>
+      </ui::Show>
+      <ui::Show when=>{ !compact() }>
+        <ui::Row align={.Middle} gap={8.0}>
+          <ui::Col gap={4.0}>
+            <DesktopText text=>{ if filter.get() == .Trash { "ARCHIVE" } else { "VAULT" } } size={10.0} color=>{ ui::tree_theme().muted } />
+            <ui::Row gap={8.0} align={.Middle}>
+              <DesktopText text=>{ if filter.get() == .Trash { "Trash" } else { "Items" } } size={16.0} weight={600} />
+              <ui::Col pad={4.0} radius={4.0} bg_by={legacy_soft}>
+                <DesktopText text=>{ item_count_label(filter_items(items.get(), filter.get(), search.text()).length()) }
+                  size={10.0} weight={500} color=>{ ui::tree_theme().muted } />
+              </ui::Col>
+            </ui::Row>
+          </ui::Col>
+          <ui::Spacer />
+          <ui::Show when=>{ filter.get() != .Trash }>
+            <ui::Col ref_view={fn(button : view::View) -> Unit {
+              icon_action(button, "New Item", "Plus", 14.0, fn() { clear(); editing.set(true) }, title="New Item")
+            }} />
+          </ui::Show>
+        </ui::Row>
+      </ui::Show>
+      <ui::Col ref_view={fn(search_wrap : view::View) -> Unit {
+        let _ = search_wrap.padding(view::Live::By(fn() { (0.0, if compact() { 4.0 } else { 0.0 }, 0.0, 0.0) }))
+      }}>
+      <ui::Row gap={8.0} align={.Middle} radius={6.0} bg_by=>{ desktop_neutral(ui::rgba(255, 255, 255, 255), ui::rgba(28, 28, 31, 255)) }
+        ref_view={fn(search_bar : view::View) -> Unit {
+          let _ = search_bar.min_height(view::Live::Is(Some(32.0)))
+            .padding(view::Live::Is((10.0, 0.0, 10.0, 0.0)))
+            .edge(view::Live::By(fn() { (1.0, ui::tree_theme().border) }))
+          desktop_icon(search_bar, "Search", 14.0, legacy_text_tertiary)
+          let _ = ui::field(search_bar, search, placeholder="Search...", label="Search...", font_size=13.0, min_lines=1, max_lines=1, colors_by=desktop_field_colors).grow(view::Live::Is(1.0))
+        }} />
+      </ui::Col>
+      <DesktopText size={11.0} color=>{ legacy_text_tertiary() } text=>{
+        let count = filter_items(items.get(), filter.get(), search.text()).length()
+        let total = item_count_label(count)
+        if compact() { collection_name(filter.get()) + " · " + total }
+        else { field_label_upper(total) }
+      } />
+      <ui::Show when=>{ filter_items(items.get(), filter.get(), search.text()).is_empty() }>
+        <ui::Col pad_y={24.0} pad_x={16.0} radius={8.0} center bg_by={legacy_soft}
+          ref_view={fn(empty : view::View) -> Unit {
+            let _ = empty.edge_dashed(view::Live::Is(true))
+              .edge(view::Live::By(fn() { (1.0, ui::tree_theme().border) }))
+          }}>
+          <DesktopText text="No items found" size={13.0} color=>{ ui::tree_theme().muted } />
+        </ui::Col>
       </ui::Show>
       <ui::Scroll children={fn(v : view::View) -> Unit {
+        <ui::Col in={v} height_by=>{ Some(if compact() { 1.0 } else { 0.0 }) } bg_by=>{ ui::tree_theme().border } />
         v.each(
-          fn() -> Array[(String, String)] { items.get().to_array() },
-          fn(item : (String, String)) -> String { item.0 },
-          fn(row : view::View, item : signals::Signal[(String, String)]) -> Unit {
+          fn() { filter_items(items.get(), filter.get(), search.text()) },
+          fn(item : ItemSummary) { item.id },
+          fn(row : view::View, item : signals::Signal[ItemSummary]) -> Unit {
             let value = item.untracked()
-            let _ = kit::button(row, value.1, fn() { editing.set(false); active.set(value.1) })
+            let service = desktop_service_for_url(value.url)
+            let row_selected = fn() { if compact() { compact_selected.get() == value.id } else { active.get() == value.id } }
+            let _ = headless::button(row, fn() { item.get().name }, fn(_) {
+              clear()
+              active.set(value.id)
+              compact_selected.set(value.id)
+            },
+              fn(button : view::View, _ : headless::Button) -> Unit {
+                let _ = button
+                  .padding(view::Live::By(fn() { if compact() { (1.0, 9.0, 1.0, 9.0) } else { (10.0, 6.0, 10.0, 6.0) } }))
+                  .corners(view::Live::Is(Some((6.0, 6.0, 6.0, 6.0))))
+                  .ground(view::Live::By(fn() {
+                    if compact() { legacy_canvas() } else if row_selected() { ui::tree_theme().accent_bg } else { legacy_primary() }
+                  }))
+                  .edge(view::Live::By(fn() {
+                    (1.0, if row_selected() { ui::rgba(94, 106, 210, 77) } else { ui::rgba(0, 0, 0, 0) })
+                  }))
+                <ui::Row in={button} gap={10.0} align={.Middle}>
+                  <ui::Col width={28.0} height={28.0} center radius={4.0} bg_by=>{ desktop_service_color(desktop_service_for_url(item.get().url), 26) }
+                    ref_view={fn(icon : view::View) -> Unit {
+                      desktop_icon(icon, service.icon, 18.0, fn() { desktop_service_color(desktop_service_for_url(item.get().url), 255) })
+                    }} />
+                  <ui::Col grow={1.0} min_width={0.0} gap={2.0}>
+                    <DesktopText text=>{ item.get().name } size={13.0} weight={500} lines={1} />
+                    <DesktopText text=>{ item_subtitle(item.get()) } size={12.0} color=>{ ui::tree_theme().muted } lines={1} />
+                  </ui::Col>
+                </ui::Row>
+                <ui::Col in={button} height_by=>{ Some(if compact() { 1.0 } else { 0.0 }) } bg_by={legacy_border_subtle}
+                  ref_view={fn(rule : view::View) -> Unit {
+                    let _ = rule.over_at(view::Live::Is((Some(0.0), None, Some(0.0), Some(0.0))))
+                  }} />
+              })
           },
-          at_once=true,
         )
       }} />
     </ui::Col>
-    <ui::Col grow={1.0} bg_by=>{ui::tree_theme().surface}
+    </ui::Show>
+    <ui::Show when=>{ !compact() || detail_open() }>
+    <ui::Col grow={1.0} bg_by={legacy_primary}
       ref_view={fn(v : view::View) -> Unit {
-        v.switch_by(fn() { editing.get() }, fn(node : view::View, is_editing : Bool) -> Unit {
+        let _ = v.width(view::Live::By(fn() {
+          Some(if compact() { parent.window_w() } else { parent.window_w() - desktop_sidebar_width(parent.window_w()) - desktop_list_width(parent.window_w()) })
+        })).height(view::Live::By(fn() { Some(parent.window_h()) }))
+        v.switch_by(fn() {
+          let item = find_item(items.get(), active.get())
+          (item, editing.get())
+        }, fn(node : view::View, state : (Option[ItemSummary], Bool)) -> Unit {
           let _ = node.fill()
-          if is_editing {
-            editor(node, worker, editing)
-          } else {
-            <ui::Col in={node} fill center>
-              <ui::Text text=>{ if active.get() == "" { "Select an item to view details" } else { active.get() } } size={14.0} />
-            </ui::Col>
+          match state {
+            (Some(item), true) => editor(node, worker, editing, Some(item), inline_draft, reveal)
+            (Some(item), false) => item_detail(node, worker, item, reveal, records, activity, fn() { editing.set(true); reveal.set(None) }, clear)
+            _ => {
+              <ui::Col in={node} fill center>
+                <ui::Col pad={16.0} radius={8.0} bg_by=>{ ui::tree_theme().bg }>
+                  <DesktopText text="Select an item to view details" size={13.0} color=>{ ui::tree_theme().muted } />
+                </ui::Col>
+              </ui::Col>
+            }
           }
         })
       }} />
+    </ui::Show>
   </ui::Row>
-}
-
-let SHIELD_PATH : String = "M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"
-
-#render_thread
-fn approval_dialog(parent : view::View, prompt : Prompt, answer : (Decision) -> Unit) -> Unit {
-  let selected : signals::Signal[ImmArray[String]] = signals::signal([prompt.requested])
-  let details = signals::signal(false)
-  let title = if prompt.field_names == "" { "Authorization Request" } else { "Credential Access" }
-  <ui::Col in={parent} fill center pad={20.0} bg_by=>{ ui::tree_theme().bg }>
-    <ui::Col max_width={380.0} width={380.0} shrink={1.0} radius={12.0} gap={12.0} pad={16.0}
-      bg_by=>{ ui::tree_theme().surface }
-      ref_view={fn(v : view::View) -> Unit {
-        let _ = v.shadow(view::Live::Is((30.0, 20.0, ui::rgba(0, 0, 0, 61))))
+  <ui::Show in={parent} when=>{ compact() && browsing.get() }
+    children={fn(overlay : view::View) -> Unit {
+      let _ = overlay.over(view::Live::Is(true)).lies_along(view::Live::Is(.End))
+      <ui::Col in={overlay} bg_by={legacy_modal_overlay} ref_view={fn(backdrop : view::View) -> Unit {
+        let _ = backdrop.over(view::Live::Is(true))
+          .says(view::Live::Is(Some(view::said(.Button, label="Dismiss collections"))))
+          .on_press(fn() { browsing.set(false) })
+      }} />
+      <ui::Col in={overlay} radius={12.0} bg_by={legacy_elevated} ref_view={fn(sheet : view::View) -> Unit {
+        let _ = sheet.clips(view::Live::Is(true))
+           .max_height(view::Live::By(fn() { Some(parent.window_h() * 0.9) }))
+          .says(view::Live::Is(Some(view::said(.Dialog, label="Collections & tools"))))
+          .on_press(fn() {})
       }}>
-      <ui::Col align={.Middle} gap={12.0}>
-        <ui::Col width={56.0} height={56.0} center radius={12.0} bg_by=>{ ui::tree_theme().bg }
-          ref_view={fn(v : view::View) -> Unit {
-            let _ = kit::svg_icon(v, SHIELD_PATH, size=32.0, color=view::Live::By(fn() { ui::tree_theme().accent }))
-          }} />
-        <ui::Text text={title} size={18.0} weight={600} />
-      </ui::Col>
-      <ui::Col gap={6.0} pad={12.0} radius={8.0} bg_by=>{ ui::tree_theme().accent_bg }>
-        <ui::Text text="AGENT" size={11.0} weight={600} color=>{ ui::tree_theme().accent } />
-        <ui::Text text={prompt.agent} size={22.0} weight={700} wrap />
-        <ui::Text text={prompt.description} size={14.0} wrap />
-      </ui::Col>
-      <ui::Col gap={8.0} pad={12.0} radius={8.0} bg_by=>{ ui::tree_theme().bg }>
-        <ui::Text text="REQUEST" size={11.0} weight={600} />
-        <ui::Text text={prompt.reason} size={18.0} weight={600} wrap />
-        <ui::Col gap={4.0} ref_view={fn(v : view::View) -> Unit {
-          if prompt.selection is .Fixed {
-            let _ = ui::Text(v, text=prompt.options[0].1, size=14.0)
-          } else {
-            let hint = if prompt.selection is .Multiple { "Select one or more items to allow." } else { "Select the item to allow." }
-            let _ = ui::Text(v, text=hint, size=13.0, wrap=true)
-            for option in prompt.options {
-              let (id, name) = option
-              let label = if id == prompt.requested { name + " (Requested)" } else { name }
-              let _ = kit::checkbox(v, label, fn() -> Bool { selected.get().contains(id) }, fn(_ : Bool) -> Unit {
-                selected.set(core::change_selection(selected.untracked(), id, prompt.selection))
-              })
-            }
-          }
-        }} />
-      </ui::Col>
-      <ui::Col gap={8.0} pad={12.0} radius={8.0} bg_by=>{ ui::tree_theme().bg }>
-        <ui::Row>
-          <ui::Text text="App" size={13.0} color=>{ ui::tree_theme().muted } />
-          <ui::Spacer />
-          <ui::Text text="Droppass CLI" size={13.0} />
-        </ui::Row>
-        <ui::Row>
-          <ui::Text text="From" size={13.0} color=>{ ui::tree_theme().muted } />
-          <ui::Spacer />
-          <ui::Text text="This device" size={13.0} />
-        </ui::Row>
-        <kit::Button label="More details" on_press=>{ details.set(!details.untracked()) } />
-        <ui::Show when=>{ details.get() }>
-          <ui::Col gap={4.0}>
-            <ui::Text text="Agent fingerprint" size={13.0} color=>{ ui::tree_theme().muted } />
-            <ui::Text text={prompt.agent_fingerprint} size={11.0} wrap />
-            <ui::Text text={prompt.field_names} size={13.0} wrap />
+        <ui::Row gap={12.0} align={.Middle} ref_view={fn(header : view::View) -> Unit {
+          let _ = header.padding(view::Live::Is((16.0, 13.0, 16.0, 8.0)))
+        }}>
+          <ui::Col grow={1.0} gap={4.0}>
+            <DesktopText text="BROWSE" size={10.0} weight={500} color=>{ legacy_text_tertiary() } />
+            <DesktopText text="Collections & tools" size={16.0} weight={600} />
           </ui::Col>
-        </ui::Show>
+          <ui::Col ref_view={fn(action : view::View) -> Unit { setup_agent_button(action, fn() { "Close" }, 30.0, 13.0, fn() { browsing.set(false) }) }} />
+        </ui::Row>
+        <ui::Col bg_by=>{ ui::tree_theme().border } height={1.0} />
+        <ui::Col ref_view={fn(sheet_sidebar : view::View) -> Unit {
+          let viewport = ui::scroll_box(sheet_sidebar, fn(content : view::View) -> Unit {
+            app_sidebar(content, worker, items, vault_name, vault_id, filter, "vault", compact, select_filter,
+              manage, settings, agents, setup)
+          }, fill=false)
+          let _ = viewport.max_height(view::Live::By(fn() {
+            let available = parent.window_h() * 0.9 - 60.0
+            Some(if available > 0.0 { available } else { 0.0 })
+          }))
+        }} />
       </ui::Col>
-      <ui::Row gap={8.0} align={.Middle}>
-        <ui::Col grow={1.0} ref_view={fn(v : view::View) -> Unit {
-          let _ = kit::button(v, "Deny", fn() { answer(.Deny(prompt.request_id)) })
-          .fill().words_centered(view::Live::Is(true))
-        }} />
-        <ui::Col grow={1.0} ref_view={fn(v : view::View) -> Unit {
-          let _ = kit::button(v, "Allow", fn() {
-            answer(.Allow(prompt.request_id, selected.untracked()))
-          }, primary=true, disabled=fn() { selected.get().is_empty() }).fill().words_centered(view::Live::Is(true))
-        }} />
-      </ui::Row>
-    </ui::Col>
-  </ui::Col>
+    }} />
+  <ui::Show in={parent} when=>{ editing.get() && active.get() == "" }
+    children={fn(overlay : view::View) -> Unit {
+      let _ = overlay.over(view::Live::Is(true)).center()
+      <ui::Show in={overlay} when=>{ !inline_draft.get() } children={fn(backdrop : view::View) -> Unit {
+        let _ = backdrop.over(view::Live::Is(true)).ground(view::Live::By(legacy_modal_overlay))
+          .says(view::Live::Is(Some(view::said(.Button, label="Dismiss new secret"))))
+          .on_press(fn() { editing.set(false) })
+      }} />
+      editor(overlay, worker, editing, None, inline_draft, reveal)
+    }} />
 }
 
 #render_thread
 fn build_view(root : view::View, worker : ui::Worker[AppCommand, AppEvent]) -> Unit {
+  let filter = signals::signal(ItemFilter::All)
+  let active_item = signals::signal("")
+  let activity : signals::Signal[(String, ImmArray[ActivityEvent])] = signals::signal(("", []))
+  let load_active_activity = fn(id : String) -> Unit {
+    activity.set((id, []))
+    if id != "" { let _ = worker.send(.LoadActivity(id)) }
+  }
+  root.reacts(fn() { active_item.get() }, at_start=false, load_active_activity)
   let exists = signals::signal(false)
+  let touch_id = signals::signal(false)
   let ready = signals::signal(false)
   let unlocked = signals::signal(false)
   let error = signals::signal("")
-  let items : signals::Signal[ImmArray[(String, String)]] = signals::signal([])
+  let managing = signals::signal(false)
+  let settings_open = signals::signal(false)
+  let agents_open = signals::signal(false)
+  let setup_open = signals::signal(false)
+  let agents : signals::Signal[ImmArray[AgentSummary]] = signals::signal([])
+  let open_agents = fn() -> Unit {
+    let _ = worker.send(.LoadAgents)
+    settings_open.set(false)
+    agents_open.set(true)
+  }
+  let settings = signals::signal(desktop_defaults())
+  let appearance = signals::signal(desktop_defaults().appearance)
+  appearance.set_broadcast(true)
+  ui::set_tree_theme(fn() {
+    let mode = appearance.get()
+    legacy_theme(if mode == "system" { ui::system_dark_now() } else { mode == "dark" })
+  })
+  let touch = fn() -> Unit {
+    if unlocked.untracked() { let _ = worker.send(.Touch) }
+  }
+  root.reacts(fn() { root.window_taps() }, at_start=false, fn(_ : Int) { touch() })
+  let _ = root.on_key(fn(_) { touch(); false })
+  let open_settings = fn() -> Unit {
+    agents_open.set(false)
+    setup_open.set(false)
+    settings_open.set(true)
+  }
+  let close_settings = fn() -> Unit { settings_open.set(false) }
+  let active_vault = signals::signal("")
+  let vaults : signals::Signal[ImmArray[(String, String)]] = signals::signal([])
+  let vault_id = fn() -> String { active_vault.get() }
+  let vault_name = fn() -> String {
+    let id = active_vault.get()
+    for vault in vaults.get() { if vault.0 == id { return vault.1 } }
+    "My Vault"
+  }
+  let select_from_sidebar = fn(next : ItemFilter) -> Unit {
+    active_item.set("")
+    filter.set(next)
+    settings_open.set(false)
+    agents_open.set(false)
+  }
+  let open_setup = fn() -> Unit { setup_open.set(true) }
+  let open_manager = fn() -> Unit { managing.set(true) }
+  let close_manager = fn() -> Unit { managing.set(false) }
+  let reveal : signals::Signal[Option[(FieldReadDestination, String, String, String)]] = signals::signal(None)
+  let items : signals::Signal[ImmArray[ItemSummary]] = signals::signal([])
   let prompt : signals::Signal[Option[Prompt]] = signals::signal(None)
 
   let approval_window = signals::signal(0)
@@ -276,37 +1134,78 @@ fn build_view(root : view::View, worker : ui::Worker[AppCommand, AppEvent]) -> U
   })
 
   worker.bind(fn(event : AppEvent) -> Unit {
-    match event {
-      .VaultReady(initialized, locked_open) => {
-        exists.set(initialized)
-        unlocked.set(locked_open)
-        ready.set(true)
-        error.set("")
-      }
-      .Items(values) => ui::answered_from_outside(fn() -> Unit {
-        items.set(values)
-        error.set("")
-      })
-      .Error(message) => error.set(message)
-      .Prompt(pending) => {
-        if prompt.untracked().is_none() { present(pending) }
-        else { queue.push(pending) }
-      }
-      .Finished(id) => match prompt.untracked() {
-        Some(pending) if id == pending.request_id => close_approval()
-        _ => {
-          for i in 0..<queue.length() {
-            if queue[i].request_id == id {
-              let _ = queue.remove(i)
-              break
+    ui::answered_from_outside(fn() -> Unit {
+      match event {
+        .VaultReady(initialized, locked_open) => {
+          exists.set(initialized)
+          unlocked.set(locked_open)
+          if !locked_open {
+            active_item.set("")
+            reveal.set(None)
+            settings_open.set(false)
+            agents_open.set(false)
+            setup_open.set(false)
+            managing.set(false)
+            for pending in queue { let _ = worker.send(.Decide(.Deny(pending.request_id))) }
+            while queue.length() > 0 { let _ = queue.remove(queue.length() - 1) }
+            match prompt.untracked() {
+              Some(pending) => answer(.Deny(pending.request_id))
+              None => ()
+            }
+          }
+          ready.set(true)
+          error.set("")
+        }
+        .TouchIdAvailable(available) => touch_id.set(available)
+        .Agents(values) => agents.set(values)
+        .SettingsLoaded(value) => {
+          appearance.set(value.appearance)
+          settings.set(value)
+          error.set("")
+        }
+        .Vaults(active_id, values) => {
+          if active_vault.untracked() != active_id {
+            managing.set(false)
+            filter.set(.All)
+          }
+          active_vault.set(active_id)
+          vaults.set(values)
+        }
+        .ItemField(destination, id, field, value) => if active_item.untracked() == id {
+          reveal.set(Some((destination, id, field, value)))
+        },
+        .CopyItemField(value) => ui::clipboard_set_then(value, fn(_) {})
+        .ActivityLoaded(id, rows) => if active_item.untracked() == id {
+          activity.set((id, rows))
+        },
+        .ActivityChanged(id) => if active_item.untracked() == id { let _ = worker.send(.LoadActivity(id)) },
+        .Items(values) => {
+          items.set(values)
+          let id = active_item.untracked()
+          if id != "" { let _ = worker.send(.LoadActivity(id)) }
+          error.set("")
+        }
+        .Error(message) => error.set(message)
+        .Prompt(pending) => {
+          if prompt.untracked().is_none() { present(pending) }
+          else { queue.push(pending) }
+        }
+        .Finished(id) => match prompt.untracked() {
+          Some(pending) if id == pending.request_id => close_approval()
+          _ => {
+            for i in 0..<queue.length() {
+              if queue[i].request_id == id {
+                let _ = queue.remove(i)
+                break
+              }
             }
           }
         }
       }
-    }
+    })
   })
   let _ = worker.send(.Load)
-  let _ = root.ground(view::Live::By(fn() { ui::tree_theme().bg }))
+  let _ = root.ground(view::Live::By(legacy_canvas))
   <ui::Col in={root} fill>
     <ui::Col grow={1.0} ref_view={fn(v : view::View) -> Unit {
       v.switch_by(fn() -> String {
@@ -314,6 +1213,8 @@ fn build_view(root : view::View, worker : ui::Worker[AppCommand, AppEvent]) -> U
           Some(pending) if approval_window.get() <= 0 => pending.request_id
           _ => {
             if !ready.get() { "loading" }
+            else if settings_open.get() { "settings" }
+            else if unlocked.get() && agents_open.get() { "agents" }
             else if unlocked.get() { "vault" }
             else if exists.get() { "locked" }
             else { "new" }
@@ -323,12 +1224,34 @@ fn build_view(root : view::View, worker : ui::Worker[AppCommand, AppEvent]) -> U
         match stage {
           "loading" => {
             <ui::Col in={node} fill center>
-              <ui::Text text="Opening vault…" />
+              <DesktopText text="Opening vault…" />
             </ui::Col>
           },
-          "vault" => vault_content(node, worker, items),
-          "locked" => vault_gate(node, true, worker),
-          "new" => vault_gate(node, false, worker),
+          "vault" => vault_content(node, worker, items, agents, activity, reveal, vault_name, vault_id, filter, active_item, open_manager, open_settings, open_agents, open_setup),
+          "agents" | "settings" => {
+            let is_unlocked = unlocked.untracked()
+            <ui::Row in={node} fill>
+              <ui::Show when=>{ is_unlocked && node.window_w() > COMPACT_WIDTH }>
+                <ui::Col ref_view={fn(sidebar : view::View) -> Unit {
+                  app_sidebar(sidebar, worker, items, vault_name, vault_id, filter, stage, fn() { false }, select_from_sidebar,
+                    open_manager, open_settings, open_agents, open_setup)
+                }} />
+              </ui::Show>
+              <ui::Col grow={1.0} min_width={0.0} bg_by=>{ ui::tree_theme().surface } ref_view={fn(pane : view::View) -> Unit {
+                if stage == "settings" {
+                  settings_view(pane, worker, settings, active_vault.untracked(), signals::untracked(vault_name), vaults.untracked().length(), is_unlocked, open_manager, close_settings)
+                } else {
+                  agents_view(pane, worker, agents, fn() { agents_open.set(false) }, fn(id) {
+                    filter.set(.All)
+                    active_item.set(id)
+                    agents_open.set(false)
+                  })
+                }
+              }} />
+            </ui::Row>
+          },
+          "locked" => vault_gate(node, true, worker, open_settings, fn() { touch_id.get() }, vaults, vault_id, fn() { settings.get().auto_lock_minutes }),
+          "new" => vault_gate(node, false, worker, open_settings, fn() { false }, vaults, vault_id, fn() { settings.get().auto_lock_minutes }),
           _ => match prompt.untracked() {
             Some(pending) => approval_dialog(node, pending, answer)
             None => ()
@@ -336,9 +1259,17 @@ fn build_view(root : view::View, worker : ui::Worker[AppCommand, AppEvent]) -> U
         }
       })
     }} />
+    <ui::Show when=>{ managing.get() } children={fn(modal : view::View) -> Unit {
+      let _ = modal.over(view::Live::Is(true))
+      manage_vaults(modal, worker, vaults, active_vault, fn() { settings.get().auto_lock_minutes }, close_manager)
+    }} />
+    <ui::Show when=>{ setup_open.get() } children={fn(modal : view::View) -> Unit {
+      let _ = modal.over(view::Live::Is(true))
+      setup_agent_view(modal, active_vault.untracked(), fn() { setup_open.set(false) })
+    }} />
     <ui::Show when=>{ error.get() != "" }>
       <ui::Col pad={12.0}>
-        <ui::Text text={error} size={14.0} color=>{ ui::tree_theme().danger } wrap />
+        <DesktopText text={error} size={14.0} color=>{ ui::tree_theme().danger } wrap />
       </ui::Col>
     </ui::Show>
   </ui::Col>

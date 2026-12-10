@@ -1,0 +1,58 @@
+import "cbor"
+
+pub fn grant_value(grant : Grant) -> cbor::CborValue {
+  let encoded_scope : cbor::CborValue = match grant.grant_scope {
+    .MetadataList => .Array([.Text("metadata_list")])
+    .Metadata(item) => .Array([.Text("metadata"), .Text(item)])
+    .Blob(item, keys) => {
+      let mut fields : Array[cbor::CborValue] = []
+      for key in keys { fields.push(.Text(key)) }
+      .Array([.Text("blob"), .Text(item), .Array(fields)])
+    }
+  }
+  let expiry : cbor::CborValue = match grant.expires_at {
+    Some(deadline) => .Unsigned(deadline as UInt64)
+    None => .Null
+  }
+  .Array([.Text(grant.agent), encoded_scope, expiry, .Unsigned(grant.last_used_at as UInt64)])
+}
+
+fn grant_time(value : cbor::CborValue) -> Result[Int64, LocalWireError] {
+  match value {
+    .Unsigned(number) => {
+      let time = number as Int64
+      if time >= 0L { Ok(time) } else { Err(.InvalidMessage) }
+    }
+    _ => Err(.InvalidMessage)
+  }
+}
+
+fn grant_scope_from_value(value : cbor::CborValue) -> Result[GrantScope, LocalWireError] {
+  let parts = wire_array(value)?
+  if parts.length() == 0 { return Err(.InvalidMessage) }
+  match (wire_text(parts[0])?, parts.length()) {
+    ("metadata_list", 1) => Ok(.MetadataList)
+    ("metadata", 2) => Ok(.Metadata(wire_text(parts[1])?))
+    ("blob", 3) => {
+      let mut keys : Array[String] = []
+      for key in wire_array(parts[2])? { keys.push(wire_text(key)?) }
+      Ok(.Blob(wire_text(parts[1])?, keys.to_imm()))
+    }
+    _ => Err(.InvalidMessage)
+  }
+}
+
+pub fn grant_from_value(value : cbor::CborValue) -> Result[Grant, LocalWireError] {
+  let parts = wire_array(value)?
+  if parts.length() != 4 { return Err(.InvalidMessage) }
+  let expiry = match parts[2] {
+    .Null => None
+    value => Some(grant_time(value)?)
+  }
+  Ok(Grant::{
+    agent: wire_text(parts[0])?,
+    grant_scope: grant_scope_from_value(parts[1])?,
+    expires_at: expiry,
+    last_used_at: grant_time(parts[3])?,
+  })
+}

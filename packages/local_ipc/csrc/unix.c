@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #define _DARWIN_C_SOURCE
 #define _DEFAULT_SOURCE
 
@@ -195,4 +196,19 @@ int droppass_wait_for_decision(int peer, int stop, int reply) {
     do count = read(reply, &ignored, sizeof(ignored));
     while (count < 0 && errno == EINTR);
     return count == sizeof(ignored);
+}
+
+int droppass_peer_pid(int fd) {
+#if defined(__APPLE__)
+    pid_t pid = 0;
+    socklen_t size = sizeof(pid);
+    return getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &size) == 0 ? (int)pid : 0;
+#elif defined(__linux__)
+    struct ucred credential;
+    socklen_t size = sizeof(credential);
+    return getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &credential, &size) == 0 ? (int)credential.pid : 0;
+#else
+    (void)fd;
+    return 0;
+#endif
 }

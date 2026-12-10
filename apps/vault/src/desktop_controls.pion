@@ -1,0 +1,134 @@
+import "text"
+import "headless"
+import "ui"
+import "view"
+
+#render_thread
+fn desktop_button(
+  parent : view::View, label : String, on_press : () -> Unit,
+  disabled~ : () -> Bool = fn() { false }, primary~ : Bool = false,
+) -> view::View {
+  headless::button(parent, fn() { label }, fn(_) { on_press() },
+    fn(button : view::View, _ : headless::Button) -> Unit {
+      let _ = button.center()
+        .min_height(view::Live::Is(Some(28.0)))
+        .padding(view::Live::Is((10.0, 4.0, 10.0, 4.0)))
+        .corners(view::Live::Is(Some((6.0, 6.0, 6.0, 6.0))))
+        .ground(view::Live::By(fn() { if primary { ui::tree_theme().accent } else { ui::tree_theme().surface } }))
+        .edge(view::Live::By(fn() { (1.0, ui::tree_theme().border) }))
+        .alpha(view::Live::By(fn() { if disabled() { 0.5 } else { 1.0 } }))
+      <DesktopText in={button} text={label} size={13.0} weight={500} wrap
+        color=>{ if primary { ui::rgba(255, 255, 255, 255) } else { ui::tree_theme().fg } } />
+    }, disabled=disabled)
+}
+
+#render_thread
+fn DesktopButton(
+  parent : view::View,
+  label~ : String,
+  on_press~ : () -> Unit = fn() {},
+  into disabled~ : view::Live[Bool] = .Is(false),
+  disabled_by? : () -> Bool,
+  primary~ : Bool = false,
+) -> view::View {
+  desktop_button(parent, label, on_press, primary=primary,
+    disabled=match disabled_by { Some(read) => read; None => disabled.to_getter() })
+}
+
+#render_thread
+fn icon_action(
+  parent : view::View, label : String, icon : String, size : Double, press : () -> Unit,
+  title~ : String = "", filled~ : Bool = false, field_control~ : Bool = false,
+) -> Unit {
+  let _ = headless::button(parent, fn() { label }, fn(_) { press() },
+    fn(button : view::View, _ : headless::Button) -> Unit {
+      let inset = if field_control { 4.0 } else if title == "" { 6.0 } else { 10.0 }
+      let _ = button.center().min_height(view::Live::Is(Some(if field_control { 25.0 } else { 28.0 })))
+        .padding(view::Live::Is((inset, 4.0, inset, 4.0)))
+        .corners(view::Live::Is(Some((6.0, 6.0, 6.0, 6.0))))
+        .edge(view::Live::By(fn() { (1.0, if title == "" { ui::rgba(0, 0, 0, 0) } else { ui::tree_theme().border }) }))
+      <ui::Row in={button} gap={6.0} align={.Middle} ref_view={fn(row : view::View) -> Unit {
+        desktop_icon(row, icon, size, fn() { if field_control { legacy_text_tertiary() } else { ui::tree_theme().fg } }, fill=filled)
+        if title != "" { <DesktopText in={row} text={title} size={13.0} weight={500} /> }
+      }} />
+    })
+}
+
+// Legacy CSS uses the browser's normal line box unless it specifies a ratio.
+#render_thread
+fn DesktopText(
+  parent : view::View, into text~ : view::Live[String] = .Is(""), text_by? : () -> String,
+  size~ : Double = 14.0, weight~ : Int = 400, line_height~ : Double = 1.2,
+  wrap~ : Bool = false, lines~ : Int = 0, mono~ : Bool = false, tracking~ : Double = 0.0,
+  into color? : view::Live[Int64], color_by? : () -> Int64,
+) -> view::View {
+  let look = view::WordsLook::of(size, weight=weight, line= -line_height, wrap=wrap || lines > 0, max_lines=lines, tracking=.Ems(tracking))
+  let value = match text_by { Some(read) => view::Live::By(read)
+    None => text }
+  parent.box(fn(node : view::View) -> Unit {
+    if mono {
+      match value {
+        .Is(s) => { let _ = node.words_runs(view::Live::Is([text::span(s, mono=true)]), look=look) }
+        .By(read) => { let _ = node.words_runs(view::Live::By(fn() { [text::span(read(), mono=true)] }), look=look) }
+      }
+    } else {
+      let _ = node.words(value, look=look)
+    }
+    match color_by {
+      Some(read) => { let _ = node.ink(view::Live::By(read)) }
+      None => match color {
+        Some(ink) => { let _ = node.ink(ink) }
+        None => ()
+      }
+    }
+  })
+}
+
+#render_thread
+fn legacy_input_frame(
+  parent : view::View, field : ui::Field, label : String, submit : (String) -> Unit,
+  height : Double, inset : Double, secret : Bool,
+) -> Unit {
+  <ui::Row in={parent} min_height={height} pad_x={inset} radius={6.0} align={.Middle} ref_view={fn(frame : view::View) -> Unit {
+    let _ = frame.edge(view::Live::By(fn() { (1.0, if field.focused() { ui::tree_theme().accent } else { legacy_border_subtle() }) }))
+      .ground(view::Live::By(fn() { if field.focused() { legacy_primary() } else { ui::rgba(0, 0, 0, 0) } }))
+      .shadow(view::Live::By(fn() {
+        (1.0, 0.0, if field.focused() {
+          desktop_neutral(ui::rgba(94, 106, 210, 76), ui::rgba(94, 106, 210, 102))
+        } else { ui::rgba(0, 0, 0, 0) })
+      }))
+    ui::field_menu_on(frame, field)
+    let _ = ui::field(frame, field, placeholder=label, label=label, font_size=13.0, line= -1.2,
+        min_lines=1, max_lines=1, secret=secret, colors_by=desktop_field_colors, submitted=submit)
+      .grow(view::Live::Is(1.0))
+  }} />
+}
+
+#render_thread
+fn detail_toolbar_action(
+  parent : view::View, label : String, press : () -> Unit,
+  icon~ : String = "", primary~ : Bool = false, danger~ : Bool = false,
+  disabled~ : () -> Bool = fn() { false },
+) -> Unit {
+  let color = fn() {
+    if primary { legacy_primary() }
+    else if danger { desktop_neutral(ui::rgba(201, 69, 69, 255), ui::rgba(217, 85, 85, 255)) }
+    else { ui::tree_theme().muted }
+  }
+  let _ = headless::button(parent, fn() { label }, fn(_) { press() },
+    fn(button : view::View, state : headless::Button) -> Unit {
+      let _ = button.center().min_height(view::Live::Is(Some(28.0)))
+        .padding(view::Live::Is((if primary { 10.0 } else { 8.0 }, 0.0, if primary { 10.0 } else { 8.0 }, 0.0)))
+        .corners(view::Live::Is(Some((6.0, 6.0, 6.0, 6.0))))
+        .ground(view::Live::By(fn() {
+          if primary { ui::tree_theme().fg }
+          else if state.hovered() { legacy_soft() }
+          else { ui::rgba(0, 0, 0, 0) }
+        }))
+        .alpha(view::Live::By(fn() { if disabled() { 0.5 } else { 1.0 } }))
+      <ui::Row in={button} align={.Middle} gap={6.0} ref_view={fn(row : view::View) -> Unit {
+        if icon != "" { desktop_icon(row, icon, 14.0, color) }
+        <DesktopText in={row} text={label} size={13.0} weight={500} color_by={color} />
+      }} />
+    }, disabled=disabled)
+}

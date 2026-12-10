@@ -4,27 +4,100 @@ import "view"
 
 // Renders the product's views with fictitious data for visual comparison.
 #render_thread
-pub fn reference_view(root : view::View, page : String) -> Unit {
+pub fn reference_view(root : view::View, page : String, compact : Bool) -> Unit {
   let worker : ui::Worker[AppCommand, AppEvent] = ui::Worker::inline(fn(_, _) {})
-  let empty : signals::Signal[ImmArray[(String, String)]] = signals::signal([])
+  let empty : signals::Signal[ImmArray[ItemSummary]] = signals::signal([])
+  let fixture_time = unix_seconds()
+  let filter_fixture = page == "favorites" || page == "tags" || page == "trash-detail" || page == "delete-confirmation" || page == "collections" || page == "setup-agent"
+  let fixture_tags : ImmArray[String] = if filter_fixture { ["Example tag"] } else { [] }
+  let samples : ImmArray[ItemSummary] = [
+    ItemSummary::{ id: "other-item", name: "Example GitHub", url: "https://github.com", tags: [], favorite: false, trashed: false, created_at: fixture_time, updated_at: fixture_time, fields: [DisplayField::{ key: "password", label: "Password", kind: "password", preview: "exam...only", value: None }] },
+    ItemSummary::{ id: "example-item", name: "Example workspace", url: "",
+      tags: fixture_tags, favorite: filter_fixture && page != "setup-agent", trashed: false, created_at: fixture_time - 1L, updated_at: fixture_time, fields: [DisplayField::{ key: "password", label: "Password", kind: "password", preview: "exam...only", value: None }] },
+  ]
+  let items : signals::Signal[ImmArray[ItemSummary]] = signals::signal(
+    if !compact { samples }
+    else if page == "collections" || page == "items" { [ItemSummary::{ ..samples[0], name: "GitHub Login" }, samples[1]] }
+    else { [samples[1], ItemSummary::{ ..samples[0], name: "GitHub Login" }] })
+  let trash : signals::Signal[ImmArray[ItemSummary]] = signals::signal([
+    ItemSummary::{ ..samples[1], trashed: true },
+    samples[0],
+  ])
+  let reveal : signals::Signal[Option[(FieldReadDestination, String, String, String)]] = signals::signal(None)
+  let activity : signals::Signal[(String, ImmArray[ActivityEvent])] = signals::signal(("example-item", [
+    ActivityEvent::{ time: fixture_time, action: "Updated", fields: "" },
+    ActivityEvent::{ time: fixture_time - 1L, action: "Created", fields: "" },
+  ]))
+  let records : signals::Signal[ImmArray[AgentSummary]] = signals::signal([])
+  let id = "8c44b96A"
   let _ = root.ground(view::Live::By(fn() { ui::tree_theme().bg }))
   match page {
-    "create-vault" => vault_gate(root, false, worker)
-    "locked-vault" => vault_gate(root, true, worker)
-    "empty-vault" => vault_content(root, worker, empty)
+    "create-vault" => vault_gate(root, false, worker, fn() {}, fn() { false }, signals::signal([]), fn() { "" }, fn() { DEFAULT_TIMEOUT_MINUTES })
+    "locked-vault" => vault_gate(root, true, worker, fn() {}, fn() { false }, signals::signal([(id, "My Vault")]), fn() { id }, fn() { DEFAULT_TIMEOUT_MINUTES })
+    "empty-vault" => vault_content(root, worker, empty, records, activity, signals::signal(None), fn() { "My Vault" }, fn() { id }, signals::signal(ItemFilter::All), signals::signal(""), fn() {}, fn() {}, fn() {}, fn() {})
+    "items" | "item-detail" | "item-edit" | "favorites" | "tags" | "collections" => vault_content(root, worker, items, records, activity, reveal, fn() { "My Vault" }, fn() { id }, signals::signal(ItemFilter::All), signals::signal(""), fn() {}, fn() {}, fn() {}, fn() {})
+    "trash" | "trash-detail" | "delete-confirmation" =>
+      vault_content(root, worker, trash, records, activity, reveal, fn() { "My Vault" }, fn() { id }, signals::signal(ItemFilter::All), signals::signal(""), fn() {}, fn() {}, fn() {}, fn() {})
+    "service-picker" | "service-method" | "add-account" | "add-custom" | "field-menu" =>
+      vault_content(root, worker, empty, records, activity, reveal, fn() { "My Vault" }, fn() { id },
+        signals::signal(ItemFilter::All), signals::signal(""), fn() {}, fn() {}, fn() {}, fn() {})
+    "agents" | "agents-populated" | "settings" | "danger-zone" | "vault-manager" | "create-form" | "connect-form" => {
+      <ui::Row in={root} fill>
+        <ui::Show when=>{ root.window_w() > COMPACT_WIDTH }>
+          <ui::Col ref_view={fn(sidebar : view::View) -> Unit {
+            app_sidebar(sidebar, worker, items, fn() { "My Vault" }, fn() { id }, signals::signal(ItemFilter::All), if page == "agents" || page == "agents-populated" { "agents" } else { "settings" },
+              fn() { false }, fn(_) {}, fn() {}, fn() {}, fn() {}, fn() {})
+          }} />
+        </ui::Show>
+        <ui::Col grow={1.0} min_width={0.0} bg_by=>{ ui::tree_theme().surface } ref_view={fn(pane : view::View) -> Unit {
+          if page == "agents" || page == "agents-populated" {
+            let grants : ImmArray[AgentSummary] = if page == "agents" { [] } else {
+              [AgentSummary::{
+                fingerprint: "fixture-agent", name: "Fixture Agent", description: "Reads an example item",
+                device: "Example Mac", caller: "/usr/local/bin/droppass",
+                grants: [GrantSummary::{ id: "fixture-grant", item_id: "", item_name: "Example workspace",
+                  reason: "View details for \"Example workspace\"", fields: "", expires_at: None, last_used_at: fixture_time }],
+              }]
+            }
+            agents_view(pane, worker, signals::signal(grants), fn() {}, fn(_) {})
+          } else { settings_view(pane, worker, signals::signal(desktop_defaults()), id, "My Vault", 1, true, fn() {}, fn() {}) }
+        }} />
+      </ui::Row>
+      if page == "vault-manager" || page == "create-form" || page == "connect-form" {
+        manage_vaults(root, worker, signals::signal([(id, "My Vault")]), signals::signal(id),
+          fn() { DEFAULT_TIMEOUT_MINUTES }, fn() {})
+      }
+    }
+    "setup-agent" => {
+      let showing = signals::signal(!compact)
+      if compact {
+        vault_content(root, worker, items, records, activity, reveal, fn() { "My Vault" }, fn() { id },
+          signals::signal(ItemFilter::Favorites), signals::signal(""), fn() {}, fn() {}, fn() {}, fn() { showing.set(true) })
+      } else {
+        vault_content(root, worker, trash, records, activity, reveal, fn() { "My Vault" }, fn() { id },
+          signals::signal(ItemFilter::Trash), signals::signal("example-item"), fn() {}, fn() {}, fn() {}, fn() {})
+      }
+      <ui::Show in={root} when=>{ showing.get() } children={fn(modal : view::View) -> Unit {
+        let _ = modal.over(view::Live::Is(true))
+        setup_agent_view(modal, id, fn() { showing.set(false) })
+      }} />
+    }
     "authorization" => approval_dialog(root, Prompt::{
       request_id: "example-request", agent: "Fixture Agent",
-      agent_fingerprint: "example-agent", description: "Reads an example item",
+      agent_fingerprint: "example-agent", device_name: "Lin’s MacBook Pro", caller_pid: 12345, caller_executable: "/usr/local/bin/droppass", description: "Reads an example item",
       reason: "View details for \"Example workspace\"", field_names: "",
       requested: "example-item", selection: .Fixed,
-      options: [("example-item", "Example workspace")],
+      options: [PromptItem::{ id: "example-item", name: "Example workspace", icon: "Key", caption: "" }],
     }, fn(_) {})
-    "authorization-choice" => approval_dialog(root, Prompt::{
+    "authorization-choice" | "authorization-details" => approval_dialog(root, Prompt::{
       request_id: "example-request", agent: "Droppass CLI",
-      agent_fingerprint: "example-agent", description: "This agent needs access to vault items to complete its work.",
+      agent_fingerprint: "example-agent", device_name: "Lin’s MacBook Pro", caller_pid: 12345, caller_executable: "/usr/local/bin/go", description: "This agent needs access to vault items to complete its work.",
       reason: "Choose which Codex items to share with Droppass CLI", field_names: "",
       requested: "example-item", selection: .Multiple,
-      options: [("example-item", "lin@example.com"), ("alternate", "alt@example.com")],
+      options: [
+        PromptItem::{ id: "example-item", name: "lin@example.com", icon: "SquareTerminal", caption: "5h 100% · Weekly 100%" },
+        PromptItem::{ id: "alternate", name: "alt@example.com", icon: "SquareTerminal", caption: "5h 88% · Weekly 30%" },
+      ],
     }, fn(_) {})
     _ => ()
   }

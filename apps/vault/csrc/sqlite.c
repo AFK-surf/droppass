@@ -1,4 +1,6 @@
 #include <stddef.h>
+#include <stdint.h>
+#include <time.h>
 
 #include <sqlite3.h>
 
@@ -38,4 +40,8 @@ int droppass_sqlite_step(sqlite3_stmt *statement) {
     int result = sqlite3_step(statement);
     if (result == SQLITE_ROW) return 1;
     return result == SQLITE_DONE ? 0 : -1;
+}
+
+int64_t droppass_unix_seconds(void) {
+    return (int64_t)time(NULL);
 }

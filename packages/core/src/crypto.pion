@@ -18,6 +18,7 @@ pub enum RecordKind {
   Metadata
   Blob
   Grant
+  Activity
 }
 
 pub enum VaultError {
@@ -94,12 +95,38 @@ pub fn derive_vault_keys(password : Bytes, salt : Bytes, kdf : VaultKdf) -> Resu
   Ok(VaultKeys::{ metadata: metadata.to_imm(), blob: blob.to_imm(), sync: sync.to_imm() })
 }
 
+pub let VAULT_KEY_BUNDLE_BYTES : Int = AES_KEY_BYTES * 3
+
+pub fn export_vault_keys(keys : VaultKeys) -> Bytes {
+  let data = Bytes::new(VAULT_KEY_BUNDLE_BYTES)
+  for i in 0 ..< AES_KEY_BYTES {
+    data[i] = keys.metadata[i]
+    data[AES_KEY_BYTES + i] = keys.blob[i]
+    data[AES_KEY_BYTES * 2 + i] = keys.sync[i]
+  }
+  data
+}
+
+pub fn import_vault_keys(data : Bytes) -> Result[VaultKeys, VaultError] {
+  if data.length() != VAULT_KEY_BUNDLE_BYTES { return Err(.InvalidFormat) }
+  let metadata = Bytes::new(AES_KEY_BYTES)
+  let blob = Bytes::new(AES_KEY_BYTES)
+  let sync = Bytes::new(AES_KEY_BYTES)
+  for i in 0 ..< AES_KEY_BYTES {
+    metadata[i] = data[i]
+    blob[i] = data[AES_KEY_BYTES + i]
+    sync[i] = data[AES_KEY_BYTES * 2 + i]
+  }
+  Ok(VaultKeys::{ metadata: metadata.to_imm(), blob: blob.to_imm(), sync: sync.to_imm() })
+}
+
 fn record_aad(vault : String, kind : RecordKind, item : String, field : String) -> Result[Bytes, VaultError] {
   let label = match kind {
     .Check => "check"
     .Metadata => "metadata"
     .Blob => "blob"
     .Grant => "grant"
+    .Activity => "activity"
   }
   let value : cbor::CborValue = .Array([.Unsigned(STORAGE_FORMAT), .Text(vault), .Text(label), .Text(item), .Text(field)])
   match cbor::encode(value, cbor::EncodeOptions::deterministic()) {

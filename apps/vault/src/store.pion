@@ -1,6 +1,7 @@
 import "cbor"
 import "droppass_core" as core
 import "rand"
+import "fs"
 
 let BOOTSTRAP_PROFILE : UInt64 = 1UL
 let ID_RANDOM_BYTES : Int = 16
@@ -64,9 +65,8 @@ fn decrypt(
   }
 }
 
-fn create_vault(world : World, dir : String, password : String) -> Result[UnlockedVault, String] {
+fn create_vault(world : World, dir : String, id : String, password : String) -> Result[UnlockedVault, String] {
   if password == "" { return Err("Enter a master password") }
-  let id = random_id(world)?
   let salt = random_bytes(world, core::VAULT_SALT_BYTES)?
   let kdf = core::new_vault_kdf()
   let keys = derive_keys(password, salt, kdf)?
@@ -107,7 +107,11 @@ fn unlock_vault(world : World, dir : String, password : String) -> Result[Unlock
   }
   let keys = derive_keys(password, salt, kdf)?
   let vault = UnlockedVault::{ id, keys }
-  let check = match core::envelope_from_value(values[4]) {
+  validate_vault(vault, values[4])
+}
+
+fn validate_vault(vault : UnlockedVault, value : cbor::CborValue) -> Result[UnlockedVault, String] {
+  let check = match core::envelope_from_value(value) {
     Ok(check) => check
     Err(_) => return Err("Invalid vault verifier")
   }
@@ -117,22 +121,118 @@ fn unlock_vault(world : World, dir : String, password : String) -> Result[Unlock
   }
 }
 
+#derive(Eq)
+enum DraftValue {
+  Text(String)
+  FilePath(String)
+  FileBytes(ImmBytes)
+  Keep
+}
+
+struct FieldDraft {
+  key : String
+  kind : String
+  label : String
+  value : DraftValue
+}
+
+struct ItemDraft {
+  name : String
+  url : String
+  tags : ImmArray[String]
+  fields : ImmArray[FieldDraft]
+}
+
+fn sensitive_field(kind : String) -> Bool {
+  match kind {
+    "file" | "password" | "api_key" | "token" | "totp" | "ssh_key" | "website_auth" => true
+    _ => false
+  }
+}
+
+fn password_preview(value : String) -> String {
+  let length = value.length()
+  if length == 0 { "" }
+  else if length <= 8 { length.to_string() + " characters" }
+  else { value.slice(0, 4) + "..." + value.slice(length - 4, length) }
+}
+
 fn save_item(
-  world : World, dir : String, vault : UnlockedVault, name : String, password : String,
+  world : World, dir : String, vault : UnlockedVault, draft : ItemDraft, current : Option[core::SecretEntry],
 ) -> Result[core::SecretEntry, String] {
-  if name.trim() == "" || password == "" { return Err("Enter an item name and password") }
-  let id = random_id(world)?
-  let blob_id = random_id(world)?
-  let fields = [core::Field::{ key: "password", label: "Password", kind: "password", value: .BlobReference(blob_id) }]
-  let entry = core::SecretEntry::{ id, name, auth_method: None, fields }
+  let name = draft.name.trim()
+  if name == "" { return Err("Enter an item name") }
+  let id = match current { Some(entry) => entry.id; None => random_id(world)? }
+  let mut fields : Array[core::Field] = []
+  let mut blobs : Array[(String, Bytes)] = []
+  let used : Map[String, Bool] = Map::new()
+  if current is Some(existing) {
+    for field in existing.fields { used.set(field.key, true) }
+  }
+  let mut retained : Array[String] = []
+  for field in draft.fields {
+    if field.value is .Keep {
+      if current is Some(existing) {
+        for previous in existing.fields {
+          if previous.key == field.key {
+            fields.push(core::Field::{ ..previous, label: field.label })
+            if previous.value is .BlobReference(old) { retained.push(old) }
+          }
+        }
+      }
+    } else {
+      let data = match field.value {
+        .Text(value) => value.to_bytes()
+        .FilePath(path) => match fs::read_file(world, path) {
+          Ok(bytes) => bytes
+          Err(error) => return Err(error.message)
+        }
+        .FileBytes(bytes) => bytes.to_bytes()
+        .Keep => return Err("Invalid field update")
+      }
+      let mut key = field.key
+      if key == "" {
+        key = field.kind
+        let mut suffix = 1
+        while used.get(key).is_some() {
+          suffix += 1
+          key = field.kind + "-" + suffix.to_string()
+        }
+        used.set(key, true)
+      }
+      let value : core::FieldValue = if sensitive_field(field.kind) {
+        let blob_id = random_id(world)?
+        let blob = seal(world, vault, .Blob, id, blob_id, data)?
+        blobs.push((blob_id, encode(core::envelope_value(blob))?))
+        .BlobReference(blob_id)
+      } else { .Inline(data.to_string()) }
+      let preview = if field.kind == "file" { field.label }
+        else if sensitive_field(field.kind) { password_preview(data.to_string()) } else { "" }
+      fields.push(core::Field::{ key, label: field.label, kind: field.kind, value, preview })
+    }
+  }
+  let now = unix_seconds()
+  if now < 0L { return Err("Could not read the system clock") }
+  let before = match current {
+    Some(entry) => entry
+    None => core::SecretEntry::{ id, name, auth_method: None, fields: [], url: "", tags: [], favorite: false, trashed: false, created_at: now, updated_at: now }
+  }
+  let entry = core::SecretEntry::{ ..before, name, url: draft.url.trim(), tags: draft.tags, fields, updated_at: if now < before.created_at { before.created_at } else { now } }
   let metadata = seal(world, vault, .Metadata, id, "", encode(core::entry_value(entry))?)?
-  let blob = seal(world, vault, .Blob, id, blob_id, password.to_bytes())?
   let metadata_bytes = encode(core::envelope_value(metadata))?
-  let blob_bytes = encode(core::envelope_value(blob))?
   with_db(world, dir, fn(db : Ptr) -> Result[core::SecretEntry, String] {
     transaction(db, fn() -> Result[core::SecretEntry, String] {
-      insert_record(db, "entries", id, metadata_bytes)?
-      insert_record(db, "blobs", blob_id, blob_bytes)?
+      if current.is_some() { replace_record(db, "entries", id, metadata_bytes)? }
+      else { insert_record(db, "entries", id, metadata_bytes)? }
+      for blob in blobs { insert_record(db, "blobs", blob.0, blob.1)? }
+      for field in before.fields {
+        if field.value is .BlobReference(blob) {
+          if !retained.contains(blob) { remove_record(db, "blobs", blob)? }
+        }
+      }
+      append_activity(world, db, vault, id, ActivityEvent::{
+        time: now, action: if current.is_some() { "Updated" } else { "Created" }, fields: "",
+      })?
       Ok(entry)
     })
   })
@@ -144,6 +244,61 @@ fn open_envelope(vault : UnlockedVault, kind : core::RecordKind, item : String, 
     Err(_) => return Err("Invalid encrypted record")
   }
   decrypt(vault, kind, item, field, envelope)
+}
+
+#derive(Eq)
+struct ActivityEvent {
+  time : Int64
+  action : String
+  fields : String
+}
+
+fn append_activity(
+  world : World, db : Ptr, vault : UnlockedVault, item : String, event : ActivityEvent,
+) -> Result[Unit, String] {
+  let id = random_id(world)?
+  let value : cbor::CborValue = .Array([.Unsigned(event.time as UInt64), .Text(event.action), .Text(event.fields)])
+  let record = seal(world, vault, .Activity, item, id, encode(value)?)?
+  insert_record(db, "activity:" + item, id, encode(core::envelope_value(record))?)
+}
+
+fn load_activity(world : World, dir : String, vault : UnlockedVault, item : String) -> Result[ImmArray[ActivityEvent], String] {
+  with_db(world, dir, fn(db : Ptr) -> Result[ImmArray[ActivityEvent], String] {
+    let mut times : Array[Int64] = []
+    let grouped : Map[Int64, Array[ActivityEvent]] = Map::new()
+    for record in all_records(db, "activity:" + item)? {
+      let (id, bytes) = record
+      match decode(open_envelope(vault, .Activity, item, id, bytes)?)? {
+        .Array(parts) if parts.length() == 3 => match (parts[0], parts[1], parts[2]) {
+          (.Unsigned(time), .Text(action), .Text(fields)) => {
+            if time as Int64 < 0L { return Err("Invalid item activity timestamp") }
+            let timestamp = time as Int64
+            let bucket = match grouped.get(timestamp) {
+              Some(bucket) => bucket
+              None => {
+                times.push(timestamp)
+                let bucket : Array[ActivityEvent] = []
+                grouped.set(timestamp, bucket)
+                bucket
+              }
+            }
+            bucket.push(ActivityEvent::{ time: timestamp, action, fields })
+          }
+          _ => return Err("Invalid item activity")
+        }
+        _ => return Err("Invalid item activity")
+      }
+    }
+    times.sort()
+    let mut rows : Array[ActivityEvent] = []
+    for i in 0 ..< times.length() {
+      match grouped.get(times[times.length() - i - 1]) {
+        Some(bucket) => { for event in bucket { rows.push(event) } }
+        None => ()
+      }
+    }
+    Ok(rows.to_imm())
+  })
 }
 
 fn list_items(world : World, dir : String, vault : UnlockedVault) -> Result[Array[core::SecretEntry], String] {
@@ -158,6 +313,29 @@ fn list_items(world : World, dir : String, vault : UnlockedVault) -> Result[Arra
       }
     }
     Ok(entries)
+  })
+}
+
+fn update_item(world : World, dir : String, vault : UnlockedVault, entry : core::SecretEntry) -> Result[Unit, String] {
+  let metadata = seal(world, vault, .Metadata, entry.id, "", encode(core::entry_value(entry))?)?
+  let bytes = encode(core::envelope_value(metadata))?
+  with_db(world, dir, fn(db : Ptr) -> Result[Unit, String] { replace_record(db, "entries", entry.id, bytes) })
+}
+
+fn delete_item(world : World, dir : String, vault : UnlockedVault, entry : core::SecretEntry) -> Result[Unit, String] {
+  if !entry.trashed { return Err("Move the item to Trash first") }
+  with_db(world, dir, fn(db : Ptr) -> Result[Unit, String] {
+    transaction(db, fn() -> Result[Unit, String] {
+      for field in entry.fields {
+        match field.value {
+          .BlobReference(id) => remove_record(db, "blobs", id)?
+          .Inline(_) => ()
+        }
+      }
+      let collection = "activity:" + entry.id
+      for row in all_records(db, collection)? { remove_record(db, collection, row.0)? }
+      remove_record(db, "entries", entry.id)
+    })
   })
 }
 
@@ -178,4 +356,93 @@ fn read_field(
     }
   }
   Err("Requested field does not exist")
+}
+
+struct LocalGrant {
+  id : String
+  item_name : String
+  reason : String
+  caller : String
+  grant : core::Grant
+  name : String
+  description : String
+  device : String
+}
+
+fn load_grants(world : World, dir : String, vault : UnlockedVault) -> Result[Array[LocalGrant], String] {
+  with_db(world, dir, fn(db : Ptr) -> Result[Array[LocalGrant], String] {
+    let bytes = match read_record(db, "local", "grants")? {
+      Some(record) => record
+      None => return Ok([])
+    }
+    let values = match decode(open_envelope(vault, .Grant, "", "grants", bytes)?)? {
+      .Array(values) => values
+      _ => return Err("Invalid authorization records")
+    }
+    let mut grants : Array[LocalGrant] = []
+    for value in values {
+      match value {
+        .Array(parts) if parts.length() == 8 => match (
+          core::grant_from_value(parts[0]), parts[1], parts[2], parts[3], parts[4], parts[5], parts[6], parts[7],
+        ) {
+          (Ok(grant), .Text(name), .Text(description), .Text(device), .Text(id), .Text(item_name), .Text(reason), .Text(caller)) =>
+            grants.push(LocalGrant::{ grant, name, description, device, id, item_name, reason, caller })
+          _ => return Err("Invalid authorization record")
+        }
+        _ => return Err("Invalid authorization record")
+      }
+    }
+    Ok(grants)
+  })
+}
+
+fn save_grants(
+  world : World, dir : String, vault : UnlockedVault, grants : Array[LocalGrant],
+  activity~ : Option[(String, ActivityEvent)] = None,
+) -> Result[Unit, String] {
+  let mut values : Array[cbor::CborValue] = []
+  for record in grants {
+    values.push(.Array([
+      core::grant_value(record.grant), .Text(record.name), .Text(record.description), .Text(record.device),
+      .Text(record.id), .Text(record.item_name), .Text(record.reason), .Text(record.caller),
+    ]))
+  }
+  let record = seal(world, vault, .Grant, "", "grants", encode(.Array(values))?)?
+  let bytes = encode(core::envelope_value(record))?
+  with_db(world, dir, fn(db : Ptr) -> Result[Unit, String] {
+    transaction(db, fn() -> Result[Unit, String] {
+      replace_record(db, "local", "grants", bytes)?
+      if activity is Some((item, event)) { append_activity(world, db, vault, item, event)? }
+      Ok(())
+    })
+  })
+}
+
+fn export_attachment(
+  world : World, dir : String, vault : UnlockedVault, entry : core::SecretEntry, key : String, folder : String,
+) -> Result[Unit, String] {
+  for field in entry.fields {
+    if field.key == key && field.kind == "file" {
+      let name = field.label
+      if folder == "" || name == "" || name == "." || name == ".." || name.contains("/") || name.contains("\\") {
+        return Err("Invalid attachment destination")
+      }
+      let data = read_field(world, dir, vault, entry, key)?
+      let path = folder + "/" + name
+      let file = match fs::create_new(world, path) {
+        Ok(file) => file
+        Err(error) => return Err(error.message)
+      }
+      let written = fs::write_all(world, file, data)
+      let closed = fs::close(world, file)
+      match (written, closed) {
+        (Ok(_), Ok(_)) => return Ok(())
+        (Err(error), _) | (_, Err(error)) => {
+          let _ = fs::remove_file(world, path)
+          return Err(error.message)
+        }
+      }
+    }
+  }
+  Err("Attachment not found")
 }

@@ -1,0 +1,695 @@
+import "text"
+import "headless"
+import "signals"
+import "ui"
+import "view"
+
+#render_thread
+fn desktop_modal(
+  parent : view::View, label : String, close : () -> Unit, bottom : () -> Bool, content : (view::View) -> Unit,
+) -> Unit {
+  <ui::Col in={parent} ref_view={fn(overlay : view::View) -> Unit {
+    let _ = overlay.over(view::Live::Is(true)).align_items(.Middle)
+      .padding(view::Live::By(fn() { (0.0, 0.0, 0.0, if bottom() { 12.0 } else { 0.0 }) }))
+      .lies_along(view::Live::By(fn() { if bottom() { .End } else { .Middle } }))
+    <ui::Col in={overlay} bg_by={legacy_modal_overlay} ref_view={fn(backdrop : view::View) -> Unit {
+      let _ = backdrop.over(view::Live::Is(true))
+        .says(view::Live::Is(Some(view::said(.Button, label="Dismiss " + label))))
+        .on_press(close)
+    }} />
+    content(overlay)
+  }} />
+}
+
+#render_thread
+fn manage_vaults(
+  parent : view::View, worker : ui::Worker[AppCommand, AppEvent],
+  vaults : signals::Signal[ImmArray[(String, String)]], active : signals::Signal[String], idle_minutes : () -> Int, close : () -> Unit,
+) -> Unit {
+  let panel = signals::signal("list")
+  let message = signals::signal("")
+  let cloud = signals::signal(false)
+  let password = ui::Field::new()
+  let remote_id = ui::Field::new()
+  let create = fn(_ : String) -> Unit {
+    let value = password.text()
+    if value == "" { return }
+    password.set("")
+    if cloud.untracked() { message.set("Could not connect to the sync server") }
+    else { let _ = worker.send(.Create("", value)) }
+  }
+  let connect = fn(_ : String) -> Unit {
+    if remote_id.text().trim() == "" || password.text() == "" { return }
+    password.set("")
+    message.set("Could not connect to the sync server")
+  }
+  let compact = fn() -> Bool { parent.window_w() <= COMPACT_WIDTH }
+  desktop_modal(parent, "vault management", close, compact, fn(overlay : view::View) -> Unit {
+    <ui::Col in={overlay} gap={16.0} bg_by={legacy_elevated}
+      ref_view={fn(shell : view::View) -> Unit {
+        let _ = shell.width(view::Live::By(fn() {
+          Some(if compact() { min_d(420.0, parent.window_w() - 24.0) } else { min_d(720.0, parent.window_w() - 48.0) })
+        })).corners(view::Live::By(fn() { Some(if compact() { (8.0, 8.0, 0.0, 0.0) } else { (8.0, 8.0, 8.0, 8.0) }) }))
+          .padding(view::Live::By(fn() { if compact() { (17.0, 17.0, 17.0, 17.0) } else { (19.0, 65.0, 19.0, 19.0) } }))
+          .shadow(view::Live::By(fn() { (15.0, 8.0, desktop_neutral(ui::rgba(0, 0, 0, 31), ui::rgba(0, 0, 0, 115))) }))
+          .says(view::Live::Is(Some(view::said(.Dialog, label="Manage Vaults")))).on_press(fn() {})
+        settings_card_border(shell)
+      }}>
+      <ui::Row gap={16.0} align={.Start} ref_view={fn(header : view::View) -> Unit {
+        <ui::Col in={header} gap={4.0} grow={1.0} min_width={0.0}>
+          <DesktopText text="VAULTS" size={10.0} weight={500} tracking={0.04} color=>{ legacy_text_tertiary() } />
+          <DesktopText text="Manage Vaults" size={18.0} weight={600} wrap />
+        </ui::Col>
+        icon_action(header, "Close", "X", 16.0, close)
+      }} />
+      <ui::Col gap={8.0} ref_view={fn(v : view::View) -> Unit {
+        v.switch_by(fn() { panel.get() }, fn(section : view::View, tab : String) -> Unit {
+          let _ = section.gap(view::Live::Is(10.0))
+          if tab != "list" {
+            <ui::Col in={section} gap={6.0}>
+              <ui::Row ref_view={fn(back : view::View) -> Unit {
+                let _ = headless::button(back, fn() { "Back to Vaults" }, fn(_) {
+                  password.set("")
+                  message.set("")
+                  panel.set("list")
+                }, fn(button : view::View, state : headless::Button) -> Unit {
+                  <DesktopText in={button} text="Back to Vaults" size={13.0} weight={500}
+                    color=>{ if state.hovered() { ui::tree_theme().fg } else { ui::tree_theme().muted } } />
+                })
+              }} />
+              <DesktopText text={if tab == "create" { "Create a new vault" } else { "Connect an existing vault" }} size={14.0} weight={600} wrap />
+            </ui::Col>
+          }
+          match tab {
+            "create" => {
+              gate_input(section, password, "Master password", true, create)
+              password.focus()
+              gate_sync_choices(section, cloud)
+              <ui::Show in={section} when=>{ message.get() != "" }>
+                <DesktopText text=>{ message.get() } color=>{ ui::tree_theme().danger } wrap />
+              </ui::Show>
+              gate_submit(section, "Create Vault", fn() { create("") }, fn() { password.text() == "" })
+            }
+            "connect" => {
+              gate_input(section, remote_id, "Vault ID", false, fn(_) {})
+              gate_input(section, password, "Master password", true, connect)
+              remote_id.focus()
+              <DesktopText in={section} text="Connect uses the sync server configured in Settings. Change it first if this vault lives on another backend."
+                size={12.0} line_height={1.45} color=>{ ui::tree_theme().muted } wrap />
+              <ui::Show in={section} when=>{ message.get() != "" }>
+                <DesktopText text=>{ message.get() } color=>{ ui::tree_theme().danger } wrap />
+              </ui::Show>
+              gate_submit(section, "Connect Vault", fn() { connect("") }, fn() {
+                remote_id.text().trim() == "" || password.text() == ""
+              })
+            }
+            _ => {
+              <ui::Col in={section} gap={8.0} ref_view={fn(list : view::View) -> Unit {
+                vault_choices(list, worker, vaults, fn() { active.get() }, idle_minutes, compact, gate=false)
+              }} />
+              <ui::Col in={section} gap={8.0} ref_view={fn(actions : view::View) -> Unit {
+                let _ = actions.row(view::Live::By(fn() { parent.window_w() > 640.0 }))
+              }}>
+                <ui::Col grow={1.0} min_width={0.0} ref_view={fn(action : view::View) -> Unit {
+                  vault_manager_action(action, "Create New Vault", fn() { panel.set("create") }, true)
+                }} />
+                <ui::Col grow={1.0} min_width={0.0} ref_view={fn(action : view::View) -> Unit {
+                  vault_manager_action(action, "Connect Vault", fn() { panel.set("connect") }, false)
+                }} />
+              </ui::Col>
+            }
+          }
+        })
+      }} />
+    </ui::Col>
+  })
+}
+
+#render_thread
+fn vault_manager_action(parent : view::View, label : String, press : () -> Unit, primary : Bool) -> Unit {
+  let _ = headless::button(parent, fn() { label }, fn(_) { press() },
+    fn(button : view::View, state : headless::Button) -> Unit {
+      let _ = button.fill().center().min_height(view::Live::Is(Some(32.0)))
+        .corners(view::Live::Is(Some((6.0, 6.0, 6.0, 6.0))))
+        .ground(view::Live::By(fn() {
+          if primary { ui::tree_theme().fg }
+          else if state.hovered() { legacy_tertiary() }
+          else { ui::rgba(0, 0, 0, 0) }
+        }))
+      if !primary { settings_card_border(button) }
+      <DesktopText in={button} text={label} size={13.0} weight={500}
+        color=>{ if primary { legacy_primary() } else { ui::tree_theme().fg } } />
+    })
+}
+
+#render_thread
+fn settings_input(parent : view::View, field : ui::Field, label : String, submit : (String) -> Unit) -> Unit {
+  legacy_input_frame(parent, field, label, submit, 28.0, 8.0, false)
+}
+
+#render_thread
+fn preference_field(parent : view::View, field : ui::Field, label : String, save : (String) -> Unit) -> Unit {
+  settings_input(parent, field, label, save)
+  parent.reacts(fn() { field.focused() }, at_start=false, fn(focused : Bool) {
+    if !focused { save(field.text()) }
+  })
+}
+
+#render_thread
+fn settings_card_border(card : view::View) -> Unit {
+  let _ = card.edge(view::Live::By(fn() { (1.0, ui::tree_theme().border) }))
+}
+
+#render_thread
+fn settings_subtle_border(card : view::View) -> Unit {
+  let _ = card.edge(view::Live::By(fn() {
+    (1.0, legacy_border_subtle())
+  }))
+}
+
+#render_thread
+fn settings_id_help(parent : view::View, before : String, id : String, after : String, badge~ : Bool = false) -> Unit {
+  let _ = parent.box(fn(label : view::View) -> Unit {
+    let _ = label.words_runs(view::Live::By(fn() {
+      let id_span = if badge {
+        text::span(id, mono=true, color=ui::tree_theme().fg, bg=legacy_soft(),
+          ground=Some(text::Ground::{ room: 4.0 / 13.0, height: 1.5, corner: 4.0 / 13.0, after: 0.0 }))
+      } else { text::span(id, mono=true) }
+      [text::span(before), id_span, text::span(after)]
+    }), look=view::WordsLook::of(13.0, line= -1.5))
+      .ink(view::Live::By(fn() { ui::tree_theme().muted }))
+  })
+}
+
+#render_thread
+fn settings_view(
+  parent : view::View, worker : ui::Worker[AppCommand, AppEvent], settings : signals::Signal[DesktopSettings],
+  vault_id : String, vault_name : String, vault_count : Int, unlocked : Bool, manage : () -> Unit, close : () -> Unit,
+) -> Unit {
+  let name = ui::Field::new()
+  name.set(vault_name)
+  let confirmation = ui::Field::new()
+  let server = ui::Field::new()
+  server.set(settings.untracked().sync_server)
+  let save = fn(next : DesktopSettings) -> Unit { let _ = worker.send(.Settings(next)) }
+  <ui::Scroll in={parent} children={fn(content : view::View) -> Unit {
+    <ui::Col in={content} gap={16.0} bg_by={legacy_primary}
+      ref_view={fn(page : view::View) -> Unit {
+        let _ = page.width(view::Live::By(fn() {
+          let width = parent.window_w()
+          Some(if unlocked && width > COMPACT_WIDTH { width - desktop_sidebar_width(width) } else { width })
+        })).padding(view::Live::By(fn() {
+          if parent.window_w() <= COMPACT_WIDTH { (16.0, 16.0, 16.0, 16.0) } else { (24.0, 64.0, 24.0, 24.0) }
+        }))
+      }}>
+      <ui::Col gap={16.0} ref_view={fn(header : view::View) -> Unit {
+        let _ = header.row(view::Live::By(fn() { parent.window_w() > COMPACT_WIDTH }))
+      }}>
+        <ui::Col gap={4.0} grow={1.0} min_width={0.0}>
+          <DesktopText text="SETTINGS" size={10.0} weight={500} color=>{ legacy_text_tertiary() } />
+          <DesktopText text={if unlocked { "App Settings" } else { "Edit Settings" }} size={20.0} weight={600} wrap />
+        </ui::Col>
+        <ui::Show when=>{ !unlocked || parent.window_w() <= COMPACT_WIDTH }
+          children={fn(close_row : view::View) -> Unit {
+            let _ = headless::button(close_row, fn() { "Close" }, fn(_) { close() },
+              fn(button : view::View, _ : headless::Button) -> Unit {
+                let _ = button.center().min_height(view::Live::Is(Some(28.0)))
+                <DesktopText in={button} text="Close" size={13.0} weight={500} color=>{ ui::tree_theme().muted } />
+              })
+          }} />
+      </ui::Col>
+      <ui::Show when=>{ unlocked }>
+      <ui::Col gap={10.0} pad={13.0} radius={6.0} ref_view={settings_subtle_border}>
+        <ui::Col gap={4.0}>
+          <DesktopText text="Vaults" size={14.0} weight={600} />
+          <DesktopText text="Keep the settings page clean and open vault management only when you need it."
+            size={13.0} line_height={1.5} color=>{ ui::tree_theme().muted } wrap />
+        </ui::Col>
+        <ui::Col gap={12.0} pad={13.0} radius={6.0} bg_by={legacy_soft}
+          ref_view={fn(summary : view::View) -> Unit {
+            settings_subtle_border(summary)
+            let _ = summary.row(view::Live::By(fn() { parent.window_w() > COMPACT_WIDTH }))
+          }}>
+          <ui::Col gap={4.0} grow={1.0} min_width={0.0}>
+            <DesktopText text="CURRENT VAULT" size={10.0} weight={600} color=>{ legacy_text_tertiary() } />
+            <DesktopText text={vault_id} mono size={13.0} lines={1} />
+          </ui::Col>
+          <ui::Row gap={6.0}>
+            <ui::Col pad={4.0} radius={10.0} ref_view={settings_subtle_border}>
+              <DesktopText text={vault_count.to_string() + (if vault_count == 1 { " VAULT ON THIS DEVICE" } else { " VAULTS ON THIS DEVICE" })}
+                size={10.0} weight={600} color=>{ ui::tree_theme().muted } />
+            </ui::Col>
+            <ui::Col pad={4.0} radius={10.0} ref_view={settings_subtle_border}>
+              <DesktopText text="LOCAL ONLY" size={10.0} weight={600} color=>{ ui::tree_theme().muted } />
+            </ui::Col>
+          </ui::Row>
+          <ui::Row ref_view={fn(row : view::View) -> Unit {
+            let _ = headless::button(row, fn() { "Manage Vaults" }, fn(_) { manage() },
+              fn(button : view::View, _ : headless::Button) -> Unit {
+                let _ = button.center().min_height(view::Live::Is(Some(32.0)))
+                  .grow(view::Live::By(fn() { if parent.window_w() <= COMPACT_WIDTH { 1.0 } else { 0.0 } }))
+                  .padding(view::Live::Is((12.0, 0.0, 12.0, 0.0)))
+                  .corners(view::Live::Is(Some((6.0, 6.0, 6.0, 6.0))))
+                  .ground(view::Live::By(fn() { ui::tree_theme().fg }))
+                <DesktopText in={button} text="Manage Vaults" size={13.0} weight={600} color=>{ legacy_primary() } />
+              })
+          }} />
+        </ui::Col>
+      </ui::Col>
+      <ui::Col height={16.0} />
+      <ui::Col gap={10.0} pad={13.0} radius={6.0} ref_view={settings_subtle_border}>
+        <ui::Col gap={4.0}>
+          <DesktopText text="Current Vault" size={14.0} weight={600} />
+          <DesktopText text="Give this vault a human-friendly name. The Vault ID stays the same for sync, setup, and agent access."
+            size={13.0} line_height={1.5} color=>{ ui::tree_theme().muted } wrap />
+        </ui::Col>
+        <DesktopText text="Vault name" size={13.0} weight={500} />
+        <ui::Col ref_view={fn(section : view::View) -> Unit {
+          preference_field(section, name, "Vault name", fn(value) {
+          if value.trim() != vault_name { let _ = worker.send(.RenameVault(value)) }
+        })
+        }} />
+        <ui::Col ref_view={fn(help : view::View) -> Unit { settings_id_help(help, "Vault ID: ", vault_id, "") }} />
+      </ui::Col>
+      </ui::Show>
+      <ui::Col gap={10.0} pad={13.0} radius={6.0} ref_view={settings_subtle_border}>
+        <ui::Col gap={4.0}>
+          <DesktopText text="Appearance" size={14.0} weight={600} />
+          <DesktopText text="Choose how droppass should look on this device." size={13.0} line_height={1.5} color=>{ ui::tree_theme().muted } wrap />
+        </ui::Col>
+        <ui::Row>
+          <ui::Row gap={4.0} pad={5.0} radius={6.0} bg_by={legacy_tertiary} ref_view={fn(row : view::View) -> Unit {
+            settings_subtle_border(row)
+            let _ = row.grow(view::Live::By(fn() { if parent.window_w() <= COMPACT_WIDTH { 1.0 } else { 0.0 } }))
+            for option in [("system", "System"), ("dark", "Dark"), ("light", "Light")] {
+              let (id, name) = option
+              settings_segment(row, name, fn() { settings.get().appearance == id }, fn() {
+                save(DesktopSettings::{ ..settings.untracked(), appearance: id })
+              })
+            }
+          }} />
+        </ui::Row>
+      </ui::Col>
+      <ui::Col gap={10.0} pad={13.0} radius={6.0} ref_view={settings_subtle_border}>
+        <ui::Col gap={4.0}>
+          <DesktopText text="Sync Server" size={14.0} weight={600} />
+          <DesktopText text="Used when you enable sync or import a vault. Existing synced vaults keep their current backend."
+            size={13.0} line_height={1.5} color=>{ ui::tree_theme().muted } wrap />
+        </ui::Col>
+        <DesktopText text="Default sync server URL" size={13.0} />
+        <ui::Col ref_view={fn(section : view::View) -> Unit {
+          preference_field(section, server, "Default sync server URL", fn(value) {
+            if value.trim() != settings.untracked().sync_server {
+              save(DesktopSettings::{ ..settings.untracked(), sync_server: value })
+            }
+          })
+        }} />
+        <DesktopText text="New vault sync setups and imports will use this server by default. Changes save when you leave the field."
+          size={13.0} line_height={1.5} color=>{ ui::tree_theme().muted } wrap />
+      </ui::Col>
+      <ui::Col gap={10.0} pad={13.0} radius={6.0} ref_view={fn(section : view::View) -> Unit {
+        settings_subtle_border(section)
+        <ui::Col in={section} gap={4.0}>
+          <DesktopText text="Authorization Expiry" size={14.0} weight={600} />
+          <DesktopText text="Choose how long an approved request can be reused before asking again. This applies to both local and remote access."
+            size={13.0} line_height={1.5} color=>{ ui::tree_theme().muted } wrap />
+        </ui::Col>
+        timeout_options(section, fn() { settings.get().approval_minutes }, fn(minutes) {
+          save(DesktopSettings::{ ..settings.untracked(), approval_minutes: minutes })
+        })
+        <DesktopText in={section} size={13.0} line_height={1.5} color=>{ ui::tree_theme().muted } text=>{
+          let minutes = settings.get().approval_minutes
+          if minutes == 0 { "Approved requests stay valid until you revoke them by locking the app or changing this setting." }
+          else { "Approved requests can be reused for " + minutes.to_string() + " minutes before asking again." }
+        } wrap />
+      }} />
+      <ui::Col gap={10.0} pad={13.0} radius={6.0} ref_view={fn(section : view::View) -> Unit {
+        settings_subtle_border(section)
+        <ui::Col in={section} gap={4.0}>
+          <DesktopText text="Auto-Lock" size={14.0} weight={600} />
+          <DesktopText text="Choose how long the vault stays unlocked after local activity."
+            size={13.0} line_height={1.5} color=>{ ui::tree_theme().muted } wrap />
+        </ui::Col>
+        timeout_options(section, fn() { settings.get().auto_lock_minutes }, fn(minutes) {
+          save(DesktopSettings::{ ..settings.untracked(), auto_lock_minutes: minutes })
+        })
+        <DesktopText in={section} size={13.0} line_height={1.5} color=>{ ui::tree_theme().muted } text=>{
+          let minutes = settings.get().auto_lock_minutes
+          if minutes == 0 { "The app will stay unlocked until you lock it manually or quit." }
+          else { "The app will lock itself after " + minutes.to_string() + " minutes of inactivity." }
+        } wrap />
+      }} />
+      <DesktopText text="Changes save automatically." size={13.0} line_height={1.5} color=>{ ui::tree_theme().muted } />
+      <ui::Show when=>{ unlocked }>
+      <ui::Col gap={10.0} pad={13.0} radius={6.0} ref_view={fn(danger : view::View) -> Unit {
+        let _ = danger.edge(view::Live::By(fn() {
+          // 30% accent red mixed with the theme's 4% alpha subtle border.
+          (1.0, desktop_neutral(ui::rgba(184, 63, 63, 84), ui::rgba(220, 100, 100, 84)))
+        }))
+      }}>
+        <ui::Col gap={4.0}>
+          <DesktopText text="Danger Zone" size={14.0} weight={600} />
+          <ui::Col ref_view={fn(help : view::View) -> Unit {
+            settings_id_help(help, "Type ", vault_id, " to unlock vault deletion.", badge=true)
+          }} />
+        </ui::Col>
+        <DesktopText text="Confirm by typing the current vault ID" size={13.0} weight={500} wrap />
+        <ui::Col ref_view={fn(section : view::View) -> Unit {
+          settings_input(section, confirmation, vault_id, fn(_) {})
+        }} />
+        <ui::Col gap={6.0} pad={11.0} radius={6.0} ref_view={fn(card : view::View) -> Unit {
+          settings_subtle_border(card)
+          <DesktopText in={card} text="Remove from This Device" size={13.0} weight={600} />
+          <DesktopText in={card} text="Deletes the local vault database on this Mac. Other devices and any synced backend stay untouched."
+            size={13.0} line_height={1.5} color=>{ ui::tree_theme().muted } wrap />
+          let disabled = fn() { confirmation.text().trim() != vault_id }
+          let _ = headless::button(card, fn() { "Remove from This Device" }, fn(_) {
+            let _ = worker.send(.RemoveVault(confirmation.text()))
+          }, fn(button : view::View, state : headless::Button) -> Unit {
+            let _ = button.center().min_height(view::Live::Is(Some(28.0)))
+              .corners(view::Live::Is(Some((6.0, 6.0, 6.0, 6.0))))
+              .ground(view::Live::By(fn() { if !disabled() && state.hovered() { legacy_tertiary() } else { ui::rgba(0, 0, 0, 0) } }))
+              .alpha(view::Live::By(fn() { if disabled() { 0.5 } else { 1.0 } }))
+            settings_subtle_border(button)
+            <DesktopText in={button} text="Remove from This Device" size={13.0} weight={500} />
+          }, disabled=disabled)
+        }} />
+      </ui::Col>
+      </ui::Show>
+    </ui::Col>
+  }} />
+}
+
+#render_thread
+fn settings_segment(parent : view::View, text : String, selected : () -> Bool, choose : () -> Unit) -> Unit {
+  let _ = headless::button(parent, fn() { text }, fn(_) { choose() }, fn(button : view::View, _ : headless::Button) -> Unit {
+    let _ = button.center().min_height(view::Live::Is(Some(28.0)))
+      .padding(view::Live::Is((10.0, 0.0, 10.0, 0.0)))
+      .corners(view::Live::Is(Some((4.0, 4.0, 4.0, 4.0))))
+      .ground(view::Live::By(fn() { if selected() { legacy_primary() } else { ui::rgba(0, 0, 0, 0) } }))
+    <DesktopText in={button} text={text} size={13.0} weight={500}
+      color=>{ if selected() { ui::tree_theme().fg } else { ui::tree_theme().muted } } />
+  })
+}
+
+#render_thread
+fn timeout_options(parent : view::View, selected : () -> Int, choose : (Int) -> Unit) -> Unit {
+  <ui::Row in={parent}>
+    <ui::Row gap={4.0} pad={5.0} radius={6.0} bg_by={legacy_tertiary} ref_view={fn(row : view::View) -> Unit {
+      settings_subtle_border(row)
+      let _ = row.grow(view::Live::By(fn() { if parent.window_w() <= COMPACT_WIDTH { 1.0 } else { 0.0 } }))
+      for option in [(DEFAULT_TIMEOUT_MINUTES, "5 min"), (15, "15 min"), (60, "1 hour"), (0, "Never")] {
+        let (value, label) = option
+        settings_segment(row, label, fn() { selected() == value }, fn() { choose(value) })
+      }
+    }} />
+  </ui::Row>
+}
+
+let COMPACT_AGENTS_WIDTH : Double = 980.0
+
+#render_thread
+fn agents_view(
+  parent : view::View, worker : ui::Worker[AppCommand, AppEvent],
+  rows : signals::Signal[ImmArray[AgentSummary]], close : () -> Unit, open_item : (String) -> Unit,
+) -> Unit {
+  let narrow = fn() -> Bool { parent.window_w() <= COMPACT_AGENTS_WIDTH }
+  let narrow_card_width = fn() -> Option[Double] {
+    let width = parent.window_w()
+    if !narrow() { None }
+    else { Some(width - (if width <= COMPACT_WIDTH { 0.0 } else { desktop_sidebar_width(width) }) - 58.0) }
+  }
+  let expanded_id : signals::Signal[Option[String]] = signals::signal(None)
+  <ui::Scroll in={parent} children={fn(scroll : view::View) -> Unit {
+    <ui::Col in={scroll} gap={16.0} bg_by={legacy_secondary} ref_view={fn(page : view::View) -> Unit {
+      let _ = page.padding(view::Live::By(fn() {
+        if narrow() { (16.0, 16.0, 16.0, 16.0) } else { (20.0, 60.0, 20.0, 20.0) }
+      })).min_height(view::Live::By(fn() { Some(parent.window_h()) }))
+    }}>
+      <ui::Col gap={16.0} ref_view={fn(header : view::View) -> Unit {
+        let _ = header.row(view::Live::By(fn() { !narrow() }))
+      }}>
+        <ui::Col gap={6.0} grow={1.0} min_width={0.0}>
+          <DesktopText text="AGENTS" size={10.0} weight={600} color=>{ legacy_text_tertiary() } />
+          <ui::Col ref_view={fn(title : view::View) -> Unit {
+            let _ = title.words(view::Live::Is("Authorized Agents"))
+              .words_look(view::Live::By(fn() {
+                let size = min_d(28.0, if parent.window_w() * 0.03 < 22.0 { 22.0 } else { parent.window_w() * 0.03 })
+                view::WordsLook::of(size, weight=600, line= -1.08, tracking=.Ems(-0.02))
+              }))
+          }} />
+          <DesktopText text="Manage who can reuse access, which items they can read, and when they need to ask again."
+            size={13.0} line_height={1.6} color=>{ ui::tree_theme().muted } wrap />
+        </ui::Col>
+        <ui::Row gap={8.0} align={.Middle}>
+          <DesktopButton label="Refresh" on_press=>{ let _ = worker.send(.LoadAgents) } />
+          <ui::Show when=>{ parent.window_w() <= COMPACT_WIDTH }>
+            <DesktopButton label="Close" on_press={close} />
+          </ui::Show>
+        </ui::Row>
+      </ui::Col>
+      <ui::Show when=>{ rows.get().is_empty() }>
+        <ui::Row gap={12.0} pad={12.0} radius={6.0} align={.Middle} ref_view={fn(empty : view::View) -> Unit {
+          settings_card_border(empty)
+          desktop_icon(empty, "Key", 28.0, fn() { ui::tree_theme().muted })
+        }}>
+          <ui::Col gap={4.0} min_width={0.0}>
+            <DesktopText text="No agent authorizations" size={17.0} weight={600} />
+            <DesktopText text="Approved requests will show up here once an app has access to one or more items."
+              size={13.0} line_height={1.5} color=>{ ui::tree_theme().muted } wrap />
+          </ui::Col>
+        </ui::Row>
+      </ui::Show>
+      <ui::Col gap={12.0} ref_view={fn(list : view::View) -> Unit {
+        list.each(fn() { rows.get().to_array() }, fn(item : AgentSummary) { item.fingerprint },
+          fn(card : view::View, item : signals::Signal[AgentSummary]) -> Unit {
+            let id = item.untracked().fingerprint
+            let expanded = fn() -> Bool {
+              match expanded_id.get() {
+                Some(active) => active == id
+                None => rows.get().length() == 1
+              }
+            }
+            <ui::Col in={card} gap={8.0} pad={13.0} radius={8.0} bg_by={legacy_primary} ref_view={settings_subtle_border}>
+              <ui::Col gap={12.0} ref_view={fn(header : view::View) -> Unit {
+                let _ = header.row(view::Live::By(fn() { !narrow() })).align_items(.Start)
+                let _ = headless::button(header, fn() { item.get().name }, fn(_) {
+                  expanded_id.set(Some(if signals::untracked(expanded) { "" } else { id }))
+                }, fn(toggle : view::View, _ : headless::Button) -> Unit {
+                  let _ = toggle.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                    .width(view::Live::By(narrow_card_width))
+                  <ui::Row in={toggle} gap={12.0} ref_view={fn(row : view::View) -> Unit {
+                    <ui::Col in={row} grow={1.0} min_width={0.0} gap={4.0}>
+                      <ui::Row gap={8.0} align={.Middle}>
+                        <DesktopText text=>{ item.get().name } size={14.0} weight={600} wrap />
+                        <ui::Col pad={4.0} radius={20.0} bg={ui::rgba(34, 197, 94, 31)}>
+                          <DesktopText text="LOCAL" size={10.0} weight={600} color={ui::rgba(34, 197, 94, 255)} />
+                        </ui::Col>
+                      </ui::Row>
+                      <DesktopText text=>{ item.get().description } size={13.0} wrap />
+                      <DesktopText text=>{
+                          let agent = item.get()
+                          if agent.device == "" { agent.caller } else if agent.caller == "" { agent.device } else { agent.device + " · " + agent.caller }
+                        } size={13.0} line_height={1.5} color=>{ ui::tree_theme().muted } wrap />
+                      <DesktopText text=>{
+                          let grants = item.get().grants
+                          let suffix = agent_expiry_summary(grants)
+                          item_count_label(grants.length()) + " authorized" + suffix
+                        } size={13.0} color=>{ ui::tree_theme().muted } />
+                    </ui::Col>
+                    <ui::Show in={row} when={expanded} children={fn(icon : view::View) -> Unit {
+                      desktop_icon(icon, "ChevronUp", 18.0, legacy_text_tertiary)
+                    }} />
+                    <ui::Show in={row} when=>{ !expanded() } children={fn(icon : view::View) -> Unit {
+                      desktop_icon(icon, "ChevronDown", 18.0, legacy_text_tertiary)
+                    }} />
+                  }} />
+                })
+                let _ = headless::button(header, fn() { "Remove Agent Access" }, fn(_) { let _ = worker.send(.RevokeAgent(id)) },
+                  fn(button : view::View, state : headless::Button) -> Unit {
+                    let _ = button.center().min_height(view::Live::Is(Some(28.0)))
+                      .padding(view::Live::Is((10.0, 0.0, 10.0, 0.0)))
+                      .corners(view::Live::Is(Some((6.0, 6.0, 6.0, 6.0))))
+                      .width(view::Live::By(narrow_card_width))
+                      .ground(view::Live::By(fn() { if state.hovered() { legacy_soft() } else { ui::rgba(0, 0, 0, 0) } }))
+                    settings_subtle_border(button)
+                    <DesktopText in={button} text="Remove Agent Access" size={12.0} weight={600}
+                      color=>{ desktop_neutral(ui::rgba(201, 69, 69, 255), ui::rgba(217, 85, 85, 255)) } />
+                  })
+              }} />
+              <ui::Show when={expanded}>
+                <ui::Col gap={8.0} pad={10.0} radius={6.0} ref_view={fn(group : view::View) -> Unit {
+                  settings_card_border(group)
+                  <ui::Row in={group} gap={12.0}>
+                    <DesktopText text="General Access" size={14.0} weight={600} />
+                    <ui::Spacer />
+                    <DesktopText text=>{ item_count_label(item.get().grants.length()) } size={13.0} color=>{ ui::tree_theme().muted } />
+                  </ui::Row>
+                  group.each(fn() { item.get().grants.to_array() }, fn(entry : GrantSummary) { entry.id },
+                    fn(row : view::View, entry : signals::Signal[GrantSummary]) -> Unit { grant_row(row, worker, entry, open_item) })
+                }} />
+              </ui::Show>
+            </ui::Col>
+          })
+      }} />
+    </ui::Col>
+  }} />
+}
+
+#render_thread
+fn grant_row(
+  parent : view::View, worker : ui::Worker[AppCommand, AppEvent], entry : signals::Signal[GrantSummary],
+  open_item : (String) -> Unit,
+) -> Unit {
+  let id = entry.untracked().id
+  let options = signals::signal(false)
+  <ui::Col in={parent} gap={8.0}>
+    <ui::Col gap={12.0} ref_view={fn(record : view::View) -> Unit {
+      let _ = record.row(view::Live::By(fn() { parent.window_w() > COMPACT_AGENTS_WIDTH }))
+      let _ = headless::button(record, fn() { entry.get().item_name }, fn(_) {
+        let key = entry.untracked().item_id
+        if key != "" { open_item(key) }
+      }, fn(summary : view::View, _ : headless::Button) -> Unit {
+        let _ = summary.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+          .padding(view::Live::Is((10.0, 8.0, 10.0, 8.0)))
+          .corners(view::Live::Is(Some((6.0, 6.0, 6.0, 6.0))))
+        settings_card_border(summary)
+        <ui::Row in={summary} gap={10.0} align={.Middle} ref_view={fn(row : view::View) -> Unit {
+          <ui::Col in={row} width={28.0} height={28.0} center radius={4.0} bg_by=>{ ui::tree_theme().accent_bg }
+            ref_view={fn(icon : view::View) -> Unit { desktop_icon(icon, "Key", 18.0, fn() { ui::tree_theme().accent }) }} />
+          <ui::Col in={row} grow={1.0} min_width={0.0} gap={2.0}>
+            <DesktopText text=>{ entry.get().item_name } size={13.0} weight={600} wrap />
+            <DesktopText text=>{ entry.get().reason } size={12.0} color=>{ ui::tree_theme().muted } wrap />
+          </ui::Col>
+        }} />
+      })
+      <ui::Col in={record} gap={8.0} ref_view={fn(controls : view::View) -> Unit {
+        let _ = controls.row(view::Live::By(fn() { parent.window_w() > COMPACT_AGENTS_WIDTH }))
+        <ui::Col in={controls} gap={2.0} pad_x={9.0} pad_y={5.0} radius={6.0} ref_view={settings_subtle_border}>
+          <DesktopText text="RE-ASK" size={10.0} weight={600} color=>{ legacy_text_tertiary() } />
+          <DesktopText text=>{ grant_expiry_text(entry.get().expires_at) } size={13.0} wrap />
+        </ui::Col>
+        <ui::Row in={controls} align={.Middle}>
+          <DesktopText text="Change expiry" size={13.0} />
+          <ui::Col ref_view={fn(choice : view::View) -> Unit {
+            let _ = headless::button(choice, fn() { "Change expiry" }, fn(_) { options.set(!options.untracked()) },
+              fn(button : view::View, _ : headless::Button) -> Unit {
+                let _ = button.center().min_height(view::Live::Is(Some(28.0)))
+                  .padding(view::Live::Is((8.0, 0.0, 8.0, 0.0)))
+                  .corners(view::Live::Is(Some((6.0, 6.0, 6.0, 6.0))))
+                settings_subtle_border(button)
+                <ui::Row in={button} align={.Middle} gap={8.0} ref_view={fn(row : view::View) -> Unit {
+                  <DesktopText in={row} text="Change expiry" size={12.0} weight={600} />
+                  desktop_icon(row, "ChevronDown", 14.0, fn() { ui::tree_theme().fg })
+                }} />
+              })
+          }} />
+        </ui::Row>
+        <ui::Row in={controls} ref_view={fn(actions : view::View) -> Unit {
+          let _ = headless::button(actions, fn() { "Delete authorization" }, fn(_) { let _ = worker.send(.RevokeGrant(id)) },
+            fn(button : view::View, _ : headless::Button) -> Unit {
+              let _ = button.center().width(view::Live::Is(Some(28.0))).height(view::Live::Is(Some(28.0)))
+                .corners(view::Live::Is(Some((6.0, 6.0, 6.0, 6.0))))
+              settings_subtle_border(button)
+              desktop_icon(button, "Trash2", 14.0, fn() { ui::tree_theme().fg })
+            })
+        }} />
+      }} />
+    }} />
+    <ui::Show when=>{ options.get() }>
+      <ui::Col gap={4.0} ref_view={fn(menu : view::View) -> Unit {
+        for option in [("5 min", Some(DEFAULT_TIMEOUT_MINUTES)), ("15 min", Some(15)),
+          ("1 hour", Some(60)), ("Never", Some(0)), ("Expire now", None)] {
+          let _ = desktop_button(menu, option.0, fn() {
+            options.set(false)
+            let _ = worker.send(.ExpireGrant(id, option.1))
+          })
+        }
+      }} />
+    </ui::Show>
+  </ui::Col>
+}
+
+fn agent_expiry_summary(grants : ImmArray[GrantSummary]) -> String {
+  let mut earliest : Option[Int64] = None
+  for grant in grants {
+    match grant.expires_at {
+      None => return " · never asks again",
+      Some(deadline) => match earliest {
+        Some(previous) if previous <= deadline => (),
+        _ => earliest = Some(deadline),
+      },
+    }
+  }
+  match earliest {
+    Some(_) => " · next ask " + grant_expiry_text(earliest)
+    None => ""
+  }
+}
+
+fn grant_expiry_text(deadline : Option[Int64]) -> String {
+  match deadline {
+    None => "Never"
+    Some(time) => {
+      let remaining = time - unix_seconds()
+      if remaining <= 0L { "Expired" }
+      else if remaining < SECONDS_PER_MINUTE { "<1 min" }
+      else { (remaining / SECONDS_PER_MINUTE).to_string() + " min" }
+    }
+  }
+}
+
+#render_thread
+fn setup_agent_button(parent : view::View, label : () -> String, height : Double, size : Double, press : () -> Unit) -> Unit {
+  let _ = headless::button(parent, label, fn(_) { press() }, fn(button : view::View, state : headless::Button) -> Unit {
+    let _ = button.center().min_height(view::Live::Is(Some(height)))
+      .padding(view::Live::Is((8.0, 0.0, 8.0, 0.0)))
+      .corners(view::Live::Is(Some((6.0, 6.0, 6.0, 6.0))))
+      .ground(view::Live::By(fn() { if state.hovered() { legacy_soft() } else { legacy_tertiary() } }))
+    settings_card_border(button)
+    <DesktopText in={button} text_by={label} size={size} weight={500} />
+  })
+}
+
+#render_thread
+fn setup_agent_view(parent : view::View, vault_id : String, close : () -> Unit) -> Unit {
+  let copied = signals::signal(false)
+  let prompt = [
+    "Install the droppass skill and connect to my vault.",
+    "My vault ID is: " + vault_id,
+    "",
+    "npx skills add AFK-surf/droppass@droppass -g -y",
+    "",
+    "Then follow the skill's first-time setup instructions to connect.",
+  ].join("\n")
+  desktop_modal(parent, "agent setup", close, fn() { false }, fn(overlay : view::View) -> Unit {
+    <ui::Col in={overlay} pad={16.0} gap={12.0} radius={8.0} bg_by={legacy_elevated}
+      ref_view={fn(shell : view::View) -> Unit {
+        let _ = shell.width(view::Live::By(fn() { Some(min_d(480.0, parent.window_w() - 32.0)) }))
+          .shadow(view::Live::By(fn() { (15.0, 8.0, desktop_neutral(ui::rgba(0, 0, 0, 31), ui::rgba(0, 0, 0, 115))) }))
+          .says(view::Live::Is(Some(view::said(.Dialog, label="Connect an AI agent")))).on_press(fn() {})
+        settings_card_border(shell)
+      }}>
+      <ui::Row align={.Start} gap={12.0}>
+        <ui::Col grow={1.0} min_width={0.0} gap={4.0}>
+          <DesktopText text="SETUP AGENT" size={10.0} weight={500} color=>{ legacy_text_tertiary() } />
+          <DesktopText text="Connect an AI agent" size={16.0} weight={600} wrap />
+        </ui::Col>
+        <ui::Col ref_view={fn(button : view::View) -> Unit { setup_agent_button(button, fn() { "Close" }, 28.0, 12.0, close) }} />
+      </ui::Row>
+      <DesktopText text="Copy the prompt below and paste it into your agent's chat. The agent will install the droppass skill and follow its setup guide to connect to this vault."
+        size={13.0} line_height={1.5} color=>{ ui::tree_theme().muted } wrap />
+      <ui::Col radius={6.0} bg_by={legacy_primary} ref_view={fn(code : view::View) -> Unit {
+        let _ = code.padding(view::Live::Is((12.0, 12.0, 64.0, 12.0)))
+        settings_card_border(code)
+        <DesktopText in={code} text={prompt} mono size={11.0} line_height={1.6} wrap />
+        <ui::Col in={code} ref_view={fn(copy : view::View) -> Unit {
+          let _ = copy.over_at(view::Live::Is((None, Some(8.0), Some(8.0), None)))
+          setup_agent_button(copy, fn() { if copied.get() { "Copied" } else { "Copy" } }, 24.0, 11.0, fn() {
+            ui::clipboard_set_then(prompt, fn(ok) { copied.set(ok) })
+          })
+        }} />
+      }} />
+    </ui::Col>
+  })
+}

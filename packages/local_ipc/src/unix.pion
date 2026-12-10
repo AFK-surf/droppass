@@ -33,6 +33,10 @@ pub fn private_data_dir(world : World) -> Result[String, String] {
       Err(_) => return Err("Could not find the home directory")
     }
   }
+  ensure_private_dir(world, path)
+}
+
+pub fn ensure_private_dir(world : World, path : String) -> Result[String, String] {
   if c_private_dir(str_data_ptr(path), path.to_bytes().length()) != 0 {
     return Err("Could not open the private Droppass directory: " + path)
   }
@@ -179,4 +183,12 @@ pub fn notify(world : World, writer : Int) -> Bool {
 pub fn wait_for_decision(world : World, peer : Int, stop : Int, reader : Int) -> Bool {
   let _ = world
   c_wait_for_decision(peer, stop, reader) != 0
+}
+
+
+extern "C" fn c_peer_pid(fd : Int) -> Int = "droppass_peer_pid"
+
+pub fn peer_pid(world : World, fd : Int) -> Int {
+  let _ = world
+  c_peer_pid(fd)
 }
