@@ -1,0 +1,243 @@
+import "cbor"
+import "crypto"
+import "mlkem768"
+import "mldsa87"
+
+pub struct RemoteTranscript {
+  pub vault_id : String
+  pub request_id : String
+  pub expires_at : UInt64
+  pub device_name : String
+  pub recipient_share : Bytes
+  pub request : LocalRequest
+}
+
+pub fn encode_remote_transcript(transcript : RemoteTranscript) -> Result[Bytes, LocalWireError] {
+  if transcript.recipient_share.length() != mlkem768::x25519_mlkem768_client_share_len {
+    return Err(.InvalidMessage)
+  }
+  let request = encode_local_request(transcript.request)?
+  local_wire_encode(.Array([
+    .Text("droppass/remote-request/v1"),
+    .Text(transcript.vault_id),
+    .Text(transcript.request_id),
+    .Unsigned(transcript.expires_at),
+    .Text(transcript.device_name),
+    .Bytes(transcript.recipient_share),
+    .Bytes(request),
+  ]))
+}
+
+pub fn decode_remote_transcript(bytes : Bytes) -> Result[RemoteTranscript, LocalWireError] {
+  let values = wire_array(local_wire_decode(bytes)?)?
+  if values.length() != 7 || wire_text(values[0])? != "droppass/remote-request/v1" {
+    return Err(.InvalidMessage)
+  }
+  let expires_at = match values[3] {
+    .Unsigned(time) => time
+    _ => return Err(.InvalidMessage),
+  }
+  let recipient_share = wire_bytes(values[5])?
+  if recipient_share.length() != mlkem768::x25519_mlkem768_client_share_len {
+    return Err(.InvalidMessage)
+  }
+  Ok(RemoteTranscript::{
+    vault_id: wire_text(values[1])?,
+    request_id: wire_text(values[2])?,
+    expires_at,
+    device_name: wire_text(values[4])?,
+    recipient_share,
+    request: decode_local_request(wire_bytes(values[6])?)?,
+  })
+}
+
+pub fn sign_remote_transcript(bytes : Bytes, private_key : Bytes) -> Result[Bytes, LocalWireError] {
+  match mldsa87::sign_deterministic(bytes, private_key, ctx="droppass/remote-request/v1".to_bytes()) {
+    Ok(signature) => Ok(signature)
+    Err(_) => Err(.InvalidSignature),
+  }
+}
+
+pub fn verify_remote_transcript(bytes : Bytes, signature : Bytes, public_key : Bytes) -> Result[RemoteTranscript, LocalWireError] {
+  if !mldsa87::verify(bytes, signature, public_key, ctx="droppass/remote-request/v1".to_bytes()) {
+    return Err(.InvalidSignature)
+  }
+  decode_remote_transcript(bytes)
+}
+
+pub fn vault_signing_id(public_key : Bytes) -> String {
+  crypto::sha256_hex(public_key).slice(0, 32)
+}
+
+pub struct RemoteEnvelope {
+  pub responder_share : Bytes
+  pub nonce : Bytes
+  pub ciphertext : Bytes
+  pub signing_key : Bytes
+  pub signature : Bytes
+}
+
+fn remote_response_key(shared : Bytes, transcript : Bytes) -> Result[Bytes, LocalWireError] {
+  let context = local_wire_encode(.Array([
+    .Text("droppass/remote-response/v1"),
+    .Bytes(crypto::sha256(transcript)),
+  ]))?
+  match crypto::hkdf_sha256(Bytes::new(0), shared, context, 32) {
+    Ok(key) => Ok(key)
+    Err(_) => Err(.InvalidMessage),
+  }
+}
+
+fn remote_response_transcript(
+  request : Bytes, request_signature : Bytes, share : Bytes, nonce : Bytes, ciphertext : Bytes,
+) -> Result[Bytes, LocalWireError] {
+  local_wire_encode(.Array([
+    .Bytes(request), .Bytes(request_signature), .Bytes(share), .Bytes(nonce), .Bytes(ciphertext),
+  ]))
+}
+
+pub fn seal_remote_response(
+  request : RemoteTranscript, transcript : Bytes, request_signature : Bytes,
+  signing_seed : Bytes, message : Bytes, mlkem_random : Bytes, x25519_secret : Bytes, nonce : Bytes,
+) -> Result[RemoteEnvelope, LocalWireError] {
+  if nonce.length() != RECORD_NONCE_BYTES { return Err(.InvalidMessage) }
+  let (signing_key, private_key) = generate_agent_identity(signing_seed)?
+  if vault_signing_id(signing_key) != request.vault_id { return Err(.InvalidSignature) }
+  let encapsulated = match mlkem768::x25519_mlkem768_server_encapsulate(request.recipient_share, mlkem_random, x25519_secret) {
+    Ok(result) => result
+    Err(_) => return Err(.InvalidMessage),
+  }
+  let key = remote_response_key(encapsulated.shared_secret, transcript)?
+  let ciphertext = match crypto::aes256_gcm_seal(key, nonce, transcript, message) {
+    Ok(value) => value
+    Err(_) => return Err(.InvalidMessage),
+  }
+  let responder_share = encapsulated.share
+  let signed = remote_response_transcript(transcript, request_signature, responder_share, nonce, ciphertext)?
+  match mldsa87::sign_deterministic(signed, private_key, ctx="droppass/remote-response/v1".to_bytes()) {
+    Ok(signature) => Ok(RemoteEnvelope::{ responder_share, nonce, ciphertext, signing_key, signature })
+    Err(_) => Err(.InvalidSignature),
+  }
+}
+
+pub fn open_remote_response(
+  key_share : mlkem768::X25519MlKem768ClientKey, vault_id : String, transcript : Bytes,
+  request_signature : Bytes, envelope : RemoteEnvelope,
+) -> Result[Bytes, LocalWireError] {
+  if envelope.nonce.length() != RECORD_NONCE_BYTES || vault_signing_id(envelope.signing_key) != vault_id {
+    return Err(.InvalidSignature)
+  }
+  let signed = remote_response_transcript(transcript, request_signature, envelope.responder_share, envelope.nonce, envelope.ciphertext)?
+  if !mldsa87::verify(signed, envelope.signature, envelope.signing_key, ctx="droppass/remote-response/v1".to_bytes()) {
+    return Err(.InvalidSignature)
+  }
+  let shared = match mlkem768::x25519_mlkem768_client_decapsulate(key_share, envelope.responder_share) {
+    Ok(secret) => secret
+    Err(_) => return Err(.InvalidMessage),
+  }
+  let key = remote_response_key(shared, transcript)?
+  match crypto::aes256_gcm_open(key, envelope.nonce, transcript, envelope.ciphertext) {
+    Ok(message) => Ok(message)
+    Err(_) => Err(.InvalidSignature),
+  }
+}
+
+test "remote response and request are bound to the signed transcript" {
+  let recipient = match mlkem768::x25519_mlkem768_client_keygen(Bytes::new(64), Bytes::new(32)) {
+    Ok(key) => key
+    Err(_) => panic("could not generate hybrid test key"),
+  }
+  let signing_seed = Bytes::new(AGENT_SEED_BYTES)
+  let vault_id = match generate_agent_identity(signing_seed) {
+    Ok((public_key, _)) => vault_signing_id(public_key)
+    Err(_) => panic("could not generate vault signing identity"),
+  }
+  let request = RemoteTranscript::{
+    vault_id, request_id: "first", expires_at: 600UL,
+    device_name: "Remote device", recipient_share: recipient.share,
+    request: LocalRequest::{ agent_name: "agent", agent_description: "",
+      reason: "Read password", operation: .Blob("item", ["password"]) },
+  }
+  let transcript = match encode_remote_transcript(request) {
+    Ok(value) => value
+    Err(_) => panic("invalid test transcript"),
+  }
+  let changed = match encode_remote_transcript(RemoteTranscript::{ ..request, request_id: "second" }) {
+    Ok(value) => value
+    Err(_) => panic("invalid alternate transcript"),
+  }
+  let (public_key, private_key) = match generate_agent_identity(Bytes::new(AGENT_SEED_BYTES)) {
+    Ok(pair) => pair
+    Err(_) => panic("could not generate test identity"),
+  }
+  let signature = match sign_remote_transcript(transcript, private_key) {
+    Ok(value) => value
+    Err(_) => panic("could not sign the test transcript"),
+  }
+  debug_assert(verify_remote_transcript(transcript, signature, public_key) is Ok(_), "signed request verifies")
+  debug_assert(verify_remote_transcript(changed, signature, public_key) is Err(_), "different request ID fails signature")
+  let descriptor = match vault_request_descriptor(signing_seed) {
+    Ok(value) => value
+    Err(_) => panic("could not create signed vault KEM descriptor"),
+  }
+  let share = match verify_vault_request_descriptor(vault_id, descriptor) {
+    Ok(value) => value
+    Err(_) => panic("could not verify vault KEM descriptor"),
+  }
+  debug_assert(verify_vault_request_descriptor("wrong vault", descriptor) is Err(_), "vault ID pins encryption share")
+  let encrypted_request = match seal_remote_packet(vault_id, request.request_id, request.expires_at, share, transcript,
+    Bytes::new(32), Bytes::new(32), Bytes::new(RECORD_NONCE_BYTES)) {
+    Ok(value) => value
+    Err(_) => panic("could not encrypt the signed request"),
+  }
+  match open_remote_packet(vault_id, request.request_id, request.expires_at, signing_seed, encrypted_request) {
+    Ok(plain) => debug_assert(plain == transcript, "protected request round trip")
+    Err(_) => panic("could not open encrypted request"),
+  }
+  debug_assert(open_remote_packet(vault_id, "second", request.expires_at, signing_seed, encrypted_request) is Err(_), "relay cannot move requests")
+  debug_assert(open_remote_packet(vault_id, request.request_id, 601UL, signing_seed, encrypted_request) is Err(_), "relay cannot extend expiry")
+  let envelope = match seal_remote_response(request, transcript, signature, signing_seed, "fixture".to_bytes(),
+    Bytes::new(32), Bytes::new(32), Bytes::new(RECORD_NONCE_BYTES)) {
+    Ok(value) => value
+    Err(_) => panic("could not encapsulate the hybrid test key"),
+  }
+  match open_remote_response(recipient, vault_id, transcript, signature, envelope) {
+    Ok(message) => debug_assert(message.to_string() == "fixture", "hybrid round trip"),
+    Err(_) => panic("could not open the hybrid response"),
+  }
+  debug_assert(open_remote_response(recipient, vault_id, changed, signature, envelope) is Err(_), "different request ID fails AEAD")
+  debug_assert(open_remote_response(recipient, "wrong vault", transcript, signature, envelope) is Err(_), "wrong vault rejects response")
+  recipient.zeroize()
+}
+
+pub struct RemotePacket {
+  pub transcript : Bytes
+  pub signature : Bytes
+  pub agent_key : Bytes
+}
+
+pub fn encode_remote_packet(packet : RemotePacket) -> Result[Bytes, LocalWireError] {
+  local_wire_encode(.Array([.Bytes(packet.transcript), .Bytes(packet.signature), .Bytes(packet.agent_key)]))
+}
+
+pub fn decode_remote_packet(bytes : Bytes) -> Result[RemotePacket, LocalWireError] {
+  let parts = wire_array(local_wire_decode(bytes)?)?
+  if parts.length() != 3 { return Err(.InvalidMessage) }
+  Ok(RemotePacket::{ transcript: wire_bytes(parts[0])?, signature: wire_bytes(parts[1])?, agent_key: wire_bytes(parts[2])? })
+}
+
+pub fn encode_remote_envelope(envelope : RemoteEnvelope) -> Result[Bytes, LocalWireError] {
+  local_wire_encode(.Array([
+    .Bytes(envelope.responder_share), .Bytes(envelope.nonce), .Bytes(envelope.ciphertext),
+    .Bytes(envelope.signing_key), .Bytes(envelope.signature),
+  ]))
+}
+
+pub fn decode_remote_envelope(bytes : Bytes) -> Result[RemoteEnvelope, LocalWireError] {
+  let parts = wire_array(local_wire_decode(bytes)?)?
+  if parts.length() != 5 { return Err(.InvalidMessage) }
+  Ok(RemoteEnvelope::{
+    responder_share: wire_bytes(parts[0])?, nonce: wire_bytes(parts[1])?, ciphertext: wire_bytes(parts[2])?,
+    signing_key: wire_bytes(parts[3])?, signature: wire_bytes(parts[4])?,
+  })
+}

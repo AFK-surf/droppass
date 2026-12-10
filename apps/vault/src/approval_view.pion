@@ -72,6 +72,7 @@ fn approval_dialog(parent : view::View, prompt : Prompt, answer : (Decision) -> 
           let _ = v.width(view::Live::By(fn() { Some(min_d(380.0, parent.window_w() - 40.0)) }))
           let _ = v.edge(view::Live::By(fn() { (1.0, ui::tree_theme().border) }))
             .shadow(view::Live::Is((30.0, 20.0, ui::rgba(0, 0, 0, 61))))
+        if prompt.remote { let _ = v.shadow_outside(view::Live::Is(true)) }
         }}>
         <ui::Col align={.Middle} gap={28.0}>
           <ui::Col width={56.0} height={56.0} center radius={12.0} bg_by={legacy_secondary}
@@ -160,6 +161,13 @@ fn approval_dialog(parent : view::View, prompt : Prompt, answer : (Decision) -> 
             </ui::Col>
           </ui::Show>
         </ui::Col>
+        if prompt.remote {
+          <ui::Col ref_view={fn(note : view::View) -> Unit {
+            let text = DesktopText(note, text="This request came from the cloud relay. Only allow it if you started it.",
+              size=12.0, line_height=1.45, wrap=true, color_by=fn() { ui::tree_theme().muted })
+            let _ = text.words_centered(view::Live::Is(true))
+          }} />
+        }
         <ui::Row gap={8.0} align={.Middle}>
           <ui::Col grow={1.0} ref_view={fn(v : view::View) -> Unit {
             approval_button(v, "Deny", fn() { answer(.Deny(prompt.request_id)) })

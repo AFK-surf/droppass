@@ -247,7 +247,7 @@ fn upload_operation_blobs(
 
 fn watch_sync_events(
   world : World, stream : SyncEventStream, decoder : ws::Decoder,
-  state : Mutex[Session], target : ActiveSync, wake : Channel[Unit], events : ui::WorkerCtx[AppCommand, AppEvent],
+  state : Mutex[Session], target : ActiveSync, wake : Channel[Unit], approvals : Channel[(ActiveSync, String)], events : ui::WorkerCtx[AppCommand, AppEvent],
 ) -> Result[Unit, String] {
   let mut cursor = exchange_active_sync(world, state, target, events)?
   while state.with_lock(fn(session : Session) { session.epoch == target.epoch }) {
@@ -264,8 +264,16 @@ fn watch_sync_events(
       match decoder.next_message() {
         Ok(None) => break
         Ok(Some(.Text(message))) => {
-          let announced = sync_event_head(message)?
-          if announced > head { head = announced }
+          match json::parse(message) {
+            Ok(value) => match sync_key(value, "approval") {
+              .JStr(id) => { let _ = approvals.send((target, id)) }
+              _ => {
+                let announced = sync_event_head(message)?
+                if announced > head { head = announced }
+              }
+            }
+            Err(_) => return Err("Invalid vault synchronization event"),
+          }
         }
         Ok(Some(.Ping(payload))) => {
           let mask = random_bytes(world, 4)?
@@ -285,7 +293,7 @@ fn watch_sync_events(
 }
 
 fn run_sync_worker(
-  world : World, root : String, state : Mutex[Session], wake : Channel[Unit], active : Mutex[ActiveSyncStream], events : ui::WorkerCtx[AppCommand, AppEvent],
+  world : World, root : String, state : Mutex[Session], wake : Channel[Unit], active : Mutex[ActiveSyncStream], approvals : Channel[(ActiveSync, String)], events : ui::WorkerCtx[AppCommand, AppEvent],
 ) -> Unit {
   while true {
     match sync_target(world, root, state) {
@@ -294,7 +302,7 @@ fn run_sync_worker(
         continue
       }
       Ok(Some(target)) => {
-        match follow_sync_target(world, state, target, wake, active, events) {
+        match follow_sync_target(world, state, target, wake, active, approvals, events) {
           Ok(_) => {
             if wake.try_recv() is Ok(None) { return }
             continue
@@ -314,7 +322,7 @@ fn run_sync_worker(
 }
 
 fn follow_sync_target(
-  world : World, state : Mutex[Session], target : ActiveSync, wake : Channel[Unit], active : Mutex[ActiveSyncStream],
+  world : World, state : Mutex[Session], target : ActiveSync, wake : Channel[Unit], active : Mutex[ActiveSyncStream], approvals : Channel[(ActiveSync, String)],
   events : ui::WorkerCtx[AppCommand, AppEvent],
 ) -> Result[Unit, String] {
   discard_abandoned_sync_downloads(world, target.dir)
@@ -326,7 +334,7 @@ fn follow_sync_target(
   }
   active.with_lock(fn(current : ActiveSyncStream) -> Unit { current.waker = Some(handle) })
   let result = match upgrade_sync_stream(world, stream, url, target.client.bearer) {
-    Ok(decoder) => watch_sync_events(world, stream, decoder, state, target, wake, events),
+    Ok(decoder) => watch_sync_events(world, stream, decoder, state, target, wake, approvals, events),
     Err(error) => Err(error),
   }
   active.with_lock(fn(current : ActiveSyncStream) -> Unit { current.waker = None })

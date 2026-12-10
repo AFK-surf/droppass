@@ -1,4 +1,5 @@
 import droppass/blob_http
+import droppass/remote_relay
 import droppass/sync_events
 import droppass/sync_http
 import droppass/sync_compaction
@@ -63,13 +64,19 @@ fn init() -> Result(Nil, String) {
     crypto.strong_random_bytes(48) |> bit_array.base64_url_encode(False)
   let http =
     wisp_mist.handler(
-      sync_http.handle(_, storage, fn(vault, head, due) {
-        sync_events.publish(bus, vault, head)
-        case due {
-          True -> sync_compaction.request(storage, vault)
-          False -> Nil
+      fn(req) {
+        case wisp.path_segments(req) {
+          ["v1", "vaults", vault, "approvals", id, action] ->
+            remote_relay.handle(req, storage, vault, id, action, sync_events.publish_approval)
+          _ -> sync_http.handle(req, storage, fn(vault, head, due) {
+            sync_events.publish(bus, vault, head)
+            case due {
+              True -> sync_compaction.request(storage, vault)
+              False -> Nil
+            }
+          })
         }
-      }),
+      },
       secret,
     )
   let handler = fn(req: request.Request(mist.Connection)) {

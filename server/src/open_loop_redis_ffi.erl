@@ -3,7 +3,7 @@
 -module(open_loop_redis_ffi).
 -behaviour(gen_server).
 
--export([parse_url/1, named/0, start/2, cast_command/2, subscribe/3]).
+-export([parse_url/1, named/0, start/2, cast_command/2, subscribe/3, unsubscribe/1, put_once/3, read_value/1, replace_value/4]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, format_status/1]).
 
 -define(COMMAND, open_loop_redis_command).
@@ -64,12 +64,44 @@ start(Config, Named) ->
         _ -> {error, <<"Redis startup connection or authentication failed">>}
     end.
 
+%% Approval state lives only until the original request expires.
+put_once(Key, Value, TtlSeconds) ->
+    case command([<<"SET">>, Key, Value, <<"NX">>, <<"EX">>, integer_to_binary(TtlSeconds)]) of
+        {ok, {text, <<"OK">>}} -> {ok, true};
+        {ok, null} -> {ok, false};
+        Error -> Error
+    end.
+
+read_value(Key) ->
+    case command([<<"GET">>, Key]) of
+        {ok, {text, Value}} -> {ok, {some, Value}};
+        {ok, null} -> {ok, none};
+        Error -> Error
+    end.
+
+replace_value(Key, Previous, Next, Channel) ->
+    Script = <<"if redis.call('GET',KEYS[1]) ~= ARGV[1] then return 0 end "
+               "redis.call('SET',KEYS[1],ARGV[2],'KEEPTTL') "
+               "if ARGV[3] ~= '' then redis.call('PUBLISH',ARGV[3],'ready') end return 1">>,
+    case command([<<"EVAL">>, Script, <<"1">>, Key, Previous, Next, Channel]) of
+        {ok, {number, 1}} -> {ok, true};
+        {ok, {number, 0}} -> {ok, false};
+        Error -> Error
+    end.
+
+command(Parts) ->
+    safe_call(?COMMAND, {command, Parts, deadline()}, ?TIMEOUT + 100).
+
 cast_command({Cmd, _}, Parts) ->
     gen_server:cast(Cmd, {command, Parts, deadline()}),
     nil.
 
 subscribe({_, Sub}, Channel, Handler) ->
     safe_call(Sub, {subscribe, Channel, self(), Handler}, ?TIMEOUT + 100).
+
+unsubscribe(Channel) ->
+    gen_server:cast(?SUBSCRIBER, {unsubscribe, Channel, self()}),
+    nil.
 
 safe_call(undefined, _, _) -> unavailable();
 safe_call(Server, Message, Timeout) ->
@@ -113,6 +145,9 @@ init({subscriber, Config}) ->
 
 handle_call(subscriber, _, #{sub := Sub} = State) ->
     {reply, Sub, State};
+handle_call({command, Parts, Deadline}, _, State) ->
+    {Response, Next} = run(Parts, Deadline, State),
+    {reply, Response, Next};
 handle_call({subscribe, Channel, Pid, Handler}, From, #{channels := Channels} = State) ->
     Prev = maps:get(Channel, Channels, #{}),
     Watch = case maps:find(Pid, Prev) of
@@ -124,7 +159,9 @@ handle_call({subscribe, Channel, Pid, Handler}, From, #{channels := Channels} = 
 
 handle_cast({command, Parts, Deadline}, State) ->
     {_, Next} = run(Parts, Deadline, State),
-    {noreply, Next}.
+    {noreply, Next};
+handle_cast({unsubscribe, Channel, Pid}, State) ->
+    {noreply, remove_subscription(Channel, Pid, State)}.
 
 handle_info({tcp, Handle, Data}, #{socket := {tcp, Handle}} = State) ->
     {noreply, incoming(Data, State)};
@@ -293,8 +330,7 @@ run(Parts, Deadline, State) ->
                         {ok, Value} -> {{ok, Value}, Next};
                         error ->
                             close(Sock),
-                            {unavailable(), Next#{socket := none, retry := none,
-                                                  health := {now_ms(), unavailable()}}}
+                            {unavailable(), Next#{socket := none, retry := none}}
                     end;
                 {error, Next} -> {unavailable(), Next}
             end
@@ -367,18 +403,21 @@ handshake(Socket, #{auth := Auth, db := Db}, Deadline) ->
 exchange(Socket, Parts, Deadline) ->
     try
         case send(Socket, encode(Parts)) of
-            ok -> receive_reply(Socket, <<>>, Deadline);
+            ok -> receive_reply(Socket, <<>>, Deadline, reply_shape(Parts));
             _ -> error
         end
     catch _:_ -> error
     end.
 
-receive_reply(Socket, Buffer, Deadline) ->
-    case parse(Buffer) of
+reply_shape([<<"GET">> | _]) -> value;
+reply_shape(_) -> scalar.
+
+receive_reply(Socket, Buffer, Deadline, Shape) ->
+    case parse(Buffer, Shape) of
         {ok, Value, <<>>} -> {ok, Value};
         more ->
             case recv(Socket, time_left(Deadline)) of
-                {ok, Data} -> receive_reply(Socket, <<Buffer/binary, Data/binary>>, Deadline);
+                {ok, Data} -> receive_reply(Socket, <<Buffer/binary, Data/binary>>, Deadline, Shape);
                 _ -> error
             end;
         _ -> error
@@ -423,10 +462,10 @@ parse_line($:, Line, Tail, _) ->
         error -> error;
         Int -> {ok, {number, Int}, Tail}
     end;
-parse_line($$, Line, Tail, _) ->
+parse_line($$, Line, Tail, Shape) ->
     case number(Line) of
         -1 -> {ok, null, Tail};
-        N when is_integer(N), N >= 0, N =< byte_size(<<"droppass:sync:">>) + 32 ->
+        N when is_integer(N), N >= 0, Shape =:= value orelse N =< byte_size(<<"droppass:sync:">>) + 32 ->
             case Tail of
                 <<Value:N/binary, "\r\n", Rest/binary>> -> {ok, {text, Value}, Rest};
                 _ when byte_size(Tail) < N + 2 -> more;

@@ -106,14 +106,16 @@ fn create(req: wisp.Request, storage: Storage, vault: String) -> wisp.Response {
 }
 
 // Deterministic CBOR for [version, id, salt, KDF profile, verifier].
-// Profile 1 fixes Argon2id 65536 KiB, 3 passes, 4 lanes, and a 32-byte key.
-// The verifier encrypts empty plaintext: a 12-byte nonce and a 16-byte tag.
+// Profile 3 fixes Argon2id 65536 KiB, 3 passes, 4 lanes, and a 32-byte key.
+// The encrypted signing seed has a 12-byte nonce and 32-byte seed plus 16-byte tag.
 fn valid_bootstrap(vault: String, bootstrap: BitArray) -> Bool {
   case bootstrap {
     <<
-      0x85, 1, 0x78, 32, id:bytes-size(32), 0x50, _:bytes-size(16),
+      0x86, 3, 0x78, 32, id:bytes-size(32), 0x50, _:bytes-size(16),
       0x84, 0x1a, 65536:size(32), 3, 4, 0x18, 32,
-      0x82, 0x4c, _:bytes-size(12), 0x50, _:bytes-size(16)
+      0x82, 0x4c, _:bytes-size(12), 0x58, 48, _:bytes-size(48),
+      0x59, 8445:size(16), 0x83, 0x59, 2592:size(16), _:bytes-size(2592),
+      0x59, 1216:size(16), _:bytes-size(1216), 0x59, 4627:size(16), _:bytes-size(4627)
     >> -> id == bit_array.from_string(vault)
     _ -> False
   }

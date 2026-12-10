@@ -20,6 +20,7 @@ from threading import Event, Thread
 import time
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+from urllib.parse import urlsplit
 
 from minio import Minio
 from minio.error import S3Error
@@ -165,9 +166,12 @@ def proxy(target_port):
 
 def bootstrap_for(endpoint):
     vault = endpoint.rsplit("/", 1)[-1].encode("ascii")
-    wire = (bytes.fromhex("85017820") + vault + b"\x50" + secrets.token_bytes(16)
+    wire = (bytes.fromhex("86037820") + vault + b"\x50" + secrets.token_bytes(16)
             + bytes.fromhex("841a0001000003041820824c") + secrets.token_bytes(12)
-            + b"\x50" + secrets.token_bytes(16))
+            + bytes.fromhex("5830") + secrets.token_bytes(48)
+            + bytes.fromhex("5920fd83590a20") + bytes(2592)
+            + bytes.fromhex("5904c0") + bytes(1216)
+            + bytes.fromhex("591213") + bytes(4627))
     return {"bootstrap": base64.b64encode(wire).decode()}
 
 
@@ -259,6 +263,9 @@ def scenario(binary, minio_binary, directory, native_vault_repo=None, redis_url=
         assert call(peer, method="PUT", data=bootstrap) == (201, {"sequence": 0})
         assert request(peer, endpoint + "/bootstrap") == (200, bootstrap)
         assert request(peer, endpoint + "/pull?after=0")[0] == 401
+
+        if redis_url is not None:
+            approval_relay_invariants(peer, endpoint, token, redis_url)
 
         item = secrets.token_hex(16)
         crash = operation(0, [put(item, 10, "encrypted metadata A")])
@@ -383,6 +390,90 @@ def scenario(binary, minio_binary, directory, native_vault_repo=None, redis_url=
                      "DROPPASS_SYNC_E2E_DIR": str(directory / "desktop-devices")},
                 check=True,
             )
+
+            if redis_url is not None:
+                cli = directory / "remote-test-cli"
+                subprocess.run(
+                    [os.environ.get("PIONC", "pionc"), "build", "apps/cli", "-o", str(cli)],
+                    cwd=native_vault_repo, check=True,
+                )
+                subprocess.run(
+                    [os.environ.get("PIONC", "pionc"), "test", "apps/vault", "--filter",
+                     "remote CLI approval returns a vault-authenticated secret and reuses the local grant"],
+                    cwd=native_vault_repo,
+                    env={**os.environ,
+                         "DROPPASS_E2E_CLI": str(cli),
+                         "DROPPASS_SYNC_E2E_SERVER": f"http://127.0.0.1:{desktop}",
+                         "DROPPASS_REMOTE_E2E_DIR": str(directory / "remote-devices")},
+                    check=True,
+                )
+
+
+def approval_relay_invariants(port, endpoint, token, redis_url):
+    redis = urlsplit(redis_url)
+    # The harness only mutates its isolated Redis fixture on loopback.
+    assert redis.scheme == "redis" and redis.hostname == "127.0.0.1" and redis.port
+
+    def redis_lines(parts, count):
+        payload = b"*%d\r\n" % len(parts)
+        payload += b"".join(b"$%d\r\n" % len(part) + part + b"\r\n" for part in parts)
+        with socket.create_connection((redis.hostname, redis.port), timeout=2) as stream:
+            stream.sendall(payload)
+            with stream.makefile("rb") as lines:
+                return [lines.readline() for _ in range(count)]
+
+    def new_request(expiry):
+        path = endpoint + "/approvals/" + secrets.token_hex(16)
+        receipt = base64.b64encode(secrets.token_bytes(32)).decode()
+        return path, {"expires": expiry, "receipt": receipt, "packet": "opaque-request"}
+
+    def redis_key(path):
+        return (b"droppass:approval:" + endpoint.rsplit("/", 1)[-1].encode()
+                + b":" + path.rsplit("/", 1)[-1].encode())
+
+    def wait_subscriber(path):
+        channel = b"droppass:wait:" + base64.urlsafe_b64encode(sha256(redis_key(path)).digest())[:32]
+        deadline = time.monotonic() + 5
+        while redis_lines([b"PUBSUB", b"NUMSUB", channel], 4)[-1] != b":1\r\n":
+            assert time.monotonic() < deadline, "collector did not subscribe"
+            time.sleep(0.01)
+
+    def respond(path):
+        return request(port, path + "/response", "PUT", {"packet": "opaque-result"}, token)
+
+    def receive(path, body):
+        return request(port, path + "/receive", "POST", {"receipt": body["receipt"]})
+
+    expired, expired_body = new_request(int(time.time()) - 1)
+    assert request(port, expired + "/request", "PUT", expired_body)[0] == 400
+    expiring, expiring_body = new_request(int(time.time()) + 2)
+    assert request(port, expiring + "/request", "PUT", expiring_body)[0] == 201
+    assert receive(expiring, expiring_body)[0] == 410
+
+    with ThreadPoolExecutor() as waiting:
+        path, body = new_request(int(time.time()) + 120)
+        assert request(port, path + "/request", "PUT", body)[0] == 201
+        assert request(port, path + "/request", "PUT", body)[0] == 409
+        assert request(port, path + "/request")[0] == 401
+        first = waiting.submit(receive, path, body)
+        wait_subscriber(path)
+        assert not first.done(), "collector returned before approval"
+        assert respond(path)[0] == 200
+        assert first.result(timeout=5) == (200, {"packet": "opaque-result"})
+        assert receive(path, body)[0] == 410
+        assert respond(path)[0] == 410
+
+        lost, lost_body = new_request(int(time.time()) + 120)
+        assert request(port, lost + "/request", "PUT", lost_body)[0] == 201
+        interrupted = waiting.submit(receive, lost, lost_body)
+        wait_subscriber(lost)
+        assert redis_lines([b"DEL", redis_key(lost)], 1) == [b":1\r\n"]
+        assert int(redis_lines([b"CLIENT", b"KILL", b"TYPE", b"PUBSUB"], 1)[0][1:]) > 0
+        assert interrupted.result(timeout=5) == (503, {"error": "relay_disconnected"})
+        assert respond(lost)[0] == 410
+        assert receive(lost, lost_body)[0] == 410
+    assert request(port, endpoint + "/bootstrap")[0] == 200
+    print("Redis approval long poll woke for an answer, expired, and recovered safely after lost state", flush=True)
 
 
 def wait_deleted_object(minio, bucket, key):

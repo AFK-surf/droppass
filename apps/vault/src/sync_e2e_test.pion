@@ -1,4 +1,5 @@
 import "crypto"
+import "fs"
 import "droppass_local_ipc" as ipc
 import "ui"
 
@@ -140,4 +141,49 @@ test "two native vault devices round-trip encrypted records via sync events" (wo
     Ok(_) => (),
     Err(error) => panic(error),
   }
+}
+
+test "remote CLI approval returns a vault-authenticated secret and reuses the local grant" (world : World) {
+  let server = match env_get(world, "DROPPASS_SYNC_E2E_SERVER") { Some(url) => url; None => return }
+  let root = match env_get(world, "DROPPASS_REMOTE_E2E_DIR") { Some(path) => path; None => return }
+  let binary = match env_get(world, "DROPPASS_E2E_CLI") { Some(path) => path; None => panic("Missing native CLI fixture") }
+  let root = match ipc::ensure_private_dir(world, root) { Ok(path) => path; Err(error) => panic(error) }
+  let desktop = match ipc::ensure_private_dir(world, root + "/desktop") { Ok(path) => path; Err(error) => panic(error) }
+  let cli = match ipc::ensure_private_dir(world, root + "/cli") { Ok(path) => path; Err(error) => panic(error) }
+  let settings = DesktopSettings::{ ..desktop_defaults(), sync_server: server }
+  match save_settings(world, desktop, settings) { Ok(_) => (); Err(error) => panic(error) }
+  let result = with_local_app(world, desktop, fn(worker : ui::Worker[AppCommand, AppEvent]) -> Unit {
+    let _ = worker.send(.CreateSynced("isolated remote fixture"))
+    wait_for_sync_event(world, worker, "Remote fixture subscribed", fn(event) { event is .SyncStatus("SYNCED", _) })
+    let vault = match load_catalog(world, desktop) { Ok(catalog) => catalog.active; Err(error) => panic(error) }
+    let _ = worker.send(.Save(sync_fixture_item("Remote fixture item", "remote-fixture-only")))
+    let item = wait_for_published_item(world, worker, "Remote fixture item")
+    let connect = cli_start(world, binary, cli, ["connect", vault, "--backend", server,
+      "--agent-name", "Remote Fixture CLI", "--agent-description", "Exercises remote approval"])
+    let (connected, _, connect_error) = cli_result(world, connect, "remote connect")
+    debug_assert(connected == 0, connect_error)
+    let remote = cli_start(world, binary, cli, ["get", "--id", item, "--fields", "password", "--json"])
+    let mut request_id = ""
+    wait_for_sync_event(world, worker, "Remote CLI approval window requested", fn(event) {
+      if event is .Prompt(prompt) {
+        debug_assert(prompt.agent == "Remote Fixture CLI" && prompt.remote && prompt.caller_pid == -1 && prompt.device_name == "Cloud relay", "remote From identity")
+        request_id = prompt.request_id
+        return true
+      }
+      false
+    })
+    let _ = worker.send(.Decide(.Allow(request_id, [item].to_imm())))
+    let (code, saved, error) = cli_result(world, remote, "signed remote approval")
+    debug_assert(code == 0 && saved.contains("remote-fixture-only"), error)
+    let identity = match fs::read_file(world, cli + "/agent.cbor") { Ok(bytes) => bytes; Err(error) => panic(error.message) }
+    match fs::write_atomic(world, desktop + "/agent.cbor", identity) { Ok(_) => (); Err(error) => panic(error.message) }
+    match fs::set_permissions(world, desktop + "/agent.cbor", 0x180) {
+      Ok(_) => ()
+      Err(error) => panic(error.message),
+    }
+    let local = cli_start(world, binary, desktop, ["get", "--id", item, "--fields", "password", "--json"])
+    let (local_code, local_saved, local_error) = cli_result(world, local, "local reuse after remote approval")
+    debug_assert(local_code == 0 && local_saved == saved, local_error)
+  })
+  match result { Ok(_) => (); Err(error) => panic(error) }
 }

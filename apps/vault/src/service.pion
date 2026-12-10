@@ -56,6 +56,7 @@ struct Prompt {
   agent : String
   agent_fingerprint : String
   device_name : String
+  remote : Bool
   caller_pid : Int
   caller_executable : String
   description : String
@@ -477,7 +478,7 @@ fn read_activity(name : String, fields : Array[String], time : Int64) -> Activit
 
 fn begin_request(
   world : World, root : String, session : Session, agent : String, request : core::LocalRequest, peer : Int,
-  events : ui::WorkerCtx[AppCommand, AppEvent],
+  events : ui::WorkerCtx[AppCommand, AppEvent], remote~ : Option[(String, String)] = None,
 ) -> Result[RequestStage, String] {
   if request.operation is .Status {
     let status = if session.vault is Some(_) { "Vault unlocked" }
@@ -536,11 +537,14 @@ fn begin_request(
     }
     if candidates.length() > 1 { selection = .Multiple }
   }
-  let device_name = match os::hostname(world) { Ok(name) => name; Err(_) => "This device" }
+  let (request_id, device_name) = match remote {
+    Some((id, _)) => (id, "Cloud relay")
+    None => (random_id(world)?, match os::hostname(world) { Ok(name) => name; Err(_) => "This device" }),
+  }
   let caller_executable = if peer <= 0 { "" }
     else { match proc::pid_exe(world, peer) { Ok(path) => path; Err(_) => "" } }
   let prompt = Prompt::{
-    request_id: random_id(world)?, agent: request.agent_name, agent_fingerprint: agent, device_name, caller_pid: peer, caller_executable,
+    request_id, agent: request.agent_name, agent_fingerprint: agent, device_name, remote: remote.is_some(), caller_pid: peer, caller_executable,
     description: request.agent_description, reason: request.reason, requested: item.id,
     field_names: fields.join(", "), selection, options: candidates.to_imm(),
   }
@@ -777,10 +781,10 @@ fn create_synced_vault(
   world : World, root : String, state : Mutex[Session], password : String, emit : (AppEvent) -> Unit,
 ) -> Result[Unit, String] {
   let (epoch, server) = state.with_lock(fn(session : Session) { (session.epoch, session.settings.sync_server) })
-  let id = random_id(world)?
+  let (id, signing_seed) = vault_signing_identity(world)?
   let descriptor = LocalVault::{ id, name: "My Vault", legacy_dir: false }
   let dir = ipc::ensure_private_dir(world, local_vault_dir(root, descriptor))?
-  let vault = create_vault(world, dir, id, password)?
+  let vault = create_vault(world, dir, id, signing_seed, password)?
   enable_vault_sync(world, dir, vault, server)?
   install_synced_vault(world, root, state, epoch, descriptor, vault, emit)
 }
