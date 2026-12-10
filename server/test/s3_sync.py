@@ -202,7 +202,7 @@ def wait_snapshot(call, through):
         time.sleep(0.05)
 
 
-def scenario(binary, minio_binary, directory, native_vault_repo=None, redis_url=None, large_blob=False):
+def scenario(binary, minio_binary, directory, native_vault_repo=None, redis_url=None, large_blob=False, single_instance=False):
     access = secrets.token_hex(12)
     secret = secrets.token_hex(24)
     token = base64.b64encode(secrets.token_bytes(32)).decode()
@@ -250,6 +250,18 @@ def scenario(binary, minio_binary, directory, native_vault_repo=None, redis_url=
             child = stack.enter_context(running([str(binary)], env, log))
             wait_for_endpoint(port, "/healthz", child, log)
             return port, child
+
+        if single_instance:
+            desktop, _ = service("desktop", s3_port)
+            assert request(desktop, endpoint, "PUT", bootstrap_for(endpoint), token)[0] == 201
+            # Base64 and JSON framing put the request above Wisp's old cap.
+            mutation = put(secrets.token_hex(16), 1, "x" * 6_000_000)
+            status, appended = request(
+                desktop, endpoint + "/append", "POST", operation(0, [mutation]), token
+            )
+            assert (status, appended) == (200, {"sequence": 1, "head": 1})
+            native_vault_checks(native_vault_repo, directory, desktop, desktop)
+            return
 
         writer, writer_proc = service("writer", proxy_port)
         peer, _ = service("peer", s3_port)
@@ -376,37 +388,29 @@ def scenario(binary, minio_binary, directory, native_vault_repo=None, redis_url=
             }
 
         if native_vault_repo is not None:
-            # The crash fixture points the restarted writer at the proxy. These
-            # two long-lived desktop sessions use separate native service nodes.
             desktop, _ = service("desktop", s3_port)
-            subprocess.run(
-                [os.environ.get("PIONC", "pionc"), "test", "apps/vault", "--filter",
-                 "two native vault devices round-trip encrypted records via sync events"],
-                cwd=native_vault_repo,
-                env={**os.environ, **attachment,
-                     "DROPPASS_SYNC_E2E_SERVER": f"http://127.0.0.1:{desktop}",
-                     "DROPPASS_SYNC_E2E_PEER": f"http://127.0.0.1:{peer}" if redis_url
-                     else f"http://127.0.0.1:{desktop}",
-                     "DROPPASS_SYNC_E2E_DIR": str(directory / "desktop-devices")},
-                check=True,
-            )
+            native_vault_checks(native_vault_repo, directory, desktop,
+                                peer if redis_url else desktop, attachment)
 
-            if redis_url is not None:
-                cli = directory / "remote-test-cli"
-                subprocess.run(
-                    [os.environ.get("PIONC", "pionc"), "build", "apps/cli", "-o", str(cli)],
-                    cwd=native_vault_repo, check=True,
-                )
-                subprocess.run(
-                    [os.environ.get("PIONC", "pionc"), "test", "apps/vault", "--filter",
-                     "remote CLI approval returns a vault-authenticated secret and reuses the local grant"],
-                    cwd=native_vault_repo,
-                    env={**os.environ,
-                         "DROPPASS_E2E_CLI": str(cli),
-                         "DROPPASS_SYNC_E2E_SERVER": f"http://127.0.0.1:{desktop}",
-                         "DROPPASS_REMOTE_E2E_DIR": str(directory / "remote-devices")},
-                    check=True,
-                )
+
+def native_vault_checks(repo, directory, desktop, peer, attachment=None):
+    pion = os.environ.get("PIONC", "pionc")
+    cli = directory / "remote-test-cli"
+    env = {
+        **os.environ, **(attachment or {}),
+        "DROPPASS_SYNC_E2E_SERVER": f"http://127.0.0.1:{desktop}",
+        "DROPPASS_SYNC_E2E_PEER": f"http://127.0.0.1:{peer}",
+        "DROPPASS_SYNC_E2E_DIR": str(directory / "desktop-devices"),
+        "DROPPASS_REMOTE_E2E_DIR": str(directory / "remote-devices"),
+        "DROPPASS_E2E_CLI": str(cli),
+    }
+    subprocess.run([pion, "build", "apps/cli", "-o", str(cli)], cwd=repo, env=env, check=True)
+    for test in (
+        "two native vault devices round-trip encrypted records via sync events",
+        "remote CLI approval returns a vault-authenticated secret and reuses the local grant",
+        "non-default Argon2 bootstrap registers and unlocks from the sync service",
+    ):
+        subprocess.run([pion, "test", "apps/vault", "--filter", test], cwd=repo, env=env, check=True)
 
 
 def approval_relay_invariants(port, endpoint, token, redis_url):
@@ -520,12 +524,15 @@ def main():
     parser.add_argument("--native-vault-repo", type=Path)
     parser.add_argument("--redis-url")
     parser.add_argument("--large-blob", action="store_true")
+    parser.add_argument("--single-instance", action="store_true")
     args = parser.parse_args()
+    if args.single_instance and (not args.native_vault_repo or args.redis_url or args.large_blob):
+        parser.error("--single-instance needs --native-vault-repo and runs without Redis or the large blob fixture")
     with tempfile.TemporaryDirectory(prefix="droppass-s3-") as directory:
         fixture = Path(directory)
         try:
             scenario(args.server.resolve(), args.minio.resolve(), fixture,
-                     args.native_vault_repo, args.redis_url, args.large_blob)
+                     args.native_vault_repo, args.redis_url, args.large_blob, args.single_instance)
         except Exception:
             for name in ("writer", "new-writer", "peer", "desktop"):
                 log = fixture / f"{name}.log"

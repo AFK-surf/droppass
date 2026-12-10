@@ -5,7 +5,7 @@ import gleam/http/request.{type Request}
 import gleam/http/response.{type Response}
 import gleam/int
 import gleam/json
-import gleam/option.{Some}
+import gleam/option.{type Option, Some}
 import gleam/otp/actor
 import gleam/otp/supervision
 import gleam/result
@@ -26,9 +26,8 @@ pub fn parse(endpoint: String) -> Result(RedisConfig, String) {
   parse_redis(endpoint) |> result.replace_error("invalid DROPPASS_REDIS_URL")
 }
 
-pub fn local_supervised() -> supervision.ChildSpecification(Nil) {
-  supervision.worker(start_local)
-}
+@external(erlang, "droppass_bus_ffi", "start")
+pub fn start_local() -> Result(Nil, String)
 
 pub fn redis_supervised(
   config: RedisConfig,
@@ -39,19 +38,57 @@ pub fn redis_supervised(
 }
 
 pub fn publish(bus: Bus, vault: String, sequence: Int) -> Nil {
+  publish_payload(bus, channel(vault), int.to_string(sequence))
+}
+
+pub fn publish_approval(bus: Bus, vault: String, id: String) -> Nil {
+  publish_payload(bus, channel(vault), id)
+}
+
+fn publish_payload(bus: Bus, channel: String, payload: String) -> Nil {
   case bus {
-    Local -> publish_local(vault, sequence)
-    Redis ->
-      redis_cast(redis_client(), [
-        "PUBLISH",
-        channel(vault),
-        int.to_string(sequence),
-      ])
+    Local -> publish_local(channel, payload)
+    Redis -> redis_cast(redis_client(), ["PUBLISH", channel, payload])
   }
 }
 
-pub fn publish_approval(vault: String, id: String) -> Nil {
-  redis_cast(redis_client(), ["PUBLISH", channel(vault), id])
+pub fn put_once(
+  bus: Bus,
+  key: String,
+  value: String,
+  ttl: Int,
+) -> Result(Bool, String) {
+  case bus {
+    Local -> local_put_once(key, value, ttl)
+    Redis -> redis_put_once(key, value, ttl)
+  }
+}
+
+pub fn read_value(bus: Bus, key: String) -> Result(Option(String), String) {
+  case bus {
+    Local -> local_read_value(key)
+    Redis -> redis_read_value(key)
+  }
+}
+
+pub fn replace_value(
+  bus: Bus,
+  key: String,
+  previous: String,
+  next: String,
+  channel: String,
+) -> Result(Bool, String) {
+  case bus {
+    Local -> local_replace_value(key, previous, next, channel)
+    Redis -> redis_replace_value(key, previous, next, channel)
+  }
+}
+
+pub fn unsubscribe(bus: Bus, channel: String) -> Nil {
+  case bus {
+    Local -> unsubscribe_local(channel)
+    Redis -> unsubscribe_redis(channel)
+  }
 }
 
 type Notification {
@@ -66,14 +103,14 @@ type ConnectionState {
   Subscribed
 }
 
-fn subscribe(
+pub fn subscribe(
   bus: Bus,
-  vault: String,
+  channel: String,
   handler: fn(String) -> Nil,
 ) -> Result(Nil, String) {
   case bus {
-    Local -> subscribe_local(vault, handler)
-    Redis -> subscribe_redis(redis_client(), channel(vault), handler)
+    Local -> subscribe_local(channel, handler)
+    Redis -> subscribe_redis(redis_client(), channel, handler)
   }
 }
 
@@ -159,7 +196,7 @@ fn authenticate_and_subscribe(
 ) -> Result(Int, Nil) {
   use _ <- result.try(sync_http.authorize_event_bearer(storage, vault, bearer))
   use _ <- result.try(
-    subscribe(bus, vault, fn(payload) {
+    subscribe(bus, channel(vault), fn(payload) {
       case int.parse(payload), string.length(payload) {
         _, 32 -> process.send(subject, Approval(payload))
         Ok(-1), _ -> process.send(subject, Disconnected)
@@ -175,9 +212,6 @@ fn authenticate_and_subscribe(
   |> result.replace_error(Nil)
 }
 
-@external(erlang, "droppass_bus_ffi", "start")
-fn start_local() -> actor.StartResult(Nil)
-
 @external(erlang, "droppass_bus_ffi", "subscribe")
 fn subscribe_local(
   vault: String,
@@ -185,7 +219,7 @@ fn subscribe_local(
 ) -> Result(Nil, String)
 
 @external(erlang, "droppass_bus_ffi", "publish")
-fn publish_local(vault: String, sequence: Int) -> Nil
+fn publish_local(channel: String, payload: String) -> Nil
 
 @external(erlang, "open_loop_redis_ffi", "parse_url")
 fn parse_redis(url: String) -> Result(RedisConfig, String)
@@ -208,3 +242,37 @@ fn subscribe_redis(
   channel: String,
   handler: fn(String) -> Nil,
 ) -> Result(Nil, String)
+
+@external(erlang, "droppass_bus_ffi", "put_once")
+fn local_put_once(key: String, value: String, ttl: Int) -> Result(Bool, String)
+
+@external(erlang, "droppass_bus_ffi", "read_value")
+fn local_read_value(key: String) -> Result(Option(String), String)
+
+@external(erlang, "droppass_bus_ffi", "replace_value")
+fn local_replace_value(
+  key: String,
+  previous: String,
+  next: String,
+  channel: String,
+) -> Result(Bool, String)
+
+@external(erlang, "droppass_bus_ffi", "unsubscribe")
+fn unsubscribe_local(channel: String) -> Nil
+
+@external(erlang, "open_loop_redis_ffi", "put_once")
+fn redis_put_once(key: String, value: String, ttl: Int) -> Result(Bool, String)
+
+@external(erlang, "open_loop_redis_ffi", "read_value")
+fn redis_read_value(key: String) -> Result(Option(String), String)
+
+@external(erlang, "open_loop_redis_ffi", "replace_value")
+fn redis_replace_value(
+  key: String,
+  previous: String,
+  next: String,
+  channel: String,
+) -> Result(Bool, String)
+
+@external(erlang, "open_loop_redis_ffi", "unsubscribe")
+fn unsubscribe_redis(channel: String) -> Nil

@@ -1,3 +1,5 @@
+import droppass/json_http.{type Response, error, reply}
+import droppass/sync_events.{type Bus}
 import droppass/sync_http
 import gleam/bit_array
 import gleam/crypto
@@ -7,10 +9,10 @@ import gleam/http.{Get, Post, Put}
 import gleam/http/request
 import gleam/http/response
 import gleam/json
-import gleam/option.{type Option, Some}
+import gleam/option.{Some}
 import gleam/string
 import open_loop/storage/port.{type Storage}
-import wisp
+import mist
 
 // The legacy interactive approval window expires after two minutes.
 const approval_seconds = 120
@@ -36,13 +38,13 @@ fn encode_pending(pending: Pending) -> String {
 }
 
 pub fn handle(
-  req: wisp.Request,
+  req: request.Request(mist.Connection),
   storage: Storage,
   vault: String,
   id: String,
   action: String,
-  notify: fn(String, String) -> Nil,
-) -> wisp.Response {
+  bus: Bus,
+) -> Response {
   case sync_http.valid_id(vault) && sync_http.valid_id(id) {
     False -> error(400, "invalid_request_id")
     True -> {
@@ -56,9 +58,9 @@ pub fn handle(
           let ttl = pending.expires - unix_seconds()
           case ttl > 0 && ttl <= approval_seconds && valid_receipt(pending.receipt) {
             False -> error(400, "invalid_request")
-            True -> case put_once(key, "pending:" <> encode_pending(pending), ttl) {
+            True -> case sync_events.put_once(bus, key, "pending:" <> encode_pending(pending), ttl) {
               Ok(True) -> {
-                notify(vault, id)
+                sync_events.publish_approval(bus, vault, id)
                 reply(201, json.null())
               }
               Ok(False) -> error(409, "request_already_exists")
@@ -67,17 +69,17 @@ pub fn handle(
           }
         })
         Post, "receive" -> with_json(req,
-          decode.at(["receipt"], decode.string), fn(receipt) { collect(key, receipt, channel) })
+          decode.at(["receipt"], decode.string), fn(receipt) { collect(bus, key, receipt, channel) })
         Get, "request" | Put, "response" -> {
           case sync_http.authorize(req, storage, vault) {
             Error(rejection) -> rejection
             Ok(_) -> case req.method {
-              Get -> with_pending(key, fn(_, pending) {
+              Get -> with_pending(bus, key, fn(_, pending) {
                 reply(200, json.object([#("packet", json.string(pending.packet)), #("expires", json.int(pending.expires))]))
               })
               _ -> with_json(req, decode.at(["packet"], decode.string), fn(packet) {
-                with_pending(key, fn(value, pending) {
-                  transition(key, value, "reply:" <> encode_pending(Pending(..pending, packet:)), channel, json.null())
+                with_pending(bus, key, fn(value, pending) {
+                  transition(bus, key, value, "reply:" <> encode_pending(Pending(..pending, packet:)), channel, json.null())
                 })
               })
             }
@@ -96,8 +98,8 @@ fn valid_receipt(value: String) -> Bool {
   }
 }
 
-fn with_pending(key: String, next: fn(String, Pending) -> wisp.Response) -> wisp.Response {
-  case read_value(key) {
+fn with_pending(bus: Bus, key: String, next: fn(String, Pending) -> Response) -> Response {
+  case sync_events.read_value(bus, key) {
     Ok(Some("pending:" <> raw)) -> case json.parse(raw, pending_decoder()) {
       Ok(pending) -> case pending.expires > unix_seconds() {
         True -> next("pending:" <> raw, pending)
@@ -112,42 +114,43 @@ fn with_pending(key: String, next: fn(String, Pending) -> wisp.Response) -> wisp
 
 type Collection {
   Awaiting(Int)
-  Finished(wisp.Response)
+  Finished(Response)
 }
 
-fn collect(key: String, receipt: String, channel: String) -> wisp.Response {
-  case read_collection(key, receipt) {
+fn collect(bus: Bus, key: String, receipt: String, channel: String) -> Response {
+  case read_collection(bus, key, receipt) {
     Finished(response) -> response
     Awaiting(_) -> {
       let subject = process.new_subject()
-      let subscription = subscribe(redis_client(), channel, fn(message) {
+      let subscription = sync_events.subscribe(bus, channel, fn(message) {
         process.send(subject, message)
       })
       let response = case subscription {
-        Ok(_) -> await_collection(key, receipt, subject)
+        Ok(_) -> await_collection(bus, key, receipt, subject)
         Error(_) -> disconnected_response()
       }
-      unsubscribe(channel)
+      sync_events.unsubscribe(bus, channel)
       response
     }
   }
 }
 
 fn await_collection(
+  bus: Bus,
   key: String,
   receipt: String,
   subject: process.Subject(String),
-) -> wisp.Response {
+) -> Response {
   // Recheck after subscription acknowledgment, including a reply that raced
   // subscription or a key that expired before the broker accepted it.
-  case read_collection(key, receipt) {
+  case read_collection(bus, key, receipt) {
     Finished(response) -> response
     Awaiting(expires) -> {
       let remaining = expires - unix_seconds()
       case remaining > 0 {
         False -> error(410, "request_expired")
         True -> case process.receive(subject, remaining * 1000) {
-          Ok("ready") -> await_collection(key, receipt, subject)
+          Ok("ready") -> await_collection(bus, key, receipt, subject)
           Ok(_) -> disconnected_response()
           Error(_) -> error(410, "request_expired")
         }
@@ -156,13 +159,13 @@ fn await_collection(
   }
 }
 
-fn disconnected_response() -> wisp.Response {
+fn disconnected_response() -> Response {
   error(503, "relay_disconnected")
   |> response.set_header("connection", "close")
 }
 
-fn read_collection(key: String, receipt: String) -> Collection {
-  case read_value(key) {
+fn read_collection(bus: Bus, key: String, receipt: String) -> Collection {
+  case sync_events.read_value(bus, key) {
     Ok(Some("pending:" <> raw)) -> case json.parse(raw, pending_decoder()) {
       Ok(pending) -> case receipt_matches(receipt, pending) {
         True -> Awaiting(pending.expires)
@@ -172,7 +175,7 @@ fn read_collection(key: String, receipt: String) -> Collection {
     }
     Ok(Some("reply:" <> raw)) -> case json.parse(raw, pending_decoder()) {
       Ok(pending) -> case receipt_matches(receipt, pending) {
-        True -> Finished(transition(key, "reply:" <> raw, "consumed", "",
+        True -> Finished(transition(bus, key, "reply:" <> raw, "consumed", "",
           json.object([#("packet", json.string(pending.packet))])))
         False -> Finished(error(410, "request_unavailable"))
       }
@@ -188,55 +191,24 @@ fn receipt_matches(receipt: String, pending: Pending) -> Bool {
   && crypto.secure_compare(bit_array.from_string(receipt), bit_array.from_string(pending.receipt))
 }
 
-fn transition(key: String, previous: String, next: String, channel: String, body: json.Json) -> wisp.Response {
-  case replace_value(key, previous, next, channel) {
+fn transition(bus: Bus, key: String, previous: String, next: String, channel: String, body: json.Json) -> Response {
+  case sync_events.replace_value(bus, key, previous, next, channel) {
     Ok(True) -> reply(200, body)
     Ok(False) -> error(410, "request_unavailable")
     Error(_) -> error(503, "relay_unavailable")
   }
 }
 
-fn with_json(req: wisp.Request, decoder: Decoder(a), next: fn(a) -> wisp.Response) -> wisp.Response {
-  case request.get_header(req, "content-type"), wisp.read_body_bits(req) {
-    Ok("application/json"), Ok(bits) -> case bit_array.to_string(bits) {
-      Ok(raw) -> case json.parse(raw, decoder) {
+fn with_json(req: request.Request(mist.Connection), decoder: Decoder(a), next: fn(a) -> Response) -> Response {
+  case request.get_header(req, "content-type") {
+    Ok("application/json") ->
+      case json_http.read(req, decoder) {
         Ok(value) -> next(value)
         Error(_) -> error(400, "invalid_request")
       }
-      Error(_) -> error(400, "invalid_request")
-    }
-    _, _ -> error(400, "invalid_request")
+    _ -> error(400, "invalid_request")
   }
-}
-
-fn reply(status: Int, body: json.Json) -> wisp.Response {
-  wisp.json_response(json.to_string(body), status)
-}
-
-fn error(status: Int, reason: String) -> wisp.Response {
-  reply(status, json.object([#("error", json.string(reason))]))
 }
 
 @external(erlang, "droppass_remote_clock", "unix_seconds")
 fn unix_seconds() -> Int
-
-@external(erlang, "open_loop_redis_ffi", "put_once")
-fn put_once(key: String, value: String, ttl: Int) -> Result(Bool, String)
-
-@external(erlang, "open_loop_redis_ffi", "read_value")
-fn read_value(key: String) -> Result(Option(String), String)
-
-@external(erlang, "open_loop_redis_ffi", "replace_value")
-fn replace_value(key: String, previous: String, next: String, channel: String) -> Result(Bool, String)
-
-
-type RedisClient
-
-@external(erlang, "open_loop_redis_ffi", "named")
-fn redis_client() -> RedisClient
-
-@external(erlang, "open_loop_redis_ffi", "subscribe")
-fn subscribe(client: RedisClient, channel: String, handler: fn(String) -> Nil) -> Result(Nil, String)
-
-@external(erlang, "open_loop_redis_ffi", "unsubscribe")
-fn unsubscribe(channel: String) -> Nil

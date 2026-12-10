@@ -1,3 +1,4 @@
+import "droppass_core" as core
 import "crypto"
 import "fs"
 import "droppass_local_ipc" as ipc
@@ -186,4 +187,44 @@ test "remote CLI approval returns a vault-authenticated secret and reuses the lo
     debug_assert(local_code == 0 && local_saved == saved, local_error)
   })
   match result { Ok(_) => (); Err(error) => panic(error) }
+}
+
+fn register_with_custom_kdf(world : World, server : String) -> Result[Unit, String] {
+  let password = "isolated custom KDF fixture"
+  let seed = random_bytes(world, core::AGENT_SEED_BYTES)?
+  let salt = random_bytes(world, core::VAULT_SALT_BYTES)?
+  let nonce = random_bytes(world, core::RECORD_NONCE_BYTES)?
+  let id = core::vault_id_for_seed(seed)?
+  let kdf = core::VaultKdf::{ ..core::new_vault_kdf(), memory_kib: 8192, passes: 2, lanes: 1 }
+  let keys = match core::derive_vault_keys(password.to_bytes(), salt, kdf) {
+    Ok(keys) => keys
+    Err(_) => return Err("Could not derive fixture keys")
+  }
+  let check = match core::seal_record(keys, id, .Check, "", "", nonce, seed) {
+    Ok(envelope) => envelope
+    Err(_) => return Err("Could not encrypt fixture")
+  }
+  let descriptor = match core::vault_request_descriptor(seed) {
+    Ok(bytes) => bytes
+    Err(_) => return Err("Could not sign fixture descriptor")
+  }
+  let bootstrap = encode(.Array([
+    .Unsigned(3UL), .Text(id), .Bytes(salt), core::vault_kdf_value(kdf),
+    core::envelope_value(check), .Bytes(descriptor),
+  ]))?
+  let client = sync_client(server, UnlockedVault::{ id, keys })?
+  sync_register(world, client, bootstrap)?
+  let fetched = sync_fetch_bootstrap(world, server, id)?
+  let (_, unlocked) = core::unlock_bootstrap(fetched, password, Some(id))?
+  let connected = sync_client(server, UnlockedVault::{ id, keys: unlocked })?
+  if connected.bearer != client.bearer { return Err("Unlock derived a different sync bearer") }
+  Ok(())
+}
+
+test "non-default Argon2 bootstrap registers and unlocks from the sync service" (world : World) {
+  let server = match env_get(world, "DROPPASS_SYNC_E2E_SERVER") { Some(url) => url; None => return }
+  match register_with_custom_kdf(world, server) {
+    Ok(_) => ()
+    Err(error) => panic(error)
+  }
 }
