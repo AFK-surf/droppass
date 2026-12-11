@@ -15,7 +15,7 @@ main() {
 
     case "$(uname -s)-$(uname -m)" in
         Darwin-arm64) platform=macos-arm64; verifier_sha='f6e1559a4e61a1a15181821fcb9e21b3b779016001c9df4496480518879a6bc3' ;;
-        Linux-x86_64) platform=linux-x64; verifier_sha='52c7506eb4aa51c946410007a9c6b42fc3e2e1caf3e6ae2f670beef97fa6f80a' ;;
+        Linux-x86_64) platform=linux-x64; verifier_sha='23ad6e66e5789d8def424f78f9df2ba6a90db57c02a1a284751a2a646c853cf1' ;;
         *) echo "Use the archive for your platform from Droppass Releases." >&2; exit 1 ;;
     esac
 
