@@ -6,10 +6,10 @@ const readEnv = host.env;
 const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)");
 const initialTheme = localStorage.getItem("dp-theme") || "";
 const windows = navigator.platform.startsWith("Win");
-const installer = installBase ? `${installBase}/install.${windows ? "ps1" : "sh"}` : "";
-const installCommand = !installer ? "" : windows
-  ? `irm '${installer}' | iex`
-  : `curl --proto-redir =https -fsSL ${installer} | bash`;
+const installer = windows
+  ? "https://github.com/AFK-surf/droppass-releases/releases/latest"
+  : `${installBase}/install.sh`;
+const installCommand = windows ? "" : `curl --proto-redir =https -fsSL ${installer} | bash`;
 host.env = name => {
   if (name === "droppass:website-theme") return initialTheme;
   if (name === "droppass:website-installer") return installer;

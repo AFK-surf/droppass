@@ -58,7 +58,7 @@ fn desktop_installed_release(world : World) -> Option[((Int64, Int64, Int64), St
   let base = provider_json_string(config, "downloadBase").unwrap_or("")
   match (desktop_release_version(version), fetch::parse_url(base)) {
     (Some(installed), Ok(url)) if url.scheme == "https" && !url.has_userinfo && !url.target.contains("?") =>
-      Some((installed, base))
+    Some((installed, base))
     _ => None,
   }
 }
@@ -85,7 +85,7 @@ fn desktop_release_candidate(
   if json::obj_get(value, "platforms") is Some(platforms) && json::obj_get(platforms, key) is Some(asset) {
     let digest = provider_json_string(asset, "sha256").unwrap_or("")
     if provider_json_string(asset, "file") == Some(file) && valid_desktop_update_digest(digest) &&
-      json::obj_get(asset, "size") is Some(.JInt(bytes)) && bytes > 0L {
+    json::obj_get(asset, "size") is Some(.JInt(bytes)) && bytes > 0L {
       return Ok(Some(DesktopUpdate::{ version, file, download_base: base, bytes, digest }))
     }
     return Err("Invalid Droppass update asset")
@@ -112,17 +112,17 @@ fn desktop_update_request(url : String) -> fetch::Request {
 fn check_desktop_update(
   world : World, installed : (Int64, Int64, Int64), base : String,
 ) -> Result[Option[DesktopUpdate], String] {
-  let req = desktop_update_request(base + "/latest.json")
+  let req = desktop_update_request(base + "/latest/download/latest.json")
   req.timeout_ms = SYNC_HTTP_TIMEOUT_MS
   req.max_body_bytes = core::RELEASE_MANIFEST_MAX_BYTES
   match fetch::send(world, req) {
     Ok(response) if response.status == 404 => Ok(None),
     Ok(response) if response.status == 200 => {
-      let signature_request = desktop_update_request(base + "/latest.json.sig")
+      let signature_request = desktop_update_request(base + "/latest/download/latest.json.sig")
       signature_request.timeout_ms = SYNC_HTTP_TIMEOUT_MS
       signature_request.max_body_bytes = core::RELEASE_SIGNATURE_BYTES.to_int64()
       guard fetch::send(world, signature_request) is Ok(signature) && signature.status == 200 &&
-        core::verify_release_manifest(response.body, signature.body) else {
+      core::verify_release_manifest(response.body, signature.body) else {
         return Err("Droppass release signature did not verify")
       }
       match json::parse(response.body.to_string()) {
@@ -148,7 +148,7 @@ fn run_desktop_update_checks(world : World, stop : Channel[Unit], emit : (AppEve
 fn stage_desktop_update(
   world : World, root : String, update : DesktopUpdate, stop : Channel[Unit],
 ) -> Result[String, String] {
-  let req = desktop_update_request(update.download_base + "/" + update.file)
+  let req = desktop_update_request(update.download_base + "/download/v" + update.version + "/" + update.file)
   save_desktop_update(world, root, update, stop, req)
 }
 
