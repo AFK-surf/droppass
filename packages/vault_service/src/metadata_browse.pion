@@ -104,13 +104,5 @@ pub fn describe_browse_record(entry : core::SecretEntry, catalog : json::JsonVal
 pub fn issue_browse_grant(
   records : Array[core::AuthorizationRecord], principal : ApprovalPrincipal, new_id : String, now : Int64, minutes : Int,
 ) -> Unit {
-  let grant_scope = core::GrantScope::MetadataList
-  let prior = approval_grant_index(records, principal.fingerprint, grant_scope)
-  let id = match prior { Some(index) => records[index].id; None => new_id }
-  let record = core::AuthorizationRecord::{
-    id, item_name: "", reason: principal.reason, caller: principal.caller,
-    grant: core::Grant::{ agent: principal.fingerprint, grant_scope, expires_at: grant_expiry(now, minutes), last_used_at: now },
-    name: principal.name, description: principal.description, device: principal.device, remote: principal.remote,
-  }
-  match prior { Some(index) => records[index] = record; None => records.push(record) }
+  upsert_approval_grant(records, principal, .MetadataList, "", new_id, now, minutes)
 }

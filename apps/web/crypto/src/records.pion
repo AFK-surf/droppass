@@ -71,7 +71,7 @@ fn build_entry(id : String, keys : core::VaultKeys, item : String, current : Opt
   let name = text(draft, "name").trim()
   if name == "" { return Err("Enter an item name") }
   let before = current.unwrap_or(core::SecretEntry::{
-    id: item, name, auth_method: json::as_str(property(draft, "method")),
+    wire_tail: None, id: item, name, auth_method: json::as_str(property(draft, "method")),
     fields: [], url: "", tags: [], favorite: initial_favorite, trashed: false, created_at: now, updated_at: now,
   })
   let used : Map[String, Bool] = Map([])
@@ -101,14 +101,14 @@ fn build_entry(id : String, keys : core::VaultKeys, item : String, current : Opt
       let bytes = if kind == "file" { binary(value)? } else { value.to_bytes() }
       let sealed = seal_bytes(id, keys, .Blob, item, blob, nonce, bytes)?
       blobs.push(.JObj([json::field("id", .JStr(blob)), json::field("ciphertext", .JStr(sealed))]))
-      fields.push(core::Field::{ key, kind, label, value: .BlobReference(blob),
+      fields.push(core::Field::{ wire_tail: None, key, kind, label, value: .BlobReference(blob),
         preview: if kind == "file" { service::imported_file_name(label, import_source) } else { core::password_preview(value) } })
-    } else { fields.push(core::Field::{ key, kind, label, value: .Inline(value), preview: "" }) }
+    } else { fields.push(core::Field::{ wire_tail: None, key, kind, label, value: .Inline(value), preview: "" }) }
   }
   let tags : Array[String] = []
   for tag in list(draft, "tags") { if tag is .JStr(value) { tags.push(value) } }
   let origin = match current { Some(entry) => service::one_password_source(entry); None => import_source }
-  service::append_import_origin(fields, origin)
+  service::finish_item_fields(before, fields, origin)
   let auth_method = match json::obj_get(draft, "method") {
     Some(.JNull) => None
     Some(.JStr(method)) => Some(method)

@@ -4,6 +4,16 @@ pub fn timestamp_item_change(entry : core::SecretEntry, now : Int64) -> core::Se
   core::SecretEntry::{ ..entry, updated_at: if now < entry.created_at { entry.created_at } else { now } }
 }
 
+pub fn finish_item_fields(before : core::SecretEntry, fields : Array[core::Field], source : Option[String]) -> Unit {
+  append_import_origin(fields, source)
+  for index in 0..<fields.length() {
+    let field = fields[index]
+    for previous in before.fields {
+      if previous.key == field.key { fields[index] = core::Field::{ ..field, wire_tail: previous.wire_tail }; break }
+    }
+  }
+}
+
 pub fn item_save_activity(exists : Bool) -> String {
   if exists { "Updated" } else { "Created" }
 }
@@ -25,4 +35,18 @@ pub fn item_blob_ids(entry : core::SecretEntry) -> Array[String] {
     if field.value is .BlobReference(id) { ids.push(id) }
   }
   ids
+}
+
+
+test "editing an imported item preserves its hidden origin field tail" {
+  let previous : Array[core::Field] = []
+  append_import_origin(previous, Some("1pux-source"))
+  let tail = Some("opaque extension".to_bytes().to_imm())
+  previous[0] = core::Field::{ ..previous[0], wire_tail: tail }
+  let before = core::SecretEntry::{ wire_tail: None, id: "item", name: "Imported", auth_method: None,
+    fields: previous, url: "", tags: [], favorite: false, trashed: false, created_at: 1L, updated_at: 1L }
+  let edited : Array[core::Field] = []
+  finish_item_fields(before, edited, one_password_source(before))
+  debug_assert(edited.length() == 1 && is_import_origin(edited[0]) && edited[0].wire_tail == tail,
+    "retain the opaque extension of the recreated import origin")
 }

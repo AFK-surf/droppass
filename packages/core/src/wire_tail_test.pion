@@ -1,0 +1,13 @@
+import "cbor"
+test "encrypted record codecs preserve unknown deterministic CBOR tails" {
+  let field : cbor::CborValue = .Array([.Text("key"), .Text("Label"), .Text("text"), .Array([.Text("inline"), .Text("value")]), .Text(""), .Null])
+  let entry : cbor::CborValue = .Array([.Text("item"), .Text("Example"), .Null, .Array([field]), .Text(""), .Array([]), .Bool(false), .Bool(false), .Unsigned(1UL), .Unsigned(2UL), .Array([.Unsigned(7UL)])])
+  guard entry_from_value(entry) is Ok(decoded) else { panic("entry extension rejected") }
+  debug_assert(local_wire_encode(entry_value(decoded)).unwrap_or("".to_bytes()) == local_wire_encode(entry).unwrap_or("".to_bytes()), "entry and field tails must round-trip")
+  guard entry_value(decoded, include_extensions=false) is .Array(public_parts) && public_parts[3] is .Array(public_fields) && public_fields[0] is .Array(public_field) else { panic("invalid public projection") }
+  debug_assert(public_parts.length() == 10 && public_field.length() == 5, "internal extensions must stay out of metadata responses")
+  let grant : cbor::CborValue = .Array([.Text("agent"), .Array([.Text("metadata"), .Text("item")]), .Null, .Unsigned(2UL), .Text("grant tail")])
+  let records : cbor::CborValue = .Array([.Array([grant, .Text("Agent"), .Text(""), .Text(""), .Text("id"), .Text("Example"), .Text(""), .Text(""), .Bool(false), .Bool(true)])])
+  guard authorization_records_from_value(records) is Ok(grants) else { panic("authorization extension rejected") }
+  debug_assert(local_wire_encode(authorization_records_value(grants)).unwrap_or("".to_bytes()) == local_wire_encode(records).unwrap_or("".to_bytes()), "grant and authorization tails must round-trip")
+}

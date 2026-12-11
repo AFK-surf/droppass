@@ -1,7 +1,7 @@
 test "vault metadata covers item metadata and leaves blobs gated" {
   let grants = [
-    Grant::{ agent: "agent", grant_scope: .MetadataList, expires_at: Some(20L), last_used_at: 10L },
-    Grant::{ agent: "agent", grant_scope: .Blob("item", ["password"]), expires_at: Some(20L), last_used_at: 10L },
+    Grant::{ wire_tail: None, agent: "agent", grant_scope: .MetadataList, expires_at: Some(20L), last_used_at: 10L },
+    Grant::{ wire_tail: None, agent: "agent", grant_scope: .Blob("item", ["password"]), expires_at: Some(20L), last_used_at: 10L },
   ]
   match metadata_access(grants, "agent", 19L) {
     .All => ()
@@ -17,8 +17,8 @@ test "vault metadata covers item metadata and leaves blobs gated" {
 
 test "item metadata grants filter list and do not authorize other items" {
   let grants = [
-    Grant::{ agent: "agent", grant_scope: .Metadata("item"), expires_at: None, last_used_at: 10L },
-    Grant::{ agent: "another-agent", grant_scope: .MetadataList, expires_at: None, last_used_at: 10L },
+    Grant::{ wire_tail: None, agent: "agent", grant_scope: .Metadata("item"), expires_at: None, last_used_at: 10L },
+    Grant::{ wire_tail: None, agent: "another-agent", grant_scope: .MetadataList, expires_at: None, last_used_at: 10L },
   ]
   match metadata_access(grants, "agent", 11L) {
     .Selected(ids) => debug_assert(ids == ["item"], "only the granted item is visible")

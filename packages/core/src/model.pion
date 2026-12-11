@@ -6,6 +6,7 @@ pub enum FieldValue {
 }
 
 pub struct Field {
+  pub wire_tail : Option[ImmBytes]
   pub key : String
   pub label : String
   pub kind : String
@@ -14,6 +15,7 @@ pub struct Field {
 }
 
 pub struct SecretEntry {
+  pub wire_tail : Option[ImmBytes]
   pub id : String
   pub name : String
   pub auth_method : Option[String]
@@ -26,17 +28,34 @@ pub struct SecretEntry {
   pub updated_at : Int64
 }
 
-fn field_value(field : Field) -> cbor::CborValue {
+// Immutable deterministic CBOR keeps opaque tails safe to pass between threads.
+fn read_wire_tail(parts : Array[cbor::CborValue], known : Int) -> Result[Option[ImmBytes], LocalWireError] {
+  if parts.length() == known { return Ok(None) }
+  let tail : Array[cbor::CborValue] = []
+  for index in known..<parts.length() { tail.push(parts[index]) }
+  Ok(Some(local_wire_encode(.Array(tail))?.to_imm()))
+}
+
+fn with_wire_tail(parts : Array[cbor::CborValue], tail : Option[ImmBytes]) -> cbor::CborValue {
+  if tail is Some(bytes) {
+    guard local_wire_decode(bytes.to_bytes()) is Ok(.Array(extra)) else { panic("Invalid stored wire tail") }
+    for value in extra { parts.push(value) }
+  }
+  .Array(parts)
+}
+
+fn field_value(field : Field, include_extensions : Bool) -> cbor::CborValue {
   let payload : cbor::CborValue = match field.value {
     .Inline(text) => .Array([.Text("inline"), .Text(text)])
     .BlobReference(id) => .Array([.Text("blob"), .Text(id)])
   }
-  .Array([.Text(field.key), .Text(field.label), .Text(field.kind), payload, .Text(field.preview)])
+  with_wire_tail([.Text(field.key), .Text(field.label), .Text(field.kind), payload, .Text(field.preview)],
+    if include_extensions { field.wire_tail } else { None })
 }
 
 fn field_from_value(value : cbor::CborValue) -> Result[Field, LocalWireError] {
   let values = wire_array(value)?
-  if values.length() != 4 && values.length() != 5 { return Err(.InvalidMessage) }
+  if values.length() < 5 { return Err(.InvalidMessage) }
   let payload = wire_array(values[3])?
   if payload.length() != 2 { return Err(.InvalidMessage) }
   let data = wire_text(payload[1])?
@@ -46,30 +65,30 @@ fn field_from_value(value : cbor::CborValue) -> Result[Field, LocalWireError] {
     _ => return Err(.InvalidMessage)
   }
   Ok(Field::{
-    key: wire_text(values[0])?,
+    wire_tail: read_wire_tail(values, 5)?, key: wire_text(values[0])?,
     label: wire_text(values[1])?,
     kind: wire_text(values[2])?,
     value: field,
-    preview: if values.length() == 5 { wire_text(values[4])? } else { "" },
+    preview: wire_text(values[4])?,
   })
 }
 
-pub fn entry_value(entry : SecretEntry) -> cbor::CborValue {
+pub fn entry_value(entry : SecretEntry, include_extensions~ : Bool = true) -> cbor::CborValue {
   let mut fields : Array[cbor::CborValue] = []
-  for field in entry.fields { fields.push(field_value(field)) }
+  for field in entry.fields { fields.push(field_value(field, include_extensions)) }
   let method : cbor::CborValue = match entry.auth_method { Some(method) => .Text(method); None => .Null }
   let mut tags : Array[cbor::CborValue] = []
   for tag in entry.tags { tags.push(.Text(tag)) }
-  .Array([
+  with_wire_tail([
     .Text(entry.id), .Text(entry.name), method, .Array(fields),
     .Text(entry.url), .Array(tags), .Bool(entry.favorite), .Bool(entry.trashed),
     .Unsigned(entry.created_at as UInt64), .Unsigned(entry.updated_at as UInt64),
-  ])
+  ], if include_extensions { entry.wire_tail } else { None })
 }
 
 pub fn entry_from_value(value : cbor::CborValue) -> Result[SecretEntry, LocalWireError] {
   let values = wire_array(value)?
-  if values.length() != 4 && values.length() != 8 && values.length() != 10 { return Err(.InvalidMessage) }
+  if values.length() < 10 { return Err(.InvalidMessage) }
   let mut fields : Array[Field] = []
   for field in wire_array(values[3])? { fields.push(field_from_value(field)?) }
   let auth_method = match values[2] {
@@ -77,20 +96,12 @@ pub fn entry_from_value(value : cbor::CborValue) -> Result[SecretEntry, LocalWir
     .Null => None
     _ => return Err(.InvalidMessage)
   }
-  let (url, tags, favorite, trashed) = if values.length() == 4 { ("", Array::new().to_imm(), false, false) }
-  else {
-    let mut tags : Array[String] = []
-    for tag in wire_array(values[5])? { tags.push(wire_text(tag)?) }
-    match (values[6], values[7]) {
-      (.Bool(favorite), .Bool(trashed)) => (wire_text(values[4])?, tags.to_imm(), favorite, trashed)
-      _ => return Err(.InvalidMessage)
-    }
-  }
-  let (created_at, updated_at) = if values.length() == 10 {
-    (grant_time(values[8])?, grant_time(values[9])?)
-  } else { (0L, 0L) }
+  let mut tags : Array[String] = []
+  for tag in wire_array(values[5])? { tags.push(wire_text(tag)?) }
+  guard values[6] is .Bool(favorite) && values[7] is .Bool(trashed) else { return Err(.InvalidMessage) }
+  let (created_at, updated_at) = (grant_time(values[8])?, grant_time(values[9])?)
   if created_at > updated_at { return Err(.InvalidMessage) }
-  Ok(SecretEntry::{ id: wire_text(values[0])?, name: wire_text(values[1])?, auth_method, fields, url, tags, favorite, trashed, created_at, updated_at })
+  Ok(SecretEntry::{ wire_tail: read_wire_tail(values, 10)?, id: wire_text(values[0])?, name: wire_text(values[1])?, auth_method, fields, url: wire_text(values[4])?, tags: tags.to_imm(), favorite, trashed, created_at, updated_at })
 }
 
 pub fn envelope_value(record : Envelope) -> cbor::CborValue {
