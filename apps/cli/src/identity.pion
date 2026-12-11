@@ -5,6 +5,8 @@ import "fs"
 import "ioerr"
 import "rand"
 
+let IDENTITY_TEMP_RANDOM_BYTES : Int = 16
+
 struct AgentIdentity {
   name : String
   description : String
@@ -66,7 +68,8 @@ fn read_identity_file(world : World, file : fs::File) -> Result[Option[AgentIden
 
 fn register_identity(world : World, dir : String, path : String, name : String, description : String) -> Result[AgentIdentity, String] {
   let lock_path = dir + "/agent.lock"
-  let options = fs::OpenOptions::{ ..fs::open_options(), write: true, create: true, mode: 0x180 }
+  identity_ipc::create_private_file(world, lock_path)?
+  let options = fs::OpenOptions::{ ..fs::open_options(), write: true }
   let lock = match fs::open(world, lock_path, options) {
     Ok(file) => file
     Err(error) => return Err(error.message)
@@ -95,9 +98,19 @@ fn register_locked(world : World, dir : String, path : String, name : String, de
     Ok(data) => data
     Err(_) => return Err("Could not encode agent identity")
   }
-  let temp = match fs::create_temp(world, dir, "agent-key-") {
-    Ok(file) => file
+  let nonce = match rand::random_hex(world, IDENTITY_TEMP_RANDOM_BYTES) {
+    Ok(value) => value
     Err(error) => return Err(error.message)
+  }
+  let temp_path = dir + "/agent-key-" + nonce
+  identity_ipc::create_private_file(world, temp_path, exclusive=true)?
+  let options = fs::OpenOptions::{ ..fs::open_options(), write: true }
+  let temp = match fs::open(world, temp_path, options) {
+    Ok(file) => file
+    Err(error) => {
+      let _ = fs::remove_file(world, temp_path)
+      return Err(error.message)
+    }
   }
   let result = write_identity(world, temp, path, bytes)
   if result is Err(_) { let _ = fs::remove_file(world, temp.path) }

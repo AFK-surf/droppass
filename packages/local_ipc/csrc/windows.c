@@ -77,7 +77,7 @@ static BOOL private_acl(HANDLE file, PSID user) {
 
 enum object_kind { PRIVATE_DIRECTORY, PRIVATE_REGULAR, PRIVATE_SOCKET };
 
-static BOOL private_object(HANDLE file, PSID user, enum object_kind kind) {
+static BOOL object_kind_matches(HANDLE file, enum object_kind kind) {
     FILE_ATTRIBUTE_TAG_INFO attributes;
     if (!GetFileInformationByHandleEx(file, FileAttributeTagInfo, &attributes, sizeof(attributes))) return FALSE;
     DWORD relevant = attributes.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT);
@@ -92,7 +92,24 @@ static BOOL private_object(HANDLE file, PSID user, enum object_kind kind) {
         if (relevant != FILE_ATTRIBUTE_REPARSE_POINT || attributes.ReparseTag != IO_REPARSE_TAG_AF_UNIX) return FALSE;
         break;
     }
-    return private_acl(file, user);
+    return TRUE;
+}
+
+static BOOL private_object(HANDLE file, PSID user, enum object_kind kind) {
+    return object_kind_matches(file, kind) && private_acl(file, user);
+}
+
+static BOOL private_descriptor(PSID user, DWORD inheritance, SECURITY_DESCRIPTOR *descriptor, PACL *acl) {
+    EXPLICIT_ACCESSW entry = {0};
+    entry.grfAccessPermissions = FILE_ALL_ACCESS;
+    entry.grfAccessMode = SET_ACCESS;
+    entry.grfInheritance = inheritance;
+    BuildTrusteeWithSidW(&entry.Trustee, user);
+    return SetEntriesInAclW(1, &entry, NULL, acl) == ERROR_SUCCESS &&
+        InitializeSecurityDescriptor(descriptor, SECURITY_DESCRIPTOR_REVISION) &&
+        SetSecurityDescriptorOwner(descriptor, user, FALSE) &&
+        SetSecurityDescriptorDacl(descriptor, TRUE, *acl, FALSE) &&
+        SetSecurityDescriptorControl(descriptor, SE_DACL_PROTECTED, SE_DACL_PROTECTED);
 }
 
 static HANDLE open_object(const wchar_t *path, DWORD access, DWORD sharing, DWORD creation) {
@@ -105,29 +122,19 @@ int droppass_private_dir(const char *path, int len) {
     TOKEN_USER *user = process_user(GetCurrentProcess());
     BOOL ok = FALSE;
     if (wide && user) {
-        EXPLICIT_ACCESSW entry = {0};
-        entry.grfAccessPermissions = FILE_ALL_ACCESS;
-        entry.grfAccessMode = SET_ACCESS;
-        entry.grfInheritance = SUB_CONTAINERS_AND_OBJECTS_INHERIT;
-        BuildTrusteeWithSidW(&entry.Trustee, user->User.Sid);
         PACL acl = NULL;
-        if (SetEntriesInAclW(1, &entry, NULL, &acl) == ERROR_SUCCESS) {
-            SECURITY_DESCRIPTOR descriptor;
-            BOOL ready = InitializeSecurityDescriptor(&descriptor, SECURITY_DESCRIPTOR_REVISION) &&
-                SetSecurityDescriptorOwner(&descriptor, user->User.Sid, FALSE) &&
-                SetSecurityDescriptorDacl(&descriptor, TRUE, acl, FALSE) &&
-                SetSecurityDescriptorControl(&descriptor, SE_DACL_PROTECTED, SE_DACL_PROTECTED);
-            SECURITY_ATTRIBUTES attributes = {sizeof(attributes), &descriptor, FALSE};
-            if (ready && (CreateDirectoryW(wide, &attributes) || GetLastError() == ERROR_ALREADY_EXISTS)) {
-                HANDLE dir = open_object(wide, READ_CONTROL | FILE_READ_ATTRIBUTES,
-                                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, OPEN_EXISTING);
-                if (dir != INVALID_HANDLE_VALUE) {
-                    ok = private_object(dir, user->User.Sid, PRIVATE_DIRECTORY);
-                    CloseHandle(dir);
-                }
+        SECURITY_DESCRIPTOR descriptor;
+        SECURITY_ATTRIBUTES attributes = {sizeof(attributes), &descriptor, FALSE};
+        if (private_descriptor(user->User.Sid, SUB_CONTAINERS_AND_OBJECTS_INHERIT, &descriptor, &acl) &&
+            (CreateDirectoryW(wide, &attributes) || GetLastError() == ERROR_ALREADY_EXISTS)) {
+            HANDLE dir = open_object(wide, READ_CONTROL | FILE_READ_ATTRIBUTES,
+                                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, OPEN_EXISTING);
+            if (dir != INVALID_HANDLE_VALUE) {
+                ok = private_object(dir, user->User.Sid, PRIVATE_DIRECTORY);
+                CloseHandle(dir);
             }
-            LocalFree(acl);
         }
+        LocalFree(acl);
     }
     free(user);
     free(wide);
@@ -151,14 +158,45 @@ int droppass_private_file(const char *path, int len) {
     return ok ? 0 : -1;
 }
 
+static HANDLE open_private_regular(const wchar_t *path, PSID user, DWORD sharing, DWORD creation) {
+    PACL acl = NULL;
+    SECURITY_DESCRIPTOR descriptor;
+    SECURITY_ATTRIBUTES attributes = {sizeof(attributes), &descriptor, FALSE};
+    HANDLE file = INVALID_HANDLE_VALUE;
+    if (private_descriptor(user, NO_INHERITANCE, &descriptor, &acl)) {
+        file = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, sharing, &attributes, creation,
+                           FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+        if (file != INVALID_HANDLE_VALUE && !private_object(file, user, PRIVATE_REGULAR)) {
+            CloseHandle(file);
+            file = INVALID_HANDLE_VALUE;
+        }
+    }
+    LocalFree(acl);
+    return file;
+}
+
+int droppass_create_private_file(const char *path, int len, int exclusive) {
+    wchar_t *wide = wide_path(path, len);
+    TOKEN_USER *user = process_user(GetCurrentProcess());
+    HANDLE file = INVALID_HANDLE_VALUE;
+    if (wide && user)
+        file = open_private_regular(wide, user->User.Sid, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    exclusive ? CREATE_NEW : OPEN_ALWAYS);
+    free(user);
+    free(wide);
+    if (file == INVALID_HANDLE_VALUE) return -1;
+    CloseHandle(file);
+    return 0;
+}
+
 int droppass_instance_lock(const char *path, int len) {
     wchar_t *wide = wide_path(path, len);
     TOKEN_USER *user = process_user(GetCurrentProcess());
     int fd = -1;
     if (wide && user) {
-        HANDLE file = open_object(wide, GENERIC_READ | GENERIC_WRITE, 0, OPEN_ALWAYS);
+        HANDLE file = open_private_regular(wide, user->User.Sid, 0, OPEN_ALWAYS);
         if (file != INVALID_HANDLE_VALUE) {
-            if ((uintptr_t)file <= INT_MAX && private_object(file, user->User.Sid, PRIVATE_REGULAR))
+            if ((uintptr_t)file <= INT_MAX)
                 fd = (int)(uintptr_t)file;
             else
                 CloseHandle(file);
@@ -199,6 +237,34 @@ static BOOL socket_file(const char *path, int len, BOOL remove, BOOL missing_ok)
             CloseHandle(file);
         } else {
             ok = missing_ok && GetLastError() == ERROR_FILE_NOT_FOUND;
+        }
+    }
+    free(user);
+    free(wide);
+    return ok;
+}
+
+/* Winsock creates the filesystem entry itself. Apply its private descriptor
+ * while the listener is still unpublished and the private directory is locked. */
+static BOOL protect_bound_socket(const char *path, int len) {
+    wchar_t *wide = wide_path(path, len);
+    TOKEN_USER *user = process_user(GetCurrentProcess());
+    BOOL ok = FALSE;
+    if (wide && user) {
+        HANDLE file = open_object(wide, READ_CONTROL | FILE_READ_ATTRIBUTES | WRITE_OWNER | WRITE_DAC,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, OPEN_EXISTING);
+        if (file != INVALID_HANDLE_VALUE) {
+            PACL acl = NULL;
+            SECURITY_DESCRIPTOR descriptor;
+            if (object_kind_matches(file, PRIVATE_SOCKET) &&
+                private_descriptor(user->User.Sid, NO_INHERITANCE, &descriptor, &acl)) {
+                ok = SetSecurityInfo(file, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION |
+                                     DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                                     user->User.Sid, NULL, acl, NULL) == ERROR_SUCCESS &&
+                    private_object(file, user->User.Sid, PRIVATE_SOCKET);
+            }
+            LocalFree(acl);
+            CloseHandle(file);
         }
     }
     free(user);
@@ -248,7 +314,7 @@ int droppass_unix_listen(const char *path, int len) {
     SOCKET listener = unix_socket();
     if (listener > INT_MAX || bind(listener, (SOCKADDR *)&address, sizeof(address)) != 0)
         return closed_socket(listener);
-    if (!socket_file(path, len, FALSE, FALSE) || listen(listener, SOMAXCONN) != 0 || !nonblocking(listener)) {
+    if (!protect_bound_socket(path, len) || listen(listener, SOMAXCONN) != 0 || !nonblocking(listener)) {
         closed_socket(listener);
         socket_file(path, len, TRUE, FALSE);
         return -1;

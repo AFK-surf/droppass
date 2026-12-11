@@ -3,6 +3,7 @@ import "os"
 
 extern "C" fn c_private_dir(path : Ptr, len : Int) -> Int = "droppass_private_dir"
 extern "C" fn c_private_file(path : Ptr, len : Int) -> Int = "droppass_private_file"
+extern "C" fn c_create_private_file(path : Ptr, len : Int, exclusive : Int) -> Int = "droppass_create_private_file"
 extern "C" fn c_instance_lock(path : Ptr, len : Int) -> Int = "droppass_instance_lock"
 extern "C" fn c_lock_close(fd : Int) -> Unit = "droppass_lock_close"
 extern "C" fn c_listen(path : Ptr, len : Int) -> Int = "droppass_unix_listen"
@@ -53,11 +54,18 @@ pub fn is_private_file(world : World, path : String) -> Bool {
   c_private_file(str_data_ptr(path), path.to_bytes().length()) == 0
 }
 
+pub fn create_private_file(world : World, path : String, exclusive~ : Bool = false) -> Result[Unit, String] {
+  let _ = world
+  if c_create_private_file(str_data_ptr(path), path.to_bytes().length(), if exclusive { 1 } else { 0 }) == 0 {
+    Ok(())
+  } else { Err("Could not create or open a private regular file: " + path) }
+}
+
 pub fn listen_local(world : World, dir : String) -> Result[Listener, String] {
   let _ = world
   let file = dir + "/vault.lock"
   let lock = c_instance_lock(str_data_ptr(file), file.to_bytes().length())
-  if lock < 0 { return Err("Could not acquire the vault instance lock") }
+  if lock < 0 { return Err("Could not acquire the vault instance lock. Another instance may hold it, or the lock file is not private to this user: " + file) }
   let path = socket_path(dir)
   let socket = c_listen(str_data_ptr(path), path.to_bytes().length())
   if socket < 0 {
