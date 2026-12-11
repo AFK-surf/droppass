@@ -716,7 +716,7 @@ fn item_detail(
             <DesktopText text={item.tags.to_array().join(", ")} size={13.0} wrap />
           </ui::Col>
         </ui::Show>
-        <ui::Col gap={8.0} ref_view={fn(section : view::View) -> Unit {
+        <ui::Col ref_view={fn(section : view::View) -> Unit {
           let _ = section.margin(view::Live::Is((0.0, 0.0, 0.0, 4.0)))
           <DesktopText in={section} text="authorization records" size={11.0} weight={500} color=>{ legacy_text_tertiary() } />
           section.switch_by(fn() { records.get() }, fn(list : view::View, agents : ImmArray[AgentSummary]) -> Unit {
@@ -724,30 +724,43 @@ fn item_detail(
             for agent in agents {
               for grant in agent.grants {
                 if grant.item_id != item.id { continue }
+                if found {
+                  <ui::Col in={list} height={1.0} bg_by=>{ ui::tree_theme().border } />
+                }
                 found = true
-                <ui::Row in={list} gap={8.0} pad={8.0} radius={6.0} align={.Start} ref_view={fn(row : view::View) -> Unit {
+                <ui::Row in={list} gap={12.0} align={.Start} ref_view={fn(row : view::View) -> Unit {
                   let _ = row.row(view::Live::By(fn() { !compact() }))
-                  settings_card_border(row)
+                    .padding(view::Live::By(fn() {
+                      let inset = if compact() { 12.0 } else { 16.0 }
+                      (inset, 12.0, inset, 12.0)
+                    }))
                 }}>
                   <ui::Col grow={1.0} min_width={0.0} gap={2.0}>
-                    <ui::Row gap={6.0}>
-                      <DesktopText text={agent.name} size={13.0} weight={600} />
-                      <DesktopText text="Local" size={11.0} color=>{ ui::tree_theme().muted } />
+                    <ui::Row gap={8.0} align={.Middle}>
+                      <DesktopText text={agent.name} size={12.0} weight={500} />
+                      <ui::Row radius={999.0} pad_x={8.0} pad_y={2.0} bg_by={legacy_tertiary}>
+                        <DesktopText text="Local" size={11.0} line_height={1.4} color=>{
+                          desktop_neutral(ui::rgba(43, 145, 100, 255), ui::rgba(77, 170, 127, 255))
+                        } />
+                      </ui::Row>
                     </ui::Row>
-                    <DesktopText text={grant.reason} size={12.0} color=>{ ui::tree_theme().muted } wrap />
+                    <DesktopText text={grant.reason} size={11.0} color=>{ ui::tree_theme().muted } lines={1} />
                   </ui::Col>
                   <ui::Col gap={2.0} ref_view={fn(side : view::View) -> Unit {
                     let _ = side.lines_up(view::Live::By(fn() { Some(if compact() { .Start } else { .End }) }))
                   }}>
-                    <DesktopText text=>{ detail_grant_expiry(grant.expires_at, runtime) } size={12.0} weight={500} />
+                    <DesktopText text=>{ detail_grant_expiry(grant.expires_at, runtime) } size={11.0} weight={500} />
                     <DesktopText text={"used " + detail_relative_time(grant.last_used_at, runtime)} size={11.0} color=>{ legacy_text_tertiary() } />
                   </ui::Col>
                 </ui::Row>
               }
             }
-            if !found {
+            if found {
+              let _ = list.ground(view::Live::By(legacy_secondary)).radius(view::Live::Is(8.0))
+              settings_card_border(list)
+            } else {
               <DesktopText in={list} text="No saved authorizations for this item yet." size={11.0} color=>{ legacy_text_tertiary() } />
-              let _ = list.padding(view::Live::Is((0.0, 0.0, 0.0, 8.0)))
+              let _ = list.padding(view::Live::Is((0.0, 8.0, 0.0, 8.0)))
             }
           })
         }} />
@@ -788,6 +801,7 @@ fn item_detail(
         }} />
         <ui::Show when=>{ item.updated_at > 0L }>
           <ui::Col gap={12.0} ref_view={fn(footer : view::View) -> Unit {
+            // The legacy timeline and footer margins collapse to 16px; the body gap supplies 12px.
             let _ = footer.margin(view::Live::Is((0.0, 4.0, 0.0, 0.0)))
           }}>
             <ui::Col bg_by={legacy_border_subtle}
