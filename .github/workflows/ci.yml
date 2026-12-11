@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 env:
   PION_REV: 0fdfa5699427b3e9aaa39ac91f7d421e529d51b0
 
@@ -37,7 +41,10 @@ jobs:
       - name: Bootstrap Pion
         if: steps.pion.outputs.cache-hit != 'true'
         run: bash scripts/bootstrap-pion.sh .pion
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      # Pull requests restore the CAS only; main pushes save it (cache/save below), so a pull
+      # request never evicts the default branch's entry.
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: pion-cas
         with:
           path: |
             ${{ runner.temp }}/droppass-pion-cas
@@ -78,6 +85,14 @@ jobs:
           .pion/out/pionc2 check --target wasm32 apps/web/crypto
           .pion/out/pionc2 check --target wasm32 apps/web/shots
           for module in apps/web/web/*.mjs scripts/web-*.mjs; do node --check "$module"; done
+      - name: Save Pion CAS (main pushes only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ${{ runner.temp }}/droppass-pion-cas
+            ~/.cache/pion/git
+          key: ${{ steps.pion-cas.outputs.cache-primary-key }}
       - name: Report elapsed time
         if: always()
         run: |
