@@ -27,12 +27,12 @@ fn browser_authorizations(records : Array[json::JsonValue]) -> Array[core::Autho
     }
     let item = text(record, "item")
     let grant_scope : core::GrantScope = if item == "" { .MetadataList }
-      else if fields.is_empty() { .Metadata(item) } else { .Blob(item, fields.to_imm()) }
+      else if text(record, "scope") == "blob" { .Blob(item, fields.to_imm()) } else { .Metadata(item) }
     decoded.push(core::AuthorizationRecord::{
-      id: text(record, "id"), item_name: text(record, "item_name"), reason: text(record, "reason"), caller: "",
+      id: text(record, "id"), item_name: text(record, "item_name"), reason: text(record, "reason"), caller: text(record, "caller"),
       grant: core::Grant::{ agent: text(record, "agent"), grant_scope,
         expires_at: json::as_int(property(record, "expires_at")), last_used_at: json::as_int(property(record, "last_used_at")).unwrap_or(0L) },
-      name: text(record, "name"), description: text(record, "description"), device: "Cloud relay",
+      name: text(record, "name"), description: text(record, "description"), device: text(record, "device"),
       remote: property(record, "remote") is .JBool(true),
     })
   }
@@ -202,6 +202,7 @@ pub fn browser_view_runtime() -> vault::VaultViewRuntime {
     now_seconds: fn() { browser_now_milliseconds() / 1000L },
     now_milliseconds: browser_now_milliseconds,
     absolute_date: browser_absolute_date,
+    month_day: fn(timestamp) { ui::env("droppass:date:" + timestamp.to_string() + ":month-day") },
     embedded_browser_auth: false,
     native_oauth_callback: false,
     privileged_http: false,

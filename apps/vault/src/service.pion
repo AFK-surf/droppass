@@ -111,6 +111,8 @@ struct GrantSummary {
   expires_at : Option[Int64]
   last_used_at : Int64
   remote : Bool
+  requester : String
+  scope_label : String
 }
 
 #derive(Eq)
@@ -561,14 +563,24 @@ pub fn summarize_agents(access : Array[core::AuthorizationRecord]) -> ImmArray[A
   let seen : Map[String, Int] = Map::new()
   for record in access {
     let fingerprint = record.grant.agent
-    let (item_id, fields) = match record.grant.grant_scope {
-      .MetadataList => ("", "")
-      .Metadata(id) => (id, "")
-      .Blob(id, fields) => (id, fields.to_array().join(", "))
+    let (item_id, fields, scope_label) = match record.grant.grant_scope {
+      .MetadataList => ("", "", "vault browsing")
+      .Metadata(id) => (id, "", "item metadata")
+      .Blob(id, fields) => {
+        let count = fields.length()
+        let label = if count == 0 { "credential access" }
+          else if count == 1 { "1 field" }
+          else { count.to_string() + " fields" }
+        (id, fields.to_array().join(", "), label)
+      }
     }
+    let requester = if record.device != "" { record.device }
+      else if record.caller != "" { record.caller }
+      else { record.description }
     let summary = GrantSummary::{
       id: record.id, item_id, item_name: record.item_name, reason: record.reason,
       fields, expires_at: record.grant.expires_at, last_used_at: record.grant.last_used_at, remote: record.remote,
+      requester, scope_label,
     }
     match seen.get(fingerprint) {
       Some(i) => {

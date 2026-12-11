@@ -470,7 +470,17 @@ fn detail_grant_activity(timestamp : Int64, runtime : VaultViewRuntime) -> Strin
   else if hours < 1L { minutes.to_string() + " min ago" }
   else if days < 1L { hours.to_string() + "h ago" }
   else if days < 7L { days.to_string() + "d ago" }
-  else { runtime.absolute_date(timestamp, false).split(",")[0] }
+  else { runtime.month_day(timestamp) }
+}
+
+fn detail_grant_metadata(method : Option[String], grant : GrantSummary) -> String {
+  let labels : Array[String] = []
+  if method is Some(id) {
+    labels.push(match desktop_auth_method(method) { Some(entry) => entry.name; None => id })
+  }
+  if grant.requester != "" { labels.push(grant.requester) }
+  labels.push(grant.scope_label)
+  labels.join(" · ")
 }
 
 fn field_label_upper(label : String) -> String {
@@ -761,7 +771,7 @@ fn item_detail(
                       } />
                     </ui::Row>
                   </ui::Row>
-                  <DesktopText text={grant.reason} size={11.0} color=>{ ui::tree_theme().muted } lines={1} />
+                  <DesktopText text={detail_grant_metadata(item.auth_method, grant)} size={11.0} color=>{ ui::tree_theme().muted } lines={1} />
                 </ui::Col>
                 <ui::Col gap={2.0} ref_view={fn(side : view::View) -> Unit {
                   let _ = side.lines_up(view::Live::By(fn() { Some(if compact() { .Start } else { .End }) }))

@@ -55,7 +55,7 @@ int64_t droppass_unix_milliseconds(void) {
     return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
 }
 
-int droppass_format_local_date(int64_t seconds, int show_year, char *buffer, int capacity) {
+int droppass_format_local_date(int64_t seconds, int mode, char *buffer, int capacity) {
     static const char *months[] = {
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
     };
@@ -67,10 +67,14 @@ int droppass_format_local_date(int64_t seconds, int show_year, char *buffer, int
 #else
     if (!localtime_r(&timestamp, &date)) return 0;
 #endif
+    if (mode == 2) {
+        int written = snprintf(buffer, capacity, "%s %d", months[date.tm_mon], date.tm_mday);
+        return written > 0 && written < capacity;
+    }
     int hour = date.tm_hour % 12;
     if (hour == 0) hour = 12;
     const char *period = date.tm_hour < 12 ? "AM" : "PM";
-    int written = show_year
+    int written = mode == 1
         ? snprintf(buffer, capacity, "%s %d, %d, %d:%02d %s", months[date.tm_mon], date.tm_mday,
                    date.tm_year + 1900, hour, date.tm_min, period)
         : snprintf(buffer, capacity, "%s %d, %d:%02d %s", months[date.tm_mon], date.tm_mday,

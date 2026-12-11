@@ -36,18 +36,19 @@ fn approval_fields(request : json::JsonValue) -> Array[String] {
 
 fn authorization_json(record : core::AuthorizationRecord) -> json::JsonValue {
   let fields : Array[json::JsonValue] = []
-  let item = match record.grant.grant_scope {
-    .MetadataList => ""
-    .Metadata(id) => id
+  let (item, scope_type) = match record.grant.grant_scope {
+    .MetadataList => ("", "metadata_list")
+    .Metadata(id) => (id, "metadata")
     .Blob(id, keys) => {
       for field in keys { fields.push(.JStr(field)) }
-      id
+      (id, "blob")
     }
   }
   .JObj([
     json::field("id", .JStr(record.id)), json::field("agent", .JStr(record.grant.agent)),
     json::field("name", .JStr(record.name)), json::field("description", .JStr(record.description)),
     json::field("reason", .JStr(record.reason)), json::field("item", .JStr(item)),
+    json::field("scope", .JStr(scope_type)), json::field("device", .JStr(record.device)), json::field("caller", .JStr(record.caller)),
     json::field("item_name", .JStr(record.item_name)), json::field("fields", .JArr(fields)),
     json::field("expires_at", match record.grant.expires_at { Some(time) => .JInt(time); None => .JNull }),
     json::field("last_used_at", .JInt(record.grant.last_used_at)),
