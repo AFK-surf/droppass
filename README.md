@@ -4,6 +4,9 @@ Local-first credential vault for AI agents. Rewrite on Pion + Invar + Gleam + be
 
 - [Design and delivery sequence](DESIGN.md)
 - [Constants register](CONSTANTS.md)
+- [Installation and releases](docs/release.md)
+- [Server deployment](server/DEPLOY.md)
+- [Landing page comparisons](docs/landing-page/README.md)
 - [Legacy UI reference captures](docs/ui-baseline/README.md)
 - [Provider authentication comparisons](docs/provider-auth/README.md)
 

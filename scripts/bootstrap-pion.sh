@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Linux seed to stage 2, following Invar's pinned Linux bootstrap.
+# Seed to stage 2 on the Unix release hosts.
 set -euo pipefail
 
 source_dir="$(cd "${1:?pass the Pion checkout}" && pwd)"
@@ -7,6 +7,11 @@ out="$source_dir/out"
 scratch="$(mktemp -d)"
 trap 'rm -rf "$scratch"' EXIT
 mkdir -p "$out"
+case "$(uname -s)-$(uname -m)" in
+  Linux-x86_64) target=amd64_sysv ;;
+  Darwin-arm64) target=arm64_apple ;;
+  *) echo "Unsupported Pion bootstrap host" >&2; exit 1 ;;
+esac
 
 sh "$source_dir/scripts/build-qbe.sh" "$out/qbe" &
 qbe_pid=$!
@@ -23,7 +28,12 @@ if [ "$result" -ne 0 ]; then
   exit "$result"
 fi
 
-"$out/qbe" -t amd64_sysv --obj -o "$scratch/pionc0.o" "$scratch/seed.ssa"
+if [[ "$target" == arm64_apple ]]; then
+  "$out/qbe" -t "$target" -o "$scratch/pionc0.s" "$scratch/seed.ssa"
+  cc -c "$scratch/pionc0.s" -o "$scratch/pionc0.o"
+else
+  "$out/qbe" -t "$target" --obj -o "$scratch/pionc0.o" "$scratch/seed.ssa"
+fi
 cc "$scratch/pionc0.o" "$out/libpionrt_cli.a" -lm -lpthread -o "$scratch/pionc0"
 
 export PION_QBE="$out/qbe"

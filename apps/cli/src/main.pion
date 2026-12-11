@@ -4,7 +4,7 @@ import "droppass_local_ipc" as ipc
 import "json"
 import "os"
 
-let USAGE : String = "Usage: droppass connect local --agent-name NAME --agent-description DESCRIPTION\n       droppass connect VAULT-ID --backend URL\n       droppass status\n       droppass list [--provider ID] [--tags TAGS] [--limit N] [--offset N]\n       droppass search QUERY [--provider ID] [--tags TAGS] [--page N] [--limit N]\n       droppass get NAME [--fields FIELD,FIELD]\n       droppass get --id ID [--fields FIELD,FIELD]\n       droppass add [--app PROVIDER] [--secret-name NAME]\n       droppass version"
+let USAGE : String = "Usage: droppass connect local --agent-name NAME --agent-description DESCRIPTION\n       droppass connect VAULT-ID --backend URL\n       droppass status\n       droppass list [--provider ID] [--tags TAGS] [--limit N] [--offset N]\n       droppass search QUERY [--provider ID] [--tags TAGS] [--page N] [--limit N]\n       droppass get NAME [--fields FIELD,FIELD]\n       droppass get --id ID [--fields FIELD,FIELD]\n       droppass add [--app PROVIDER] [--secret-name NAME]\n       droppass version\n       droppass verify-release MANIFEST SIGNATURE ARCHIVE"
 let VERSION : String = "0.1.0"
 let DEFAULT_SEARCH_LIMIT : Int = 5
 
@@ -371,9 +371,14 @@ fn run(world : World, flags : Arguments) -> Result[Unit, String] {
 }
 
 pub fn main(world : World) -> Int {
-  let result = match args(world) {
-    Ok(parsed) => run(world, parsed)
-    Err(error) => Err(error)
+  let argv = args_get(world)
+  let result = if argv.length() > 1 && argv[1] == "verify-release" {
+    verify_release_archive(world, argv)
+  } else {
+    match args(world) {
+      Ok(parsed) => run(world, parsed)
+      Err(error) => Err(error)
+    }
   }
   match result {
     Ok(_) => 0

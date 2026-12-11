@@ -23,7 +23,7 @@ RULES = [
     re.compile(rf"(?P<name>--retry|--connect-timeout|--max-time|--speed-limit|--speed-time)\s+{NUMBER}"),
     re.compile(r"(?P<name>elapsed)\" -gt (?P<value>\d+)"),
     re.compile(r"\b(?P<name>rev)\s*=\s*['\"](?P<value>[^'\"]+)"),
-    re.compile(r"(?P<name>PION_REV|otp-version|gleam-version|rebar3-version):\s*['\"]?(?P<value>[\w.]+)"),
+    re.compile(r"(?P<name>[A-Z_]+_REV|otp-version|gleam-version|rebar3-version):\s*['\"]?(?P<value>[\w.]+)"),
     re.compile(r"uses:\s*(?P<name>[\w./-]+)@(?P<value>[\w./-]+)"),
     re.compile(r"\b(?P<name>read_body_bits|read_body_to_bitstring|require_bit_array_body|"
                r"require_string_body|max_body_bytes|max_body_size)\b"

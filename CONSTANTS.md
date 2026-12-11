@@ -200,6 +200,23 @@ register. Repeated uses of the same setting in one file share a row.
 | `.github/workflows/windows-validation.yml` | `actions/cache/restore 0057852bfaa89a56745cba8c7296529d2fc39830` | Restore the pinned compiler independent of the integration result. |
 | `.github/workflows/windows-validation.yml` | `actions/cache/save 0057852bfaa89a56745cba8c7296529d2fc39830` | Cache the completed bootstrap before native integration. |
 | `.github/workflows/windows-validation.yml` | `msys2/setup-msys2 3c51bf698df1e37b2261f53cb67797b97761185c` | Same UCRT64 environment action as the pinned Pion compiler's Windows bootstrap. |
+| `.github/workflows/release.yml` | `PION_REV 0fdfa5699427b3e9aaa39ac91f7d421e529d51b0` | Compiler revision paired with the workspace Invar dependency. |
+| `.github/workflows/release.yml` | `INVAR_REV 313ae6eeb2f27c25ee996382a5aec0f716debadd` | Build the web bundles with the same Invar revision as the workspace. |
+| `.github/workflows/release.yml` | `FARVIEW_REV c94256ae3aec56d7853f1c5d070b1e87c66f9471` | Use the exact browser implementation providing the desktop capture protocol. |
+| `.github/workflows/release.yml` | `FARVIEW_PION_REV f129eac69691cd6806934b4754442db4589c298b` | Build Farview with the compiler revision pinned by that Farview source. |
+| `.github/workflows/release.yml` | `timeout-minutes 15` | Bounds cold Linux and Windows native packaging and the server/web build in the manual and tag workflow. |
+| `.github/workflows/release.yml` | `actions/checkout 11d5960a326750d5838078e36cf38b85af677262` | Immutable checkout action shared with CI. |
+| `.github/workflows/release.yml` | `actions/cache 0057852bfaa89a56745cba8c7296529d2fc39830` | Immutable cache action for the pinned helper build. |
+| `.github/workflows/release.yml` | `timeout-minutes 12` | Bounds the macOS codesign, notarization and stapling step within the release job. |
+| `.github/workflows/release.yml` | `actions/upload-artifact ea165f8d65b6e75b540449e92b4886f43607fa02` | Immutable action for uploading checksummed artifacts. |
+| `.github/workflows/release.yml` | `erlef/setup-beam 54075bcc5e249e4758d363f27d099f55d843f124` | Immutable Erlang and Gleam toolchain setup action shared with CI. |
+| `.github/workflows/release.yml` | `otp-version 29.1.2` | Use the OTP version pinned in the native server build. |
+| `.github/workflows/release.yml` | `gleam-version 1.19.2` | Use the Gleam version pinned in the native server build. |
+| `.github/workflows/release.yml` | `rebar3-version 3.27.0` | Use the rebar3 version pinned in the native server build. |
+| `.github/workflows/release.yml` | `msys2/setup-msys2 3c51bf698df1e37b2261f53cb67797b97761185c` | Immutable UCRT64 setup action shared with manual Windows validation. |
+| `.github/workflows/release.yml` | `actions/cache/restore 0057852bfaa89a56745cba8c7296529d2fc39830` | Restore the Windows compiler prepared by manual validation. |
+| `apps/vault/src/desktop_update.pion` | `max_body_bytes core` | Use the shared 64 KiB manifest limit and the ML-DSA-87 signature size. |
+| `.github/workflows/release.yml` | `actions/download-artifact d3f86a106a0bac45b974a628896c90dbdf5c8093` | Immutable action to collect the completed release artifacts. |
 
 The single-instance integration fixture uses 6,000,000 plaintext fixture bytes
 whose Base64 representation and JSON envelope cross the removed Wisp cap. Its
@@ -210,3 +227,30 @@ Manual Windows IPC validation uses the same Pion revision as CI. The
 `windows-2022` image keeps Invar on the same Visual Studio 2022 SDK as
 Farview. The UCRT64 setup and 60-second warning follow the pinned Pion workflow. The checked-out target ref supplies the integration
 script, which uses the runner's loopback and private temporary directory.
+
+## Release assets and landing page
+
+The macOS release job allows 25 minutes for pinned Farview and desktop builds,
+artifact upload and the bounded Apple notarization step.
+
+| Setting | Value and source |
+| --- | --- |
+| Release platforms | Linux x86-64 (ubuntu-24.04), macOS arm64 (macos-15), and Windows x86-64 (windows-2022). These are the native release hosts for the pinned toolchains. |
+| Farview Unix runtime | Pinned Farview's Node `v24.10.0`, Node ABI `137`, and micromamba `2.10.0-0`, with SHA-256 verification of micromamba and every exact Node and dependency package URL listed in `scripts/release/node-locks/`. The installation uses those verified local package files offline. macOS compiles the V8 platform, base and Abseil archives from the checksummed matching Node source with two jobs to limit compiler memory use. Those archives provide the platform functions hidden by the conda dylib. |
+| Farview Windows toolchain | Visual Studio 2022 (version 17) and `amd64_win`, the exact pinned Farview release recipe. The compiler seed uses a 16 MiB linker stack and builds the host, app and agent with four jobs, following that recipe. |
+| macOS identity | Bundle ID `ai.droppass.vault`, Developer ID team `D9AAN3VJK8`, and access group `D9AAN3VJK8.ai.droppass.vault`. The signing metadata checks the profile's authorized identifiers. V8 JIT entitlements apply only to the Farview host. |
+| Landing page layout | 1200 px maximum content width with legacy responsive thresholds of 768 px and 480 px. Typography, palette, terminal chrome, padding and column geometry follow the legacy website stylesheet. The Wasm host registers the bundled regular and bold monospace fonts as host faces 6 and 7. |
+| ASCII pointer and terminal effects | The legacy brush uses 8 × 14 px cells, 10 px monospace glyphs, radius 4, 0.93 decay, 0.018 visibility threshold, 0.12 exit damping and a 12 ms movement interval. Its intensity is 0.3 in the hero and 1.0 in the closing section. Terminal playback starts when 35% is visible, uses the original 400, 500 and 1000 ms steps and a 3000 ms loop pause, and renders the final state under reduced motion. The legacy scramble resolves one position per 30 ms, or three per 8 ms for card illustrations. The copy acknowledgement lasts 2 seconds. |
+
+The Windows Farview package carries the four MSVC 2022 CRT libraries that the
+bundled `libnode.dll` imports. They come from Visual Studio's redistributable
+directory rather than from the runner's system directory. The release pins the
+same Node embedder ABI on each platform.
+
+## Desktop updates
+
+| Setting | Value and source |
+| --- | --- |
+| Update check interval | 6 hours (21,600,000 ms), inherited from the legacy Electron updater. The first check runs when an installed desktop app starts. |
+| Release source and metadata | `DROPPASS_DOWNLOAD_BASE` supplies the HTTPS asset directory. The landing page gets its bootstrap scripts from `DROPPASS_INSTALL_BASE`, a separately trusted origin. The publication step signs the exact bytes of `latest.json` with context `droppass/release-manifest/v1`; the manifest contains the version, platform file names, sizes and SHA-256 digests. Versions compare numerically. |
+| Update download and integrity | The existing 15-second connect and idle read budgets apply. Release metadata has the same total request deadline. Its response cap is 64 KiB, enough for the release inventory, and the detached signature response is bounded by ML-DSA-87’s fixed 4,627-byte signature size. The public key and private seed sizes follow the standard at 2,592 and 32 bytes. The installer is streamed, bounded by the exact asset size, and verified against the manifest’s SHA-256 digest before appearing at its final path. HTTPS redirects use fetch’s normal limit. |

@@ -1,0 +1,29 @@
+import "base64"
+import "droppass_core" as core
+import "fs"
+import "os"
+import "rand"
+
+fn run(world : World) -> Result[Unit, String] {
+  let argv = args_get(world)
+  if argv.length() != 3 { return Err("Expected the manifest path and signature output path") }
+  let token = env_get(world, "DROPPASS_RELEASE_SIGNING_SEED_B64").unwrap_or("")
+  guard base64::decode(token) is Ok(seed) else { return Err("Invalid release signing seed") }
+  guard fs::read_file(world, argv[1]) is Ok(manifest) else { return Err("Cannot read release manifest") }
+  guard rand::random_bytes(world, 32) is Ok(entropy) else { return Err("Cannot get signing randomness") }
+  let signature = core::sign_release_manifest(manifest, seed, entropy)?
+  let file = match fs::create_new(world, argv[2]) {
+    Ok(file) => file
+    Err(_) => return Err("Cannot create release signature"),
+  }
+  let written = fs::write_all(world, file, signature)
+  let closed = fs::close(world, file)
+  if written.is_ok() && closed.is_ok() { Ok(()) } else { Err("Cannot write release signature") }
+}
+
+pub fn main(world : World) -> Int {
+  match run(world) {
+    Ok(_) => 0
+    Err(message) => { let _ = os::stderr_write_str(world, message + "\n"); 1 },
+  }
+}

@@ -1,0 +1,262 @@
+name: Release Droppass
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: droppass-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  DROPPASS_DOWNLOAD_BASE: ${{ vars.DROPPASS_DOWNLOAD_BASE }}
+  DROPPASS_INSTALL_BASE: ${{ vars.DROPPASS_INSTALL_BASE }}
+  DROPPASS_RELEASE_PUBLIC_KEY_B64: ${{ vars.DROPPASS_RELEASE_PUBLIC_KEY_B64 }}
+  PION_REV: 0fdfa5699427b3e9aaa39ac91f7d421e529d51b0
+  INVAR_REV: 313ae6eeb2f27c25ee996382a5aec0f716debadd
+  FARVIEW_REV: c94256ae3aec56d7853f1c5d070b1e87c66f9471
+  FARVIEW_PION_REV: f129eac69691cd6806934b4754442db4589c298b
+
+jobs:
+  unix-release:
+    strategy:
+      matrix:
+        host: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.host }}
+    timeout-minutes: ${{ matrix.host == 'macos-15' && 25 || 15 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Checkout pinned toolchains and helper source
+        run: |
+          bash scripts/release/fetch-source.sh AFK-surf/pion "$PION_REV" build/pion
+          bash scripts/release/fetch-source.sh AFK-surf/farview "$FARVIEW_REV" build/farview
+          bash scripts/release/fetch-source.sh AFK-surf/pion "$FARVIEW_PION_REV" build/farview-pion
+      - name: Restore the pinned Farview helper
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: helper
+        with:
+          path: build/farview-stage
+          key: farview-release-helper-${{ runner.os }}-${{ runner.arch }}-${{ env.FARVIEW_REV }}-${{ hashFiles('scripts/release/build-farview-unix.sh', 'scripts/release/build-v8-platform-macos.sh', 'scripts/release/node-locks/*') }}
+      - name: Install Linux native dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgtk-4-dev libepoxy-dev libsoup-3.0-dev libsqlite3-dev patchelf zlib1g-dev
+      - name: Build pinned Farview helper
+        if: steps.helper.outputs.cache-hit != 'true'
+        run: bash scripts/release/build-farview-unix.sh build/farview build/farview-pion build/farview-stage
+      - name: Prepare Droppass compiler
+        run: |
+          bash scripts/bootstrap-pion.sh build/pion
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' apps/vault/pion.toml)
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then version="${GITHUB_REF_NAME#v}"; fi
+          {
+            echo "PION_SRC=$PWD/build/pion"
+            echo "PIONC=$PWD/build/pion/out/pionc2"
+            echo "PION_QBE=$PWD/build/pion/out/qbe"
+            echo "PION_RT_LIB=$PWD/build/pion/out/libpionrt.a"
+            echo "DROPPASS_VERSION=$version"
+          } >> "$GITHUB_ENV"
+      - name: Package native CLI
+        run: |
+          python3 scripts/release/distribution.py release-key
+          bash scripts/release/package-cli.sh build/release
+      - name: Package Linux desktop
+        if: runner.os == 'Linux'
+        run: bash scripts/release/package-desktop.sh build/farview-stage build/release
+      - name: Import macOS signing inputs
+        if: runner.os == 'macOS'
+        env:
+          MACOS_DEVELOPER_ID_KEYCHAIN_B64_1: ${{ secrets.MACOS_DEVELOPER_ID_KEYCHAIN_B64_1 }}
+          MACOS_DEVELOPER_ID_KEYCHAIN_B64_2: ${{ secrets.MACOS_DEVELOPER_ID_KEYCHAIN_B64_2 }}
+          KEYCHAIN_PASSWORD_AFK: ${{ secrets.KEYCHAIN_PASSWORD_AFK }}
+          DROPPASS_MAC_PROFILE_B64: ${{ secrets.DROPPASS_MAC_PROFILE_B64 }}
+        run: |
+          : "${DROPPASS_MAC_PROFILE_B64:?missing the Droppass Developer ID provisioning profile}"
+          umask 077
+          profile="$(mktemp "$RUNNER_TEMP/droppass-profile.XXXXXXXX")"
+          echo "DROPPASS_MAC_PROFILE=$profile" >> "$GITHUB_ENV"
+          printf %s "$DROPPASS_MAC_PROFILE_B64" | base64 -D > "$profile"
+          signing="$(bash build/farview/tools/mac_signing.sh import)"
+          keychain="$(printf '%s\n' "$signing" | grep -E '^FV_SIGN_KEYCHAIN=[^[:cntrl:]]+$')"
+          identity="$(printf '%s\n' "$signing" | grep -E '^FV_SIGN_IDENTITY=[^[:cntrl:]]+$')"
+          [[ "$keychain" != *$'\n'* && "$identity" != *$'\n'* ]]
+          {
+            echo "FARVIEW_SOURCE=$PWD/build/farview"
+            printf '%s\n' "$keychain" "$identity"
+          } >> "$GITHUB_ENV"
+      - name: Sign and notarize macOS desktop
+        if: runner.os == 'macOS'
+        timeout-minutes: 12
+        run: bash scripts/release/package-desktop.sh build/farview-stage build/release
+      - name: Clear ephemeral signing inputs
+        if: always() && runner.os == 'macOS'
+        run: |
+          if [[ -n "${DROPPASS_MAC_PROFILE:-}" ]]; then rm -f "$DROPPASS_MAC_PROFILE"; fi
+          if [[ -f build/farview/tools/mac_signing.sh ]]; then bash build/farview/tools/mac_signing.sh cleanup; fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: droppass-${{ runner.os }}-${{ runner.arch }}
+          path: build/release/
+          if-no-files-found: error
+
+  server-and-web:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1
+        with:
+          otp-version: '29.1.2'
+          gleam-version: '1.19.2'
+          rebar3-version: '3.27.0'
+      - name: Build deployment and website archives
+        run: |
+          bash scripts/release/fetch-source.sh AFK-surf/pion "$PION_REV" build/pion
+          bash scripts/release/fetch-source.sh AFK-surf/invar "$INVAR_REV" build/invar
+          bash scripts/bootstrap-pion.sh build/pion
+          export PION_SRC="$PWD/build/pion"
+          export PIONC="$PION_SRC/out/pionc2" PION_QBE="$PION_SRC/out/qbe" PION_RT_LIB="$PION_SRC/out/libpionrt.a"
+          bash scripts/release/package-server.sh build/invar/scripts/invar build/release
+          python3 website/build.py --invar build/invar/scripts/invar --out build/website
+          tar -C build/website -czf build/release/droppass-website.tar.gz .
+          cd build/release
+          sha256sum droppass-website.tar.gz > droppass-website.tar.gz.sha256
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: droppass-server-and-web
+          path: build/release/
+          if-no-files-found: error
+
+  windows-release:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: AFK-surf/pion
+          ref: ${{ env.PION_REV }}
+          path: .pion
+          persist-credentials: false
+      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2
+        with:
+          msystem: UCRT64
+          path-type: inherit
+          update: false
+          cache: false
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-python
+            mingw-w64-ucrt-x86_64-sqlite3
+            gzip
+            diffutils
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: pion
+        with:
+          path: .pion/out
+          key: windows-validation-pion-vs2022-${{ runner.arch }}-${{ env.PION_REV }}
+      - name: Bootstrap Pion
+        if: steps.pion.outputs.cache-hit != 'true'
+        shell: msys2 {0}
+        working-directory: .pion
+        run: sh scripts/test-windows.sh --bootstrap-only
+      - name: Restore the pinned Windows Farview helper
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: helper
+        with:
+          path: build/farview-stage
+          key: farview-release-helper-${{ runner.os }}-${{ runner.arch }}-${{ env.FARVIEW_REV }}-${{ hashFiles('scripts/release/*farview-windows*') }}
+      - name: Bootstrap the pinned Farview compiler
+        if: steps.helper.outputs.cache-hit != 'true'
+        shell: msys2 {0}
+        run: |
+          bash scripts/release/fetch-source.sh AFK-surf/farview "$FARVIEW_REV" build/farview
+          bash scripts/release/fetch-source.sh AFK-surf/pion "$FARVIEW_PION_REV" build/farview-pion
+          bash scripts/release/bootstrap-farview-windows.sh build/farview-pion
+      - name: Build pinned Farview helper
+        if: steps.helper.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: scripts/release/build-farview-windows.ps1 -SourceDir build/farview -Toolchain build/farview-pion -Destination build/farview-stage
+      - name: Package Windows desktop and CLI
+        shell: msys2 {0}
+        run: |
+          python3 scripts/release/distribution.py release-key
+          bash scripts/release/package-windows.sh "$PWD/.pion" "$PWD/build/farview-stage" "$PWD/build/release"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: droppass-Windows-X64
+          path: build/release/
+          if-no-files-found: error
+
+  publish:
+    needs: [unix-release, windows-release, server-and-web]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Prepare release signer
+        run: |
+          python3 scripts/release/distribution.py release-key
+          bash scripts/release/fetch-source.sh AFK-surf/pion "$PION_REV" build/pion
+          bash scripts/bootstrap-pion.sh build/pion
+          export PION_SRC="$PWD/build/pion"
+          export PION_QBE="$PION_SRC/out/qbe" PION_RT_LIB="$PION_SRC/out/libpionrt.a"
+          "$PION_SRC/out/pionc2" build --release scripts/release/signer -o build/release-signer
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Generate the release manifest and installers
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' apps/vault/pion.toml)
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then version="${GITHUB_REF_NAME#v}"; fi
+          python3 scripts/release/distribution.py manifest "$version" release-assets
+      - name: Sign the release manifest
+        env:
+          DROPPASS_RELEASE_SIGNING_SEED_B64: ${{ secrets.DROPPASS_RELEASE_SIGNING_SEED_B64 }}
+        run: |
+          : "${DROPPASS_RELEASE_SIGNING_SEED_B64:?missing the release signing seed}"
+          build/release-signer release-assets/latest.json release-assets/latest.json.sig
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: github.ref_type != 'tag'
+        with:
+          name: droppass-signed-distribution
+          path: release-assets/
+          if-no-files-found: error
+      - name: Publish tag assets
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft >/dev/null; then
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --draft
+          fi
+          if [[ "$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" == true ]]; then
+            gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber release-assets/*
+            gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false
+          else
+            existing="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
+            for asset in release-assets/*; do
+              if ! grep -Fxq "${asset##*/}" <<< "$existing"; then
+                echo "Published release is missing ${asset##*/}" >&2
+                exit 1
+              fi
+            done
+          fi

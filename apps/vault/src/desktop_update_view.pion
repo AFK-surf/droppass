@@ -1,0 +1,63 @@
+import "signals"
+import "ui"
+import "view"
+
+#derive(Eq)
+enum DesktopUpdateNotice {
+  Offer(DesktopUpdate)
+  Downloading
+  Finished(Result[(String, Bool), String])
+}
+
+#render_thread
+fn desktop_update_notice(
+  parent : view::View, worker : ui::Worker[AppCommand, AppEvent],
+  notice : signals::Signal[Option[DesktopUpdateNotice]],
+) -> Unit {
+  let close = fn() { if notice.untracked() is Some(.Downloading) { return }; notice.set(None) }
+  desktop_modal(parent, "software update", close, fn() { false }, fn(overlay : view::View) {
+    <ui::Col in={overlay} width_by={fn() { Some(min_d(420.0, overlay.window_w() - 24.0)) }}
+      pad={20.0} gap={16.0} radius={8.0} bg_by={legacy_elevated} ref_view={fn(card : view::View) {
+        settings_card_border(card)
+        let _ = card.says(view::Live::Is(Some(view::said(.Dialog, label="Software Update")))).on_press(fn() {})
+        <DesktopText in={card} text="Software Update" size={18.0} weight={600} />
+        card.switch_by(fn() {
+          match notice.get() {
+            None => ""
+            Some(.Offer(update)) => update.version
+            Some(.Downloading) => "downloading"
+            Some(.Finished(_)) => "finished"
+          }
+        }, fn(section : view::View, _ : String) {
+          let _ = section.gap(view::Live::Is(12.0))
+          match notice.untracked() {
+            Some(.Offer(update)) => {
+              <DesktopText in={section} text={"Droppass " + update.version + " is available."} wrap />
+              <ui::Row in={section} gap={8.0} ref_view={fn(buttons : view::View) {
+                let _ = desktop_button(buttons, "Later", close)
+                let _ = desktop_button(buttons, "Download", fn() {
+                  if notice.untracked() is Some(.Offer(current)) && current == update {
+                    notice.set(Some(.Downloading))
+                    let _ = worker.send(.DownloadUpdate(update))
+                  }
+                }, primary=true)
+              }} />
+            }
+            Some(.Downloading) => {
+              <DesktopText in={section} text="Downloading and verifying the update…" wrap />
+            }
+            Some(.Finished(result)) => {
+              let message = match result {
+                Ok((_, true)) => "The update is verified. Open the downloaded package to install it, then reopen Droppass."
+                Ok((path, false)) => "The update is verified. Open the package at " + path + " to install it, then reopen Droppass."
+                Err(error) => error
+              }
+              <DesktopText in={section} text={message} wrap />
+              let _ = desktop_button(section, "Done", close, primary=true)
+            }
+            None => ()
+          }
+        })
+    }} />
+  })
+}

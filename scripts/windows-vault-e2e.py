@@ -1,4 +1,4 @@
-"""Run the ordinary desktop approval integration using the Windows SDK."""
+"""Prepare the Windows SDK for desktop validation or packaging."""
 import os
 from pathlib import Path
 import shutil
@@ -43,7 +43,14 @@ if fetch is None:
     raise SystemExit(f"WebView2 setup script missing from resolved dependency cache {cache}")
 bash = subprocess.check_output(["where.exe", "bash.exe"], text=True).splitlines()[0]
 subprocess.run([bash, fetch], cwd=fetch.parent, env=env, check=True)
-subprocess.run(
-    [pionc, "test", "apps/vault", "--filter", "native CLI to Invar approval and SQLite vault"],
-    env=env, check=True,
-)
+if env.get("DROPPASS_WINDOWS_OUTPUT"):
+    env["DROPPASS_WINDOWS_RUNTIME_DIR"] = str(ucrt / "bin")
+    subprocess.run(
+        [bash, "scripts/release/package-desktop.sh", env["DROPPASS_WINDOWS_HELPER_DIR"],
+         env["DROPPASS_WINDOWS_OUTPUT"]], env=env, check=True,
+    )
+else:
+    subprocess.run(
+        [pionc, "test", "apps/vault", "--filter", "native CLI to Invar approval and SQLite vault"],
+        env=env, check=True,
+    )
