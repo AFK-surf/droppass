@@ -218,6 +218,11 @@ register. Repeated uses of the same setting in one file share a row.
 | `.github/workflows/release.yml` | `msys2/setup-msys2 3c51bf698df1e37b2261f53cb67797b97761185c` | Immutable UCRT64 setup action shared with manual Windows validation. |
 | `.github/workflows/release.yml` | `actions/cache/restore 0057852bfaa89a56745cba8c7296529d2fc39830` | Restore the Windows compiler prepared by manual validation. |
 | `apps/vault/src/desktop_update.pion` | `max_body_bytes core` | Use the shared 64 KiB manifest limit and the ML-DSA-87 signature size. |
+| `.github/workflows/release.yml` | `timeout-minutes 10` | Bounds the manual Windows package download, OCR setup and approval smoke test. |
+| `scripts/release/windows-package-acceptance.py` | `timeout 8` | Bounds one OCR attempt against an isolated window screenshot. |
+| `scripts/release/windows-package-acceptance.py` | `deadline 35` | Bounds the wait for a visible control during startup and approval. |
+| `scripts/release/windows-package-acceptance.py` | `timeout 15` | Bounds a packaged CLI request after the fixture has supplied its required UI input. |
+| `scripts/release/windows-package-acceptance.py` | `timeout 10` | Bounds the wait for the fixture desktop to exit after termination. |
 | `.github/workflows/release.yml` | `actions/download-artifact d3f86a106a0bac45b974a628896c90dbdf5c8093` | Immutable action to collect the completed release artifacts. |
 
 The single-instance integration fixture uses 6,000,000 plaintext fixture bytes
