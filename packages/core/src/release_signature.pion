@@ -22,6 +22,18 @@ pub fn sign_release_manifest(manifest : Bytes, seed : Bytes, entropy : Bytes) ->
   guard mldsa87::keygen(seed) is Ok((derived, secret_key)) && derived == public_key else {
     return Err("The signing seed does not match the build-time release public key")
   }
+  sign_manifest_with_key(manifest, secret_key, public_key, entropy)
+}
+
+pub fn sign_dry_run_manifest(manifest : Bytes, seed : Bytes, entropy : Bytes) -> Result[(Bytes, Bytes), String] {
+  guard mldsa87::keygen(seed) is Ok((public_key, secret_key)) else { return Err("Invalid dry-run seed") }
+  let signature = sign_manifest_with_key(manifest, secret_key, public_key, entropy)?
+  Ok((public_key, signature))
+}
+
+fn sign_manifest_with_key(
+  manifest : Bytes, secret_key : Bytes, public_key : Bytes, entropy : Bytes,
+) -> Result[Bytes, String] {
   if manifest.length().to_int64() > RELEASE_MANIFEST_MAX_BYTES { return Err("Release manifest exceeds its size limit") }
   match mldsa87::sign_with_rnd(manifest, secret_key, entropy, ctx=RELEASE_SIGN_CONTEXT.to_bytes()) {
     Ok(signature) if verify_release_signature(manifest, signature, public_key) => Ok(signature)

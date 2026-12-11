@@ -7,7 +7,7 @@ const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)");
 const initialTheme = localStorage.getItem("dp-theme") || "";
 const windows = navigator.platform.startsWith("Win");
 const installer = windows
-  ? "https://github.com/AFK-surf/droppass-releases/releases/latest"
+  ? "https://github.com/AFK-surf/droppass/releases/latest"
   : `${installBase}/install.sh`;
 const installCommand = windows ? "" : `curl --proto-redir =https -fsSL ${installer} | bash`;
 host.env = name => {
