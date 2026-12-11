@@ -51,6 +51,7 @@ fn authorization_json(record : core::AuthorizationRecord) -> json::JsonValue {
     json::field("item_name", .JStr(record.item_name)), json::field("fields", .JArr(fields)),
     json::field("expires_at", match record.grant.expires_at { Some(time) => .JInt(time); None => .JNull }),
     json::field("last_used_at", .JInt(record.grant.last_used_at)),
+    json::field("remote", .JBool(record.remote)),
   ])
 }
 
@@ -113,7 +114,7 @@ fn authorization_command(
   if selected.is_empty() { return Err("Select at least one item") }
   let principal = vault_service::ApprovalPrincipal::{
     fingerprint: agent, name: text(request, "name"), description: text(request, "description"),
-    device: "Cloud relay", caller: "", reason: text(request, "reason"),
+    device: "Cloud relay", caller: "", reason: text(request, "reason"), remote: true,
   }
   if operation == "grant-browse-save" {
     vault_service::issue_browse_grant(records, principal, text(selected[0], "grant"), now, minutes)
