@@ -1,15 +1,17 @@
 import { attachVault, decodeBase64, encodeBase64, fetchBlob, queueItem, randomHex, requestVault, watchVault, syncVault } from "./vault-sync.mjs";
 import { createPionRuntime } from "./pion_wasm_rt_web.min.mjs";
-import { claimEncryptedRecord, commitEncryptedRecords, listEncryptedRecords, openEncryptedStore, readEncryptedRecord } from "./encrypted-store.mjs";
+import { claimEncryptedRecord, commitEncryptedRecords, listEncryptedKeys, listEncryptedRecords, openEncryptedStore, readEncryptedRecord } from "./encrypted-store.mjs";
 
 const text = new TextDecoder();
 const utf8 = new TextEncoder();
 const activeKey = ["vault", "active"];
+const catalogKey = ["vault", "catalog"];
 let wasmExports;
 let notificationSocket = null;
 let notificationTimer;
 let idleTimer = null;
 const approvalTimers = new Map();
+const ports = new Set();
 const now = () => Math.floor(Date.now() / 1000);
 const database = openEncryptedStore();
 const runtime = createPionRuntime();
@@ -51,6 +53,16 @@ function currentSession() {
   return sessionEffect("status");
 }
 
+async function ensureSelectedSession(db) {
+  const session = currentSession();
+  if (!session) return false;
+  const active = await readEncryptedRecord(db, activeKey);
+  if (active && text.decode(active) === session.id) return true;
+  wasmExports.lock_vault();
+  await replaceSession();
+  return false;
+}
+
 async function createBootstrap(password) {
   const encoded = utf8.encode(password);
   // 32-byte signing seed, 16-byte salt and 12-byte record nonce.
@@ -67,20 +79,39 @@ async function createBootstrap(password) {
 }
 
 async function status(db) {
+  const catalog = await planCatalog(db, "read");
   const session = currentSession();
-  const active = await readEncryptedRecord(db, activeKey);
+  const selected = session?.id === catalog.active ? session : null;
   return {
-    id: active ? text.decode(active) : null, unlocked: Boolean(session), cloud: Boolean(session?.cloud),
-    syncError: session?.syncError ?? "",
+    id: catalog.active || null, unlocked: Boolean(selected), cloud: Boolean(selected?.cloud),
+    syncError: selected?.syncError ?? "", vaults: catalog.catalog.vaults, settings: catalog.settings,
   };
 }
 
-async function setActive(db, vault, cloud) {
+async function planCatalog(db, kind, args = {}) {
+  const [active, catalog] = await Promise.all([
+    readEncryptedRecord(db, activeKey), readEncryptedRecord(db, catalogKey),
+  ]);
+  return useService("vault_browser_catalog", {
+    kind, active: active ? text.decode(active) : "", catalog: catalog ? JSON.parse(text.decode(catalog)) : null,
+    origin: self.location.origin, ...args,
+  });
+}
+
+function catalogWrites(plan) {
+  return [
+    { key: catalogKey, value: utf8.encode(JSON.stringify(plan.catalog)) },
+    { key: activeKey, value: plan.active ? utf8.encode(plan.active) : null },
+  ];
+}
+
+async function setActive(db, vault, cloud, plan) {
   await commitEncryptedRecords(db, [
     { key: [vault.id, "bootstrap"], value: vault.bootstrap },
     { key: [vault.id, "cloud"], value: cloud ? new Uint8Array([1]) : null },
-    { key: activeKey, value: utf8.encode(vault.id) },
+    ...catalogWrites(plan),
   ]);
+  sessionEffect("preferences", plan.settings);
   await replaceSession(cloud);
 }
 
@@ -154,6 +185,10 @@ async function updateItem(db, command) {
     operation: command.kind, id, ciphertext, draft, value: command.value,
     nonce: nonce(), now: Math.floor(Date.now() / 1000),
   })));
+  await commitItem(db, session, id, result);
+}
+
+async function commitItem(db, session, id, result) {
   const changes = [{ key: [session.id, "items", id], value: decodeBase64(result.ciphertext) }];
   for (const blob of result.blobs) changes.push({
     key: [session.id, "blobs", id, blob.id], value: decodeBase64(blob.ciphertext),
@@ -161,6 +196,34 @@ async function updateItem(db, command) {
   if (result.activity) changes.push(await activityMutation(id, result.activity));
   await queueItem(db, session, id, changes, useService);
   await commitEncryptedRecords(db, changes);
+}
+
+async function runImport(db, owner, onProgress) {
+  const session = currentSession();
+  const rows = await listEncryptedRecords(db, [session.id, "items"]);
+  const processImport = (kind, params = {}) => useService("vault_one_password_import", { kind, owner, ...params });
+  let effect = await processImport("begin", {
+    entries: rows.map(([key, value]) => ({ id: key[2], ciphertext: encodeBase64(value) })),
+  });
+  while (effect.kind === "seal") {
+    onProgress({ event: "state", result: { import_status: { kind: "progress", position: effect.position, total: effect.total } } });
+    const id = randomHex(16);
+    let success = false;
+    try {
+      const result = await processImport("seal", {
+        id, now: now(), nonce: nonce(),
+        fields: Array.from({ length: effect.fields }, () => ({ blob: randomHex(16), nonce: nonce() })),
+      });
+      await commitItem(db, session, id, result);
+      success = true;
+    } catch {
+      // Return the storage outcome to the Pion import iterator, which owns duplicate tracking and the summary.
+    }
+    effect = await processImport("stored", { success });
+  }
+  await processImport("discard");
+  await synchronize(db);
+  return { import_status: effect, items: await listItems(db) };
 }
 
 async function readField(db, command) {
@@ -175,6 +238,17 @@ async function readField(db, command) {
     value = text.decode(await cryptoRecord({ ...request, operation: "read", blob_ciphertext: encodeBase64(encrypted) }));
   }
   return { field: value, item: command.id, key: command.field, destination: command.destination };
+}
+
+async function exportAttachment(db, command) {
+  const session = currentSession();
+  const ciphertext = await readItem(db, command.id);
+  const request = { id: command.id, ciphertext, field: command.field };
+  const effect = await useService("change_record", { ...request, operation: "export-plan" });
+  const encrypted = await fetchBlob(db, session, command.id, effect.blob, verifyBlob);
+  if (!encrypted) throw new Error("Attachment ciphertext not found");
+  const data = await cryptoRecord({ ...request, operation: "export", blob_ciphertext: encodeBase64(encrypted) });
+  return { download: { name: effect.name, data } };
 }
 
 async function deleteItem(db, id) {
@@ -226,7 +300,7 @@ async function idleEffect(event) {
       idleTimer = setTimeout(() => {
         pending = pending.then(() => navigator.locks.request("droppass:storage", () =>
           idleEffect({ kind: "expired", generation: action.generation })))
-          .catch(error => self.postMessage({ event: "error", error: error.message }));
+          .catch(error => publish({ event: "error", error: error.message }));
       }, action.delay);
       return;
     case "lock": publishState(await handle({ kind: "lock" })); return;
@@ -235,19 +309,26 @@ async function idleEffect(event) {
 }
 
 async function replaceSession(cloud = null) {
+  await useService("vault_one_password_import", { kind: "discard" });
   await notificationEffect({ kind: "disable" });
   for (const id of await approvalInbox("clear")) finishApproval(id);
   if (cloud !== null) sessionEffect("commit", { cloud });
   await idleEffect({ kind: "replace" });
 }
 
-function publishState(state) {
-  self.postMessage({ event: "state", result: state });
+function publish(message, except) {
+  for (const port of ports) {
+    if (port !== except) port.postMessage(message);
+  }
+}
+
+function publishState(state, except) {
+  publish({ event: "state", result: state }, except);
 }
 
 function queueHostEffect(effect) {
   pending = pending.then(() => navigator.locks.request("droppass:storage", effect))
-    .catch(error => self.postMessage({ event: "error", error: error.message }));
+    .catch(error => publish({ event: "error", error: error.message }));
 }
 
 async function notificationEffect(event) {
@@ -271,6 +352,10 @@ async function notificationEffect(event) {
       void watchVault(sessionEffect("transport"), controller.signal, notification => queueHostEffect(async () => {
         if (controller.signal.aborted) return;
         const db = await database;
+        if (!await ensureSelectedSession(db)) {
+          publishState(await status(db));
+          return;
+        }
         const event = JSON.parse(text.decode(await invokeCrypto("vault_notification_message", utf8.encode(notification))
           .catch(error => { controller.abort(); throw error; })));
         if (event.kind === "approval") await receiveApproval(db, event.id);
@@ -316,7 +401,7 @@ async function approvalInbox(kind, fields = {}) {
 function finishApproval(id) {
   clearTimeout(approvalTimers.get(id));
   approvalTimers.delete(id);
-  self.postMessage({ event: "finished", id });
+  publish({ event: "finished", id });
 }
 
 async function receiveApproval(db, id) {
@@ -345,7 +430,7 @@ async function receiveApproval(db, id) {
   approvalTimers.set(id, setTimeout(() => queueHostEffect(async () => {
     if (await approvalInbox("expire", { id })) finishApproval(id);
   }), dispatch.delay));
-  if (dispatch.event) self.postMessage(dispatch.event);
+  if (dispatch.event) publish(dispatch.event);
   if (dispatch.answer) await answerApproval(db, dispatch.answer, dispatch.reuse);
 }
 
@@ -357,8 +442,10 @@ async function answerApproval(db, command, reuse = false) {
   const approval = effect.payload;
   const { wire } = approval;
   const rows = effect.read_records ? await listEncryptedRecords(db, [session.id, "items"]) : [];
+  const currentGrants = await readEncryptedRecord(db, [session.id, "grants"]);
   const decision = JSON.parse(text.decode(await invokeCrypto("validate_browser_decision", utf8.encode(JSON.stringify({
-    approval, command, reuse, entries: rows.map(([key, value]) => ({ id: key[2], ciphertext: encodeBase64(value) })),
+    approval, command, reuse, now: now(), grants: currentGrants ? encodeBase64(currentGrants) : "",
+    entries: rows.map(([key, value]) => ({ id: key[2], ciphertext: encodeBase64(value) })),
   })))));
   const { grant, audit, blobs = [], ...proof } = decision;
   const args = {
@@ -373,8 +460,9 @@ async function answerApproval(db, command, reuse = false) {
   const sealed = await invokeCrypto("answer_approval", utf8.encode(JSON.stringify(args)));
   if (grant) {
     const grantWrite = await approvalGrant(db, grant);
-    const activity = await activityMutation(audit.item, audit.action, audit.fields);
-    await commitEncryptedRecords(db, [grantWrite, activity]);
+    const writes = [grantWrite];
+    if (audit) writes.push(await activityMutation(audit.item, audit.action, audit.fields));
+    await commitEncryptedRecords(db, writes);
     publishState(await manageAuthorizations(db, { kind: "grant-list" }));
   }
   await requestVault(session.id, "/approvals/" + command.id + "/response", {
@@ -383,8 +471,6 @@ async function answerApproval(db, command, reuse = false) {
 }
 
 async function openVault(db, command, readActive) {
-  wasmExports.lock_vault();
-  await replaceSession();
   // Loading the active pointer and cloud marker is an IndexedDB host read.
   let id = command.id || "";
   let cloud = false;
@@ -417,24 +503,57 @@ async function openVault(db, command, readActive) {
       method: "PUT", bearer: vault.bearer, body: { bootstrap: encodeBase64(vault.bootstrap) },
     });
   }
-  if (plan.persist) await setActive(db, vault, plan.cloud);
-  else await replaceSession(plan.cloud);
+  if (plan.persist) {
+    const catalog = await planCatalog(db, "install", { id: vault.id, name: command.name });
+    await setActive(db, vault, plan.cloud, catalog);
+  } else {
+    const catalog = await planCatalog(db, "read");
+    sessionEffect("preferences", catalog.settings);
+    await replaceSession(plan.cloud);
+  }
   if (!plan.synchronize) return status(db);
   await synchronize(db);
   return { ...(await status(db)), items: await listItems(db) };
 }
 
-async function handle(command) {
+async function handle(command, onProgress) {
   await cryptoModule;
   const db = await database;
+  await ensureSelectedSession(db);
   const effect = await useService("vault_command_effect", { kind: command.kind });
   switch (effect) {
     case "touch":
       await idleEffect({ kind: "touch" });
       return { ignored: true };
-    case "load":
-      sessionEffect("load", command);
+    case "load": {
+      const catalog = await planCatalog(db, "read");
+      sessionEffect("load", { ...command, ...catalog.settings });
+      const state = await status(db);
+      return state.unlocked ? { ...state, items: await listItems(db) } : state;
+    }
+    case "preferences":
+    case "rename":
+    case "switch":
+    case "delete-remote":
+    case "remove": {
+      const plan = await planCatalog(db, effect === "delete-remote" ? "remove" : effect, {
+        id: command.id, name: command.name, confirmation: command.confirmation, preferences: command.preferences,
+      });
+      if (effect === "delete-remote") {
+        const { id, bearer } = currentSession();
+        await requestVault(id, "", { method: "DELETE", bearer, missingIsEmpty: true });
+      }
+      const removedKeys = plan.removed ? await listEncryptedKeys(db, [plan.removed]) : [];
+      await commitEncryptedRecords(db, [...catalogWrites(plan), ...removedKeys.map(key => ({ key, value: null }))]);
+      sessionEffect("preferences", plan.settings);
+      if (effect === "switch" || plan.removed) {
+        wasmExports.lock_vault();
+        await replaceSession();
+      } else if (effect === "preferences") {
+        await idleEffect({ kind: "touch" });
+      }
       return status(db);
+    }
     case "open":
       return openVault(db, command, false);
     case "open-saved":
@@ -459,6 +578,8 @@ async function handle(command) {
       return { ignored: true };
     case "read":
       return readField(db, command);
+    case "export":
+      return exportAttachment(db, command);
     case "activity":
       return listActivity(db, command.id);
     case "authorizations":
@@ -469,6 +590,13 @@ async function handle(command) {
     case "erase":
       await deleteItem(db, command.id);
       break;
+    case "import-preview":
+      return { import_status: await useService("vault_one_password_import", { ...command, kind: "preview" }) };
+    case "import-apply":
+      return runImport(db, command.owner, onProgress);
+    case "import-discard":
+      await useService("vault_one_password_import", { kind: "discard", owner: command.owner });
+      return { import_status: { kind: "choose" } };
     case "sync":
       break;
     default:
@@ -478,17 +606,47 @@ async function handle(command) {
   return { ...(await status(db)), items: await listItems(db) };
 }
 
-// Serialize mutations even when a command awaits IndexedDB or module startup.
+// One serialized vault session serves every port. Replies, decrypted field
+// values and downloads return only to the port that requested them.
 let pending = Promise.resolve();
-self.onmessage = ({ data }) => {
-  pending = pending.then(async () => {
-    try {
-      const result = await navigator.locks.request("droppass:storage", () => handle(data));
-      await notificationEffect({ kind: "refresh" });
-      self.postMessage({ request: data.request, result });
-    } catch (error) {
-      wasmExports?.discard_staged_vault();
-      self.postMessage({ request: data.request, error: error.message });
+let nextPort = 0;
+self.onconnect = ({ ports: [port] }) => {
+  const owner = ++nextPort;
+  ports.add(port);
+  const disconnect = () => {
+    if (!ports.delete(port)) return;
+    port.close();
+    queueHostEffect(() => useService("vault_one_password_import", { kind: "discard", owner }));
+  };
+  port.addEventListener("close", disconnect);
+  port.onmessage = ({ data }) => {
+    if (data.disconnect) {
+      disconnect();
+      return;
     }
-  });
+    pending = pending.then(async () => {
+      try {
+        const result = await navigator.locks.request("droppass:storage", () => handle({ ...data, owner }, event => port.postMessage(event)));
+        await notificationEffect({ kind: "refresh" });
+        if (ports.size > 1 && data.kind !== "load" && (Object.hasOwn(result, "unlocked") || Array.isArray(result.items))) {
+          const db = await database;
+          const state = Object.hasOwn(result, "unlocked") ? result : await status(db);
+          const items = result.items ?? (state.unlocked ? await listItems(db) : []);
+          const { id, unlocked, cloud, syncError, vaults, settings } = state;
+          publishState({ id, unlocked, cloud, syncError, vaults, settings, items }, port);
+        }
+        port.postMessage({ request: data.request, result });
+        if (data.kind === "load") {
+          for (const event of await approvalInbox("prompts")) port.postMessage(event);
+        }
+      } catch (error) {
+        wasmExports?.discard_staged_vault();
+        if (data.kind === "import-preview" || data.kind === "import-apply") {
+          port.postMessage({ request: data.request, result: { import_status: { kind: "error", message: error.message } } });
+        } else {
+          port.postMessage({ request: data.request, error: error.message });
+        }
+      }
+    });
+  };
 };

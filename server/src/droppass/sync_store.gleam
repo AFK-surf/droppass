@@ -3,18 +3,20 @@
 
 import droppass/sync_blob_store
 import droppass/sync_codec.{
-  type SnapshotData, type VaultHead, SnapshotData, SnapshotRecord, VaultHead,
+  type SnapshotData, type VaultHead, DeletedHead, LiveHead, SnapshotData, SnapshotRecord, VacantHead, VaultHead,
 }
 import droppass/sync_state.{
   type Candidate, type Conflict, type Mutation, Candidate, Snapshot,
 }
 import gleam/bit_array
+import gleam/crypto
 import gleam/dict
 import gleam/int
 import gleam/json
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
+import gleam/string
 import open_loop/storage/port.{type Storage, type StorageError}
 
 
@@ -25,6 +27,8 @@ pub type SyncError {
   InvalidCursor
   MissingBlob
   ReusedOperation
+  VaultDeleted
+  Unauthorized
 }
 
 pub type Appended {
@@ -40,8 +44,9 @@ pub type Pull {
   )
 }
 
-pub fn pull(storage: Storage, vault: String, after: Int) -> Result(Pull, SyncError) {
-  use #(head, _) <- result.try(read_head(storage, vault))
+pub fn pull(storage: Storage, vault: String, generation: String, after: Int) -> Result(Pull, SyncError) {
+  use #(head, _) <- result.try(read_generation(storage, vault, generation))
+  let objects = object_namespace(vault, generation)
   let committed = head.state.sequence
   case after < 0 || after > committed {
     True -> Error(InvalidCursor)
@@ -50,7 +55,7 @@ pub fn pull(storage: Storage, vault: String, after: Int) -> Result(Pull, SyncErr
       case head.state.snapshot {
         Some(Snapshot(id, through, _)) if after < through -> {
           use object <- result.try(
-            storage.read_object(snapshot_path(vault, id))
+            storage.read_object(snapshot_path(objects, id))
             |> result.map_error(Backend),
           )
           use text <- result.try(
@@ -65,7 +70,7 @@ pub fn pull(storage: Storage, vault: String, after: Int) -> Result(Pull, SyncErr
         }
         _ -> {
           let next = after + 1
-          use candidate <- result.map(read_candidate(storage, vault, next))
+          use candidate <- result.map(read_candidate(storage, objects, generation, next))
           Pull(committed, next, None, [candidate])
         }
       }
@@ -78,12 +83,20 @@ pub fn create(
   bootstrap: BitArray,
   verifier: BitArray,
 ) -> Result(Nil, SyncError) {
-  storage.put_if_none_match(
-    head_path(vault),
-    sync_codec.encode_head(VaultHead(sync_state.empty(), bootstrap, verifier)),
-  )
-  |> result.map(fn(_) { Nil })
-  |> result.map_error(Backend)
+  let generation = crypto.strong_random_bytes(16) |> bit_array.base16_encode |> string.lowercase
+  let key = head_path(vault)
+  let head = sync_codec.encode_head(VaultHead(sync_state.empty(), bootstrap, verifier, generation))
+  let publication = case storage.put_if_none_match(key, head) {
+    Error(port.PreconditionFailed) -> {
+      use current <- result.try(storage.read_object(key))
+      case sync_codec.decode_stored_head(current.bytes) {
+        Ok(VacantHead) -> storage.put_if_match(key, current.etag, head)
+        _ -> Error(port.PreconditionFailed)
+      }
+    }
+    other -> other
+  }
+  publication |> result.replace(Nil) |> result.map_error(Backend)
 }
 
 pub fn read_head(
@@ -93,24 +106,41 @@ pub fn read_head(
   use object <- result.try(
     storage.read_object(head_path(vault)) |> result.map_error(Backend),
   )
-  use head <- result.map(
-    sync_codec.decode_head(object.bytes) |> result.map_error(InvalidObject),
-  )
-  #(head, object.etag)
+  use head <- result.try(sync_codec.decode_stored_head(object.bytes) |> result.map_error(InvalidObject))
+  case head {
+    LiveHead(value) -> Ok(#(value, object.etag))
+    DeletedHead(_, _) -> Error(VaultDeleted)
+    VacantHead -> Error(Backend(port.NotFound))
+  }
+}
+
+fn read_generation(storage: Storage, vault: String, generation: String) -> Result(#(VaultHead, String), SyncError) {
+  use #(head, etag) <- result.try(read_head(storage, vault))
+  case head.generation == generation {
+    True -> Ok(#(head, etag))
+    False -> Error(VaultDeleted)
+  }
+}
+
+pub fn object_namespace(vault: String, generation: String) -> String {
+  vault <> "/objects/" <> generation
 }
 
 pub fn append(
   storage: Storage,
   vault: String,
+  generation: String,
   after: Int,
   operation: String,
   mutations: List(Mutation),
   notified: fn(Int, Bool) -> Nil,
 ) -> Result(Appended, SyncError) {
-  use #(head, etag) <- result.try(read_head(storage, vault))
+  use #(head, etag) <- result.try(read_generation(storage, vault, generation))
+  let objects = object_namespace(vault, generation)
   use existing <- result.try(find_operation(
     storage,
-    vault,
+    objects,
+    generation,
     after,
     head.state.sequence,
     operation,
@@ -126,14 +156,14 @@ pub fn append(
           operation,
           mutations,
         )
-      let encoded = sync_codec.candidate_json(candidate) |> sync_codec.bytes
+      let encoded = sync_codec.stored_candidate(candidate, generation)
       use next <- result.try(
         sync_state.append(head.state, candidate, bit_array.byte_size(encoded))
         |> result.map_error(Conflict),
       )
-      use _ <- result.try(validate_blob_links(storage, vault, mutations))
+      use _ <- result.try(validate_blob_links(storage, objects, mutations))
       let sequence = next.sequence
-      let key = log_path(vault, sequence)
+      let key = log_path(objects, sequence)
       case storage.put_if_none_match(key, encoded) {
         Ok(_) -> {
           case
@@ -141,18 +171,21 @@ pub fn append(
           {
             Ok(_) -> {
               notified(sequence, sync_state.snapshot_due(next))
-              delete_committed_blobs(storage, vault, mutations)
+              delete_committed_blobs(storage, objects, mutations)
               Ok(Appended(sequence, sequence))
             }
-            Error(Backend(port.PreconditionFailed)) ->
+            Error(Backend(port.PreconditionFailed)) -> {
+              clean_retired_object(storage, vault, generation, key)
               append(
                 storage,
                 vault,
+                generation,
                 after,
                 operation,
                 mutations,
                 notified,
               )
+            }
             Error(error) -> Error(error)
           }
         }
@@ -161,7 +194,8 @@ pub fn append(
           // applies exactly the same transition as its original writer.
           use #(reserved, encoded_bytes) <- result.try(read_sized_candidate(
             storage,
-            vault,
+            objects,
+            generation,
             sequence,
           ))
           use helped <- result.try(
@@ -173,10 +207,11 @@ pub fn append(
           {
             Ok(_) -> {
               notified(sequence, sync_state.snapshot_due(helped))
-              delete_committed_blobs(storage, vault, reserved.mutations)
+              delete_committed_blobs(storage, objects, reserved.mutations)
               append(
                 storage,
                 vault,
+                generation,
                 after,
                 operation,
                 mutations,
@@ -187,6 +222,7 @@ pub fn append(
               append(
                 storage,
                 vault,
+                generation,
                 after,
                 operation,
                 mutations,
@@ -201,9 +237,102 @@ pub fn append(
   }
 }
 
-fn find_operation(
+fn clean_retired_object(storage: Storage, vault: String, generation: String, path: String) -> Nil {
+  case read_generation(storage, vault, generation) {
+    Error(VaultDeleted) | Error(Backend(port.NotFound)) -> {
+      let _ = storage.delete(path)
+      Nil
+    }
+    _ -> Nil
+  }
+}
+
+pub fn delete_vault(storage: Storage, vault: String, verifier: BitArray) -> Result(Nil, SyncError) {
+  delete_generation(storage, vault, verifier, None)
+}
+
+fn delete_generation(
   storage: Storage,
   vault: String,
+  verifier: BitArray,
+  expected: Option(String),
+) -> Result(Nil, SyncError) {
+  let key = head_path(vault)
+  use object <- result.try(storage.read_object(key) |> result.map_error(Backend))
+  use decoded <- result.try(sync_codec.decode_stored_head(object.bytes) |> result.map_error(InvalidObject))
+  case decoded {
+    VacantHead -> case expected {
+      Some(_) -> Error(VaultDeleted)
+      None -> Error(Backend(port.NotFound))
+    }
+    DeletedHead(stored, generation) -> {
+      use _ <- result.try(check_deletion(generation, expected, stored, verifier))
+      purge_vault(storage, vault, generation, object.etag)
+    }
+    LiveHead(head) -> {
+      use _ <- result.try(check_deletion(head.generation, expected, head.verifier, verifier))
+      case storage.put_if_match(key, object.etag, sync_codec.deleted_head(verifier, head.generation)) {
+        Ok(etag) -> purge_vault(storage, vault, head.generation, etag)
+        Error(port.PreconditionFailed) -> delete_generation(storage, vault, verifier, Some(head.generation))
+        Error(error) -> Error(Backend(error))
+      }
+    }
+  }
+}
+
+fn check_deletion(
+  generation: String,
+  expected: Option(String),
+  stored: BitArray,
+  verifier: BitArray,
+) -> Result(Nil, SyncError) {
+  case expected {
+    Some(id) if id != generation -> Error(VaultDeleted)
+    _ -> case crypto.secure_compare(verifier, stored) {
+      True -> Ok(Nil)
+      False -> Error(Unauthorized)
+    }
+  }
+}
+
+fn purge_vault(storage: Storage, vault: String, generation: String, etag: String) -> Result(Nil, SyncError) {
+  let head = head_path(vault)
+  use paths <- result.try(vault_objects(storage, "vaults/" <> object_namespace(vault, generation)))
+  use marker <- result.try(storage.read_object(head) |> result.map_error(Backend))
+  case marker.etag == etag {
+    False -> Error(VaultDeleted)
+    True -> {
+      use _ <- result.try(list.try_fold(paths, Nil, fn(_, path) {
+        case storage.delete(path) {
+          Ok(_) | Error(port.NotFound) -> Ok(Nil)
+          Error(error) -> Error(Backend(error))
+        }
+      }))
+      case storage.put_if_match(head, etag, sync_codec.vacant_head(generation)) {
+        Error(port.PreconditionFailed) -> Error(VaultDeleted)
+        other -> result.replace(other, Nil) |> result.map_error(Backend)
+      }
+    }
+  }
+}
+
+fn vault_objects(storage: Storage, prefix: String) -> Result(List(String), SyncError) {
+  use entries <- result.try(storage.list(prefix) |> result.map_error(Backend))
+  list.try_fold(entries, [], fn(paths, entry) {
+    case entry.is_dir {
+      False -> Ok([entry.path, ..paths])
+      True -> {
+        use children <- result.map(vault_objects(storage, entry.path))
+        list.append(children, paths)
+      }
+    }
+  })
+}
+
+fn find_operation(
+  storage: Storage,
+  objects: String,
+  generation: String,
   after: Int,
   through: Int,
   operation: String,
@@ -212,13 +341,14 @@ fn find_operation(
   case after < 0 || after > through {
     True -> Error(InvalidCursor)
     False ->
-      find_committed(storage, vault, after + 1, through, operation, mutations)
+      find_committed(storage, objects, generation, after + 1, through, operation, mutations)
   }
 }
 
 fn find_committed(
   storage: Storage,
-  vault: String,
+  objects: String,
+  generation: String,
   sequence: Int,
   through: Int,
   operation: String,
@@ -227,14 +357,15 @@ fn find_committed(
   case sequence > through {
     True -> Ok(None)
     False -> {
-      use committed <- result.try(read_candidate(storage, vault, sequence))
+      use committed <- result.try(read_candidate(storage, objects, generation, sequence))
       case committed.operation == operation, committed.mutations == mutations {
         True, True -> Ok(Some(sequence))
         True, False -> Error(ReusedOperation)
         False, _ ->
           find_committed(
             storage,
-            vault,
+            objects,
+            generation,
             sequence + 1,
             through,
             operation,
@@ -247,26 +378,28 @@ fn find_committed(
 
 pub fn read_candidate(
   storage: Storage,
-  vault: String,
+  objects: String,
+  generation: String,
   sequence: Int,
 ) -> Result(Candidate, SyncError) {
-  read_sized_candidate(storage, vault, sequence) |> result.map(fn(row) { row.0 })
+  read_sized_candidate(storage, objects, generation, sequence) |> result.map(fn(row) { row.0 })
 }
 
 fn read_sized_candidate(
   storage: Storage,
-  vault: String,
+  objects: String,
+  generation: String,
   sequence: Int,
 ) -> Result(#(Candidate, Int), SyncError) {
   use object <- result.try(
-    storage.read_object(log_path(vault, sequence)) |> result.map_error(Backend),
+    storage.read_object(log_path(objects, sequence)) |> result.map_error(Backend),
   )
   use text <- result.try(
     bit_array.to_string(object.bytes)
     |> result.replace_error(InvalidObject("invalid log encoding")),
   )
   use candidate <- result.try(
-    json.parse(text, sync_codec.candidate_decoder())
+    json.parse(text, sync_codec.stored_candidate_decoder(generation))
     |> result.replace_error(InvalidObject("invalid log candidate")),
   )
   case candidate.predecessor + 1 == sequence {
@@ -298,8 +431,8 @@ fn delete_committed_blobs(storage: Storage, vault: String, mutations: List(Mutat
   })
 }
 
-pub fn compact(storage: Storage, vault: String, snapshot_id: String) -> Result(Int, SyncError) {
-  use #(head, etag) <- result.try(read_head(storage, vault))
+pub fn compact(storage: Storage, vault: String, generation: String, snapshot_id: String) -> Result(Int, SyncError) {
+  use #(head, etag) <- result.try(read_generation(storage, vault, generation))
   compact_head(storage, vault, snapshot_id, head, etag, False)
 }
 
@@ -316,11 +449,12 @@ fn compact_head(
   etag: String, only_if_smaller: Bool,
 ) -> Result(Int, SyncError) {
   let sequence = head.state.sequence
+  let objects = object_namespace(vault, head.generation)
   let references =
     list.group(dict.to_list(head.state.records), fn(row) { row.1.sequence })
   use entries <- result.try(
     list.try_fold(dict.to_list(references), [], fn(found, group) {
-      use source <- result.try(read_candidate(storage, vault, group.0))
+      use source <- result.try(read_candidate(storage, objects, head.generation, group.0))
       let wanted = dict.from_list(group.1)
       let entries =
         list.filter(source.mutations, fn(mutation) {
@@ -361,8 +495,10 @@ fn publish_snapshot(
   etag: String, object: BitArray, encoded_bytes: Int,
 ) -> Result(Int, SyncError) {
   let sequence = head.state.sequence
+  let objects = object_namespace(vault, head.generation)
+  let path = snapshot_path(objects, snapshot_id)
   use _ <- result.try(
-    storage.put_if_none_match(snapshot_path(vault, snapshot_id), object)
+    storage.put_if_none_match(path, object)
     |> result.map_error(Backend),
   )
   let state =
@@ -371,9 +507,16 @@ fn publish_snapshot(
       snapshot: Some(Snapshot(snapshot_id, sequence, encoded_bytes)),
       replay_bytes: 0,
     )
-  use _ <- result.map(publish(storage, vault, etag, VaultHead(..head, state:)))
-  sync_blob_store.delete_tombstoned(storage, vault, state.tombstones)
-  sequence
+  case publish(storage, vault, etag, VaultHead(..head, state:)) {
+    Ok(_) -> {
+      sync_blob_store.delete_tombstoned(storage, objects, state.tombstones)
+      Ok(sequence)
+    }
+    Error(error) -> {
+      clean_retired_object(storage, vault, head.generation, path)
+      Error(error)
+    }
+  }
 }
 
 fn publish(

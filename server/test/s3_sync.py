@@ -66,7 +66,7 @@ def wait_for_endpoint(port, path, process, log):
             with urlopen(f"http://127.0.0.1:{port}{path}", timeout=1) as response:
                 if response.status == 200:
                     return
-        except (TimeoutError, URLError):
+        except (OSError, URLError):
             time.sleep(0.05)
     raise AssertionError(f"service did not start on port {port}: {log.read_text()[-2000:]}")
 
@@ -88,7 +88,7 @@ def running(args, env, log):
 
 
 class Gate:
-    """Hold a signed head CAS after its immutable object has reached MinIO."""
+    """Hold one selected storage operation before MinIO receives it."""
 
     def __init__(self, target_port):
         self.target_port = target_port
@@ -98,18 +98,22 @@ class Gate:
         self.discard = False
         self.status = None
 
-    def hold(self, path):
+    def hold(self, path, method="PUT", condition="If-Match", body_has=None):
         self.paused.clear()
         self.release.clear()
         self.pause_on = path
+        self.method = method
+        self.condition = condition
+        self.body_has = body_has
         self.discard = False
         self.status = None
 
     def forward(self, request, body, headers):
         held = (
-            request.command == "PUT"
-            and request.path == self.pause_on
-            and request.headers.get("If-Match") is not None
+            request.path == self.pause_on
+            and request.command == self.method
+            and (self.condition is None or request.headers.get(self.condition) is not None)
+            and (self.body_has is None or self.body_has in body)
         )
         if held:
             self.pause_on = None
@@ -147,7 +151,7 @@ def proxy(target_port):
             except BrokenPipeError:
                 pass
 
-        do_GET = do_PUT = do_HEAD = forward
+        do_GET = do_PUT = do_HEAD = do_DELETE = forward
 
         def log_message(self, *_):
             pass
@@ -200,6 +204,15 @@ def wait_snapshot(call, through):
             return data
         assert time.monotonic() < deadline, f"no snapshot through {through}"
         time.sleep(0.05)
+
+
+def vault_generation(minio, bucket, vault):
+    response = minio.get_object(bucket, f"vaults/{vault}/head")
+    try:
+        return json.load(response)["generation"]
+    finally:
+        response.close()
+        response.release_conn()
 
 
 def scenario(binary, minio_binary, directory, native_vault_repo=None, redis_url=None, large_blob=False, single_instance=False):
@@ -272,7 +285,13 @@ def scenario(binary, minio_binary, directory, native_vault_repo=None, redis_url=
         bootstrap = bootstrap_for(endpoint)
         invalid = bootstrap_for("/" + secrets.token_hex(16))
         assert call(peer, method="PUT", data=invalid) == (400, {"error": "invalid_bootstrap"})
-        assert call(peer, method="PUT", data=bootstrap) == (201, {"sequence": 0})
+        gate.hold(key, condition="If-None-Match")
+        first_registration = pool.submit(call, writer, "", "PUT", bootstrap)
+        assert gate.paused.wait(20), "first registration did not use If-None-Match"
+        gate.release.set()
+        assert first_registration.result(timeout=20) == (201, {"sequence": 0})
+        generation = vault_generation(minio, bucket, vault)
+        objects = f"vaults/{vault}/objects/{generation}"
         assert request(peer, endpoint + "/bootstrap") == (200, bootstrap)
         assert request(peer, endpoint + "/pull?after=0")[0] == 401
 
@@ -284,7 +303,7 @@ def scenario(binary, minio_binary, directory, native_vault_repo=None, redis_url=
         gate.hold(key)
         crashed = pool.submit(call, writer, "/append", "POST", crash)
         assert gate.paused.wait(20), "writer never reached its head CAS"
-        assert minio.stat_object(bucket, f"vaults/{vault}/log/1").size > 0
+        assert minio.stat_object(bucket, f"{objects}/log/1").size > 0
         assert call(peer, "/pull?after=0") == (200, {
             "head": 0, "through": 0, "snapshot": None, "changes": [],
         })
@@ -353,7 +372,7 @@ def scenario(binary, minio_binary, directory, native_vault_repo=None, redis_url=
             assert call(writer, "/append", "POST", stale) == (409, {"error": "tombstoned"})
         assert call(peer, blob_route, "PUT", payload) == (409, {"error": "tombstoned"})
         assert call(peer, blob_route) == (410, {"error": "tombstoned"})
-        erased_key = f"vaults/{vault}/blob/{item}/{digest}"
+        erased_key = f"{objects}/blob/{item}/{digest}"
         wait_deleted_object(minio, bucket, erased_key)
 
         # Model an upload that reached storage after the first cleanup and
@@ -369,6 +388,99 @@ def scenario(binary, minio_binary, directory, native_vault_repo=None, redis_url=
         else:
             assert after_delete["snapshot"]["tombstones"][item] == 6
         print("S3 tombstone rejected offline writes and removed the encrypted object", flush=True)
+
+        gate.hold(f"/{bucket}/{objects}/log/1", method="DELETE", condition=None)
+        deleting = pool.submit(call, writer, "", "DELETE")
+        assert gate.paused.wait(20), "vault deletion did not reach the cleanup phase"
+        assert call(peer, "/pull?after=0") == (410, {"error": "vault_deleted"})
+        assert call(peer, method="PUT", data=bootstrap) == (410, {"error": "vault_deleted"})
+        assert request(peer, endpoint, "DELETE", token=base64.b64encode(secrets.token_bytes(32)).decode())[0] == 401
+        gate.discard = True
+        gate.release.set()
+        assert deleting.result(timeout=20) == (503, {"error": "storage_unavailable"})
+        assert call(peer, method="DELETE") == (204, None)
+        assert call(peer, "/pull?after=0") == (404, {"error": "not_found"})
+        head_key = f"vaults/{vault}/head"
+        remaining = list(minio.list_objects(bucket, prefix=f"vaults/{vault}/", recursive=True))
+        assert [entry.object_name for entry in remaining] == [head_key]
+
+        gate.hold(key)
+        competing_registration = pool.submit(call, writer, "", "PUT", bootstrap)
+        assert gate.paused.wait(20), "re-registration did not use If-Match on the vacant head"
+        assert call(peer, method="PUT", data=bootstrap) == (201, {"sequence": 0})
+        retired = vault_generation(minio, bucket, vault)
+        gate.release.set()
+        assert competing_registration.result(timeout=20) == (200, {"sequence": 0})
+        assert gate.status == 412
+        assert vault_generation(minio, bucket, vault) == retired
+        print("S3 uses If-None-Match for first registration and If-Match for re-registration", flush=True)
+        assert retired != generation
+        late_item = secrets.token_hex(16)
+        old_key = f"vaults/{vault}/objects/{retired}/log/1"
+        gate.hold(f"/{bucket}/{old_key}", condition="If-None-Match")
+        late = pool.submit(call, writer, "/append", "POST", operation(0, [put(late_item, 1, "retired ciphertext")]))
+        assert gate.paused.wait(20), "old writer did not reach its immutable PUT"
+        assert call(peer, method="DELETE") == (204, None)
+        assert call(peer, method="PUT", data=bootstrap) == (201, {"sequence": 0})
+        generation = vault_generation(minio, bucket, vault)
+        assert generation != retired
+        gate.release.set()
+        assert late.result(timeout=20) == (410, {"error": "vault_deleted"})
+        wait_deleted_object(minio, bucket, old_key)
+        assert call(peer, "/pull?after=0") == (200, {"head": 0, "through": 0, "snapshot": None, "changes": []})
+
+        conflicting = f"vaults/{vault}/objects/{generation}/log/1"
+        candidate = {"predecessor": 0, "previous_operation": None,
+                     **operation(0, [put(late_item, 1, "retired ciphertext")])}
+        forged_candidate = json.dumps({"generation": retired, "candidate": candidate}).encode()
+        minio.put_object(bucket, conflicting, BytesIO(forged_candidate), len(forged_candidate))
+        fresh_operation = operation(0, [put(item, 2, "new generation ciphertext")])
+        assert call(peer, "/append", "POST", fresh_operation) == (503, {"error": "storage_unavailable"})
+        minio.remove_object(bucket, conflicting)
+        assert call(peer, "/append", "POST", fresh_operation) == (200, {"sequence": 1, "head": 1})
+        assert call(peer, "/pull?after=0")[1]["changes"][0]["operation"] == fresh_operation["operation"]
+        print("S3 vault deletion hid the old head and rejected late writers and a foreign-generation candidate", flush=True)
+
+        gate.hold(f"/{bucket}/{head_key}", body_has=b'"deleted"')
+        stale_delete = pool.submit(call, writer, "", "DELETE")
+        assert gate.paused.wait(20), "old deletion did not reach the marker CAS"
+        assert call(peer, method="DELETE") == (204, None)
+        assert call(peer, method="PUT", data=bootstrap) == (201, {"sequence": 0})
+        recreated = vault_generation(minio, bucket, vault)
+        assert recreated != generation
+        gate.release.set()
+        outcome = stale_delete.result(timeout=20)
+        assert outcome == (410, {"error": "vault_deleted"}), outcome
+        assert vault_generation(minio, bucket, vault) == recreated
+        print("S3 marker CAS retry refused to delete the replacement vault", flush=True)
+
+        gate.hold(f"/{bucket}/{head_key}", body_has=b'"vacant"')
+        stale_cleanup = pool.submit(call, writer, "", "DELETE")
+        assert gate.paused.wait(20), "old cleanup did not reach the vacant publication CAS"
+        marker = minio.get_object(bucket, head_key)
+        try:
+            marked = json.loads(marker.read())
+        finally:
+            marker.close()
+            marker.release_conn()
+        assert call(peer, method="DELETE") == (204, None)
+        assert call(peer, method="PUT", data=bootstrap) == (201, {"sequence": 0})
+        recreated_again = vault_generation(minio, bucket, vault)
+        assert recreated_again != recreated
+        # Place the next generation at the deletion publication point only,
+        # so its marker is still present when the old vacant CAS arrives.
+        assert marked["generation"] == recreated
+        marked["generation"] = recreated_again
+        marker_bytes = json.dumps(marked, separators=(",", ":")).encode()
+        minio.put_object(bucket, head_key, BytesIO(marker_bytes), len(marker_bytes))
+        gate.release.set()
+        outcome = stale_cleanup.result(timeout=20)
+        assert outcome == (410, {"error": "vault_deleted"}), outcome
+        assert gate.status == 412, gate.status
+        assert call(peer, "/pull?after=0") == (410, {"error": "vault_deleted"})
+        assert call(peer, method="DELETE") == (204, None)
+        print("S3 delayed cleanup could not replace a newer generation's marker with vacant", flush=True)
+
 
         automatic = f"/v1/vaults/{secrets.token_hex(16)}"
         assert request(peer, automatic, "PUT", bootstrap_for(automatic), token)[0] == 201
@@ -407,6 +519,7 @@ def native_vault_checks(repo, directory, desktop, peer, attachment=None):
     subprocess.run([pion, "build", "apps/cli", "-o", str(cli)], cwd=repo, env=env, check=True)
     for test in (
         "two native vault devices round-trip encrypted records via sync events",
+        "cloud vault deletion removes the owner copy and reports an offline peer",
         "remote CLI approval returns a vault-authenticated secret and reuses the local grant",
         "non-default Argon2 bootstrap registers and unlocks from the sync service",
     ):

@@ -27,10 +27,22 @@ pub fn ApprovalInbox::contains[T](self : ApprovalInbox[T], id : String) -> Bool 
   self.entries.get(id).is_some()
 }
 
+pub fn ApprovalInbox::matches[T](self : ApprovalInbox[T], id : String, predicate : (T) -> Bool) -> Bool {
+  match self.entries.get(id) { Some(value) => predicate(value); None => false }
+}
+
 pub fn ApprovalInbox::take[T](self : ApprovalInbox[T], id : String) -> Option[T] {
   let value = self.entries.get(id)
   let _ = self.entries.remove(id)
   value
+}
+
+pub fn ApprovalInbox::values[T](self : ApprovalInbox[T]) -> Array[T] {
+  let values : Array[T] = []
+  for id in self.entries.keys() {
+    if self.entries.get(id) is Some(value) { values.push(value) }
+  }
+  values
 }
 
 pub fn ApprovalInbox::drain[T](self : ApprovalInbox[T]) -> Array[(String, T)] {

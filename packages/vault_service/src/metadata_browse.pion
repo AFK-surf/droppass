@@ -1,0 +1,116 @@
+import "droppass_core" as core
+import "fetch"
+import "json"
+
+pub fn browse_access(records : Array[core::AuthorizationRecord], agent : String, now : Int64) -> core::MetadataAccess {
+  let grants : Array[core::Grant] = []
+  for record in records { grants.push(record.grant) }
+  core::metadata_access(grants, agent, now)
+}
+
+pub fn renew_browse_grants(
+  records : Array[core::AuthorizationRecord], agent : String, access : core::MetadataAccess, now : Int64, minutes : Int,
+) -> Array[core::AuthorizationRecord] {
+  let next : Array[core::AuthorizationRecord] = []
+  for record in records {
+    let grant = record.grant
+    let in_scope = match (access, grant.grant_scope) {
+      (.All, .MetadataList) => true
+      (.Selected(ids), .Metadata(id)) => ids.contains(id)
+      _ => false,
+    }
+    let expired = match grant.expires_at { Some(deadline) => now >= deadline; None => false }
+    next.push(if grant.agent == agent && in_scope && !expired { renew_approval(record, now, minutes) } else { record })
+  }
+  next
+}
+
+pub fn browse_records(
+  entries : Array[core::SecretEntry], query : core::MetadataQuery, access : core::MetadataAccess,
+  describe : (core::SecretEntry) -> (String, String),
+) -> (Int, Array[core::SecretEntry]) {
+  let search = browse_lower(query.search.trim())
+  let returned : Array[core::SecretEntry] = []
+  let mut total = 0
+  for entry in entries {
+    if entry.trashed { continue }
+    match access {
+      .Ask => continue
+      .Selected(ids) => if !ids.contains(entry.id) { continue }
+      .All => (),
+    }
+    let (provider, description) = describe(entry)
+    if query.provider != "" && query.provider != provider { continue }
+    let mut tagged = true
+    for tag in query.tags { if !entry.tags.contains(tag) { tagged = false; break } }
+    if !tagged { continue }
+    let searchable = [entry.name, entry.url, entry.auth_method.unwrap_or(""), provider, description, entry.tags.to_array().join("\n")].join("\n")
+    if search != "" && !browse_lower(searchable).contains(search) { continue }
+    if total >= query.offset && (query.limit == 0 || returned.length() < query.limit) {
+      returned.push(core::SecretEntry::{ ..entry, fields: public_item_fields(entry.fields) })
+    }
+    total += 1
+  }
+  (total, returned)
+}
+
+fn browse_lower(value : String) -> String {
+  let bytes = value.to_bytes()
+  for index in 0..<bytes.length() {
+    let code = bytes[index].to_int()
+    if code >= 65 && code <= 90 { bytes[index] = (code + 32).to_byte() }
+  }
+  bytes.to_string()
+}
+
+fn catalog_text(value : json::JsonValue, field : String) -> String {
+  json::as_str(json::obj_get(value, field).unwrap_or(.JNull)).unwrap_or("")
+}
+
+fn catalog_rows(value : json::JsonValue, field : String) -> Array[json::JsonValue] {
+  json::as_arr(json::obj_get(value, field).unwrap_or(.JNull)).unwrap_or([])
+}
+
+pub fn describe_browse_record(entry : core::SecretEntry, catalog : json::JsonValue) -> (String, String) {
+  let host = match fetch::parse_url(entry.url) { Ok(url) => url.host; Err(_) => "" }
+  let method = entry.auth_method.unwrap_or("")
+  let mut provider = if entry.url == "" { "custom" } else { "website" }
+  let mut method_name = ""
+  for definition in catalog_rows(catalog, "methods") {
+    if catalog_text(definition, "id") == method {
+      let id = catalog_text(definition, "provider")
+      if id != "custom" { provider = id }
+      method_name = catalog_text(definition, "name")
+      break
+    }
+  }
+  let definitions = catalog_rows(catalog, "providers")
+  for definition in definitions {
+    for value in catalog_rows(definition, "hosts") {
+      let pattern = json::as_str(value).unwrap_or("")
+      if pattern != "" && (host == pattern || host.ends_with("." + pattern)) {
+        return (catalog_text(definition, "id"), catalog_text(definition, "name") + "\n" + method_name)
+      }
+    }
+  }
+  for definition in definitions {
+    if catalog_text(definition, "id") == provider {
+      return (provider, catalog_text(definition, "name") + "\n" + method_name)
+    }
+  }
+  (provider, method_name)
+}
+
+pub fn issue_browse_grant(
+  records : Array[core::AuthorizationRecord], principal : ApprovalPrincipal, new_id : String, now : Int64, minutes : Int,
+) -> Unit {
+  let grant_scope = core::GrantScope::MetadataList
+  let prior = approval_grant_index(records, principal.fingerprint, grant_scope)
+  let id = match prior { Some(index) => records[index].id; None => new_id }
+  let record = core::AuthorizationRecord::{
+    id, item_name: "", reason: principal.reason, caller: principal.caller,
+    grant: core::Grant::{ agent: principal.fingerprint, grant_scope, expires_at: grant_expiry(now, minutes), last_used_at: now },
+    name: principal.name, description: principal.description, device: principal.device,
+  }
+  match prior { Some(index) => records[index] = record; None => records.push(record) }
+}

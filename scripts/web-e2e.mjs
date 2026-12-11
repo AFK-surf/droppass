@@ -1,6 +1,8 @@
 import assert from "node:assert/strict"
 import { randomBytes } from "node:crypto"
 import { spawn, execFile } from "node:child_process"
+import { createServer, request as httpRequest } from "node:http"
+import { createConnection } from "node:net"
 import { mkdtemp, rm } from "node:fs/promises"
 import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
@@ -34,14 +36,20 @@ async function rpc(page, kind, args = {}, { allowSyncError = false } = {}) {
 function control(page, name) {
   return page.locator(`#a11y [aria-label="${name}"]`).first()
 }
-async function activate(page, name) {
+async function activate(page, name, pointer = false) {
   const button = control(page, name)
   await button.waitFor({ state: "attached", timeout: 15000 })
   await page.waitForFunction(name => {
     const element = document.querySelector(`#a11y [aria-label="${CSS.escape(name)}"]`);
     return element && !element.disabled && element.getAttribute("aria-disabled") !== "true";
   }, name);
-  await button.evaluate(el => el.click())
+  if (pointer) {
+    const box = await button.boundingBox();
+    assert.ok(box?.width && box?.height, `No pointer target for ${name}`);
+    await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+  } else {
+    await button.evaluate(el => el.click());
+  }
 }
 async function enter(page, label, value, replace = false) {
   const field = control(page, label)
@@ -59,24 +67,25 @@ async function enter(page, label, value, replace = false) {
   if (replace) await page.keyboard.press(process.platform === "darwin" ? "Meta+A" : "Control+A")
   await page.keyboard.insertText(value)
 }
-async function createPage(context) {
+async function createPage(context, pageOrigin = origin) {
   const page = await context.newPage()
   await page.addInitScript(() => {
-    const NativeWorker = window.Worker
+    const NativeWorker = window.SharedWorker
     window.fixtureRequestId = -100000
     window.fixtureEvents = []
     window.fixtureReplies = []
     window.fixtureCommands = []
-    window.Worker = class extends NativeWorker {
-      postMessage(message, ...args) {
-        window.fixtureCommands.push({ kind: message.kind, id: message.id, request: message.request, name: message.draft?.name })
-        return super.postMessage(message, ...args)
-      }
+    window.SharedWorker = class extends NativeWorker {
       constructor(url, options) {
         super(url, options)
         if (String(url).endsWith("vault-worker.mjs")) {
-          window.fixtureVaultWorker = this
-          this.addEventListener("message", ({ data }) => {
+          window.fixtureVaultWorker = this.port
+          const send = this.port.postMessage.bind(this.port)
+          this.port.postMessage = (message, ...args) => {
+            window.fixtureCommands.push({ kind: message.kind, id: message.id, request: message.request, name: message.draft?.name })
+            return send(message, ...args)
+          }
+          this.port.addEventListener("message", ({ data }) => {
             if (data.event) window.fixtureEvents.push(data)
             if (data.request) window.fixtureReplies.push(data)
           })
@@ -84,9 +93,17 @@ async function createPage(context) {
       }
     }
   })
-  const response = await page.goto(origin + "/")
+  const requests = new Set();
+  page.on("request", request => requests.add(request.url()));
+  page.on("requestfinished", request => requests.delete(request.url()));
+  page.on("requestfailed", request => requests.delete(request.url()));
+  const response = await page.goto(pageOrigin + "/", { waitUntil: "commit" });
+  page.on("pageerror", error => console.error("Browser error:", error.message));
   assert.match(response.headers()["content-security-policy"], /script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'/)
-  await page.waitForFunction(() => window.__invarReady || window.__bootError)
+  await page.waitForFunction(() => window.__invarReady || window.__bootError, null, { timeout: 30000 }).catch(error => {
+    console.error("Outstanding browser asset requests", [...requests]);
+    throw error;
+  })
   assert.equal(await page.evaluate(() => window.__invarReady), true)
   return page
 }
@@ -124,18 +141,75 @@ async function verifySocketAuthentication(page, id) {
   assert.ok(results.find(result => result.mode === "silent").elapsed >= 14000);
   console.log("Invalid or missing first-frame bearer closed the socket without notifications");
 }
-let native
+// Playwright does not observe SharedWorker network requests through a page's
+// routing API. Observe and disconnect those requests on an isolated proxy.
+async function browserTransport() {
+  const appends = [];
+  const blocked = new Set();
+  const streams = new Set();
+  const proxy = createServer(async (incoming, outgoing) => {
+    const target = new URL(incoming.url, origin);
+    if (blocked.has(target.pathname)) {
+      incoming.socket.destroy();
+      return;
+    }
+    const upstream = httpRequest(target, { method: incoming.method, headers: incoming.headers }, response => {
+      outgoing.writeHead(response.statusCode, response.headers);
+      response.pipe(outgoing);
+    });
+    upstream.on("error", () => outgoing.destroy());
+    if (target.pathname.endsWith("/append")) {
+      const chunks = [];
+      for await (const chunk of incoming) chunks.push(chunk);
+      const body = Buffer.concat(chunks);
+      appends.push({ path: target.pathname, authorization: incoming.headers.authorization, body: JSON.parse(body) });
+      upstream.end(body);
+    } else {
+      incoming.pipe(upstream);
+    }
+  });
+  proxy.on("upgrade", (incoming, socket, head) => {
+    const target = new URL(origin);
+    const upstream = createConnection({ host: target.hostname, port: Number(target.port) });
+    streams.add(socket);
+    socket.on("close", () => { streams.delete(socket); upstream.destroy(); });
+    socket.on("error", () => upstream.destroy());
+    upstream.on("error", () => socket.destroy());
+    upstream.on("close", () => socket.destroy());
+    upstream.on("connect", () => {
+      const headers = [];
+      for (let i = 0; i < incoming.rawHeaders.length; i += 2) {
+        headers.push(incoming.rawHeaders[i] + ": " + incoming.rawHeaders[i + 1]);
+      }
+      upstream.write(incoming.method + " " + incoming.url + " HTTP/" + incoming.httpVersion + "\r\n" + headers.join("\r\n") + "\r\n\r\n");
+      if (head.length) upstream.write(head);
+      socket.pipe(upstream).pipe(socket);
+    });
+  });
+  await new Promise(resolve => proxy.listen(0, "127.0.0.1", resolve));
+  return {
+    appends, blocked, origin: "http://127.0.0.1:" + proxy.address().port,
+    close() {
+      for (const stream of streams) stream.destroy();
+      proxy.closeAllConnections();
+      return new Promise(resolve => proxy.close(resolve));
+    },
+  };
+}
+let native, relay, transport
 try {
-  const first = await createPage(await browser.newContext())
+  transport = await browserTransport();
+  const first = await createPage(await browser.newContext(), transport.origin)
   await first.bringToFront();
-  await activate(first, "Enable sync")
+  await activate(first, "Enable sync", true)
   await enter(first, "Master password", password)
-  await activate(first, "Create Vault")
-  const createdReply = await (await first.waitForFunction(() => {
+  await activate(first, "Create Vault", true)
+  const createdReply = await first.waitForFunction(() => {
     const command = window.fixtureCommands.find(entry => entry.kind === "create-cloud");
     return command && window.fixtureReplies.find(entry => entry.request === command.request);
-  })).jsonValue().catch(async error => {
+  }).then(handle => handle.jsonValue()).catch(async error => {
     console.error("Create Vault controls", await first.locator("#a11y").textContent());
+    console.error("Create Vault commands", await first.evaluate(() => window.fixtureCommands.map(({ kind }) => kind)));
     throw error;
   });
   if (createdReply.error) throw new Error(createdReply.error);
@@ -150,11 +224,6 @@ try {
   await activate(first, "Account Login")
   await enter(first, "Item name", "Browser fixture item", true)
   await enter(first, "Enter password", "browser-fixture-only")
-  const append = first.context().waitForEvent("request", {
-    predicate: request => request.url() === origin + "/v1/vaults/" + created.id + "/append",
-    timeout: 30000,
-  });
-  append.catch(() => {});
   await activate(first, "Save")
   const added = await (await first.waitForFunction(() =>
     window.fixtureReplies.find(({ result }) => result?.items?.some(item => item.name === "Browser fixture item"))?.result
@@ -169,7 +238,22 @@ try {
   assert.equal(added.items.length, 1)
   const item = added.items[0]
   console.log("Browser created cloud vault and appended an encrypted item")
-  const { authorization } = await (await append).allHeaders();
+  const sibling = await createPage(first.context(), transport.origin);
+  await control(sibling, "Browser fixture item").waitFor({ state: "attached", timeout: 15000 });
+  const revealsBefore = await sibling.evaluate(() => window.fixtureReplies.filter(reply => reply.result?.field).length);
+  assert.equal((await rpc(first, "read", { id: item.id, field: "password" })).field, "browser-fixture-only");
+  assert.equal(await sibling.evaluate(() => window.fixtureReplies.filter(reply => reply.result?.field).length), revealsBefore);
+  await rpc(first, "lock");
+  await sibling.waitForFunction(() => window.fixtureEvents.some(event => event.event === "state" && event.result?.unlocked === false));
+  await control(sibling, "Master password").waitFor({ state: "attached", timeout: 15000 });
+  await rpc(first, "unlock", { password });
+  await control(sibling, "Browser fixture item").waitFor({ state: "attached", timeout: 15000 });
+  await sibling.close();
+  await first.bringToFront();
+  console.log("A second tab shared one unlock and lock state without receiving the first tab’s decrypted field reply");
+
+  const vaultRoute = "/v1/vaults/" + created.id;
+  const { authorization } = transport.appends.find(append => append.path === vaultRoute + "/append");
   assert.ok(authorization?.startsWith("Bearer "), "fixture append omitted vault authentication");
   const vaultPath = origin + "/v1/vaults/" + created.id;
   const snapshot = await first.request.post(vaultPath + "/compact", {
@@ -178,7 +262,8 @@ try {
   assert.equal(snapshot.status(), 200, "MinIO-backed vault compaction");
   const compacted = await first.request.get(vaultPath + "/pull?after=0", { headers: { authorization } });
   assert.equal(compacted.status(), 200);
-  assert.ok((await compacted.json()).snapshot, "second browser must begin from a compacted snapshot");
+  const compactedPage = await compacted.json();
+  assert.ok(compactedPage.snapshot, "second browser must begin from a compacted snapshot");
   const second = await createPage(await browser.newContext())
   await activate(second, "Connect")
   await enter(second, "Vault ID", created.id)
@@ -231,14 +316,52 @@ try {
   assert.deepEqual((await rpc(first, "grant-revoke", { id: grants[0].id })).authorizations, []);
   console.log("Browser reused the stored scoped authorization and removed it on revoke");
 
+  let brokenReceives = 0;
+  let relayRequests = 0;
+  relay = createServer((incoming, outgoing) => {
+    relayRequests++;
+    if (incoming.url.endsWith("/receive") && brokenReceives < 3) {
+      brokenReceives++;
+      incoming.socket.destroy();
+      return;
+    }
+    const target = new URL(incoming.url, origin);
+    const upstream = httpRequest(target, { method: incoming.method, headers: incoming.headers }, response => {
+      outgoing.writeHead(response.statusCode, response.headers);
+      response.pipe(outgoing);
+    });
+    upstream.on("error", () => outgoing.destroy());
+    incoming.pipe(upstream);
+  });
+  await new Promise(resolve => relay.listen(0, "127.0.0.1", resolve));
+  const relayURL = "http://127.0.0.1:" + relay.address().port;
+  const cliCall = promisify(execFile);
+  await cliCall(cli, ["connect", created.id, "--backend", relayURL, "--agent-name", "Browser Fixture CLI", "--agent-description", "Verifies browser remote metadata approval"], { env });
+  const beforeStatus = relayRequests;
+  await cliCall(cli, ["status", "--json"], { env });
+  assert.equal(relayRequests, beforeStatus, "remote status must use only local configuration");
+  const browse = cliCall(cli, ["list", "--json", "--provider", "github"], { env });
+  browse.catch(() => {});
+  await first.waitForFunction(() => window.fixtureEvents.filter(event => event.event === "prompt").length > 1);
+  await first.bringToFront();
+  await activate(first, "Allow");
+  const listing = JSON.parse((await browse).stdout);
+  assert.equal(brokenReceives, 3, "CLI reconnected beyond the first receive disconnect");
+  assert.equal(listing.type, "list_secrets_result");
+  assert.equal(listing.total, 1);
+  assert.equal(listing.secrets[0].id, item.id);
+  const search = JSON.parse((await cliCall(cli, ["search", "Browser fixture", "--provider", "github", "--json"], { env })).stdout);
+  assert.equal(search.secrets[0].id, item.id);
+  assert.equal(await first.evaluate(() => window.fixtureEvents.filter(event => event.event === "prompt").length), 2);
+  console.log("Browser approved CLI metadata listing, search reused the grant, and receive recovered from three disconnects");
+
   await rpc(second, "unlock", { password });
-  const pullURL = url => url.origin === new URL(origin).origin && url.pathname === "/v1/vaults/" + created.id + "/pull";
-  const appendURL = new URL(vaultPath + "/append").href;
-  const disconnected = route => route.abort("internetdisconnected");
+  const pullPath = vaultRoute + "/pull";
+  const appendPath = vaultRoute + "/append";
   const localName = "Offline browser change";
   const remoteName = "Peer change compacted into snapshot";
-  await first.context().route(pullURL, disconnected);
-  await first.context().route(appendURL, disconnected);
+  transport.blocked.add(pullPath);
+  transport.blocked.add(appendPath);
   const local = await rpc(first, "save", { draft: { name: localName, fields: [] } }, { allowSyncError: true });
   assert.ok(local.syncError);
   assert.ok(local.items.some(item => item.name === localName));
@@ -247,19 +370,22 @@ try {
     headers: { authorization }, data: { snapshot: randomBytes(16).toString("hex") },
   });
   assert.equal(peerSnapshot.status(), 200, "compact the peer change while the first browser is offline");
-  await first.context().unroute(pullURL, disconnected);
+  transport.blocked.delete(pullPath);
   // Keep append blocked so a subsequent re-read of the server cannot hide a lost local edit.
   const replayed = await rpc(first, "sync", {}, { allowSyncError: true });
   assert.ok(replayed.syncError, "append remained disconnected after restoring the snapshot");
   assert.ok(replayed.items.some(item => item.name === remoteName), "apply the newer remote snapshot");
   assert.ok(replayed.items.some(item => item.name === localName), "replay the unacknowledged local outbox");
-  await first.context().unroute(appendURL, disconnected);
+  const beforeReplay = transport.appends.length;
+  transport.blocked.delete(appendPath);
   await rpc(first, "sync");
+  const retried = transport.appends.slice(beforeReplay).find(append => append.path === appendPath);
+  assert.equal(retried?.body.after, compactedPage.head, "keep the nonzero applied cursor captured when the edit was queued");
   const converged = await rpc(second, "sync");
   assert.ok(converged.items.some(item => item.name === localName));
   console.log("Browser replayed an offline operation over a MinIO snapshot and later synchronized it");
 
-  const localPage = await createPage(await browser.newContext());
+  const localPage = await createPage(await browser.newContext(), transport.origin);
   const localVault = await rpc(localPage, "create", { password });
   const localDraft = value => ({
     name: "Local vault item", fields: [{ key: "password", kind: "password", label: "Password", value }],
@@ -267,13 +393,9 @@ try {
   const localEntry = (await rpc(localPage, "save", { draft: localDraft("retired-fixture-value") })).items[0];
   await rpc(localPage, "save", { id: localEntry.id, draft: localDraft("current-fixture-value") });
   const localPath = origin + "/v1/vaults/" + localVault.id;
-  const firstCloudAppend = localPage.context().waitForEvent("request", {
-    predicate: request => request.url() === localPath + "/append", timeout: 30000,
-  });
-  firstCloudAppend.catch(() => {});
   const attached = await rpc(localPage, "enable-sync");
   assert.equal(attached.cloud, true);
-  const localHeaders = await (await firstCloudAppend).allHeaders();
+  const localHeaders = transport.appends.find(append => append.path === "/v1/vaults/" + localVault.id + "/append");
   assert.ok(localHeaders.authorization?.startsWith("Bearer "));
   const joinedLog = await localPage.request.get(localPath + "/pull?after=0", {
     headers: { authorization: localHeaders.authorization },
@@ -284,8 +406,26 @@ try {
   assert.equal(links.length, 1, "upload only the blob referenced by the current item");
   assert.equal(links[0].record.field, attached.items[0].fields[0].blob);
   console.log("Browser enabled sync for a local vault without publishing a retired encrypted blob");
+
+  await first.bringToFront();
+  await activate(first, "Settings");
+  await enter(first, created.id, created.id);
+  await activate(first, "Delete Vault Everywhere");
+  const removal = await (await first.waitForFunction(() => {
+    const command = window.fixtureCommands.find(entry => entry.kind === "delete-remote");
+    return command && window.fixtureReplies.find(entry => entry.request === command.request);
+  })).jsonValue();
+  assert.equal(removal.error, undefined);
+  assert.equal(removal.result.unlocked, false);
+  const peerAfterDeletion = await rpc(second, "sync", {}, { allowSyncError: true });
+  assert.match(peerAfterDeletion.syncError, /vault.*(not found|deleted)/i);
+  console.log("Browser deleted the vault everywhere and the second device reported the removed cloud vault");
+
 } finally {
   native?.kill()
+  relay?.closeAllConnections()
   await browser.close()
+  if (transport) await transport.close()
+  if (relay) await new Promise(resolve => relay.close(resolve))
   await rm(cliRoot, { recursive: true, force: true })
 }

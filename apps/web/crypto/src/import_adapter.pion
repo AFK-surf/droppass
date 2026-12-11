@@ -1,0 +1,141 @@
+import "base64"
+import "droppass_core" as core
+import "droppass_vault_service" as service
+import "json"
+
+struct BrowserImport {
+  vault : String
+  batch : service::OnePasswordImport
+  sources : Map[String, Bool]
+  mut index : Int
+  mut created : Int
+  mut skipped : Int
+  mut failed : Int
+  mut first : String
+  mut awaiting : String
+}
+
+struct BrowserImportState {
+  jobs : Map[Int64, BrowserImport]
+}
+
+let browser_import : Mutex[BrowserImportState] = Mutex::new(BrowserImportState::{ jobs: Map([]) })
+
+fn import_reply(fields : Array[json::JsonField]) -> Bytes { json::stringify(.JObj(fields)).to_bytes() }
+fn import_count(key : String, value : Int) -> json::JsonField { json::field(key, .JInt(value.to_int64())) }
+
+fn next_import_item(job : BrowserImport) -> Bytes {
+  while job.index < job.batch.items.length() && job.sources.get(job.batch.items[job.index].source_key).is_some() {
+    job.index += 1
+    job.skipped += 1
+  }
+  if job.index == job.batch.items.length() {
+    return import_reply([
+      json::field("kind", .JStr("complete")), import_count("created", job.created), import_count("skipped", job.skipped),
+      import_count("failed", job.failed), json::field("first", .JStr(job.first)),
+    ])
+  }
+  import_reply([
+    json::field("kind", .JStr("seal")), import_count("fields", job.batch.items[job.index].fields.length()),
+    import_count("position", job.index + 1), import_count("total", job.batch.items.length()),
+  ])
+}
+
+fn seal_import_item(job : BrowserImport, keys : core::VaultKeys, request : json::JsonValue) -> Result[Bytes, String] {
+  if job.awaiting != "" || job.index >= job.batch.items.length() { return Err("No 1PUX item is ready to save") }
+  let item = job.batch.items[job.index]
+  let identifiers = list(request, "fields")
+  let id = text(request, "id")
+  if identifiers.length() != item.fields.length() || !service::valid_sync_id(id) { return Err("Invalid 1PUX item identifiers") }
+  let fields : Array[json::JsonValue] = []
+  for index in 0..<item.fields.length() {
+    let field = item.fields[index]
+    let random = identifiers[index]
+    let content = match field.value {
+      .Text(value) => value
+      .File(bytes) => base64::encode(bytes)
+    }
+    fields.push(.JObj([
+      json::field("key", .JStr(field.key)), json::field("kind", .JStr(field.kind)), json::field("label", .JStr(field.label)),
+      json::field("value", .JStr(content)), json::field("blob", property(random, "blob")), json::field("nonce", property(random, "nonce")),
+    ]))
+  }
+  let tags : Array[json::JsonValue] = []
+  for tag in item.tags { tags.push(.JStr(tag)) }
+  let draft : json::JsonValue = .JObj([
+    json::field("name", .JStr(item.name)), json::field("url", .JStr(item.url)), json::field("tags", .JArr(tags)),
+    json::field("method", match item.auth_method { Some(value) => .JStr(value); None => .JNull }),
+    json::field("fields", .JArr(fields)),
+  ])
+  let sealed = record_command(job.vault, keys, .JObj([
+    json::field("id", .JStr(id)), json::field("operation", .JStr("save")), json::field("draft", draft),
+    json::field("now", property(request, "now")), json::field("nonce", property(request, "nonce")),
+  ]), import_source=Some(item.source_key), initial_favorite=item.favorite)?
+  job.awaiting = id
+  Ok(sealed)
+}
+
+fn browser_import_effect(vault : String, keys : core::VaultKeys, state : BrowserImportState, request : json::JsonValue) -> Result[Bytes, String] {
+  let operation = text(request, "kind")
+  let owner = service::sync_int(property(request, "owner"))?
+  if operation == "preview" {
+    let _ = state.jobs.remove(owner)
+    let batch = service::prepare_one_password_import(binary(text(request, "archive"))?)?
+    state.jobs.set(owner, BrowserImport::{ vault, batch, sources: Map([]), index: 0, created: 0, skipped: 0, failed: 0, first: "", awaiting: "" })
+    return Ok(import_reply([
+      json::field("kind", .JStr("review")), json::field("name", property(request, "name")),
+      import_count("accounts", batch.account_count), import_count("vaults", batch.vault_count),
+      import_count("items", batch.items.length()), import_count("archived", batch.archived_count),
+      import_count("attachments", batch.items_with_attachments),
+    ]))
+  }
+  guard state.jobs.get(owner) is Some(job) && job.vault == vault else { return Err("Choose a 1PUX archive first") }
+  match operation {
+    "begin" => {
+      for row in list(request, "entries") {
+        let entry = open_entry(vault, keys, text(row, "id"), text(row, "ciphertext"))?
+        if service::one_password_source(entry) is Some(source) { job.sources.set(source, true) }
+      }
+      Ok(next_import_item(job))
+    }
+    "seal" => seal_import_item(job, keys, request)
+    "stored" => {
+      if job.index >= job.batch.items.length() { return Err("No 1PUX item is ready to finish") }
+      if json::as_bool(property(request, "success")).unwrap_or(false) {
+        if job.awaiting == "" { return Err("No sealed 1PUX item is awaiting storage") }
+        job.sources.set(job.batch.items[job.index].source_key, true)
+        if job.first == "" { job.first = job.awaiting }
+        job.created += 1
+      } else { job.failed += 1 }
+      job.awaiting = ""
+      job.index += 1
+      Ok(next_import_item(job))
+    }
+    _ => Err("Invalid 1PUX import request"),
+  }
+}
+
+pub extern "C" fn vault_one_password_import(input : Ptr, size : Int) -> Ptr = "vault_one_password_import" {
+  let body = bytes_from_ptr(input, size).to_string()
+  ptr_free(input)
+  guard json::parse(body) is Ok(request) else { return response(Err("Invalid 1PUX import request")) }
+  if text(request, "kind") == "discard" {
+    let owner = json::as_int(property(request, "owner"))
+    browser_import.with_lock(fn(state : BrowserImportState) -> Unit {
+      if owner is Some(id) { let _ = state.jobs.remove(id) }
+      else {
+        for id in state.jobs.keys() { let _ = state.jobs.remove(id) }
+      }
+    })
+    return response(Ok("null".to_bytes()))
+  }
+  response(with_active_vault(fn(vault : String, keys : core::VaultKeys) {
+    let result = browser_import.with_lock(fn(state : BrowserImportState) -> Result[ImmBytes, String] {
+      match browser_import_effect(vault, keys, state, request) {
+        Ok(bytes) => Ok(bytes.to_imm())
+        Err(error) => Err(error),
+      }
+    })
+    match result { Ok(bytes) => Ok(bytes.to_bytes()); Err(error) => Err(error) }
+  }))
+}

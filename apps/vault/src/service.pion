@@ -2,6 +2,7 @@ import "cbor"
 import "droppass_vault_service" as vault_service
 import "droppass_core" as core
 import "droppass_local_ipc" as ipc
+import "fs"
 import "ui"
 import "os"
 import "proc"
@@ -16,6 +17,7 @@ struct Session {
   mut capture : Option[ItemDraft]
   mut capture_generation : Int64
   mut capture_cancel : Int
+  mut pending_import : Option[ImmBytes]
 }
 
 #derive(Eq)
@@ -37,20 +39,25 @@ pub enum AppCommand {
   SwitchVault(String)
   RenameVault(String)
   RemoveVault(String)
+  DeleteRemoteVault(String)
   Settings(DesktopSettings)
   LoadAgents
   LoadActivity(String)
   RevokeAgent(String)
   RevokeGrant(String)
   ExpireGrant(String, Option[Int])
-  ConnectCodex(String)
+  ConnectCodex(String, Bool)
   InspectProvider(String)
   InspectDraft(Int, String, String)
   OpenProviderSetup(String, Bool)
   CaptureBrowser(String, String)
   SaveCapture(String)
   DiscardCapture
+  PreviewImport(String, DraftValue)
+  ApplyImport
+  DiscardImport
   Save(ItemDraft)
+  SaveRequested(String, ItemDraft)
   ModifyItem(String, ItemChange)
   ReadItemField(String, String, FieldReadDestination)
   ExportAttachment(String, String, String)
@@ -139,6 +146,7 @@ pub struct ItemSummary {
 
 pub enum ItemChange {
   Edit(ItemDraft)
+  EditWithCredentials(ItemDraft)
   Favorite(Bool)
   Trash(Bool)
   Delete
@@ -146,6 +154,7 @@ pub enum ItemChange {
 
 pub enum AppEvent {
   VaultReady(Bool, Bool)
+  VaultOpened(String, ImmArray[(String, String)], ImmArray[ItemSummary], ImmArray[AgentSummary], String)
   SyncStatus(String, String)
   Vaults(String, ImmArray[(String, String)])
   SettingsLoaded(DesktopSettings)
@@ -158,11 +167,22 @@ pub enum AppEvent {
   DraftInspection(Int, Result[String, String])
   CaptureStatus(String, String)
   CodexStatus(String, String)
+  ImportChanged(ImportStatus)
   ItemField(FieldReadDestination, String, String, String)
   CopyItemField(String)
   Error(String)
   Prompt(Prompt)
+  CreateRequested(String, String, String)
   Finished(String)
+}
+
+#derive(Eq)
+pub enum ImportStatus {
+  Choose
+  Review(String, Int, Int, Int, Int, Int)
+  Progress(Int, Int)
+  Complete(Int, Int, Int, String)
+  Failed(String)
 }
 
 pub enum Decision {
@@ -174,6 +194,7 @@ struct DecisionMailbox {
   channel : Channel[Decision]
   reader : Int
   writer : Int
+  create_epoch : Option[Int64]
 }
 
 enum RequestStage {
@@ -185,13 +206,15 @@ struct Approval {
   epoch : Int64
   fields : ImmArray[String]
   pending : Prompt
+  browse : Option[core::MetadataQuery]
+  create_hint : Option[(String, String)]
 }
 
-fn refresh(world : World, dir : String, vault : UnlockedVault, emit : (AppEvent) -> Unit) -> Result[Unit, String] {
+fn item_summaries(world : World, dir : String, vault : UnlockedVault) -> Result[ImmArray[ItemSummary], String] {
   let mut items : Array[ItemSummary] = []
   for entry in list_items(world, dir, vault)? {
     let mut fields : Array[DisplayField] = []
-    for field in entry.fields {
+    for field in vault_service::public_item_fields(entry.fields) {
       let value = match field.value { .Inline(value) => Some(value); .BlobReference(_) => None }
       fields.push(DisplayField::{ key: field.key, label: field.label, kind: field.kind, preview: field.preview, value })
     }
@@ -200,7 +223,11 @@ fn refresh(world : World, dir : String, vault : UnlockedVault, emit : (AppEvent)
       favorite: entry.favorite, trashed: entry.trashed, created_at: entry.created_at, updated_at: entry.updated_at, fields: fields.to_imm(),
     })
   }
-  emit(.Items(items.to_imm()))
+  Ok(items.to_imm())
+}
+
+fn refresh(world : World, dir : String, vault : UnlockedVault, emit : (AppEvent) -> Unit) -> Result[Unit, String] {
+  emit(.Items(item_summaries(world, dir, vault)?))
   Ok(())
 }
 
@@ -209,13 +236,13 @@ fn installed_session(
 ) -> Result[Unit, String] {
   let grants = load_grants(world, dir, vault)?
   let synced = sync_server_for(world, dir)?.is_some()
-  refresh(world, dir, vault, emit)?
+  let items = item_summaries(world, dir, vault)?
   discard_capture(world, session)
+  session.pending_import = None
   session.runtime.install(vault, clock_monotonic_us())
   session.access = grants
-  emit(.Agents(summarize_agents(grants)))
-  emit(.SyncStatus(if synced { "SYNCING" } else { "LOCAL ONLY" }, ""))
-  emit(.VaultReady(true, true))
+  emit(.VaultOpened(session.catalog.active, catalog_names(session.catalog), items,
+    summarize_agents(grants), if synced { "SYNCING" } else { "LOCAL ONLY" }))
   Ok(())
 }
 
@@ -226,10 +253,14 @@ fn active_directory(root : String, session : Session) -> Result[String, String] 
   }
 }
 
-fn emit_catalog(catalog : VaultCatalog, emit : (AppEvent) -> Unit) -> Unit {
+fn catalog_names(catalog : VaultCatalog) -> ImmArray[(String, String)] {
   let mut vaults : Array[(String, String)] = []
   for vault in catalog.vaults { vaults.push((vault.id, vault.name)) }
-  emit(.Vaults(catalog.active, vaults.to_imm()))
+  vaults.to_imm()
+}
+
+fn emit_catalog(catalog : VaultCatalog, emit : (AppEvent) -> Unit) -> Unit {
+  emit(.Vaults(catalog.active, catalog_names(catalog)))
 }
 
 fn discard_capture(world : World, session : Session) -> Unit {
@@ -243,6 +274,8 @@ fn discard_capture(world : World, session : Session) -> Unit {
 
 fn clear_session(world : World, session : Session, emit : (AppEvent) -> Unit) -> Unit {
   discard_capture(world, session)
+  session.pending_import = None
+  emit(.ImportChanged(.Choose))
   session.runtime.clear()
   session.access = []
   emit(.Items([]))
@@ -251,11 +284,96 @@ fn clear_session(world : World, session : Session, emit : (AppEvent) -> Unit) ->
   emit(.VaultReady(session.catalog.active != "", false))
 }
 
+fn open_replacement_vault(
+  world : World, dir : String, session : Session, vault : UnlockedVault, emit : (AppEvent) -> Unit,
+) -> Result[Unit, String] {
+  match installed_session(world, dir, session, vault, emit) {
+    Ok(_) => Ok(())
+    Err(error) => {
+      clear_session(world, session, emit)
+      emit_catalog(session.catalog, emit)
+      Err(error)
+    }
+  }
+}
+
+fn preview_native_import(world : World, session : Session, name : String, file : DraftValue) -> Result[ImportStatus, String] {
+  session.pending_import = None
+  if session.runtime.current.is_none() { return Err("Unlock the vault first") }
+  let bytes = match file {
+    .FilePath(path) => match fs::read_file(world, path) {
+      Ok(bytes) => bytes
+      Err(error) => return Err(error.message)
+    }
+    .FileBytes(bytes) => bytes.to_bytes()
+    _ => return Err("Choose a 1PUX archive"),
+  }
+  let result = vault_service::prepare_one_password_import(bytes)?
+  session.pending_import = Some(bytes.to_imm())
+  Ok(.Review(name, result.account_count, result.vault_count, result.items.length(), result.archived_count, result.items_with_attachments))
+}
+
+fn apply_native_import(
+  world : World, root : String, session : Session, emit : (AppEvent) -> Unit,
+) -> Result[Unit, String] {
+  guard session.runtime.current is Some(vault) else { return Err("Unlock the vault first") }
+  guard session.pending_import is Some(bytes) else { return Err("Choose a 1PUX archive first") }
+  session.pending_import = None
+  let prepared = vault_service::prepare_one_password_import(bytes.to_bytes())?
+  let dir = active_directory(root, session)?
+  let sources = vault_service::one_password_source_index(list_items(world, dir, vault)?)
+  let mut created = 0
+  let mut skipped = 0
+  let mut failed = 0
+  let mut first = ""
+  for i in 0..<prepared.items.length() {
+    emit(.ImportChanged(.Progress(i + 1, prepared.items.length())))
+    let item = prepared.items[i]
+    if sources.get(item.source_key).is_some() {
+      skipped += 1
+      continue
+    }
+    let fields : Array[FieldDraft] = []
+    for field in item.fields {
+      let value : DraftValue = match field.value {
+        .Text(text) => .Text(text)
+        .File(bytes) => .FileBytes(bytes.to_imm())
+      }
+      fields.push(FieldDraft::{ key: field.key, kind: field.kind, label: field.label, value })
+    }
+    let draft = ItemDraft::{ name: item.name, url: item.url, tags: item.tags, auth_method: item.auth_method, fields: fields.to_imm() }
+    match save_item(world, dir, vault, draft, None, import_source=Some(item.source_key), initial_favorite=item.favorite) {
+      Ok(entry) => {
+        created += 1
+        sources.set(item.source_key, true)
+        if first == "" { first = entry.id }
+      }
+      Err(_) => failed += 1,
+    }
+  }
+  session.runtime.touch(clock_monotonic_us())
+  refresh(world, dir, vault, emit)?
+  emit(.ImportChanged(.Complete(created, skipped, failed, first)))
+  Ok(())
+}
+
 fn apply_command(
   world : World, root : String, session : Session, command : AppCommand, emit : (AppEvent) -> Unit,
 ) -> Result[Unit, String] {
   match command {
-    .InspectDraft(_, _, _) | .InspectProvider(_) | .ConnectCodex(_) | .CaptureBrowser(_, _) | .ConnectVault(_, _) | .CreateSynced(_) | .EnableSync | .SyncNow => return Err("This command requires the sync worker"),
+    .DiscardImport => {
+      session.pending_import = None
+      emit(.ImportChanged(.Choose))
+    }
+    .PreviewImport(name, file) => match preview_native_import(world, session, name, file) {
+      Ok(result) => emit(.ImportChanged(result))
+      Err(error) => emit(.ImportChanged(.Failed(error))),
+    }
+    .ApplyImport => match apply_native_import(world, root, session, emit) {
+      Ok(_) => (),
+      Err(error) => emit(.ImportChanged(.Failed(error))),
+    }
+    .InspectDraft(_, _, _) | .InspectProvider(_) | .ConnectCodex(_, _) | .CaptureBrowser(_, _) | .ConnectVault(_, _) | .CreateSynced(_) | .DeleteRemoteVault(_) | .EnableSync | .SyncNow => return Err("This command requires the sync worker"),
     .OpenProviderSetup(id, classic) => {
       if desktop_auth_method(Some(id)) is Some(method) && method.default_url.starts_with("https://") {
         open_provider_browser(world, provider_setup_url(method, classic))?
@@ -281,9 +399,7 @@ fn apply_command(
     .Create(name, password) => {
       let (catalog, vault) = add_local_vault(world, root, session.catalog, name, password)?
       session.catalog = catalog
-      clear_session(world, session, emit)
-      emit_catalog(catalog, emit)
-      installed_session(world, active_directory(root, session)?, session, vault, emit)?
+      open_replacement_vault(world, active_directory(root, session)?, session, vault, emit)?
       prepare_touch_id(world, vault, emit)
     }
     .LoadActivity(item) => {
@@ -352,6 +468,21 @@ fn apply_command(
       }
       match change {
         .Edit(draft) => { let _ = save_item(world, dir, vault, draft, Some(entry))? }
+        .EditWithCredentials(draft) => {
+          guard session.capture is Some(connected) && draft.auth_method == connected.auth_method else {
+            return Err("Connect the provider before saving credentials")
+          }
+          let fields = connected.fields.to_array()
+          let connected_keys : Array[String] = []
+          for field in connected.fields { connected_keys.push(field.key) }
+          for field in draft.fields {
+            if !connected_keys.contains(field.key) { fields.push(field) }
+          }
+          let address = if draft.url.trim() == "" { connected.url } else { draft.url }
+          let _ = save_item(world, dir, vault, ItemDraft::{ ..draft, fields: fields.to_imm(), url: address }, Some(entry))?
+          discard_capture(world, session)
+          emit(.CaptureStatus("", ""))
+        }
         .Favorite(favorite) => update_item(world, dir, vault, core::SecretEntry::{ ..entry, favorite }, record_update=true)?
         .Trash(trashed) => update_item(world, dir, vault, core::SecretEntry::{ ..entry, trashed })?
         .Delete => delete_item(world, dir, vault, entry)?
@@ -381,7 +512,7 @@ fn apply_command(
       if destination is .Clipboard { emit(.CopyItemField(value)) }
       else { emit(.ItemField(destination, id, field, value)) }
     }
-    .Decide(_) | .UnlockTouchId => return Err("Unexpected command"),
+    .Decide(_) | .SaveRequested(_, _) | .UnlockTouchId => return Err("Unexpected command"),
     .Lock => clear_session(world, session, emit)
     .Touch => if session.runtime.current is Some(_) { session.runtime.touch(clock_monotonic_us()) }
   }
@@ -456,7 +587,9 @@ pub fn summarize_agents(access : Array[core::AuthorizationRecord]) -> ImmArray[A
 fn read_approved(
   world : World, dir : String, vault : UnlockedVault, item : core::SecretEntry, fields : Array[String],
 ) -> Result[cbor::CborValue, String] {
-  if fields.length() == 0 { return Ok(core::entry_value(item)) }
+  if fields.length() == 0 {
+    return Ok(core::entry_value(core::SecretEntry::{ ..item, fields: vault_service::public_item_fields(item.fields) }))
+  }
   let mut result : Array[cbor::CborValue] = []
   for field in fields { result.push(.Array([.Text(field), .Bytes(read_field(world, dir, vault, item, field)?)])) }
   Ok(.Array(result))
@@ -465,6 +598,12 @@ fn read_approved(
 fn read_activity(name : String, fields : Array[String], time : Int64) -> ActivityEvent {
   let (action, field_names) = vault_service::approved_read_activity(name, fields)
   ActivityEvent::{ time, action, fields: field_names }
+}
+
+fn native_browse_page(id : String, entries : Array[core::SecretEntry], query : core::MetadataQuery, access : core::MetadataAccess) -> Result[ImmBytes, String] {
+  let catalog = browse_catalog_json()
+  let (total, page) = vault_service::browse_records(entries, query, access, fn(entry) { vault_service::describe_browse_record(entry, catalog) })
+  Ok(encode(core::metadata_page_value(id, total, page))?.to_imm())
 }
 
 fn begin_request(
@@ -482,6 +621,38 @@ fn begin_request(
   let entries = list_items(world, dir, vault)?
   session.runtime.touch(clock_monotonic_us())
   let now = unix_seconds()
+  if now < 0L { return Err("Could not read the system clock") }
+  let browse : Option[core::MetadataQuery] = match request.operation { .MetadataList(query) => Some(query); _ => None }
+  if browse is Some(query) {
+    let access = vault_service::browse_access(session.access, agent, now)
+    if !(access is .Ask) {
+      let renewed = vault_service::renew_browse_grants(session.access, agent, access, now, session.settings.approval_minutes)
+      save_grants(world, dir, vault, renewed)?
+      session.access = renewed
+      events.emit(.Agents(summarize_agents(renewed)))
+      let id = match remote { Some((id, _)) => id; None => random_id(world)? }
+      return Ok(.Result(native_browse_page(id, entries, query, access)?))
+    }
+  }
+  let (request_id, device_name) = match remote {
+    Some((id, _)) => (id, "Cloud relay")
+    None => (random_id(world)?, match os::hostname(world) { Ok(name) => name; Err(_) => "This device" }),
+  }
+  let caller_executable = if peer <= 0 { "" }
+    else { match proc::pid_exe(world, peer) { Ok(path) => path; Err(_) => "" } }
+  let browse_or_item = Prompt::{
+    request_id, agent: request.agent_name, agent_fingerprint: agent, device_name, remote: remote.is_some(),
+    caller_pid: peer, caller_executable, description: request.agent_description, reason: request.reason,
+    requested: "", field_names: "", selection: .Fixed, options: [],
+  }
+  if request.operation is .Add(provider, name) {
+    if remote.is_some() { return Err("Remote mode does not support this command") }
+    return Ok(.Pending(Approval::{ epoch: session.runtime.generation, fields: [], pending: browse_or_item,
+      browse: None, create_hint: Some((provider, name)) }))
+  }
+  if browse.is_some() {
+    return Ok(.Pending(Approval::{ epoch: session.runtime.generation, fields: [], pending: browse_or_item, browse, create_hint: None }))
+  }
   let plan = vault_service::plan_approval(request.operation, entries, session.access, agent, now, fn(method_id) {
     match desktop_auth_method(method_id) { Some(method) => method.selection == .Multiple; None => false }
   })?
@@ -509,18 +680,11 @@ fn begin_request(
     }
   }
   let selection : core::SelectionMode = if candidates.length() > 1 { .Multiple } else { .Fixed }
-  let (request_id, device_name) = match remote {
-    Some((id, _)) => (id, "Cloud relay")
-    None => (random_id(world)?, match os::hostname(world) { Ok(name) => name; Err(_) => "This device" }),
-  }
-  let caller_executable = if peer <= 0 { "" }
-    else { match proc::pid_exe(world, peer) { Ok(path) => path; Err(_) => "" } }
   let prompt = Prompt::{
-    request_id, agent: request.agent_name, agent_fingerprint: agent, device_name, remote: remote.is_some(), caller_pid: peer, caller_executable,
-    description: request.agent_description, reason: request.reason, requested: item.id,
+    ..browse_or_item, requested: item.id,
     field_names: fields.join(", "), selection, options: candidates.to_imm(),
   }
-  Ok(.Pending(Approval::{ epoch: session.runtime.generation, fields: fields.to_imm(), pending: prompt }))
+  Ok(.Pending(Approval::{ epoch: session.runtime.generation, fields: fields.to_imm(), pending: prompt, browse: None, create_hint: None }))
 }
 
 fn complete_request(
@@ -532,6 +696,26 @@ fn complete_request(
   let dir = active_directory(root, session)?
   let entries = list_items(world, dir, vault)?
   session.runtime.touch(clock_monotonic_us())
+  if approval.create_hint.is_some() {
+    if selected.length() != 1 { return Err("No item was created") }
+    guard vault_service::resolve_item(entries, selected[0], true) is Some(entry) else { return Err("Item not found") }
+    return Ok(encode(.Array([.Text(approval.pending.request_id), .Text(entry.id)]))?.to_imm())
+  }
+  if approval.browse is Some(query) {
+    let pending = approval.pending
+    let now = unix_seconds()
+    if now < 0L { return Err("Could not read the system clock") }
+    let grants : Array[core::AuthorizationRecord] = []
+    for record in session.access { grants.push(record) }
+    vault_service::issue_browse_grant(grants, vault_service::ApprovalPrincipal::{
+      fingerprint: pending.agent_fingerprint, name: pending.agent, description: pending.description,
+      device: pending.device_name, caller: pending.caller_executable, reason: pending.reason,
+    }, random_id(world)?, now, session.settings.approval_minutes)
+    save_grants(world, dir, vault, grants)?
+    session.access = grants
+    events.emit(.Agents(summarize_agents(grants)))
+    return native_browse_page(pending.request_id, entries, query, .All)
+  }
   let fields = approval.fields.to_array()
   let allowed_ids : Array[String] = []
   for option in approval.pending.options { allowed_ids.push(option.id) }
@@ -620,13 +804,17 @@ fn request_approval(
   approval : Approval, events : ui::WorkerCtx[AppCommand, AppEvent],
 ) -> Result[ImmBytes, String] {
   let (reader, writer) = ipc::signal_pipe(world)?
-  let mailbox = DecisionMailbox::{ channel: Channel::new(), reader, writer }
+  let mailbox = DecisionMailbox::{ channel: Channel::new(), reader, writer,
+    create_epoch: if approval.create_hint.is_some() { Some(approval.epoch) } else { None } }
   let id = approval.pending.request_id
   let registered = pending.with_lock(fn(boxes : vault_service::ApprovalInbox[DecisionMailbox]) -> Bool {
     boxes.offer(id, mailbox)
   })
   let reply = if registered {
-    events.emit(.Prompt(approval.pending))
+    match approval.create_hint {
+      Some((provider, name)) => events.emit(.CreateRequested(id, provider, name))
+      None => events.emit(.Prompt(approval.pending)),
+    }
     let result = wait_for_approval(world, dir, fd, stop, state, mailbox, approval, events)
     pending.with_lock(fn(boxes : vault_service::ApprovalInbox[DecisionMailbox]) -> Unit { let _ = boxes.take(id) })
     events.emit(.Finished(id))
@@ -723,9 +911,7 @@ fn install_synced_vault(
     if session.runtime.generation != epoch { return Err("The active vault changed during cloud setup") }
     let catalog = add_vault_descriptor(world, root, session.catalog, descriptor)?
     session.catalog = catalog
-    clear_session(world, session, emit)
-    emit_catalog(catalog, emit)
-    installed_session(world, local_vault_dir(root, descriptor), session, vault, emit)?
+    open_replacement_vault(world, local_vault_dir(root, descriptor), session, vault, emit)?
     prepare_touch_id(world, vault, emit)
     Ok(())
   })
@@ -741,6 +927,23 @@ fn create_synced_vault(
   let vault = create_vault(world, dir, id, signing_seed, password)?
   enable_vault_sync(world, dir, vault, server)?
   install_synced_vault(world, root, state, epoch, descriptor, vault, emit)
+}
+
+fn delete_remote_active(
+  world : World, root : String, state : Mutex[Session], confirmation : String, emit : (AppEvent) -> Unit,
+) -> Result[Unit, String] {
+  let (epoch, client) = state.with_lock(fn(session : Session) -> Result[(Int64, SyncClient), String] {
+    guard session.runtime.current is Some(vault) else { return Err("Unlock the vault first") }
+    if confirmation.trim() != vault.id { return Err("Type the current vault ID to remove it") }
+    let dir = active_directory(root, session)?
+    guard sync_server_for(world, dir)? is Some(server) else { return Err("Sync is not enabled for this vault") }
+    Ok((session.runtime.generation, sync_client(server, vault)?))
+  })?
+  sync_delete_remote(world, client)?
+  state.with_lock(fn(session : Session) -> Result[Unit, String] {
+    if session.runtime.generation != epoch { return Err("Cloud vault deleted. The local vault changed during deletion.") }
+    apply_command(world, root, session, .RemoveVault(confirmation), emit)
+  })
 }
 
 fn enable_vault_sync(world : World, dir : String, vault : UnlockedVault, server : String) -> Result[Unit, String] {

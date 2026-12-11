@@ -165,6 +165,7 @@ fn provider_setup_view(
   method : DesktopAuthMethod, config : ProviderSetup, name : ui::Field, token : ui::Field,
   back : () -> Unit, close : () -> Unit, inspection : DraftInspectionView,
   privileged_http~ : Bool = true,
+  apply~ : Option[(ItemDraft) -> Unit] = None,
 ) -> Unit {
   let identifier = ui::Field::new()
   let github = method.id == "github-pat"
@@ -216,9 +217,12 @@ fn provider_setup_view(
         fields.push(FieldDraft::{ key, kind, label: auth_method_field_label(key, method=method.id), value: .Text(value) })
       }
     }
-    let _ = worker.send(.Save(ItemDraft::{ auth_method: Some(method.id), name: title, url: method.default_url,
-      tags: [], fields: fields.to_imm() }))
-    close()
+    let draft = ItemDraft::{ auth_method: Some(method.id), name: title, url: method.default_url,
+      tags: [], fields: fields.to_imm() }
+    match apply {
+      Some(replace) => replace(draft)
+      None => { let _ = worker.send(.Save(draft)); close() }
+    }
   }
   let service = desktop_service_named(method.service)
   let connect_label = if method.id == "google-calendar-oauth-client" { "Save & Authorize Later" } else { "Connect" }

@@ -10,7 +10,7 @@ fn indexed_write(key : Array[json::JsonValue], value : Option[Bytes]) -> json::J
 }
 
 fn indexed_queue_edits(
-  vault : String, item : String, id : String, timestamp : Int64,
+  vault : String, item : String, id : String, timestamp : Int64, after : Int64,
   changes : Array[json::JsonValue], outbox : Array[json::JsonValue],
 ) -> Result[Array[json::JsonValue], String] {
   if !service::valid_sync_id(item) || !service::valid_sync_id(id) { return Err("Invalid local sync identifier") }
@@ -53,7 +53,7 @@ fn indexed_queue_edits(
       }
     }
   }
-  let operation = service::SyncOperation::{ after: 0L, id, mutations: mutations.to_imm() }
+  let operation = service::SyncOperation::{ after, id, mutations: mutations.to_imm() }
   let encoded = json::stringify(service::sync_operation_json(operation)).to_bytes()
   edits.push(indexed_write(indexed_key(vault, "sync", "clock", None), Some(timestamp.to_string().to_bytes())))
   edits.push(indexed_write([.JStr(vault), .JStr("outbox"), .JInt(timestamp)], Some(encoded)))
@@ -64,7 +64,8 @@ fn indexed_outbox_plan(vault : String, request : json::JsonValue) -> Result[Byte
   if property(request, "cloud") is .JBool(false) { return Ok("[]".to_bytes()) }
   let previous = service::sync_int(property(request, "clock"))?
   let timestamp = service::next_sync_timestamp(service::sync_int(property(request, "now"))?, previous)?
-  let edits = indexed_queue_edits(vault, text(request, "item"), text(request, "operation"), timestamp,
+  let after = service::sync_int(property(request, "cursor"))?
+  let edits = indexed_queue_edits(vault, text(request, "item"), text(request, "operation"), timestamp, after,
     list(request, "changes"), list(request, "outbox"))?
   Ok(json::stringify(.JArr(edits)).to_bytes())
 }
@@ -95,7 +96,7 @@ fn indexed_attach_plan(vault : String, keys : core::VaultKeys, request : json::J
       changes.push(blob)
     }
     clock = service::next_sync_timestamp(now, clock)?
-    for edit in indexed_queue_edits(vault, item, text(row, "operation"), clock, changes, [])? { all.push(edit) }
+    for edit in indexed_queue_edits(vault, item, text(row, "operation"), clock, 0L, changes, [])? { all.push(edit) }
   }
   all.push(indexed_write([.JStr(vault), .JStr("cloud")], Some("1".to_bytes())))
   Ok(json::stringify(.JArr(all)).to_bytes())

@@ -71,6 +71,24 @@ fn apply_reply(reply : json::JsonValue, emit : (vault::AppEvent) -> Unit) -> Uni
   }
   let result = property(reply, "result")
   if property(result, "ignored") is .JBool(true) { return }
+  if property(result, "import_status") is .JObj(_) {
+    let status = property(result, "import_status")
+    let count = fn(key : String) -> Int { json::as_int(property(status, key)).unwrap_or(0L).to_int() }
+    let outcome : vault::ImportStatus = match text(status, "kind") {
+      "review" => .Review(text(status, "name"), count("accounts"), count("vaults"), count("items"), count("archived"), count("attachments"))
+      "progress" => .Progress(count("position"), count("total"))
+      "complete" => .Complete(count("created"), count("skipped"), count("failed"), text(status, "first"))
+      "error" => .Failed(text(status, "message"))
+      _ => .Choose,
+    }
+    if property(result, "items") is .JArr(entries) {
+      let items : Array[vault::ItemSummary] = []
+      for entry in entries { items.push(item_summary(entry)) }
+      emit(.Items(items.to_imm()))
+    }
+    emit(.ImportChanged(outcome))
+    return
+  }
   if property(result, "authorizations") is .JArr(records) {
     emit(.Agents(vault::summarize_agents(browser_authorizations(records))))
     return
@@ -97,11 +115,23 @@ fn apply_reply(reply : json::JsonValue, emit : (vault::AppEvent) -> Unit) -> Uni
   }
   let id = json::as_str(json::obj_get(result, "id").unwrap_or(.JNull)).unwrap_or("")
   let unlocked = json::as_bool(json::obj_get(result, "unlocked").unwrap_or(.JNull)).unwrap_or(false)
-  let entries : ImmArray[(String, String)] = if id == "" { [] } else { [(id, "My Vault")] }
-  emit(.Vaults(id, entries))
+  let vaults : Array[(String, String)] = []
+  for entry in json::as_arr(property(result, "vaults")).unwrap_or([]) {
+    vaults.push((text(entry, "id"), text(entry, "name")))
+  }
+  emit(.Vaults(id, vaults.to_imm()))
+  if property(result, "settings") is .JObj(_) {
+    let settings = property(result, "settings")
+    let fallback = vault::default_approval_minutes()
+    emit(.SettingsLoaded(vault::DesktopSettings::{
+      appearance: text(settings, "appearance"), sync_server: text(settings, "sync_server"),
+      approval_minutes: json::as_int(property(settings, "approval_minutes")).unwrap_or(fallback.to_int64()).to_int(),
+      auto_lock_minutes: json::as_int(property(settings, "auto_lock_minutes")).unwrap_or(fallback.to_int64()).to_int(),
+    }))
+  }
   let cloud = json::as_bool(json::obj_get(result, "cloud").unwrap_or(.JNull)).unwrap_or(false)
   let sync_error = text(result, "syncError")
-  let sync_state = if sync_error != "" { "SYNC ERROR" } else if cloud { "SYNCED" } else { "LOCAL ONLY" }
+  let sync_state = if sync_error != "" { "OFFLINE" } else if cloud { "SYNCED" } else { "LOCAL ONLY" }
   emit(.SyncStatus(sync_state, sync_error))
   if property(result, "items") is .JArr(entries) {
     let items : Array[vault::ItemSummary] = []
@@ -130,7 +160,6 @@ fn browser_commands() -> ui::Worker[vault::AppCommand, vault::AppEvent] {
       None => {
         let (kind, password, id) = match command {
           .Load => ("load", "", "")
-          .Create(_, password) => ("create", password, "")
           .CreateSynced(password) => ("create-cloud", password, "")
           .ConnectVault(id, password) => ("connect", password, id)
           .EnableSync => ("enable-sync", "", "")
@@ -155,6 +184,7 @@ fn browser_commands() -> ui::Worker[vault::AppCommand, vault::AppEvent] {
       let methods : Array[json::JsonValue] = []
       for method in vault::multiple_approval_methods() { methods.push(.JStr(method)) }
       args.push(json::field("multiple_approval_methods", .JArr(methods)))
+      args.push(json::field("browse_catalog", vault::browse_catalog_json()))
       args.push(json::field("approval_minutes", .JInt(vault::default_approval_minutes().to_int64())))
     }
     next = next + 1L

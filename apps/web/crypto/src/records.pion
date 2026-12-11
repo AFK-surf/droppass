@@ -53,7 +53,7 @@ fn item_json(item : core::SecretEntry) -> json::JsonValue {
   let tags : Array[json::JsonValue] = []
   for tag in item.tags { tags.push(.JStr(tag)) }
   let fields : Array[json::JsonValue] = []
-  for field in item.fields { fields.push(field_json(field)) }
+  for field in service::public_item_fields(item.fields) { fields.push(field_json(field)) }
   .JObj([
     json::field("id", .JStr(item.id)), json::field("name", .JStr(item.name)),
     json::field("method", match item.auth_method { Some(method) => .JStr(method); None => .JNull }),
@@ -64,13 +64,15 @@ fn item_json(item : core::SecretEntry) -> json::JsonValue {
   ])
 }
 
-fn build_entry(id : String, keys : core::VaultKeys, item : String, current : Option[core::SecretEntry], request : json::JsonValue, now : Int64) -> Result[(core::SecretEntry, Array[json::JsonValue]), String] {
+fn build_entry(id : String, keys : core::VaultKeys, item : String, current : Option[core::SecretEntry], request : json::JsonValue, now : Int64,
+  import_source~ : Option[String] = None, initial_favorite~ : Bool = false,
+) -> Result[(core::SecretEntry, Array[json::JsonValue]), String] {
   let draft = property(request, "draft")
   let name = text(draft, "name").trim()
   if name == "" { return Err("Enter an item name") }
   let before = current.unwrap_or(core::SecretEntry::{
     id: item, name, auth_method: json::as_str(property(draft, "method")),
-    fields: [], url: "", tags: [], favorite: false, trashed: false, created_at: now, updated_at: now,
+    fields: [], url: "", tags: [], favorite: initial_favorite, trashed: false, created_at: now, updated_at: now,
   })
   let used : Map[String, Bool] = Map([])
   let fields : Array[core::Field] = []
@@ -100,12 +102,19 @@ fn build_entry(id : String, keys : core::VaultKeys, item : String, current : Opt
       let sealed = seal_bytes(id, keys, .Blob, item, blob, nonce, bytes)?
       blobs.push(.JObj([json::field("id", .JStr(blob)), json::field("ciphertext", .JStr(sealed))]))
       fields.push(core::Field::{ key, kind, label, value: .BlobReference(blob),
-        preview: if kind == "file" { label } else { core::password_preview(value) } })
+        preview: if kind == "file" { service::imported_file_name(label, import_source) } else { core::password_preview(value) } })
     } else { fields.push(core::Field::{ key, kind, label, value: .Inline(value), preview: "" }) }
   }
   let tags : Array[String] = []
   for tag in list(draft, "tags") { if tag is .JStr(value) { tags.push(value) } }
-  Ok((core::SecretEntry::{ ..before, name, fields, url: text(draft, "url").trim(), tags: tags.to_imm() }, blobs))
+  let origin = match current { Some(entry) => service::one_password_source(entry); None => import_source }
+  service::append_import_origin(fields, origin)
+  let auth_method = match json::obj_get(draft, "method") {
+    Some(.JNull) => None
+    Some(.JStr(method)) => Some(method)
+    _ => before.auth_method
+  }
+  Ok((core::SecretEntry::{ ..before, name, auth_method, fields, url: text(draft, "url").trim(), tags: tags.to_imm() }, blobs))
 }
 
 fn activity_command(id : String, keys : core::VaultKeys, request : json::JsonValue, operation : String) -> Result[Bytes, String] {
@@ -143,7 +152,9 @@ fn field_read_effect(kind : String, data : String) -> Result[Bytes, String] {
   Ok(json::stringify(.JObj([json::field(kind, .JStr(data))])).to_bytes())
 }
 
-fn record_command(id : String, keys : core::VaultKeys, request : json::JsonValue) -> Result[Bytes, String] {
+fn record_command(id : String, keys : core::VaultKeys, request : json::JsonValue,
+  import_source~ : Option[String] = None, initial_favorite~ : Bool = false,
+) -> Result[Bytes, String] {
   let item = text(request, "id")
   let operation = text(request, "operation")
   if operation == "activity" || operation == "log" { return activity_command(id, keys, request, operation) }
@@ -161,21 +172,28 @@ fn record_command(id : String, keys : core::VaultKeys, request : json::JsonValue
     service::require_trashed_item(entry)?
     return Ok("".to_bytes())
   }
-  if operation == "read" || operation == "read-plan" {
+  if ["read", "read-plan", "export", "export-plan"].contains(operation) {
     guard current is Some(entry) else { return Err("Item not found") }
     if entry.trashed { return Err("Item is in Trash") }
     let field = service::item_field(entry, text(request, "field"))?
+    if operation.starts_with("export") && field.kind != "file" { return Err("The field is not an attachment") }
     match field.value {
       .Inline(value) => return if operation == "read-plan" { field_read_effect("value", value) } else { Ok(value.to_bytes()) }
       .BlobReference(blob) => {
         if operation == "read-plan" { return field_read_effect("blob", blob) }
+        if operation == "export-plan" {
+          return Ok(json::stringify(.JObj([
+            json::field("blob", .JStr(blob)),
+            json::field("name", .JStr(if field.preview == "" { field.label } else { field.preview })),
+          ])).to_bytes())
+        }
         return open_bytes(id, keys, .Blob, item, blob, text(request, "blob_ciphertext"))
       }
     }
   }
   let now = match json::as_int(property(request, "now")) { Some(value) if value >= 0L => value; _ => return Err("Invalid item timestamp") }
   let (entry, blobs) = if operation == "save" {
-    build_entry(id, keys, item, current, request, now)?
+    build_entry(id, keys, item, current, request, now, import_source=import_source, initial_favorite=initial_favorite)?
   } else {
     let entry = match current { Some(value) => value; None => return Err("Item not found") }
     let value = json::as_bool(property(request, "value")).unwrap_or(false)

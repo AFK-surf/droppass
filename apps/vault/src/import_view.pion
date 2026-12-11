@@ -1,0 +1,56 @@
+import "signals"
+import "ui"
+import "view"
+
+#render_thread
+fn import_one_password_view(
+  parent : view::View, worker : ui::Worker[AppCommand, AppEvent], status : signals::Signal[ImportStatus],
+  close : () -> Unit, on_done : (String) -> Unit, by_path~ : Bool,
+) -> Unit {
+  let choose = fn() {
+    let _ = ui::pick(.Files, by_path=by_path, on_got=fn(files) {
+      if files.length() == 0 { return }
+      let file = files[0]
+      let contents : DraftValue = if file.src == "" { .FileBytes(file.bytes.to_imm()) } else { .FilePath(file.src) }
+      let _ = worker.send(.PreviewImport(file.name, contents))
+    })
+  }
+  parent.switch_by(fn() { status.get() }, fn(section : view::View, current : ImportStatus) -> Unit {
+    let _ = section.gap(view::Live::Is(12.0))
+    match current {
+      .Choose | .Failed(_) => {
+        <DesktopText in={section} text="Choose a 1Password export (.1pux) to preview the items and attachments." size={13.0} wrap />
+        if current is .Failed(message) {
+          <DesktopText in={section} text={message} size={13.0} color=>{ ui::tree_theme().danger } wrap />
+        }
+        <ui::Row in={section} gap={8.0} ref_view={fn(actions : view::View) -> Unit {
+          detail_toolbar_action(actions, "Cancel", close)
+          detail_toolbar_action(actions, "Choose 1PUX file", choose, primary=true)
+        }} />
+      }
+      .Review(name, accounts, vaults, items, archived, attachments) => {
+        <DesktopText in={section} text={name} size={14.0} weight={600} wrap />
+        <DesktopText in={section} text={accounts.to_string() + " accounts · " + vaults.to_string() + " vaults · " + items.to_string() + " items"} size={13.0} wrap />
+        <DesktopText in={section} text={archived.to_string() + " archived items skipped · " + attachments.to_string() + " items with attachments"} size={13.0} wrap />
+        <ui::Row in={section} gap={8.0} ref_view={fn(actions : view::View) -> Unit {
+          detail_toolbar_action(actions, "Cancel", close)
+          detail_toolbar_action(actions, "Import", fn() {
+            status.set(.Progress(0, items))
+            let _ = worker.send(.ApplyImport)
+          }, primary=true)
+        }} />
+      }
+      .Progress(done, total) => {
+        <DesktopText in={section} text={"Importing " + done.to_string() + " of " + total.to_string() + " items…"} size={13.0} />
+      }
+      .Complete(created, skipped, failed, first) => {
+        <DesktopText in={section} text="Import complete" size={14.0} weight={600} />
+        <DesktopText in={section} text={created.to_string() + " imported · " + skipped.to_string() + " duplicates skipped · " + failed.to_string() + " failed"} size={13.0} wrap />
+        let _ = desktop_button(section, "Done", fn() {
+          close()
+          on_done(first)
+        })
+      }
+    }
+  })
+}

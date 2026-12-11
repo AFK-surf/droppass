@@ -1,3 +1,5 @@
+import "droppass_core" as core
+
 #derive(Eq)
 pub enum IdleAction {
   NoTimer
@@ -7,10 +9,16 @@ pub enum IdleAction {
 
 pub let DEFAULT_TIMEOUT_MINUTES : Int = 5
 pub let SECONDS_PER_MINUTE : Int64 = 60L
-pub let SYNC_RECONNECT_MS : Int64 = 1000L
+pub let SYNC_RECONNECT_MS : Int64 = core::VAULT_RECONNECT_MS
 
 pub fn supported_timeout(minutes : Int) -> Bool {
   minutes == 0 || minutes == DEFAULT_TIMEOUT_MINUTES || minutes == 15 || minutes == 60
+}
+
+pub fn validate_preferences(appearance : String, approval_minutes : Int, auto_lock_minutes : Int) -> Result[Unit, String] {
+  if appearance != "light" && appearance != "dark" && appearance != "system" { return Err("Invalid appearance preference") }
+  if !supported_timeout(approval_minutes) || !supported_timeout(auto_lock_minutes) { return Err("Invalid timeout preference") }
+  Ok(())
 }
 
 pub fn grant_expiry(now_seconds : Int64, minutes : Int) -> Option[Int64] {

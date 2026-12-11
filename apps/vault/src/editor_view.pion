@@ -1,4 +1,5 @@
 import "headless"
+import "http"
 import "signals"
 import "ui"
 import "view"
@@ -16,11 +17,16 @@ fn editor(
   parent : view::View, worker : ui::Worker[AppCommand, AppEvent], editing : signals::Signal[Bool],
   draft_inspection : DraftInspectionView, connections : ProviderConnectionView, item : Option[ItemSummary], inline_draft : signals::Signal[Bool], reveal : signals::Signal[Option[(FieldReadDestination, String, String, String)]],
   initial_method~ : String = "",
+  requested~ : Option[(String, String, String)] = None,
+  on_import_done~ : (String) -> Unit = fn(_) {},
   runtime~ : VaultViewRuntime = desktop_view_runtime(),
 ) -> Unit {
   let service = signals::signal(if item.is_some() { "Edit Item" } else { "" })
   let template = signals::signal(if item.is_some() { "edit" } else { "" })
-  let selected_method : signals::Signal[String] = signals::signal("")
+  let selected_method = signals::signal(match item { Some(current) => current.auth_method.unwrap_or(""); None => "" })
+  let selecting_method = signals::signal(false)
+  let editing_credentials = signals::signal("")
+  let staged_credentials = signals::signal(false)
   let menu = signals::signal(false)
   let menu_offset = signals::signal((0.0, 0.0))
   let entry = ui::Field::new()
@@ -51,8 +57,8 @@ fn editor(
     provider_token.set("")
   }
   let available = fn(method : DesktopAuthMethod) -> Bool {
-    (method.token_field_key != "storage_state" || runtime.embedded_browser_auth) &&
-      (method.id != "openai-codex-oauth" || runtime.native_oauth_callback)
+    (method.token_field_key != "storage_state" || (requested.is_none() && runtime.embedded_browser_auth)) &&
+      (method.id != "openai-codex-oauth" || (requested.is_none() && runtime.native_oauth_callback))
   }
   let choose_method = fn(method : DesktopAuthMethod) -> Unit {
     clear_values()
@@ -70,7 +76,7 @@ fn editor(
       entry.set("")
       connections.capture.set(("", ""))
       template.set("browser")
-    } else if provider_setup(method.id).is_some() {
+    } else if provider_setup(method.id).is_some() && requested.is_none() {
       entry.set("")
       template.set("provider-setup")
     } else {
@@ -78,6 +84,17 @@ fn editor(
       for key in method.field_keys { add(key, auth_method_field_kind(key), auth_method_field_label(key, method=method.id), "") }
       template.set("provider-fields")
       inline_draft.set(true)
+    }
+    if requested is Some((_, _, name)) && name != "" { entry.set(name) }
+  }
+  if requested is Some((_, provider, name)) {
+    entry.set(name)
+    for candidate in DESKTOP_SERVICES {
+      if http::ascii_lower(candidate.name).replace(" ", "-") == provider {
+        service.set(candidate.name)
+        if !candidate.hosts.is_empty() { url.set("https://" + candidate.hosts[0] + "/") }
+        break
+      }
     }
   }
   if desktop_auth_method(Some(initial_method)) is Some(method) && available(method) {
@@ -108,11 +125,16 @@ fn editor(
       "custom" => Some("generic-manual")
       "website-manual" => Some("website-manual")
       "provider-fields" => Some(selected_method.untracked())
+      "edit" if selected_method.untracked() != "" => Some(selected_method.untracked())
       _ => None
     }
     let draft = ItemDraft::{ auth_method, name: entry.text(), url: url.text(), tags: labels.to_imm(), fields: values.to_imm() }
+    if requested is Some((id, _, _)) {
+      let _ = worker.send(.SaveRequested(id, draft))
+      return
+    }
     let _ = worker.send(match item {
-      Some(current) => .ModifyItem(current.id, .Edit(draft))
+      Some(current) => .ModifyItem(current.id, if staged_credentials.untracked() { .EditWithCredentials(draft) } else { .Edit(draft) })
       None => .Save(draft)
     })
     clear_values()
@@ -121,16 +143,74 @@ fn editor(
   }
   let creating = item.is_none()
   let close = fn() -> Unit {
-    if template.untracked() == "browser" { let _ = worker.send(.DiscardCapture) }
+    if requested is Some((id, _, _)) { let _ = worker.send(.Decide(.Deny(id))) }
+    if template.untracked() == "browser" || staged_credentials.untracked() { let _ = worker.send(.DiscardCapture) }
+    if template.untracked() == "1pux" { let _ = worker.send(.DiscardImport) }
     clear_values()
     inline_draft.set(false)
     editing.set(false)
+  }
+  let has_credential_guide = fn(method : DesktopAuthMethod) -> Bool {
+    provider_setup(method.id).is_some() ||
+      (runtime.native_oauth_callback && method.id == "openai-codex-oauth") ||
+      (runtime.embedded_browser_auth && method.token_field_key == "storage_state")
+  }
+  let close_credential_guide = fn() -> Unit {
+    if desktop_auth_method(Some(editing_credentials.untracked())) is Some(method) && provider_setup(method.id).is_none() {
+      let _ = worker.send(.DiscardCapture)
+    }
+    provider_token.set("")
+    editing_credentials.set("")
+  }
+  let open_credentials = fn(method : DesktopAuthMethod) -> Unit {
+    selecting_method.set(false)
+    if has_credential_guide(method) {
+      provider_token.set("")
+      connections.capture.set(("", ""))
+      connections.codex.set(("", ""))
+      editing_credentials.set(method.id)
+    } else {
+      selected_method.set(method.id)
+    }
+  }
+  let apply_credentials = fn(draft : ItemDraft) -> Unit {
+    let old_keys = match desktop_auth_method(Some(selected_method.untracked())) { Some(method) => method.field_keys; None => [] }
+    let next_keys = match desktop_auth_method(draft.auth_method) { Some(method) => method.field_keys; None => [] }
+    let keep : Array[Int] = []
+    for index in field_ids.untracked() {
+      let key = fields[index].0
+      if !old_keys.contains(key) && !next_keys.contains(key) { keep.push(index) }
+    }
+    field_ids.set([])
+    for field in draft.fields {
+      if field.value is .Text(value) { add(field.key, field.kind, field.label, value) }
+    }
+    let ids = field_ids.untracked().to_array()
+    for index in keep { ids.push(index) }
+    field_ids.set(ids.to_imm())
+    entry.set(draft.name)
+    if draft.url != "" { url.set(draft.url) }
+    selected_method.set(draft.auth_method.unwrap_or(""))
+    provider_token.set("")
+    editing_credentials.set("")
   }
   let provider_flow = fn() -> Bool { ["provider-setup", "browser", "codex"].contains(template.get()) }
   let inline = fn() -> Bool { !creating || inline_draft.get() }
   let compact = fn() -> Bool { parent.window_w() <= COMPACT_WIDTH }
   <ui::Col in={parent} gap={8.0} bg_by=>{ if inline() { legacy_primary() } else { legacy_elevated() } }
     ref_view={fn(card : view::View) -> Unit {
+      let _ = card.on_key(fn(key) {
+        if key.code != ui::key_escape || key.mods != 0 { return false }
+        if editing_credentials.untracked() != "" {
+          close_credential_guide()
+          return true
+        }
+        if selecting_method.untracked() { selecting_method.set(false); return true }
+        if menu.untracked() { menu.set(false); return true }
+        if !creating { return false }
+        close()
+        true
+      })
       let _ = card.padding(view::Live::By(fn() {
         if inline() {
           (16.0, if compact() { 12.0 } else { 48.0 }, 16.0, 24.0)
@@ -203,9 +283,13 @@ fn editor(
       <ui::Show in={header} when=>{ creating && template.get() == "" }
         children={fn(actions : view::View) -> Unit {
           <ui::Row in={actions} gap={8.0} align={.Middle} ref_view={fn(group : view::View) -> Unit {
-            <ui::Show in={group} when=>{ service.get() == "" }>
+            <ui::Show in={group} when=>{ service.get() == "" && requested.is_none() }>
               <ui::Col ref_view={fn(action : view::View) -> Unit {
-                let _ = headless::button(action, fn() { "Import 1PUX" }, fn(_) {},
+                let _ = headless::button(action, fn() { "Import 1PUX" }, fn(_) {
+                  connections.importing.set(.Choose)
+                  service.set("Import from 1Password")
+                  template.set("1pux")
+                },
                   fn(button : view::View, _ : headless::Button) -> Unit {
                     let _ = button.center().height(view::Live::Is(Some(28.0)))
                       .padding(view::Live::Is((11.0, 0.0, 11.0, 0.0)))
@@ -213,7 +297,7 @@ fn editor(
                       .ground(view::Live::By(legacy_soft))
                     settings_card_border(button)
                     <DesktopText in={button} text="Import 1PUX" size={12.0} weight={500} color=>{ ui::tree_theme().muted } />
-                  }, disabled=fn() { true })
+                  })
               }} />
             </ui::Show>
             icon_action(group, "Close", "X", 18.0, close, field_control=true)
@@ -221,7 +305,7 @@ fn editor(
         }} />
       <ui::Show in={header} when=>{ provider_flow() }
         children={fn(actions : view::View) -> Unit { icon_action(actions, "Close", "X", 18.0, close, field_control=true) }} />
-      <ui::Show in={header} when=>{ !creating || (template.get() != "" && !provider_flow()) }>
+      <ui::Show in={header} when=>{ editing_credentials.get() == "" && (!creating || (template.get() != "" && template.get() != "1pux" && !provider_flow())) }>
         <ui::Row gap={6.0} ref_view={fn(actions : view::View) -> Unit {
           detail_toolbar_action(actions, "Cancel", close)
           detail_toolbar_action(actions, "Save", fn() { save("") }, primary=true, disabled=fn() { entry.text().trim() == "" })
@@ -229,9 +313,35 @@ fn editor(
       </ui::Show>
     }} />
     <ui::Col grow={1.0} ref_view={fn(body : view::View) -> Unit {
-      body.switch_by(fn() { (service.get(), template.get()) }, fn(section : view::View, stage : (String, String)) -> Unit {
+      body.switch_by(fn() { (service.get(), template.get(), editing_credentials.get()) }, fn(section : view::View, stage : (String, String, String)) -> Unit {
         let _ = section.gap(view::Live::By(fn() { if stage.0 == "" && !compact() { 16.0 } else { 12.0 } }))
-        if stage.0 == "" {
+        if desktop_auth_method(Some(stage.2)) is Some(method) {
+          let name = ui::Field::new()
+          name.set(entry.text())
+          let address = ui::Field::new()
+          address.set(url.text())
+          let accept = fn() -> Unit {
+            let title = name.text().trim()
+            apply_credentials(ItemDraft::{ auth_method: Some(method.id), name: if title == "" { method.name } else { title },
+              url: address.text(), tags: [], fields: [] })
+            staged_credentials.set(true)
+          }
+          let scroll = ui::scroll_box(section, fn(content : view::View) -> Unit {
+            if provider_setup(method.id) is Some(config) {
+              provider_setup_view(content, worker, method, config, name, provider_token,
+                close_credential_guide, close_credential_guide, draft_inspection, privileged_http=runtime.privileged_http,
+                apply=Some(fn(draft) { apply_credentials(draft); staged_credentials.set(false) }))
+            } else if method.id == "openai-codex-oauth" {
+              codex_setup_view(content, worker, name, connections.codex, close_credential_guide, accept, stage=true)
+            } else {
+              browser_setup_view(content, worker, method, name, address, connections.capture, close_credential_guide, accept, stage=true)
+            }
+          }, fill=false)
+          let _ = scroll.max_height(view::Live::By(fn() { Some(add_modal_max_height(parent.window_h(), compact()) - 64.0) }))
+        } else if stage.1 == "1pux" {
+          import_one_password_view(section, worker, connections.importing, close, on_import_done,
+            by_path=runtime.confirm_delete.is_none())
+        } else if stage.0 == "" {
           <DesktopText in={section} text="Start from a service or open a manual secret template." size={13.0} line_height={1.5}
             color=>{ ui::tree_theme().muted } wrap />
           <ui::Scroll in={section} children={fn(list : view::View) -> Unit {
@@ -260,7 +370,11 @@ fn editor(
                         service_picker_card(cell, choice, fn() {
                           service.set(choice.name)
                           url.set(if choice.hosts.is_empty() { "" } else { "https://" + choice.hosts[0] + "/" })
-                          if choice.name == "Custom" { template.set("custom"); inline_draft.set(true) }
+                          if choice.name == "Custom" {
+                            template.set("custom")
+                            inline_draft.set(true)
+                            if requested is Some((_, _, name)) { entry.set(name) }
+                          }
                         })
                       }} />
                     }
@@ -296,7 +410,10 @@ fn editor(
                 clear_values()
                 add("", "string", "Username", "")
                 add("", "password", "Password", "")
-                entry.set(stage.0 + " Login")
+                entry.set(match requested {
+                  Some((_, _, name)) if name != "" => name
+                  _ => stage.0 + " Login",
+                })
                 template.set("account")
                 inline_draft.set(true)
               }, description="Create a username and password secret without an auth method.")
@@ -342,6 +459,61 @@ fn editor(
           }} />
           <ui::Col in={section} gap={8.0}>
             <DesktopText text="auth method" size={11.0} color=>{ legacy_text_tertiary() } />
+            if stage.1 == "edit" {
+              let current_label = fn() -> String {
+                match desktop_auth_method(Some(selected_method.get())) {
+                  Some(known) => known.service + " · " + known.name
+                  None => "No auth method"
+                }
+              }
+              <ui::Col ref_view={fn(choice : view::View) -> Unit {
+                let _ = headless::button(choice, fn() { "Change auth method" }, fn(_) {
+                  selecting_method.set(!selecting_method.untracked())
+                }, fn(button : view::View, _ : headless::Button) -> Unit {
+                  let _ = button.min_height(view::Live::Is(Some(34.0))).padding(view::Live::Is((11.0, 5.0, 11.0, 5.0)))
+                    .corners(view::Live::Is(Some((6.0, 6.0, 6.0, 6.0))))
+                  settings_subtle_border(button)
+                  <ui::Row in={button} align={.Middle} gap={8.0} ref_view={fn(label : view::View) -> Unit {
+                    <ui::Col in={label} ref_view={fn(icon : view::View) -> Unit {
+                      icon.switch_by(fn() { selected_method.get() }, fn(mark : view::View, id : String) -> Unit {
+                        if desktop_auth_method(Some(id)) is Some(known) {
+                          let provider = desktop_service_named(known.service)
+                          desktop_icon(mark, provider.icon, 16.0, fn() { desktop_service_color(provider, 255) })
+                        }
+                      })
+                    }} />
+                    <DesktopText in={label} text={current_label} size={13.0} weight={500} />
+                    <ui::Spacer in={label} />
+                    desktop_icon(label, "ChevronDown", 14.0, legacy_text_tertiary)
+                  }} />
+                }, disabled=fn() { staged_credentials.get() })
+              }} />
+              <ui::Show when=>{ selecting_method.get() } children={fn(options : view::View) -> Unit {
+                let scroll = ui::scroll_box(options, fn(choices : view::View) -> Unit {
+                  let _ = choices.gap(view::Live::Is(4.0))
+                  detail_toolbar_action(choices, "No auth method", fn() {
+                    selected_method.set("")
+                    selecting_method.set(false)
+                  })
+                  for method in DESKTOP_PROVIDER_METHODS {
+                    let label = method.service + " · " + method.name
+                    detail_toolbar_action(choices, label, fn() { open_credentials(method) },
+                      disabled=fn() { !available(method) })
+                  }
+                }, fill=false)
+                let _ = scroll.max_height(view::Live::Is(Some(240.0)))
+              }} />
+              <ui::Show when=>{
+                !staged_credentials.get() && match desktop_auth_method(Some(selected_method.get())) {
+                  Some(method) => has_credential_guide(method)
+                  None => false
+                }
+              } children={fn(credentials : view::View) -> Unit {
+                detail_toolbar_action(credentials, "Edit credentials", fn() {
+                  if desktop_auth_method(Some(selected_method.untracked())) is Some(method) { open_credentials(method) }
+                })
+              }} />
+            } else {
             <ui::Row gap={8.0} align={.Middle} pad_x={11.0} min_height={34.0} radius={6.0} ref_view={fn(method : view::View) -> Unit {
               settings_subtle_border(method)
               let method_id = match stage.1 {
@@ -362,7 +534,11 @@ fn editor(
               desktop_icon(method, provider.icon, 16.0, fn() { desktop_service_color(provider, 255) })
               <DesktopText in={method} text={label} size={13.0} weight={500} lines={1} />
             }} />
+            }
           </ui::Col>
+          <ui::Show in={section} when=>{ staged_credentials.get() }>
+            <DesktopText text="Credentials updated — save to apply" size={12.0} color=>{ ui::tree_theme().muted } />
+          </ui::Show>
           <DesktopText in={section} text="fields" size={11.0} color=>{ legacy_text_tertiary() } />
           <ui::Col in={section} radius={6.0} ref_view={fn(list : view::View) -> Unit {
             settings_card_border(list)

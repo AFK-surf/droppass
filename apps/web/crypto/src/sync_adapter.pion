@@ -3,10 +3,9 @@ import "json"
 
 struct WebSync {
   mut step : service::SyncStep
-  mut cursor : Int64
 }
 
-let web_sync : Mutex[WebSync] = Mutex::new(WebSync::{ step: .Complete, cursor: 0L })
+let web_sync : Mutex[WebSync] = Mutex::new(WebSync::{ step: .Complete })
 
 fn sync_effect(state : WebSync) -> json::JsonValue {
   let blobs : Array[json::JsonValue] = []
@@ -21,7 +20,7 @@ fn sync_effect(state : WebSync) -> json::JsonValue {
     .PullBefore | .PullOnTombstone(_) | .PullAfter => ("pull", "", .JNull)
     .ReadPending => ("read-pending", "", .JNull)
     .Prepare(key, _) => ("prepare", key, .JNull)
-    .Append(key, operation) => ("append", key, service::sync_operation_json(service::SyncOperation::{ ..operation, after: state.cursor }))
+    .Append(key, operation) => ("append", key, service::sync_operation_json(operation))
     .Acknowledge(key) => ("acknowledge", key, .JNull)
     .Complete => ("complete", "", .JNull)
   }
@@ -31,12 +30,9 @@ fn sync_effect(state : WebSync) -> json::JsonValue {
   ])
 }
 
-fn sync_outcome(state : WebSync, request : json::JsonValue) -> Result[service::SyncResult, String] {
+fn sync_outcome(request : json::JsonValue) -> Result[service::SyncResult, String] {
   match text(request, "kind") {
-    "pulled" => {
-      state.cursor = service::sync_int(property(request, "cursor"))?
-      Ok(.Pulled)
-    }
+    "pulled" => Ok(.Pulled)
     "pending" => {
       let key = text(request, "key")
       if key == "" { return Ok(.Pending(None)) }
@@ -58,8 +54,7 @@ pub extern "C" fn advance_web_sync(input : Ptr, size : Int) -> Ptr = "advance_we
   response(web_sync.with_lock(fn(state : WebSync) -> Result[Bytes, String] {
     if text(request, "kind") == "begin" {
       state.step = .PullBefore
-      state.cursor = 0L
-    } else { state.step = service::advance_sync(state.step, sync_outcome(state, request)?)? }
+    } else { state.step = service::advance_sync(state.step, sync_outcome(request)?)? }
     Ok(json::stringify(sync_effect(state)).to_bytes())
   }))
 }

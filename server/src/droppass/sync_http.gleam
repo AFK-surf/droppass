@@ -7,7 +7,7 @@ import droppass/sync_store
 import gleam/bit_array
 import gleam/crypto
 import gleam/dynamic/decode.{type Decoder}
-import gleam/http.{Get, Post, Put}
+import gleam/http.{Delete, Get, Post, Put}
 import gleam/http/request
 import gleam/int
 import gleam/json
@@ -27,6 +27,17 @@ pub fn handle(
     Get, ["healthz"] -> reply(200, json.object([#("ok", json.bool(True))]))
     Put, ["v1", "vaults", vault] if vault != "" ->
       with_vault_id(vault, fn() { create(req, storage, vault) })
+    Delete, ["v1", "vaults", vault] ->
+      with_vault_id(vault, fn() {
+        case bearer(req) {
+          Error(_) -> error(401, "unauthorized")
+          Ok(token) ->
+            case sync_store.delete_vault(storage, vault, crypto.hash(crypto.Sha256, token)) {
+              Ok(_) -> json_http.empty(204)
+              Error(failure) -> sync_error(failure)
+            }
+        }
+      })
     Get, ["v1", "vaults", vault, "bootstrap"] ->
       with_vault_id(vault, fn() {
         case sync_store.read_head(storage, vault) {
@@ -42,8 +53,8 @@ pub fn handle(
       })
     _, ["v1", "vaults", vault, action] ->
       with_vault_id(vault, fn() {
-        case authorize(req, storage, vault) {
-          Ok(_) -> authorized(req, storage, vault, action, publish)
+        case authorize_head(req, storage, vault) {
+          Ok(head) -> authorized(req, storage, vault, head.generation, action, publish)
           Error(resp) -> resp
         }
       })
@@ -95,6 +106,7 @@ fn create(req: request.Request(mist.Connection), storage: Storage, vault: String
                           )
                         False -> error(409, "vault_exists")
                       }
+                    Error(sync_store.VaultDeleted) -> error(410, "vault_deleted")
                     _ -> error(409, "vault_exists")
                   }
                 Error(error) -> sync_error(error)
@@ -166,6 +178,7 @@ fn authorized(
   req: request.Request(mist.Connection),
   storage: Storage,
   vault: String,
+  generation: String,
   action: String,
   publish: fn(String, Int, Bool) -> Nil,
 ) -> Response {
@@ -180,6 +193,7 @@ fn authorized(
               sync_store.append(
                 storage,
                 vault,
+                generation,
                 after,
                 operation,
                 mutations,
@@ -205,7 +219,7 @@ fn authorized(
       case after {
         Error(_) -> error(400, "invalid_cursor")
         Ok(after) ->
-          case sync_store.pull(storage, vault, after) {
+          case sync_store.pull(storage, vault, generation, after) {
             Error(error) -> sync_error(error)
             Ok(pull) ->
               reply(
@@ -231,7 +245,7 @@ fn authorized(
         case valid_id(snapshot) {
           False -> error(400, "invalid_snapshot_id")
           True ->
-            case sync_store.compact(storage, vault, snapshot) {
+            case sync_store.compact(storage, vault, generation, snapshot) {
               Ok(through) ->
                 reply(200, json.object([#("through", json.int(through))]))
               Error(error) -> sync_error(error)
@@ -276,6 +290,8 @@ fn with_body(
 
 fn sync_error(err: sync_store.SyncError) -> Response {
   case err {
+    sync_store.VaultDeleted -> error(410, "vault_deleted")
+    sync_store.Unauthorized -> error(401, "unauthorized")
     sync_store.Backend(port.NotFound) -> error(404, "not_found")
     sync_store.MissingBlob -> error(409, "missing_blob")
     sync_store.Backend(port.PreconditionFailed) ->

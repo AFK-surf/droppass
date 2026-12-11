@@ -24,9 +24,11 @@ fn wait_for_sync_event(
 
 fn wait_for_synced_item(world : World, worker : ui::Worker[AppCommand, AppEvent], name : String) -> Unit {
   wait_for_sync_event(world, worker, name, fn(event : AppEvent) -> Bool {
-    if event is .Items(items) {
-      for item in items { if item.name == name { return true } }
+    let entries = match event {
+      .Items(items) | .VaultOpened(_, _, items, _, _) => items
+      _ => return false
     }
+    for item in entries { if item.name == name { return true } }
     false
   })
 }
@@ -142,6 +144,41 @@ test "two native vault devices round-trip encrypted records via sync events" (wo
     Ok(_) => (),
     Err(error) => panic(error),
   }
+}
+
+fn verify_remote_vault_removal(world : World, root : String, server : String, peer : String) -> Result[Unit, String] {
+  let a_dir = ipc::ensure_private_dir(world, root + "/delete-owner")?
+  let b_dir = ipc::ensure_private_dir(world, root + "/delete-peer")?
+  let settings = desktop_defaults()
+  let _ = save_settings(world, a_dir, DesktopSettings::{ ..settings, sync_server: server })?
+  let _ = save_settings(world, b_dir, DesktopSettings::{ ..settings, sync_server: peer })?
+  let password = "Synthetic remote vault deletion fixture"
+  with_local_app(world, a_dir, fn(a : ui::Worker[AppCommand, AppEvent]) {
+    let _ = a.send(.CreateSynced(password))
+    let mut id = ""
+    wait_for_sync_event(world, a, "Create cloud vault to delete", fn(event) {
+      if event is .VaultOpened(active, _, _, _, _) { id = active; true } else { false }
+    })
+    let result = with_local_app(world, b_dir, fn(b : ui::Worker[AppCommand, AppEvent]) {
+      let _ = b.send(.ConnectVault(id, password))
+      wait_for_sync_event(world, b, "Connect second device", fn(event) { event is .SyncStatus("SYNCED", _) })
+      let _ = a.send(.DeleteRemoteVault(id))
+      wait_for_sync_event(world, a, "Remove the initiating device's vault", fn(event) { event is .VaultReady(false, false) })
+      let _ = b.send(.SyncNow)
+      wait_for_sync_event(world, b, "Show deleted vault status on the second device", fn(event) {
+        event is .SyncStatus("OFFLINE", "Cloud vault not found") || event is .SyncStatus("OFFLINE", "The cloud vault was deleted")
+      })
+    })
+    if result is Err(error) { panic(error) }
+  })
+}
+
+test "cloud vault deletion removes the owner copy and reports an offline peer" (world : World) {
+  guard env_get(world, "DROPPASS_SYNC_E2E_SERVER") is Some(server) else { return }
+  guard env_get(world, "DROPPASS_SYNC_E2E_DIR") is Some(directory) else { panic("Use an isolated sync fixture") }
+  let peer = env_get(world, "DROPPASS_SYNC_E2E_PEER").unwrap_or(server)
+  guard ipc::ensure_private_dir(world, directory) is Ok(root) else { panic("Could not create isolated sync fixture") }
+  if verify_remote_vault_removal(world, root, server, peer) is Err(error) { panic(error) }
 }
 
 test "remote CLI approval returns a vault-authenticated secret and reuses the local grant" (world : World) {

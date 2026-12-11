@@ -40,6 +40,8 @@ fn approval_summary(packet : core::RemotePacket, signed : core::RemoteTranscript
   let fields : Array[json::JsonValue] = []
   let (operation, item, by_id) = match signed.request.operation {
     .Status => ("status", "", false)
+    .MetadataList(_) => ("browse", "", false)
+    .Add(_, _) => return Err("Remote mode does not support this command")
     .Metadata(item, by_id) => ("metadata", item, by_id)
     .Blob(item, keys) => {
       for key in keys { fields.push(.JStr(key)) }
@@ -74,7 +76,23 @@ fn selected_entry(id : String, keys : core::VaultKeys, request : json::JsonValue
 fn approved_value(id : String, keys : core::VaultKeys, request : json::JsonValue, operation : core::LocalOperation) -> Result[cbor::CborValue, String] {
   match operation {
     .Status => Ok(.Text("Vault unlocked"))
-    .Metadata(target, by_id) => Ok(core::entry_value(selected_entry(id, keys, request, target, by_id)?))
+    .Add(_, _) => Err("Remote mode does not support this command")
+    .MetadataList(query) => {
+      let entries : Array[core::SecretEntry] = []
+      for row in list(request, "browse_entries") {
+        entries.push(open_entry(id, keys, text(row, "id"), text(row, "ciphertext"))?)
+      }
+      let access = if property(request, "browse_all") is .JBool(true) { core::MetadataAccess::All }
+        else { .Selected(approval_fields(request)) }
+      let encoded_catalog = approval_settings.with_lock(fn(settings : BrowserApprovalSettings) { settings.browse_catalog })
+      let catalog = json::parse(encoded_catalog).unwrap_or(.JNull)
+      let (total, rows) = service::browse_records(entries, query, access, fn(entry) { service::describe_browse_record(entry, catalog) })
+      Ok(core::metadata_page_value(text(request, "request_id"), total, rows))
+    }
+    .Metadata(target, by_id) => {
+      let item = selected_entry(id, keys, request, target, by_id)?
+      Ok(core::entry_value(core::SecretEntry::{ ..item, fields: service::public_item_fields(item.fields) }))
+    }
     .Blob(target, fields) => {
       let item = selected_entry(id, keys, request, target, true)?
       let supplied = property(request, "blob_ciphertexts")

@@ -1,4 +1,5 @@
 import "droppass_vault_service" as vault_service
+import "droppass_core" as core
 import "droppass_local_ipc" as ipc
 import "proc"
 import "fs"
@@ -276,6 +277,43 @@ fn exercise_vault(
   t.type_text("example-vault-password")
   t.click(.Button, label="Unlock with Password", disabled=false)
   let _ = wait_visible(t, "Concurrent A")
+
+  let browse = cli_start(world, binary, dir, ["list", "--limit", "1", "--json"])
+  let _ = wait_visible(t, "Browse vault items")
+  click_text(t, "Allow")
+  let (browse_status, browse_output, browse_error) = cli_result(world, browse, "vault metadata list")
+  debug_assert(browse_status == 0 && browse_output.contains("\"total\":2") && !browse_output.contains("fixture a"), browse_error)
+  let search = cli_start(world, binary, dir, ["search", "Concurrent", "B", "--json"])
+  let (search_status, search_output, search_error) = cli_result(world, search, "reuse metadata grant for search")
+  debug_assert(search_status == 0 && search_output.contains("Concurrent B") && !search_output.contains("Concurrent A"), search_error)
+  let text_list = cli_start(world, binary, dir, ["list", "--socket-path", dir + "/vault.sock", "--offset", "1", "--limit", "1"])
+  let (text_status, text_output, text_error) = cli_result(world, text_list, "CLI list with an explicit socket and page")
+  debug_assert(text_status == 0 && text_output.starts_with("[2] ") && text_error.contains("Showing 2–2 of 2"), text_error)
+  let missing = cli_start(world, binary, dir, ["get", "A fixture that does not exist"])
+  let (missing_status, _, _) = cli_result(world, missing, "CLI not-found exit status")
+  debug_assert(missing_status == 2, "missing item returns exit code 2")
+  let offline = cli_start(world, binary, dir, ["status", "--socket-path", dir + "/missing.sock"])
+  let (offline_status, _, _) = cli_result(world, offline, "CLI unavailable exit status")
+  debug_assert(offline_status == 3, "missing socket returns exit code 3")
+  let invalid = cli_start(world, binary, dir, ["list", "--limit", "invalid"])
+  let (invalid_status, _, _) = cli_result(world, invalid, "CLI invalid-argument exit status")
+  debug_assert(invalid_status == 4, "invalid argument returns exit code 4")
+
+
+  let add = cli_start(world, binary, dir, ["add", "--app", "github", "--secret-name", "CLI-created fixture", "--json"])
+  click_text(t, "Account Login")
+  debug_assert(t.get(.TextField, label="Item name").value == "CLI-created fixture", "honor the requested item name")
+  click_text(t, "Enter password")
+  t.type_text("synthetic added password")
+  click_text(t, "Save")
+  let (add_status, add_output, add_error) = cli_result(world, add, "CLI add confirmed in the editor")
+  debug_assert(add_status == 0 && add_output.contains("\"secret_id\":"), add_error)
+  let _ = wait_visible(t, "CLI-created fixture")
+  let dismissed = cli_start(world, binary, dir, ["add", "--app", "github"])
+  let _ = wait_visible(t, "Account Login")
+  t.click(.Button, label="Close")
+  let (dismissed_status, _, _) = cli_result(world, dismissed, "CLI add cancelled in the editor")
+  debug_assert(dismissed_status == 1, "a cancelled add returns the user-denied exit code")
 }
 
 fn verify_idle_lock(world : World, catalog : VaultCatalog, vault : UnlockedVault) -> Unit {
@@ -283,7 +321,7 @@ fn verify_idle_lock(world : World, catalog : VaultCatalog, vault : UnlockedVault
   let idle_us = settings.auto_lock_minutes.to_int64() * SECONDS_PER_MINUTE * 1000000L
   let state = Mutex::new(Session::{
     catalog, settings, runtime: vault_service::VaultSession::{ current: Some(vault), generation: 0L, idle_generation: 0L,
-      last_activity_us: clock_monotonic_us() - idle_us }, access: [], capture: None, capture_generation: 0L, capture_cancel: -1,
+      last_activity_us: clock_monotonic_us() - idle_us }, access: [], capture: None, capture_generation: 0L, capture_cancel: -1, pending_import: None,
   })
   let changed : Channel[Unit] = Channel::new()
   let (worker, events) : (ui::Worker[AppCommand, AppEvent], ui::WorkerCtx[AppCommand, AppEvent]) = ui::Worker::pair()
@@ -336,4 +374,91 @@ test "native CLI to Invar approval and SQLite vault" (world : World) {
     Ok(_) => match attachment_round_trip(world, dir) { Ok(_) => (); Err(error) => panic(error) }
     Err(error) => panic(error)
   }
+}
+
+test "creating a vault publishes one complete unlocked view" (world : World) {
+  debug_assert(env_get(world, "DROPPASS_DATA_DIR").is_some(), "Use an isolated vault fixture directory")
+  let dir = match ipc::private_data_dir(world) { Ok(path) => path; Err(error) => panic(error) }
+  let result = with_local_app(world, dir, fn(worker : ui::Worker[AppCommand, AppEvent]) -> Unit {
+    let _ = worker.send(.Create("Fixture vault", "synthetic test password"))
+    wait_for_sync_event(world, worker, "Create vault", fn(event : AppEvent) -> Bool {
+      match event {
+        .VaultReady(true, false) => panic("Create published an intermediate locked view")
+        .VaultOpened(id, vaults, items, agents, _) => {
+          debug_assert(vaults.length() == 1 && vaults[0] == (id, "Fixture vault"), "publish the active vault and its name together")
+          debug_assert(items.is_empty() && agents.is_empty(), "publish the new vault's own data")
+          true
+        }
+        _ => false,
+      }
+    })
+  })
+  if result is Err(error) { panic(error) }
+}
+
+test "native 1PUX import preserves attachment bytes and skips Trash duplicates" (world : World) {
+  guard env_get(world, "DROPPASS_IMPORT_E2E_PATH") is Some(path) else { return }
+  debug_assert(env_get(world, "DROPPASS_DATA_DIR").is_some(), "Use an isolated vault fixture directory")
+  let dir = match ipc::private_data_dir(world) { Ok(path) => path; Err(error) => panic(error) }
+  let password = "Synthetic import fixture password"
+  let result = with_local_app(world, dir, fn(worker : ui::Worker[AppCommand, AppEvent]) -> Unit {
+    let _ = worker.send(.Create("Import fixture", password))
+    wait_for_sync_event(world, worker, "Create fixture vault", fn(event) { event is .VaultOpened(_, _, _, _, _) })
+    let _ = worker.send(.PreviewImport("fixture.1pux", .FilePath(path)))
+    wait_for_sync_event(world, worker, "Preview 1PUX", fn(event) { event is .ImportChanged(.Review(_, 1, 1, 1, 1, 1)) })
+    let _ = worker.send(.ApplyImport)
+    let mut imported = ""
+    wait_for_sync_event(world, worker, "Import 1PUX", fn(event) {
+      if event is .ImportChanged(.Complete(1, 0, 0, id)) { imported = id; true } else { false }
+    })
+    let _ = worker.send(.ModifyItem(imported, .Trash(true)))
+    wait_for_sync_event(world, worker, "Move imported item to Trash", fn(event) {
+      if event is .Items(items) { items.length() == 1 && items[0].trashed } else { false }
+    })
+    let _ = worker.send(.PreviewImport("fixture.1pux", .FilePath(path)))
+    wait_for_sync_event(world, worker, "Preview repeated import", fn(event) { event is .ImportChanged(.Review(_, 1, 1, 1, 1, 1)) })
+    let _ = worker.send(.ApplyImport)
+    wait_for_sync_event(world, worker, "Skip duplicate from Trash", fn(event) { event is .ImportChanged(.Complete(0, 1, 0, "")) })
+  })
+  if result is Err(error) { panic(error) }
+  let reopen = reopen_fixture_vault(world, dir, password)
+  guard reopen is Ok((folder, vault)) else { panic("Could not reopen the imported vault") }
+  guard list_items(world, folder, vault) is Ok(items) else { panic("Could not read imported entries") }
+  debug_assert(items.length() == 1 && items[0].favorite && items[0].trashed, "archive and duplicate are absent")
+  let item = items[0]
+  let restored = core::SecretEntry::{ ..item, trashed: false }
+  guard export_attachment(world, folder, vault, restored, "attachment_receipt_bin", dir) is Ok(_) else {
+    panic("Could not export the imported attachment")
+  }
+  guard fs::read_file(world, dir + "/receipt.bin") is Ok(bytes) else { panic("The original filename was not preserved") }
+  debug_assert(bytes.length() == 4 && bytes[0].to_int() == 0 && bytes[1].to_int() == 255 &&
+    bytes[2].to_int() == 42 && bytes[3].to_int() == 10, "export preserves the binary attachment")
+
+  guard update_item(world, folder, vault, restored) is Ok(_) else { panic("Could not restore the imported item") }
+  guard load_catalog(world, dir) is Ok(catalog) else { panic("Could not reopen the fixture catalog") }
+  let connected = ItemDraft::{
+    auth_method: Some("openai-codex-oauth"), name: item.name, url: "https://example.test/",
+    tags: [], fields: [FieldDraft::{ key: "access_token", kind: "token", label: "Access Token", value: .Text("synthetic OAuth fixture") }],
+  }
+  let session = Session::{
+    catalog, settings: desktop_defaults(), runtime: vault_service::VaultSession::new(), access: [],
+    capture: Some(connected), capture_generation: 0L, capture_cancel: -1, pending_import: None,
+  }
+  session.runtime.install(vault, clock_monotonic_us())
+  let preserved : Array[FieldDraft] = []
+  for field in vault_service::public_item_fields(item.fields) {
+    preserved.push(FieldDraft::{ key: field.key, kind: field.kind, label: field.label, value: .Keep })
+  }
+  let edited = ItemDraft::{ ..connected, tags: item.tags, fields: preserved.to_imm() }
+  let update = AppCommand::ModifyItem(item.id, .EditWithCredentials(edited))
+  guard apply_command(world, dir, session, update, fn(_) {}) is Ok(_) else { panic("Could not replace the credential on the existing item") }
+  debug_assert(session.capture.is_none(), "the staged credential is consumed by a successful save")
+  guard list_items(world, folder, vault) is Ok(after) else { panic("Could not read the credential update") }
+  debug_assert(after.length() == 1 && after[0].id == item.id && after[0].auth_method == connected.auth_method,
+    "credential editing overwrites the same item")
+  guard read_field(world, folder, vault, after[0], "attachment_receipt_bin") is Ok(kept) && kept == bytes else {
+    panic("Credential editing did not preserve the original attachment bytes")
+  }
+  guard read_field(world, folder, vault, after[0], "access_token") is Ok(token) &&
+    token.to_string() == "synthetic OAuth fixture" else { panic("Credential editing did not save the prepared token") }
 }

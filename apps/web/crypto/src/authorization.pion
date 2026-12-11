@@ -97,6 +97,11 @@ fn authorization_command(
   if now < 0L { return Err("Invalid authorization timestamp") }
   let reusable = vault_service::reusable_grant(records, agent, item, fields, now)
   let minutes = browser_approval_minutes()
+  if operation == "grant-browse-renew" {
+    let access = vault_service::browse_access(records, agent, now)
+    if access is .Ask { return Err("The metadata authorization expired") }
+    return write_authorizations(id, keys, request, vault_service::renew_browse_grants(records, agent, access, now, minutes))
+  }
   if operation == "grant-renew" {
     if reusable is Some(index) {
       records[index] = vault_service::renew_approval(records[index], now, minutes)
@@ -109,6 +114,10 @@ fn authorization_command(
   let principal = vault_service::ApprovalPrincipal::{
     fingerprint: agent, name: text(request, "name"), description: text(request, "description"),
     device: "Cloud relay", caller: "", reason: text(request, "reason"),
+  }
+  if operation == "grant-browse-save" {
+    vault_service::issue_browse_grant(records, principal, text(selected[0], "grant"), now, minutes)
+    return write_authorizations(id, keys, request, records)
   }
   for selected_item in selected {
     vault_service::set_approval_grant(records, principal, text(selected_item, "id"), text(selected_item, "name"),
