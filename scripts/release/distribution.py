@@ -6,29 +6,10 @@ import os
 from pathlib import Path
 import re
 import sys
-from urllib.parse import urlsplit
 
 
-def https_base(setting):
-    base = os.environ.get(setting, "").rstrip("/")
-    if not base:
-        return ""
-    url = urlsplit(base)
-    if (
-        url.scheme != "https"
-        or not url.hostname
-        or not re.fullmatch(r"https://[A-Za-z0-9._:/~-]+", base)
-    ):
-        raise SystemExit(f"{setting} must be an HTTPS asset directory")
-    return base
-
-
-def download_base():
-    return https_base("DROPPASS_DOWNLOAD_BASE")
-
-
-def installer_base():
-    return https_base("DROPPASS_INSTALL_BASE")
+RELEASE_BASE = "https://github.com/AFK-surf/droppass-releases/releases"
+INSTALL_BASE = "https://raw.githubusercontent.com/AFK-surf/droppass-releases/main"
 
 
 def write_release_key():
@@ -60,11 +41,6 @@ def manifest(directory, version):
         "linux-x64": "droppass-desktop-linux-x64.tar.gz",
         "windows-x64": "droppass-desktop-windows-x64.zip",
     }
-    cli_archives = {
-        "MACOS": "droppass-cli-macos-arm64.tar.gz",
-        "LINUX": "droppass-cli-linux-x64.tar.gz",
-        "WINDOWS": "droppass-cli-windows-x64.zip",
-    }
     archives = {}
     for archive in sorted(directory.iterdir()):
         if not archive.name.endswith((".tar.gz", ".zip", ".dmg")):
@@ -78,40 +54,22 @@ def manifest(directory, version):
     (directory / "latest.json").write_text(
         json.dumps({"version": version, "platforms": platforms, "archives": archives}, indent=2) + "\n"
     )
-    replacements = {f"@DROPPASS_CLI_{platform}_SHA256@": archives[name]["sha256"]
-                    for platform, name in cli_archives.items()}
-    replacements["@DROPPASS_DOWNLOAD_BASE@"] = download_base()
-    root = Path(__file__).resolve().parents[2]
-    for name in ("install.sh", "install.ps1"):
-        script = (root / name).read_text()
-        for marker, value in replacements.items():
-            script = script.replace(marker, value)
-        (directory / name).write_text(script)
 
 
 def main(args):
     match args:
-        case ["base"]:
-            print(download_base())
         case ["installer-base"]:
-            archive_source, bootstrap_source = download_base(), installer_base()
-            if bootstrap_source and (not archive_source or urlsplit(archive_source).hostname == urlsplit(bootstrap_source).hostname):
-                raise SystemExit("DROPPASS_INSTALL_BASE must use a separately trusted hostname")
-            print(bootstrap_source)
+            print(INSTALL_BASE)
         case ["release-key"]:
             write_release_key()
         case ["desktop", version, output]:
             Path(output).write_text(json.dumps({
-                "version": release_version(version), "downloadBase": download_base()
+                "version": release_version(version), "downloadBase": RELEASE_BASE
             }) + "\n")
         case ["manifest", version, directory]:
-            if not download_base() or not installer_base():
-                raise SystemExit("Set DROPPASS_DOWNLOAD_BASE and DROPPASS_INSTALL_BASE before publishing")
-            if urlsplit(download_base()).hostname == urlsplit(installer_base()).hostname:
-                raise SystemExit("DROPPASS_INSTALL_BASE must use a separately trusted hostname")
             manifest(Path(directory), release_version(version))
         case _:
-            raise SystemExit("Expected base, installer-base, release-key, desktop or manifest")
+            raise SystemExit("Expected installer-base, release-key, desktop or manifest")
 
 
 if __name__ == "__main__":

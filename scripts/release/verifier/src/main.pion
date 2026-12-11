@@ -1,0 +1,31 @@
+import "base64"
+import "droppass_core" as core
+import "fs"
+import "json"
+import "os"
+
+fn run(world : World) -> Result[String, String] {
+  let argv = args_get(world)
+  if argv.length() != 5 { return Err("Expected public key, manifest, signature, and archive name") }
+  guard base64::decode(argv[1]) is Ok(key) &&
+  fs::read_file(world, argv[2]) is Ok(manifest) &&
+  fs::read_file(world, argv[3]) is Ok(signature) &&
+  core::verify_release_signature(manifest, signature, key) else {
+    return Err("Droppass release signature did not verify")
+  }
+  guard json::parse(manifest.to_string()) is Ok(release) &&
+  json::obj_get(release, "version") is Some(.JStr(version)) &&
+  json::obj_get(release, "archives") is Some(archives) &&
+  json::obj_get(archives, argv[4]) is Some(asset) &&
+  json::obj_get(asset, "sha256") is Some(.JStr(digest)) else {
+    return Err("Archive is absent from the signed Droppass manifest")
+  }
+  Ok(version + " " + digest)
+}
+
+pub fn main(world : World) -> Int {
+  match run(world) {
+    Ok(asset) => { let _ = os::stdout_write_str(world, asset + "\n"); 0 },
+    Err(message) => { let _ = os::stderr_write_str(world, message + "\n"); 1 },
+  }
+}

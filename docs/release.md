@@ -17,16 +17,17 @@ Farview host and app to open a browser and capture a sign-in.
 
 ## CLI
 
-Obtain the installer from the trusted bootstrap origin. The landing page
-copies a command for that origin. Each release installer contains the expected
-SHA-256 of its CLI archive and verifies it before extraction. It reads the
-archive from the configured asset host or from an explicitly supplied local
-directory. For a local development build with the source installer template,
-supply both the archive and its local checksum.
+On macOS arm64 and Linux x86-64, use the installer reviewed in the public
+release repository:
 
-Run `bash install.sh .` on macOS or Linux for a local archive. The default
+```sh
+curl -fsSL https://raw.githubusercontent.com/AFK-surf/droppass-releases/main/install.sh | bash
+```
+
+It authenticates the ML-DSA-87 manifest before downloading the tagged CLI
+archive and verifies the archive digest before extraction. The default
 destination is `~/.local/bin`, configurable via `DROPPASS_INSTALL_DIR`.
-On Windows use `pwsh -File .\install.ps1 -SourceDir .`. Run
+On Windows, extract the CLI ZIP from the latest GitHub release. Run
 `droppass version` once the destination is on your PATH.
 
 For manual verification with an installed release CLI, run
@@ -44,28 +45,23 @@ any static host that serves WebAssembly with the appropriate MIME type.
 
 ## Release workflow
 
-Run **Release Droppass** manually to build signed distribution artifacts.
-Pushing an approved `vMAJOR.MINOR.PATCH` tag also creates a GitHub Release.
-The workflow uploads assets to a draft before publishing it. A rerun can
-replace an incomplete draft's assets.
+Run **Release Droppass** with `distribution_dry_run` enabled to build and
+sign acceptance artifacts and check access to the public destination.
+Pushing an approved `vMAJOR.MINOR.PATCH` tag publishes to
+`AFK-surf/droppass-releases`. The workflow uploads assets to a draft before
+publishing and can replace an incomplete draft's assets.
 
-Set these GitHub Actions variables before running the release workflow:
+- `DROPPASS_RELEASE_PUBLIC_KEY_B64` is the Base64 ML-DSA-87 public key
+  compiled into the CLI and desktop app and embedded in the public installer.
+- The private repository's Actions secret `DROPPASS_RELEASE_SIGNING_SEED_B64`
+  holds the matching 32-byte seed. The signer checks that the key matches.
+- `DROPPASS_RELEASES_TOKEN` is scoped to the public repository and grants
+  Contents write permission. Its protected `main` requires PR approval.
 
-- `DROPPASS_DOWNLOAD_BASE` is the public HTTPS asset directory for archives,
-  `latest.json`, and its detached binary signature `latest.json.sig`.
-- `DROPPASS_INSTALL_BASE` is a separately trusted HTTPS directory for the
-  generated installers. Its write access must be controlled independently of
-  the asset directory. Users explicitly trust this source when streaming the
-  bootstrap into a shell.
-- `DROPPASS_RELEASE_PUBLIC_KEY_B64` is the Base64 ML-DSA-87 public key compiled
-  into the CLI and desktop app. The Actions secret
-  `DROPPASS_RELEASE_SIGNING_SEED_B64` holds the matching 32-byte seed. The
-  signer checks that the key matches before any release is published.
-
-The configured origins must be provisioned before distribution. Upload the
-archives to the asset origin and the installers to the bootstrap origin before
-making the signed manifest available to desktop clients. Keep the manifest and
-signature paired when switching versions.
+The public installer verifies the digest of a fixed bootstrap verifier from
+the first release before running it. The first tag must carry the exact
+verifier bytes accepted by the installer PR. Set the repository Actions
+variable `DROPPASS_BOOTSTRAP_RUN_ID` to the dry run that built those bytes.
 
 Release jobs build the pinned Farview host and app alongside Droppass. The workflow's
 macOS job uses the company Developer ID signing keychain and its
@@ -76,7 +72,7 @@ keychain access group.
 ## Desktop updates
 
 Installed desktop builds read `latest.json` and `latest.json.sig` from the
-configured download base on startup and every six hours. The compiled release
+public repository’s latest release on startup and every six hours. The compiled release
 public key verifies the manifest before its version or archive metadata is used. If a newer stable release has a matching
 asset, Droppass asks before downloading. It verifies the byte length and
 SHA-256, then opens the package in Finder or its containing directory on
