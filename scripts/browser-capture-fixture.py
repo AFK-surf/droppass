@@ -26,7 +26,9 @@ def main():
         root = pathlib.Path(directory)
         helpers = root / "farview"
         helpers.mkdir()
-        helpers.joinpath("pion-host").symlink_to(binaries / "pion-host")
+        host = helpers / "pion-host"
+        host.write_text(f"#!/bin/sh\nexec {shlex.quote(str(binaries / 'pion-host'))} \"$@\"\n")
+        host.chmod(0o700)
         script = root / "capture-actions.txt"
         screenshot = root / "capture.png"
         script.write_text(f"shot {screenshot}\nclick_xy 882 -24 save\n")

@@ -1,0 +1,206 @@
+import "crypto"
+import "droppass_core" as core
+import "droppass_local_ipc" as ipc
+import "fetch"
+import "fs"
+import "json"
+import "os"
+import "proc"
+
+let DESKTOP_UPDATE_INTERVAL_MS : Int64 = 21600000L
+
+#derive(Eq)
+pub struct DesktopUpdate {
+  pub version : String
+  pub file : String
+  pub download_base : String
+  pub bytes : Int64
+  pub digest : String
+}
+
+fn desktop_release_version(value : String) -> Option[(Int64, Int64, Int64)] {
+  let parts = value.split(".")
+  if parts.length() != 3 { return None }
+  let version : Array[Int64] = []
+  for part in parts {
+    let bytes = part.to_bytes()
+    if bytes.length() == 0 { return None }
+    for i in 0..<bytes.length() {
+      let digit = bytes[i].to_int()
+      if digit < 48 || digit > 57 { return None }
+    }
+    match json::parse(part) {
+      Ok(.JInt(number)) => version.push(number)
+      _ => return None,
+    }
+  }
+  Some((version[0], version[1], version[2]))
+}
+
+fn desktop_release_is_newer(candidate : (Int64, Int64, Int64), installed : (Int64, Int64, Int64)) -> Bool {
+  if candidate.0 != installed.0 { return candidate.0 > installed.0 }
+  if candidate.1 != installed.1 { return candidate.1 > installed.1 }
+  candidate.2 > installed.2
+}
+
+fn desktop_installed_release(world : World) -> Option[((Int64, Int64, Int64), String)] {
+  if env_get(world, "DROPPASS_DISABLE_AUTO_UPDATE") == Some("1") { return None }
+  let exe = match os::current_exe(world) { Ok(path) => path.replace("\\", "/"); Err(_) => return None }
+  let parts = exe.split("/")
+  if parts.length() < 2 { return None }
+  let name = parts[parts.length() - 1]
+  let dir = exe.slice(0, exe.length() - name.length())
+  let config = match fs::read_file(world, dir + "DROPPASS_RELEASE.json") {
+    Ok(bytes) => match json::parse(bytes.to_string()) { Ok(value) => value; Err(_) => return None }
+    Err(_) => return None,
+  }
+  let version = provider_json_string(config, "version").unwrap_or("")
+  let base = provider_json_string(config, "downloadBase").unwrap_or("")
+  match (desktop_release_version(version), fetch::parse_url(base)) {
+    (Some(installed), Ok(url)) if url.scheme == "https" && !url.has_userinfo && !url.target.contains("?") =>
+      Some((installed, base))
+    _ => None,
+  }
+}
+
+fn desktop_release_platform(platform : String, version : String) -> Option[(String, String)] {
+  match platform {
+    "macos" => Some(("macos-arm64", "Droppass-" + version + "-macos-arm64.dmg")),
+    "linux" => Some(("linux-x64", "droppass-desktop-linux-x64.tar.gz")),
+    "windows" => Some(("windows-x64", "droppass-desktop-windows-x64.zip")),
+    _ => None,
+  }
+}
+
+fn desktop_release_candidate(
+  value : json::JsonValue, platform : String, installed : (Int64, Int64, Int64), base : String,
+) -> Result[Option[DesktopUpdate], String] {
+  let version = provider_json_string(value, "version").unwrap_or("")
+  let next = match desktop_release_version(version) { Some(next) => next; None => return Err("Invalid release version") }
+  if !desktop_release_is_newer(next, installed) { return Ok(None) }
+  let (key, file) = match desktop_release_platform(platform, version) {
+    Some(target) => target
+    None => return Ok(None),
+  }
+  if json::obj_get(value, "platforms") is Some(platforms) && json::obj_get(platforms, key) is Some(asset) {
+    let digest = provider_json_string(asset, "sha256").unwrap_or("")
+    if provider_json_string(asset, "file") == Some(file) && valid_desktop_update_digest(digest) &&
+      json::obj_get(asset, "size") is Some(.JInt(bytes)) && bytes > 0L {
+      return Ok(Some(DesktopUpdate::{ version, file, download_base: base, bytes, digest }))
+    }
+    return Err("Invalid Droppass update asset")
+  }
+  Ok(None)
+}
+
+fn valid_desktop_update_digest(hash : String) -> Bool {
+  if hash.length() != 64 { return false }
+  for i in 0..<hash.length() {
+    if !"0123456789abcdef".contains(hash.slice(i, i + 1)) { return false }
+  }
+  true
+}
+
+fn desktop_update_request(url : String) -> fetch::Request {
+  let req = fetch::minimal("GET", url)
+  req.connect_timeout_ms = SYNC_HTTP_TIMEOUT_MS
+  req.read_timeout_ms = SYNC_HTTP_TIMEOUT_MS
+  fetch::follow_redirects(req, fetch::DEFAULT_MAX_REDIRECTS)
+  req
+}
+
+fn check_desktop_update(
+  world : World, installed : (Int64, Int64, Int64), base : String,
+) -> Result[Option[DesktopUpdate], String] {
+  let req = desktop_update_request(base + "/latest.json")
+  req.timeout_ms = SYNC_HTTP_TIMEOUT_MS
+  req.max_body_bytes = core::RELEASE_MANIFEST_MAX_BYTES
+  match fetch::send(world, req) {
+    Ok(response) if response.status == 404 => Ok(None),
+    Ok(response) if response.status == 200 => {
+      let signature_request = desktop_update_request(base + "/latest.json.sig")
+      signature_request.timeout_ms = SYNC_HTTP_TIMEOUT_MS
+      signature_request.max_body_bytes = core::RELEASE_SIGNATURE_BYTES.to_int64()
+      guard fetch::send(world, signature_request) is Ok(signature) && signature.status == 200 &&
+        core::verify_release_manifest(response.body, signature.body) else {
+        return Err("Droppass release signature did not verify")
+      }
+      match json::parse(response.body.to_string()) {
+        Ok(value) => desktop_release_candidate(value, os::os_name(), installed, base)
+        Err(_) => Err("Invalid release metadata"),
+      }
+    }
+    _ => Err("Could not check for Droppass updates"),
+  }
+}
+
+fn run_desktop_update_checks(world : World, stop : Channel[Unit], emit : (AppEvent) -> Unit) -> Unit {
+  let (installed, base) = match desktop_installed_release(world) { Some(value) => value; None => return }
+  while true {
+    if check_desktop_update(world, installed, base) is Ok(Some(update)) { emit(.UpdateAvailable(update)) }
+    match stop.recv_timeout(DESKTOP_UPDATE_INTERVAL_MS) {
+      Ok(None) => return
+      _ => ()
+    }
+  }
+}
+
+fn stage_desktop_update(
+  world : World, root : String, update : DesktopUpdate, stop : Channel[Unit],
+) -> Result[String, String] {
+  let req = desktop_update_request(update.download_base + "/" + update.file)
+  save_desktop_update(world, root, update, stop, req)
+}
+
+fn save_desktop_update(
+  world : World, root : String, update : DesktopUpdate, stop : Channel[Unit], req : fetch::Request,
+) -> Result[String, String] {
+  let dir = ipc::ensure_private_dir(world, root + "/updates")?
+  let path = dir + "/" + update.file
+  let staged = dir + "/download-" + random_id(world)? + ".part"
+  let file = match fs::create_new(world, staged) { Ok(file) => file; Err(error) => return Err(error.message) }
+  let hash = crypto::Sha256::new()
+  let mut received = 0L
+  let result = fetch::send_stream(world, req, fn(chunk : Bytes) -> Result[Unit, String] {
+    if stop.try_recv() is Ok(None) { return Err("Update download stopped") }
+    let length = chunk.length().to_int64()
+    if length > update.bytes - received { return Err("Update is larger than its release asset") }
+    received += length
+    hash.update(chunk)
+    match fs::write_all(world, file, chunk) {
+      Ok(_) => Ok(())
+      Err(error) => Err(error.message),
+    }
+  })
+  let closed = fs::close(world, file)
+  let valid = match result {
+    Ok(response) if response.status == 200 => closed.is_ok() && received == update.bytes && hash.finalize_hex() == update.digest,
+    _ => false,
+  }
+  if !valid {
+    let _ = fs::remove_file(world, staged)
+    return Err("Could not download and verify the Droppass update")
+  }
+  match fs::rename(world, staged, path) {
+    Ok(_) => Ok(path)
+    Err(error) => {
+      let _ = fs::remove_file(world, staged)
+      Err(error.message)
+    }
+  }
+}
+
+fn reveal_desktop_update(world : World, root : String, path : String) -> Result[Unit, String] {
+  let directory = root + "/updates"
+  if !path.starts_with(directory + "/") { return Err("Invalid update location") }
+  let command : Array[String] = match os::os_name() {
+    "macos" => ["/usr/bin/open", "-R", path],
+    "linux" => ["xdg-open", directory],
+    "windows" => ["explorer.exe", directory.replace("/", "\\")],
+    _ => return Err("The file manager is unavailable on this platform"),
+  }
+  match proc::spawn_detached(world, command, proc::spawn_options()) {
+    Ok(_) => Ok(())
+    Err(_) => Err("Could not open the update folder"),
+  }
+}

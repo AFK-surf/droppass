@@ -1,0 +1,48 @@
+import "base64"
+import "mldsa87"
+
+let RELEASE_SIGN_CONTEXT : String = "droppass/release-manifest/v1"
+pub let RELEASE_SIGNATURE_BYTES : Int = mldsa87::SIGNATURE_BYTES
+pub let RELEASE_MANIFEST_MAX_BYTES : Int64 = 65536L
+
+pub fn verify_release_signature(manifest : Bytes, signature : Bytes, public_key : Bytes) -> Bool {
+  if manifest.length().to_int64() > RELEASE_MANIFEST_MAX_BYTES { return false }
+  mldsa87::verify(manifest, signature, public_key, ctx=RELEASE_SIGN_CONTEXT.to_bytes())
+}
+
+pub fn verify_release_manifest(manifest : Bytes, signature : Bytes) -> Bool {
+  match base64::decode(RELEASE_PUBLIC_KEY_BASE64) {
+    Ok(key) => verify_release_signature(manifest, signature, key)
+    Err(_) => false,
+  }
+}
+
+pub fn sign_release_manifest(manifest : Bytes, seed : Bytes, entropy : Bytes) -> Result[Bytes, String] {
+  guard base64::decode(RELEASE_PUBLIC_KEY_BASE64) is Ok(public_key) else { return Err("Invalid build-time release public key") }
+  guard mldsa87::keygen(seed) is Ok((derived, secret_key)) && derived == public_key else {
+    return Err("The signing seed does not match the build-time release public key")
+  }
+  if manifest.length().to_int64() > RELEASE_MANIFEST_MAX_BYTES { return Err("Release manifest exceeds its size limit") }
+  match mldsa87::sign_with_rnd(manifest, secret_key, entropy, ctx=RELEASE_SIGN_CONTEXT.to_bytes()) {
+    Ok(signature) if verify_release_signature(manifest, signature, public_key) => Ok(signature)
+    _ => Err("Release manifest signing failed"),
+  }
+}
+
+test "Release manifest rejects an invalid signature, substituted public key and altered manifest" {
+  let manifest = "{\"version\":\"0.1.0\"}\n".to_bytes()
+  guard mldsa87::keygen("01234567890123456789012345678901".to_bytes()) is Ok((key, secret)) else {
+    panic("fixture key generation failed")
+  }
+  guard mldsa87::keygen("11234567890123456789012345678901".to_bytes()) is Ok((other_key, _)) else {
+    panic("second fixture key generation failed")
+  }
+  guard mldsa87::sign_deterministic(manifest, secret, ctx=RELEASE_SIGN_CONTEXT.to_bytes()) is Ok(signature) else {
+    panic("fixture signing failed")
+  }
+  let corrupt = Bytes::new(RELEASE_SIGNATURE_BYTES)
+  debug_assert(verify_release_signature(manifest, signature, key), "accept authentic manifest")
+  debug_assert(!verify_release_signature(manifest, corrupt, key), "reject bad signature")
+  debug_assert(!verify_release_signature(manifest, signature, other_key), "reject substituted key")
+  debug_assert(!verify_release_signature("{\"version\":\"0.1.1\"}\n".to_bytes(), signature, key), "reject altered manifest")
+}

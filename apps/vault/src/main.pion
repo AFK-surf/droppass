@@ -19,6 +19,7 @@ fn with_local_app(
   let listener = ipc::listen_local(world, dir)?
   let state = Mutex::new(Session::{ catalog, settings, runtime: vault_service::VaultSession::new(), access: [], capture: None, capture_generation: 0L, capture_cancel: -1, pending_import: None })
   let provider_pending = Mutex::new(ProviderPending::{ active: false })
+  let update_stop : Channel[Unit] = Channel::new()
   let lock_changed : Channel[Unit] = Channel::new()
   let sync_changed : Channel[Unit] = Channel::new()
   let sync_stream : Mutex[ActiveSyncStream] = Mutex::new(ActiveSyncStream::{ waker: None })
@@ -139,6 +140,13 @@ fn with_local_app(
               } else { emit(.CodexStatus("error", "A provider connection is already open")) }
             } else { emit(.CodexStatus("error", "Unlock the vault first")) }
           }
+          .DownloadUpdate(update) => spawn(tasks, fn() -> Unit {
+            let result = match stage_desktop_update(world, dir, update, update_stop) {
+              Ok(path) => Ok((path, reveal_desktop_update(world, dir, path).is_ok()))
+              Err(message) => Err(message)
+            }
+            ctx.emit(.UpdateDownloaded(result))
+          }),
           .SyncNow => { signal_sync_change(world, sync_changed, sync_stream) }
           .EnableSync => match enable_active_sync(world, dir, state) {
             Ok(_) => { emit(.SyncStatus("SYNCING", "")); signal_sync_change(world, sync_changed, sync_stream) }
@@ -190,8 +198,10 @@ fn with_local_app(
     spawn(tasks, fn() -> Unit { serve_remote_requests(world, dir, remote_requests, state, answers, ctx) })
     spawn(tasks, fn() -> Unit { run_auto_lock(world, state, lock_changed, ctx, fn() { signal_sync_change(world, sync_changed, sync_stream) }) })
     spawn(tasks, fn() -> Unit { serve(world, dir, listener, state, answers, ctx) })
+    spawn(tasks, fn() -> Unit { run_desktop_update_checks(world, update_stop, fn(event) { ctx.emit(event) }) })
     run(worker)
     worker.close()
+    update_stop.close()
     lock_changed.close()
     sync_changed.close()
     remote_requests.close()

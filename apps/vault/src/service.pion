@@ -36,6 +36,7 @@ pub enum AppCommand {
   CreateSynced(String)
   EnableSync
   SyncNow
+  DownloadUpdate(DesktopUpdate)
   SwitchVault(String)
   RenameVault(String)
   RemoveVault(String)
@@ -156,6 +157,8 @@ pub enum AppEvent {
   VaultReady(Bool, Bool)
   VaultOpened(String, ImmArray[(String, String)], ImmArray[ItemSummary], ImmArray[AgentSummary], String)
   SyncStatus(String, String)
+  UpdateAvailable(DesktopUpdate)
+  UpdateDownloaded(Result[(String, Bool), String])
   Vaults(String, ImmArray[(String, String)])
   SettingsLoaded(DesktopSettings)
   Agents(ImmArray[AgentSummary])
@@ -374,6 +377,7 @@ fn apply_command(
       Err(error) => emit(.ImportChanged(.Failed(error))),
     }
     .InspectDraft(_, _, _) | .InspectProvider(_) | .ConnectCodex(_, _) | .CaptureBrowser(_, _) | .ConnectVault(_, _) | .CreateSynced(_) | .DeleteRemoteVault(_) | .EnableSync | .SyncNow => return Err("This command requires the sync worker"),
+    .DownloadUpdate(_) => return Err("This command requires the update worker"),
     .OpenProviderSetup(id, classic) => {
       if desktop_auth_method(Some(id)) is Some(method) && method.default_url.starts_with("https://") {
         open_provider_browser(world, provider_setup_url(method, classic))?

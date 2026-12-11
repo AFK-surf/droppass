@@ -4,6 +4,11 @@ Gleam/OTP service built with beamc. Owns S3/R2 sync and WebSocket relay. See [DE
 
 The S3 SigV4, conditional storage, HTTP transport and Redis RESP2 modules come from [Open Loop at `5480978`](https://github.com/AFK-surf/open-loop/tree/548097846e01c6a613e382a879de26823e266195). The S3 adapter reads Droppass environment variables and the storage cache validates vault objects against their ETags. See [the upstream MIT license](LICENSE-open-loop).
 
+For the bundled service and browser vault, follow [Deploy Droppass](DEPLOY.md).
+Build the archive with `bash scripts/release/package-server.sh /path/to/invar/scripts/invar dist`
+from the repository root using the pinned Pion compiler and the native build
+toolchain below.
+
 ## Build and run
 
 Use Gleam 1.19.2 and Erlang/OTP 29.1.2 on Linux with a C compiler and the static OpenSSL development library and its static dependencies. The selected compiler must be able to resolve those archives, for example through `LIBRARY_PATH`. The build script fetches the pinned beamc distribution and compiles the OTP NIFs into the native executable.

@@ -1281,6 +1281,7 @@ pub fn build_view(root : view::View, worker : ui::Worker[AppCommand, AppEvent], 
   let items : signals::Signal[ImmArray[ItemSummary]] = signals::signal([])
   let prompt : signals::Signal[Option[Prompt]] = signals::signal(None)
   let create_requests : signals::Signal[ImmArray[(String, String, String)]] = signals::signal([])
+  let update_notice : signals::Signal[Option[DesktopUpdateNotice]] = signals::signal(None)
 
   let approval_window = signals::signal(0)
   let queue : Array[Prompt] = []
@@ -1398,6 +1399,8 @@ pub fn build_view(root : view::View, worker : ui::Worker[AppCommand, AppEvent], 
           error.set("")
         }
         .SyncStatus(status, message) => sync_status.set((status, message))
+        .UpdateAvailable(update) => if update_notice.untracked().is_none() { update_notice.set(Some(.Offer(update))) }
+        .UpdateDownloaded(result) => update_notice.set(Some(.Finished(result)))
         .Error(message) => error.set(message)
         .Prompt(pending) => {
           if prompt.untracked().is_none() { present(pending) }
@@ -1507,6 +1510,12 @@ pub fn build_view(root : view::View, worker : ui::Worker[AppCommand, AppEvent], 
         }
       })
     }} />
+    <ui::Show when=>{ update_notice.get().is_some() && prompt.get().is_none() && !managing.get() && !setup_open.get()
+      && create_requests.get().is_empty() && !(connections.importing.get() is .Progress(_, _)) }
+      children={fn(modal : view::View) -> Unit {
+        let _ = modal.over(view::Live::Is(true))
+        desktop_update_notice(modal, worker, update_notice)
+      }} />
     <ui::Show when=>{ error.get() != "" && !managing.get() && (unlocked.get() || settings_open.get()) }>
       <ui::Col pad={12.0}>
         <DesktopText text={error} size={14.0} color=>{ ui::tree_theme().danger } wrap />

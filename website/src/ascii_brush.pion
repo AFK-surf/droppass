@@ -1,0 +1,122 @@
+import "signals"
+import "text"
+import "ui"
+import "view"
+
+let glyphs : String = " .'`^,:;Il!i><~+_-?][}{1)(|/tfjrxnuvczXYUJCLQ0OZmwqpdbkhao*#MW&8%B@$"
+let cell_width : Double = 8.0
+let cell_height : Double = 14.0
+let brush_radius : Int = 4
+let decay : Double = 0.93
+let minimum_heat : Double = 0.018
+let leave_damping : Double = 0.12
+let move_interval : Double = 12.0
+
+#render_thread
+fn ascii_brush(section : view::View, intensity : Double, dark : () -> Bool) -> Unit {
+  if ui::env("droppass:website-reduced-motion") == "1" { return }
+
+  let heat = signals::ref_new(Array::make(0, 0.0))
+  let active = signals::ref_new(Array::make(0, 0))
+  let columns = signals::ref_new(0)
+  let rows = signals::ref_new(0)
+  let frame = signals::signal(0)
+  let look = view::WordsLook::of(10.0, line= -1.0)
+
+  let _ = section.box(fn(layer : view::View) {
+    let _ = layer.over(view::Live::Is(true)).clips(view::Live::Is(true))
+    layer.each(fn() { let _ = frame.get(); active.v }, fn(cell) { cell },
+      fn(node, cell) {
+        let _ = node.says(view::Live::Is(None)).over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+        let _ = node.offset(view::Live::By(fn() {
+          let _ = frame.get()
+          let id = cell.get()
+          let count = columns.v.max(1)
+          ((id % count).to_double() * cell_width + 0.5, (id / count).to_double() * cell_height)
+        }))
+        let _ = node.words_runs(view::Live::By(fn() {
+          let tick = frame.get()
+          let id = cell.get()
+          let count = columns.v.max(1)
+          let hot = if id < heat.v.length() { heat.v[id] } else { 0.0 }
+          let sequence = tick + (id % count) * 17 + (id / count) * 31
+            + (if hot > 0.45 { tick % glyphs.length() } else { 0 })
+          let index = sequence % glyphs.length()
+          [text::span(glyphs.slice(index, index + 1), mono=true, face=Some(6))]
+        }), look=look)
+        let _ = node.ink(view::Live::By(fn() {
+          let _ = frame.get()
+          let id = cell.get()
+          let hot = if id < heat.v.length() { heat.v[id] } else { 0.0 }
+          let opaque = (hot * intensity * 255.0 + 0.5).to_int()
+          if dark() { 0xFFFFFF00L + (opaque.to_double() * 0.72 + 0.5).to_int64() }
+          else { (opaque.to_double() * 0.62 + 0.5).to_int64() }
+        }))
+      }, at_once=true)
+  })
+
+  let mut inside = false
+  let mut last_position = (-1.0, -1.0)
+  let mut last_move = -move_interval
+  let hook = ui::on_before_frame(fn() {
+    let (x, y, width, height) = section.rect()
+    let next_columns = (width / cell_width).to_int()
+    let next_rows = (height / cell_height).to_int()
+    let resized = next_columns != columns.v || next_rows != rows.v
+    if resized {
+      columns.v = next_columns
+      rows.v = next_rows
+      heat.v = Array::make(next_columns * next_rows, 0.0)
+      active.v = []
+    }
+
+    let pointer = section.pointer_here()
+    let (px, py) = pointer.unwrap_or((-1.0, -1.0))
+    let position = if pointer is Some(_) { (x + px, y + py) } else { (-1.0, -1.0) }
+    let over = px >= 0.0 && py >= 0.0 && px < width && py < height
+    let now = ui::clock_now()
+    let had_heat = active.v.length() > 0
+    let mut changed = resized || had_heat
+    if !over && inside {
+      for id in active.v { heat.v[id] *= leave_damping }
+    }
+    if over && position != last_position && now - last_move >= move_interval {
+      last_move = now
+      let column = (px / cell_width).to_int()
+      let row = (py / cell_height).to_int()
+      for dy in -brush_radius ..< brush_radius + 1 {
+        for dx in -brush_radius ..< brush_radius + 1 {
+          let col = column + dx
+          let line = row + dy
+          let distance2 = dx * dx + dy * dy
+          if col >= 0 && col < columns.v && line >= 0 && line < rows.v
+            && distance2 <= brush_radius * brush_radius {
+            let id = line * columns.v + col
+            if heat.v[id] == 0.0 { active.v.push(id) }
+            let amount = 0.4 * (1.0 - distance2.to_double().sqrt() / (brush_radius.to_double() + 0.45))
+            heat.v[id] = (heat.v[id] + amount).min(1.0)
+            changed = true
+          }
+        }
+      }
+    }
+    last_position = position
+    inside = over
+    if changed {
+      let remaining : Array[Int] = []
+      for id in active.v {
+        let next = heat.v[id] * decay
+        if next >= minimum_heat {
+          heat.v[id] = next
+          remaining.push(id)
+        } else {
+          heat.v[id] = 0.0
+        }
+      }
+      active.v = remaining
+      frame.set(frame.get() + 1)
+      if active.v.length() > 0 { ui::wake_frame() }
+    }
+  })
+  let _ = section.owns(fn() { ui::remove_before_frame(hook) })
+}

@@ -1,0 +1,71 @@
+import "crypto"
+import "droppass_local_ipc" as ipc
+import "fetch"
+import "fs"
+import "http"
+import "json"
+import "net"
+
+fn update_test_reply(world : World, listener : Int, bytes : String) -> Unit {
+  let poller = match net::poller_new(world) { Ok(poller) => poller; Err(error) => panic(error) }
+  debug_assert(net::poller_add(world, poller, listener, net::EV_READ), "watch the update fixture")
+  let deadline = clock_monotonic_us() + E2E_BUDGET_MS.to_int64() * 1000L
+  if codex_callback_wait(world, poller, deadline, -1) &&
+    net::tcp_accept_nb_result(world, listener) is .Accepted(client) {
+    let _ = tcp_read(world, client, SYNC_STREAM_READ_BYTES)
+    let response = http::HttpResponse::{
+      status: 200, status_text: "OK", content_type: "application/octet-stream", body: bytes,
+    }
+    let _ = net::tcp_write_nb_result(world, client, http::format_response(response), 0)
+    tcp_close(world, client)
+  }
+  net::poller_close(world, poller)
+}
+
+test "Desktop update verifies the asset digest before publishing the download" (world : World) {
+  let name = "droppass-desktop-linux-x64.tar.gz"
+  let bytes = "local update archive fixture"
+  let digest = crypto::sha256_hex(bytes.to_bytes())
+  let version = "0.1.10"
+  let manifest = "{\"version\":\"" + version + "\",\"platforms\":{\"linux-x64\":{\"file\":\"" +
+    name + "\",\"sha256\":\"" + digest + "\",\"size\":" + bytes.length().to_string() + "}}}"
+  let value = match json::parse(manifest) { Ok(value) => value; Err(_) => panic("invalid fixture manifest") }
+  debug_assert(desktop_release_candidate(value, "linux", (0L, 1L, 10L), "") is Ok(None), "same version is not an update")
+  debug_assert(desktop_release_candidate(value, "windows", (0L, 1L, 9L), "") is Ok(None), "choose only the installed platform")
+  let update = match desktop_release_candidate(value, "linux", (0L, 1L, 9L), "") {
+    Ok(Some(update)) => update
+    _ => panic("did not select the newer numerical patch version"),
+  }
+  let suffix = match random_id(world) { Ok(value) => value; Err(error) => panic(error) }
+  let root = match ipc::ensure_private_dir(world, fs::temp_dir(world) + "/droppass-update-" + suffix) {
+    Ok(dir) => dir
+    Err(message) => panic(message),
+  }
+  let stop : Channel[Unit] = Channel::new()
+  let listener = tcp_listen(world, "127.0.0.1", 0)
+  debug_assert(listener >= 0, "open a private update fixture")
+  let port = tcp_local_port(world, listener)
+  let req = desktop_update_request("http://127.0.0.1:" + port.to_string() + "/" + name)
+  fetch::allow_http(req)
+  scope(world, fn(tasks : Scope) -> Unit {
+    spawn(tasks, fn() -> Unit {
+      update_test_reply(world, listener, "X" + bytes.slice(1, bytes.length()))
+      update_test_reply(world, listener, bytes)
+    })
+    let path = root + "/updates/" + name
+    let failed = save_desktop_update(world, root, update, stop, req).is_err()
+    let absent = fs::stat(world, path).is_err()
+    let installed = save_desktop_update(world, root, update, stop, req) == Ok(path)
+    let verified = match fs::read_file(world, path) {
+      Ok(contents) => contents.to_string() == bytes
+      Err(_) => false,
+    }
+    let _ = fs::remove_file(world, path)
+    let _ = fs::remove_dir(world, root + "/updates")
+    let _ = fs::remove_dir(world, root)
+    debug_assert(failed && absent, "a corrupt download never appears at the final path")
+    debug_assert(installed && verified, "the verified installer appears at the final path")
+  })
+  tcp_close(world, listener)
+  stop.close()
+}
