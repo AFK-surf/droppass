@@ -110,6 +110,7 @@ struct GrantSummary {
   fields : String
   expires_at : Option[Int64]
   last_used_at : Int64
+  remote : Bool
 }
 
 #derive(Eq)
@@ -567,7 +568,7 @@ pub fn summarize_agents(access : Array[core::AuthorizationRecord]) -> ImmArray[A
     }
     let summary = GrantSummary::{
       id: record.id, item_id, item_name: record.item_name, reason: record.reason,
-      fields, expires_at: record.grant.expires_at, last_used_at: record.grant.last_used_at,
+      fields, expires_at: record.grant.expires_at, last_used_at: record.grant.last_used_at, remote: record.remote,
     }
     match seen.get(fingerprint) {
       Some(i) => {
@@ -713,7 +714,7 @@ fn complete_request(
     for record in session.access { grants.push(record) }
     vault_service::issue_browse_grant(grants, vault_service::ApprovalPrincipal::{
       fingerprint: pending.agent_fingerprint, name: pending.agent, description: pending.description,
-      device: pending.device_name, caller: pending.caller_executable, reason: pending.reason,
+      device: pending.device_name, caller: pending.caller_executable, reason: pending.reason, remote: pending.remote,
     }, random_id(world)?, now, session.settings.approval_minutes)
     save_grants(world, dir, vault, grants)?
     session.access = grants
@@ -733,7 +734,7 @@ fn complete_request(
   let pending = approval.pending
   let principal = vault_service::ApprovalPrincipal::{
     fingerprint: pending.agent_fingerprint, name: pending.agent, description: pending.description,
-    device: pending.device_name, caller: pending.caller_executable, reason: pending.reason,
+    device: pending.device_name, caller: pending.caller_executable, reason: pending.reason, remote: pending.remote,
   }
   for item in granted {
     let grant_scope = vault_service::approval_grant_scope(item.id, fields)

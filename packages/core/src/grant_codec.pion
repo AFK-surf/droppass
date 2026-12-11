@@ -66,6 +66,7 @@ pub struct AuthorizationRecord {
   pub name : String
   pub description : String
   pub device : String
+  pub remote : Bool
 }
 
 pub fn authorization_records_value(records : Array[AuthorizationRecord]) -> cbor::CborValue {
@@ -73,7 +74,7 @@ pub fn authorization_records_value(records : Array[AuthorizationRecord]) -> cbor
   for record in records {
     values.push(.Array([
       grant_value(record.grant), .Text(record.name), .Text(record.description), .Text(record.device),
-      .Text(record.id), .Text(record.item_name), .Text(record.reason), .Text(record.caller),
+      .Text(record.id), .Text(record.item_name), .Text(record.reason), .Text(record.caller), .Bool(record.remote),
     ]))
   }
   .Array(values)
@@ -84,12 +85,40 @@ pub fn authorization_records_from_value(value : cbor::CborValue) -> Result[Array
   let records : Array[AuthorizationRecord] = []
   for value in values {
     let parts = wire_array(value)?
-    if parts.length() != 8 { return Err(.InvalidMessage) }
+    if parts.length() != 8 && parts.length() != 9 { return Err(.InvalidMessage) }
+    let device = wire_text(parts[3])?
+    let caller = wire_text(parts[7])?
+    let remote = if parts.length() == 8 {
+      device == "Cloud relay" && caller == ""
+    } else {
+      match parts[8] { .Bool(remote) => remote; _ => return Err(.InvalidMessage) }
+    }
     records.push(AuthorizationRecord::{
       grant: grant_from_value(parts[0])?, name: wire_text(parts[1])?, description: wire_text(parts[2])?,
-      device: wire_text(parts[3])?, id: wire_text(parts[4])?, item_name: wire_text(parts[5])?,
-      reason: wire_text(parts[6])?, caller: wire_text(parts[7])?,
+      device, id: wire_text(parts[4])?, item_name: wire_text(parts[5])?,
+      reason: wire_text(parts[6])?, caller, remote,
     })
   }
   Ok(records)
+}
+
+test "authorization source survives storage and legacy grants still decode" {
+  let grant = Grant::{ agent: "fixture", grant_scope: .Metadata("item"), expires_at: None, last_used_at: 10L }
+  let previous : cbor::CborValue = .Array([
+    .Array([grant_value(grant), .Text("Fixture"), .Text(""), .Text("Cloud relay"),
+      .Text("remote"), .Text("Example"), .Text(""), .Text("")]),
+    .Array([grant_value(grant), .Text("Fixture"), .Text(""), .Text("Example Mac"),
+      .Text("local"), .Text("Example"), .Text(""), .Text("")]),
+  ])
+  guard authorization_records_from_value(previous) is Ok(records) else {
+    debug_assert(false, "Stored eight-field records should decode")
+    return
+  }
+  debug_assert(records[0].remote && !records[1].remote, "Recognize the stored relay marker")
+  records[0] = AuthorizationRecord::{ ..records[0], remote: false }
+  guard authorization_records_from_value(authorization_records_value(records)) is Ok(roundtrip) else {
+    debug_assert(false, "Nine-field records should decode")
+    return
+  }
+  debug_assert(!roundtrip[0].remote, "Preserve the explicit local source")
 }
