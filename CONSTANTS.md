@@ -194,6 +194,8 @@ register. Repeated uses of the same setting in one file share a row.
 | `server/test/s3_sync.py` | `deadline 20` | Existing guard for compaction and S3 object deletion. |
 | `server/test/s3_sync.py` | `timeout 2` | Existing per-connection Redis fixture guard. |
 | `server/test/s3_sync.py` | `deadline 5` | Existing guard for the Redis subscription fixture. |
+| `apps/cli/src/identity.pion` | `IDENTITY_TEMP_RANDOM_BYTES 16` | A 128-bit random suffix makes a fresh private temporary path for atomic identity writes. |
+| `packages/vault_service/src/sync_protocol.pion` | `ID_RANDOM_BYTES 16` | Existing 128-bit opaque vault record identifier width, encoded as hexadecimal. |
 | `.github/workflows/windows-validation.yml` | `timeout-minutes 6` | Cold Windows validation took 287 seconds (run 48682071540), including 73 seconds to bootstrap Pion and 110 seconds for the IPC and native approval step. Six minutes gives 73 seconds of runner variation. PR CI retains its three-minute deadline. |
 | `.github/workflows/windows-validation.yml` | `actions/checkout 11d5960a326750d5838078e36cf38b85af677262` | Same immutable checkout action as CI. |
 | `.github/workflows/windows-validation.yml` | `actions/cache 0057852bfaa89a56745cba8c7296529d2fc39830` | Reuse the Windows Pion CAS for unchanged validation sources using the same immutable action as PR CI. |

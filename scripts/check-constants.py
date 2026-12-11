@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCE = {".c", ".h", ".m", ".erl", ".escript", ".gleam", ".pion", ".py", ".mjs",
           ".js", ".sh", ".toml", ".yml", ".yaml"}
 NUMBER = r"(?P<value>[0-9][0-9_]*(?:\.[0-9]+)?[LU]*(?:\s*[*+]\s*(?:[0-9_]+|\?\w+))*)\b"
-POLICY = r"(?:timeout|deadline|budget|retry|retries|backoff|heartbeat|limit|debounce|connect_ms|reconnect_ms|approval_seconds|read_chunk_bytes)"
+POLICY = r"(?:timeout|deadline|budget|retry|retries|backoff|heartbeat|limit|debounce|connect_ms|reconnect_ms|approval_seconds|read_chunk_bytes|random_bytes)"
 NAME = rf"(?P<name>[\w-]*{POLICY}[\w-]*)"
 RULES = [
     # A numeric policy setting, including typed declarations and Erlang macros.

@@ -61,6 +61,20 @@ int droppass_private_file(const char *path, int len) {
     return ok ? 0 : -1;
 }
 
+int droppass_create_private_file(const char *path, int len, int exclusive) {
+    char *name = path_copy(path, len);
+    if (!name) return -1;
+    int flags = O_CLOEXEC | O_CREAT | O_NOFOLLOW | O_RDWR | O_NONBLOCK;
+    int fd = open(name, flags | (exclusive ? O_EXCL : 0), S_IRUSR | S_IWUSR);
+    free(name);
+    if (fd < 0) return -1;
+    struct stat status;
+    int ok = fstat(fd, &status) == 0 && S_ISREG(status.st_mode) &&
+        status.st_uid == geteuid() && (status.st_mode & (S_IRWXG | S_IRWXO)) == 0;
+    close(fd);
+    return ok ? 0 : -1;
+}
+
 int droppass_instance_lock(const char *path, int len) {
     char *name = path_copy(path, len);
     if (!name) return -1;
