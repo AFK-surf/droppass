@@ -19,7 +19,8 @@ pub fn reference_view(
       tags: fixture_tags, favorite: filter_fixture && page != "setup-agent", trashed: false, created_at: fixture_time - 1L, updated_at: fixture_time, fields: [DisplayField::{ key: "password", label: "Password", kind: "password", preview: "exam...only", value: None }] },
   ]
   let items : signals::Signal[ImmArray[ItemSummary]] = signals::signal(
-    if !compact { samples }
+    if page == "item-detail-authorizations" { [samples[1]] }
+    else if !compact { samples }
     else if page == "collections" || page == "items" { [ItemSummary::{ ..samples[0], name: "GitHub Login" }, samples[1]] }
     else { [samples[1], ItemSummary::{ ..samples[0], name: "GitHub Login" }] })
   let trash : signals::Signal[ImmArray[ItemSummary]] = signals::signal([
@@ -36,6 +37,20 @@ pub fn reference_view(
   let draft_inspection = draft_inspection_view()
   let connections = provider_connection_view()
   let records : signals::Signal[ImmArray[AgentSummary]] = signals::signal([])
+  if page == "item-detail-authorizations" {
+    records.set([AgentSummary::{
+      fingerprint: "fixture-agent", name: "Fixture Agent", description: "",
+      device: "Example Mac", caller: "",
+      grants: [
+        GrantSummary::{ id: "fixture-timed", item_id: "example-item", item_name: "Example workspace",
+          reason: "Example Mac · item metadata", fields: "", expires_at: Some(fixture_time + 1860L), last_used_at: fixture_time },
+        GrantSummary::{ id: "fixture-expired", item_id: "example-item", item_name: "Example workspace",
+          reason: "Example Mac · item metadata", fields: "", expires_at: Some(fixture_time - 60L), last_used_at: fixture_time },
+        GrantSummary::{ id: "fixture-permanent", item_id: "example-item", item_name: "Example workspace",
+          reason: "Example Mac · item metadata", fields: "", expires_at: None, last_used_at: fixture_time },
+      ],
+    }])
+  }
   let id = "8c44b96A"
   let local_sync = fn() { ("LOCAL ONLY", "") }
   let _ = root.ground(view::Live::By(fn() { ui::tree_theme().bg }))
@@ -67,7 +82,7 @@ pub fn reference_view(
     "create-vault" => vault_gate(root, false, worker, fn() {}, fn() { false }, signals::signal([]), fn() { "" }, fn() { DEFAULT_TIMEOUT_MINUTES }, signals::signal(""), browser=browser)
     "locked-vault" => vault_gate(root, true, worker, fn() {}, fn() { false }, signals::signal([(id, "My Vault")]), fn() { id }, fn() { DEFAULT_TIMEOUT_MINUTES }, signals::signal(""), browser=browser)
     "empty-vault" => vault_content(root, worker, empty, records, activity, inspection, draft_inspection, connections, signals::signal(None), fn() { "My Vault" }, fn() { id }, signals::signal(ItemFilter::All), signals::signal(""), fn() {}, fn() {}, fn() {}, fn() {}, local_sync, runtime=runtime)
-    "items" | "item-detail" | "item-edit" | "favorites" | "tags" | "collections" => vault_content(root, worker, items, records, activity, inspection, draft_inspection, connections, reveal, fn() { "My Vault" }, fn() { id }, signals::signal(ItemFilter::All), signals::signal(""), fn() {}, fn() {}, fn() {}, fn() {}, local_sync, runtime=runtime)
+    "items" | "item-detail" | "item-detail-authorizations" | "item-edit" | "favorites" | "tags" | "collections" => vault_content(root, worker, items, records, activity, inspection, draft_inspection, connections, reveal, fn() { "My Vault" }, fn() { id }, signals::signal(ItemFilter::All), signals::signal(""), fn() {}, fn() {}, fn() {}, fn() {}, local_sync, runtime=runtime)
     "trash" | "trash-detail" | "delete-confirmation" =>
       vault_content(root, worker, trash, records, activity, inspection, draft_inspection, connections, reveal, fn() { "My Vault" }, fn() { id }, signals::signal(ItemFilter::All), signals::signal(""), fn() {}, fn() {}, fn() {}, fn() {}, local_sync, runtime=runtime)
     "service-picker" | "service-method" | "add-account" | "add-custom" | "field-menu"
