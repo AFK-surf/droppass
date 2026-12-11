@@ -14,7 +14,7 @@ pub fn grant_value(grant : Grant) -> cbor::CborValue {
     Some(deadline) => .Unsigned(deadline as UInt64)
     None => .Null
   }
-  .Array([.Text(grant.agent), encoded_scope, expiry, .Unsigned(grant.last_used_at as UInt64)])
+  with_wire_tail([.Text(grant.agent), encoded_scope, expiry, .Unsigned(grant.last_used_at as UInt64)], grant.wire_tail)
 }
 
 fn grant_time(value : cbor::CborValue) -> Result[Int64, LocalWireError] {
@@ -44,13 +44,13 @@ fn grant_scope_from_value(value : cbor::CborValue) -> Result[GrantScope, LocalWi
 
 pub fn grant_from_value(value : cbor::CborValue) -> Result[Grant, LocalWireError] {
   let parts = wire_array(value)?
-  if parts.length() != 4 { return Err(.InvalidMessage) }
+  if parts.length() < 4 { return Err(.InvalidMessage) }
   let expiry = match parts[2] {
     .Null => None
     value => Some(grant_time(value)?)
   }
   Ok(Grant::{
-    agent: wire_text(parts[0])?,
+    wire_tail: read_wire_tail(parts, 4)?, agent: wire_text(parts[0])?,
     grant_scope: grant_scope_from_value(parts[1])?,
     expires_at: expiry,
     last_used_at: grant_time(parts[3])?,
@@ -58,6 +58,7 @@ pub fn grant_from_value(value : cbor::CborValue) -> Result[Grant, LocalWireError
 }
 
 pub struct AuthorizationRecord {
+  pub wire_tail : Option[ImmBytes]
   pub id : String
   pub item_name : String
   pub reason : String
@@ -72,10 +73,10 @@ pub struct AuthorizationRecord {
 pub fn authorization_records_value(records : Array[AuthorizationRecord]) -> cbor::CborValue {
   let values : Array[cbor::CborValue] = []
   for record in records {
-    values.push(.Array([
+    values.push(with_wire_tail([
       grant_value(record.grant), .Text(record.name), .Text(record.description), .Text(record.device),
       .Text(record.id), .Text(record.item_name), .Text(record.reason), .Text(record.caller), .Bool(record.remote),
-    ]))
+    ], record.wire_tail))
   }
   .Array(values)
 }
@@ -85,10 +86,10 @@ pub fn authorization_records_from_value(value : cbor::CborValue) -> Result[Array
   let records : Array[AuthorizationRecord] = []
   for value in values {
     let parts = wire_array(value)?
-    if parts.length() != 9 { return Err(.InvalidMessage) }
+    if parts.length() < 9 { return Err(.InvalidMessage) }
     guard parts[8] is .Bool(remote) else { return Err(.InvalidMessage) }
     records.push(AuthorizationRecord::{
-      grant: grant_from_value(parts[0])?, name: wire_text(parts[1])?, description: wire_text(parts[2])?,
+      wire_tail: read_wire_tail(parts, 9)?, grant: grant_from_value(parts[0])?, name: wire_text(parts[1])?, description: wire_text(parts[2])?,
       device: wire_text(parts[3])?, id: wire_text(parts[4])?, item_name: wire_text(parts[5])?,
       reason: wire_text(parts[6])?, caller: wire_text(parts[7])?, remote,
     })
@@ -97,9 +98,9 @@ pub fn authorization_records_from_value(value : cbor::CborValue) -> Result[Array
 }
 
 test "authorization source survives storage" {
-  let grant = Grant::{ agent: "fixture", grant_scope: .Metadata("item"), expires_at: None, last_used_at: 10L }
+  let grant = Grant::{ wire_tail: None, agent: "fixture", grant_scope: .Metadata("item"), expires_at: None, last_used_at: 10L }
   let remote = AuthorizationRecord::{
-    id: "remote", item_name: "Example", reason: "Deploy preview", caller: "", grant,
+    wire_tail: None, id: "remote", item_name: "Example", reason: "Deploy preview", caller: "", grant,
     name: "Fixture", description: "", device: "Cloud relay", remote: true,
   }
   let local = AuthorizationRecord::{ ..remote, id: "local", remote: false }

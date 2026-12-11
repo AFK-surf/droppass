@@ -181,17 +181,17 @@ fn save_item(
       let preview = if field.kind == "file" { vault_service::imported_file_name(field.label, import_source) }
         else if field.kind == "website_auth" { website_auth_summary(data.to_string()) }
         else if sensitive_field(field.kind) { core::password_preview(data.to_string()) } else { "" }
-      fields.push(core::Field::{ key, label: field.label, kind: field.kind, value, preview })
+      fields.push(core::Field::{ wire_tail: None, key, label: field.label, kind: field.kind, value, preview })
     }
   }
   let now = unix_seconds()
   if now < 0L { return Err("Could not read the system clock") }
   let before = match current {
     Some(entry) => entry
-    None => core::SecretEntry::{ id, name, auth_method: draft.auth_method, fields: [], url: "", tags: [], favorite: initial_favorite, trashed: false, created_at: now, updated_at: now }
+    None => core::SecretEntry::{ wire_tail: None, id, name, auth_method: draft.auth_method, fields: [], url: "", tags: [], favorite: initial_favorite, trashed: false, created_at: now, updated_at: now }
   }
   let origin = match current { Some(entry) => vault_service::one_password_source(entry); None => import_source }
-  vault_service::append_import_origin(fields, origin)
+  vault_service::finish_item_fields(before, fields, origin)
   let entry = vault_service::timestamp_item_change(core::SecretEntry::{ ..before, name, auth_method: draft.auth_method, url: draft.url.trim(), tags: draft.tags, fields }, now)
   let metadata = seal(world, vault, .Metadata, id, "", encode(core::entry_value(entry))?)?
   let metadata_bytes = encode(core::envelope_value(metadata))?

@@ -93,12 +93,21 @@ pub fn set_approval_grant(
   records : Array[core::AuthorizationRecord], principal : ApprovalPrincipal, item : String, item_name : String,
   fields : Array[String], new_id : String, now : Int64, minutes : Int,
 ) -> Unit {
-  let grant_scope = approval_grant_scope(item, fields)
+  upsert_approval_grant(records, principal, approval_grant_scope(item, fields), item_name, new_id, now, minutes)
+}
+
+fn upsert_approval_grant(
+  records : Array[core::AuthorizationRecord], principal : ApprovalPrincipal, grant_scope : core::GrantScope,
+  item_name : String, new_id : String, now : Int64, minutes : Int,
+) -> Unit {
   let prior = approval_grant_index(records, principal.fingerprint, grant_scope)
-  let id = match prior { Some(index) => records[index].id; None => new_id }
+  let (id, record_tail, grant_tail) = match prior {
+    Some(index) => (records[index].id, records[index].wire_tail, records[index].grant.wire_tail)
+    None => (new_id, None, None)
+  }
   let record = core::AuthorizationRecord::{
-    id, item_name, reason: principal.reason, caller: principal.caller,
-    grant: core::Grant::{ agent: principal.fingerprint, grant_scope, expires_at: grant_expiry(now, minutes), last_used_at: now },
+    wire_tail: record_tail, id, item_name, reason: principal.reason, caller: principal.caller,
+    grant: core::Grant::{ wire_tail: grant_tail, agent: principal.fingerprint, grant_scope, expires_at: grant_expiry(now, minutes), last_used_at: now },
     name: principal.name, description: principal.description, device: principal.device, remote: principal.remote,
   }
   match prior { Some(index) => records[index] = record; None => records.push(record) }
