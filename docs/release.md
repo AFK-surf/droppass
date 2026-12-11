@@ -53,6 +53,7 @@ out commit. The dry run does not use the production signing seed or publish
 to GitHub Releases.
 
 Pushing an approved `vMAJOR.MINOR.PATCH` tag publishes to this repository.
+Manually dispatch acceptance builds from a branch.
 The publish job uses the workflow token with Contents write permission. It
 uploads into a draft and can retry an incomplete draft. Only a version newer
 than the current latest release receives the latest designation.
@@ -78,11 +79,17 @@ The installer accepts older, correctly signed manifests served from
 GitHub's latest release. A party with release write access could replay one
 because the installer has no minimum version or manifest age check.
 
-Release jobs build the pinned Farview host and app alongside Droppass. The workflow's
-macOS job uses the company Developer ID signing keychain and its
-`AFK-Developer-ID-Keychain` notarization profile. The Droppass Developer ID
-provisioning profile must authorize `D9AAN3VJK8.ai.droppass.vault` for the
-keychain access group.
+The tagged macOS job uses the Developer ID signing keychain and its
+`AFK-Developer-ID-Keychain` notarization profile. Administrators configure
+these secrets in the `release` environment:
+
+- `MACOS_DEVELOPER_ID_KEYCHAIN_B64_1` and `MACOS_DEVELOPER_ID_KEYCHAIN_B64_2`
+- `KEYCHAIN_PASSWORD_AFK`
+- `DROPPASS_MAC_PROFILE_B64`, whose provisioning profile must authorize
+  `D9AAN3VJK8.ai.droppass.vault` for the keychain access group
+
+Use environment secrets for these Apple credentials. Release jobs build
+the pinned Farview host and app alongside Droppass.
 
 ## Desktop updates
 

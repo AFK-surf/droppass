@@ -24,7 +24,8 @@ concurrency:
 
 env:
   DROPPASS_RELEASE_PUBLIC_KEY_B64: >-
-    ${{ github.ref_type == 'tag' && vars.DROPPASS_RELEASE_PUBLIC_KEY_B64
+    ${{ github.event_name == 'push' && github.ref_type == 'tag'
+        && vars.DROPPASS_RELEASE_PUBLIC_KEY_B64
         || inputs.release_public_key }}
   PION_REV: 0fdfa5699427b3e9aaa39ac91f7d421e529d51b0
   INVAR_REV: 313ae6eeb2f27c25ee996382a5aec0f716debadd
@@ -33,6 +34,8 @@ env:
 
 jobs:
   unix-release:
+    if: (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && github.ref_type != 'tag')
+    environment: ${{ github.event_name == 'push' && github.ref_type == 'tag' && 'release' || '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -84,7 +87,7 @@ jobs:
         if: runner.os == 'Linux'
         run: bash scripts/release/package-desktop.sh build/farview-stage build/release
       - name: Import macOS signing inputs
-        if: runner.os == 'macOS' && github.ref_type == 'tag'
+        if: runner.os == 'macOS' && github.event_name == 'push' && github.ref_type == 'tag'
         env:
           MACOS_DEVELOPER_ID_KEYCHAIN_B64_1: ${{ secrets.MACOS_DEVELOPER_ID_KEYCHAIN_B64_1 }}
           MACOS_DEVELOPER_ID_KEYCHAIN_B64_2: ${{ secrets.MACOS_DEVELOPER_ID_KEYCHAIN_B64_2 }}
@@ -105,7 +108,7 @@ jobs:
             printf '%s\n' "$keychain" "$identity"
           } >> "$GITHUB_ENV"
       - name: Sign and notarize macOS desktop
-        if: runner.os == 'macOS' && github.ref_type == 'tag'
+        if: runner.os == 'macOS' && github.event_name == 'push' && github.ref_type == 'tag'
         timeout-minutes: 12
         run: bash scripts/release/package-desktop.sh build/farview-stage build/release
       - name: Package ad-hoc macOS desktop for acceptance
@@ -115,7 +118,7 @@ jobs:
           FARVIEW_SOURCE: ${{ github.workspace }}/build/farview
         run: bash scripts/release/package-desktop.sh build/farview-stage build/release
       - name: Clear ephemeral signing inputs
-        if: always() && runner.os == 'macOS' && github.ref_type == 'tag'
+        if: always() && runner.os == 'macOS' && github.event_name == 'push' && github.ref_type == 'tag'
         run: |
           if [[ -n "${DROPPASS_MAC_PROFILE:-}" ]]; then rm -f "$DROPPASS_MAC_PROFILE"; fi
           if [[ -f build/farview/tools/mac_signing.sh ]]; then bash build/farview/tools/mac_signing.sh cleanup; fi
@@ -127,6 +130,7 @@ jobs:
           if-no-files-found: error
 
   server-and-web:
+    if: (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && github.ref_type != 'tag')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -157,6 +161,7 @@ jobs:
           if-no-files-found: error
 
   windows-release:
+    if: (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && github.ref_type != 'tag')
     runs-on: windows-2022
     timeout-minutes: 15
     steps:
@@ -253,7 +258,7 @@ jobs:
           if-no-files-found: warn
 
   prepare-release:
-    if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.distribution_dry_run)
+    if: (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && github.ref_type != 'tag' && inputs.distribution_dry_run)
     needs: [unix-release, windows-release, server-and-web]
     runs-on: ubuntu-24.04
     permissions:
@@ -276,7 +281,7 @@ jobs:
           path: release-assets
           merge-multiple: true
       - name: Archive the installer bootstrap binaries
-        if: github.ref_type != 'tag'
+        if: github.event_name == 'workflow_dispatch' && github.ref_type != 'tag'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: droppass-installer-bootstrap
@@ -284,7 +289,7 @@ jobs:
           retention-days: 90
           if-no-files-found: error
       - name: Restore the reviewed bootstrap binaries for the first release
-        if: github.ref_type == 'tag' && github.ref_name == 'v0.1.0'
+        if: github.event_name == 'push' && github.ref_type == 'tag' && github.ref_name == 'v0.1.0'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: droppass-installer-bootstrap
@@ -292,7 +297,7 @@ jobs:
           run-id: ${{ vars.DROPPASS_BOOTSTRAP_RUN_ID }}
           path: bootstrap-verifiers/
       - name: Match release bootstrap bytes to the tagged installer
-        if: github.ref_type == 'tag' && github.ref_name == 'v0.1.0'
+        if: github.event_name == 'push' && github.ref_type == 'tag' && github.ref_name == 'v0.1.0'
         run: |
           grep -Fxq "    public_key='$DROPPASS_RELEASE_PUBLIC_KEY_B64'" install.sh
           for platform in linux-x64 macos-arm64; do
@@ -317,19 +322,19 @@ jobs:
           fi
           python3 scripts/release/distribution.py manifest "$version" release-assets
       - name: Sign and verify the dry-run manifest with an ephemeral key
-        if: github.ref_type != 'tag'
+        if: github.event_name == 'workflow_dispatch' && github.ref_type != 'tag'
         run: |
           build/release-signer --dry-run release-assets/latest.json release-assets/latest.json.sig release-assets/dry-run-key.b64
           bash scripts/release/verify-linux-cli.sh release-assets "$(cat release-assets/dry-run-key.b64)"
       - name: Archive signed dry-run outputs
-        if: github.ref_type != 'tag'
+        if: github.event_name == 'workflow_dispatch' && github.ref_type != 'tag'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: droppass-signed-dry-run
           path: release-assets/
           if-no-files-found: error
       - name: Stage unsigned tag assets and signer
-        if: github.ref_type == 'tag'
+        if: github.event_name == 'push' && github.ref_type == 'tag'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: droppass-prepared-tag
@@ -340,7 +345,7 @@ jobs:
           if-no-files-found: error
 
   sign-release:
-    if: github.ref_type == 'tag'
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: prepare-release
     runs-on: ubuntu-24.04
     environment: release
@@ -371,7 +376,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: github.ref_type == 'tag'
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: sign-release
     runs-on: ubuntu-24.04
     environment: release
@@ -423,7 +428,7 @@ jobs:
 
   installer-dry-run:
     # Exercise the public program in a job with no signing or upload credentials.
-    if: github.event_name == 'workflow_dispatch' && inputs.distribution_dry_run
+    if: github.event_name == 'workflow_dispatch' && github.ref_type != 'tag' && inputs.distribution_dry_run
     needs: prepare-release
     runs-on: ubuntu-24.04
     permissions:
