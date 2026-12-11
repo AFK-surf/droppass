@@ -1,83 +1,53 @@
-name: Validate Windows IPC
+name: Windows smoke from the published Droppass release
 
 on:
   workflow_dispatch:
     inputs:
       ref:
-        description: Branch, tag, or commit to validate
+        description: Published release tag
         required: true
-        default: main
 
 permissions:
   contents: read
 
 jobs:
-  windows-ipc:
+  windows-smoke:
     runs-on: windows-2022
-    timeout-minutes: 6
+    timeout-minutes: 10
     steps:
-      - name: Record start
-        shell: pwsh
-        run: |
-          $epoch = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-          "JOB_START_EPOCH=$epoch" >> $env:GITHUB_ENV
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ inputs.ref }}
           persist-credentials: false
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          repository: AFK-surf/pion
-          ref: 0fdfa5699427b3e9aaa39ac91f7d421e529d51b0
-          path: .pion
-          persist-credentials: false
-      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2
-        with:
-          msystem: UCRT64
-          update: false
-          cache: false
-          install: >-
-            mingw-w64-ucrt-x86_64-gcc
-            mingw-w64-ucrt-x86_64-python
-            mingw-w64-ucrt-x86_64-sqlite3
-            gzip
-            diffutils
-      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        id: pion
-        with:
-          path: .pion/out
-          key: windows-validation-pion-vs2022-${{ runner.arch }}-0fdfa5699427b3e9aaa39ac91f7d421e529d51b0
-      - name: Bootstrap Pion
-        if: steps.pion.outputs.cache-hit != 'true'
-        shell: msys2 {0}
-        working-directory: .pion
-        run: sh scripts/test-windows.sh --bootstrap-only
-      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        if: steps.pion.outputs.cache-hit != 'true'
-        with:
-          path: .pion/out
-          key: ${{ steps.pion.outputs.cache-primary-key }}
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: ${{ runner.temp }}/droppass-windows-validation-cas
-          key: windows-validation-cas-${{ runner.os }}-${{ runner.arch }}-vs2022-0fdfa5699427b3e9aaa39ac91f7d421e529d51b0-${{ hashFiles('pion.lock', '**/pion.toml', '**/*.pion', '**/*.c', 'scripts/windows*.py', 'scripts/windows*.sh') }}
-      - name: Run Windows IPC and approval integration
+      - name: Download the published archives and checksums
+        shell: pwsh
         env:
-          PION_CACHE_DIR: ${{ runner.temp }}/droppass-windows-validation-cas
-        shell: msys2 {0}
+          RELEASE_TAG: ${{ inputs.ref }}
         run: |
-          set -eu
-          export PION_SRC="$PWD/.pion"
-          export PION_QBE="$PION_SRC/out/qbe.exe"
-          export PION_RT_LIB="$PION_SRC/out/libpionrt.a"
-          export PIONC="$PION_SRC/out/pionc_win.exe"
-          bash scripts/windows-ipc-e2e.sh
-      - name: Report elapsed time
-        if: always()
+          $ErrorActionPreference = 'Stop'
+          if ($env:RELEASE_TAG -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Expected a stable release tag' }
+          New-Item -ItemType Directory -Path release-windows
+          foreach ($archive in @('droppass-desktop-windows-x64.zip', 'droppass-cli-windows-x64.zip')) {
+            foreach ($asset in @($archive, "$archive.sha256")) {
+              curl.exe --proto "=https" --proto-redir "=https" --fail --silent --show-error --location "https://github.com/AFK-surf/droppass/releases/download/$env:RELEASE_TAG/$asset" --output "release-windows/$asset"
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          }
+      - name: Install the existing smoke fixture dependencies
         shell: pwsh
         run: |
-          $elapsed = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [int64]$env:JOB_START_EPOCH
-          Write-Host "Elapsed: ${elapsed}s"
-          if ($elapsed -gt 60) {
-            Write-Host "::warning title=CI duration > 60s::Windows validation took ${elapsed}s"
-          }
+          python -m pip install --disable-pip-version-check Pillow==11.3.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          choco install tesseract --version=5.5.3.20260724 --yes --no-progress
+      - name: Install the public archives and retrieve a synthetic credential
+        shell: pwsh
+        run: |
+          $ocr = Join-Path $env:ProgramFiles 'Tesseract-OCR/tesseract.exe'
+          if (!(Test-Path $ocr)) { $ocr = (Get-Command tesseract.exe -ErrorAction Stop).Source }
+          python scripts/release/windows-package-acceptance.py release-windows acceptance-windows $ocr
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: droppass-v010-published-Windows-smoke
+          path: acceptance-windows/
+          if-no-files-found: warn
