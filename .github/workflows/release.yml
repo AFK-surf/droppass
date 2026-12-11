@@ -12,6 +12,10 @@ on:
         required: false
         default: false
         type: boolean
+      installer_revision:
+        description: Public installer commit to test before the installer PR lands
+        required: false
+        type: string
   push:
     tags: ['v*']
 
@@ -349,6 +353,9 @@ jobs:
           GH_TOKEN: ${{ secrets.DROPPASS_RELEASES_TOKEN }}
         run: |
           tag="$GITHUB_REF_NAME"
+          if [[ "$tag" != v0.1.0 ]]; then
+            [[ "$(gh release view v0.1.0 --repo "$DISTRIBUTION_REPOSITORY" --json isDraft --jq .isDraft)" == false ]]
+          fi
           if ! gh release view "$tag" --repo "$DISTRIBUTION_REPOSITORY" --json isDraft >/dev/null; then
             gh release create "$tag" --repo "$DISTRIBUTION_REPOSITORY" --title "Droppass ${tag#v}" --draft
           fi
@@ -364,3 +371,38 @@ jobs:
               fi
             done
           fi
+
+  installer-dry-run:
+    # Exercise the public program in a job with no signing or upload credentials.
+    if: always() && github.event_name == 'workflow_dispatch' && inputs.distribution_dry_run
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: droppass-signed-dry-run
+          path: release-assets/
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: droppass-installer-bootstrap
+          github-token: ${{ github.token }}
+          run-id: ${{ vars.DROPPASS_BOOTSTRAP_RUN_ID }}
+          path: release-assets/
+      - name: Verify the installer accepts authentic assets and rejects four substitutions
+        env:
+          INSTALLER_REVISION: ${{ inputs.installer_revision }}
+        run: |
+          if [[ -n "$INSTALLER_REVISION" ]]; then
+            [[ "$INSTALLER_REVISION" =~ ^[0-9a-f]{40}$ ]]
+          fi
+          revision="${INSTALLER_REVISION:-main}"
+          curl --proto '=https' --proto-redir '=https' -fsSL \
+            "https://raw.githubusercontent.com/AFK-surf/droppass-releases/$revision/install.sh" -o install-reviewed.sh
+          python3 scripts/release/test-public-installer.py release-assets install-reviewed.sh
