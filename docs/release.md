@@ -46,7 +46,9 @@ any static host that serves WebAssembly with the appropriate MIME type.
 ## Release workflow
 
 Run **Release Droppass** with `distribution_dry_run` enabled to build and
-sign acceptance artifacts and check access to the public destination.
+sign acceptance artifacts, check access to the public destination, and exercise
+the public installer without publishing. Set `installer_revision` to a full
+public commit SHA to test an installer PR before it lands.
 Pushing an approved `vMAJOR.MINOR.PATCH` tag publishes to
 `AFK-surf/droppass-releases`. The workflow uploads assets to a draft before
 publishing and can replace an incomplete draft's assets.
@@ -62,6 +64,8 @@ The public installer verifies the digest of a fixed bootstrap verifier from
 the first release before running it. The first tag must carry the exact
 verifier bytes accepted by the installer PR. Set the repository Actions
 variable `DROPPASS_BOOTSTRAP_RUN_ID` to the dry run that built those bytes.
+For the initial setup, a first dry run produces the bootstrap artifact before
+the installer PR exists. Then run the complete dry-run check with the PR SHA.
 
 Release jobs build the pinned Farview host and app alongside Droppass. The workflow's
 macOS job uses the company Developer ID signing keychain and its
