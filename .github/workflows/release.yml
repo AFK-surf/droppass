@@ -33,13 +33,40 @@ env:
   FARVIEW_PION_REV: f129eac69691cd6806934b4754442db4589c298b
 
 jobs:
+  release-platforms:
+    if: (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && github.ref_type != 'tag')
+    runs-on: ubuntu-24.04
+    environment: ${{ github.event_name == 'push' && github.ref_type == 'tag' && 'release' || '' }}
+    outputs:
+      unix: ${{ steps.platforms.outputs.unix }}
+      macos: ${{ steps.platforms.outputs.macos }}
+    steps:
+      - id: platforms
+        env:
+          MACOS_DEVELOPER_ID_KEYCHAIN_B64_1: ${{ github.ref_type == 'tag' && secrets.MACOS_DEVELOPER_ID_KEYCHAIN_B64_1 || '' }}
+          MACOS_DEVELOPER_ID_KEYCHAIN_B64_2: ${{ github.ref_type == 'tag' && secrets.MACOS_DEVELOPER_ID_KEYCHAIN_B64_2 || '' }}
+          KEYCHAIN_PASSWORD_AFK: ${{ github.ref_type == 'tag' && secrets.KEYCHAIN_PASSWORD_AFK || '' }}
+          DROPPASS_MAC_PROFILE_B64: ${{ github.ref_type == 'tag' && secrets.DROPPASS_MAC_PROFILE_B64 || '' }}
+        run: |
+          if [[ "$GITHUB_REF_TYPE" != tag || ( -n "$MACOS_DEVELOPER_ID_KEYCHAIN_B64_1" &&
+            -n "$MACOS_DEVELOPER_ID_KEYCHAIN_B64_2" && -n "$KEYCHAIN_PASSWORD_AFK" &&
+            -n "$DROPPASS_MAC_PROFILE_B64" ) ]]; then
+            echo 'unix=["ubuntu-24.04","macos-15"]' >> "$GITHUB_OUTPUT"
+            echo 'macos=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'unix=["ubuntu-24.04"]' >> "$GITHUB_OUTPUT"
+            echo 'macos=false' >> "$GITHUB_OUTPUT"
+            echo '::notice::macOS omitted because Apple signing inputs are incomplete'
+          fi
+
   unix-release:
+    needs: release-platforms
     if: (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && github.ref_type != 'tag')
     environment: ${{ github.event_name == 'push' && github.ref_type == 'tag' && 'release' || '' }}
     strategy:
       fail-fast: false
       matrix:
-        host: [ubuntu-24.04, macos-15]
+        host: ${{ fromJSON(needs.release-platforms.outputs.unix) }}
     runs-on: ${{ matrix.host }}
     timeout-minutes: ${{ matrix.host == 'macos-15' && 25 || 15 }}
     steps:
@@ -131,6 +158,7 @@ jobs:
           if-no-files-found: error
 
   server-and-web:
+    needs: release-platforms
     if: (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && github.ref_type != 'tag')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -144,6 +172,8 @@ jobs:
           gleam-version: '1.19.2'
           rebar3-version: '3.27.0'
       - name: Build deployment and website archives
+        env:
+          DROPPASS_RELEASE_MACOS: ${{ needs.release-platforms.outputs.macos }}
         run: |
           bash scripts/release/fetch-source.sh AFK-surf/pion "$PION_REV" build/pion
           bash scripts/release/fetch-source.sh AFK-surf/invar "$INVAR_REV" build/invar
@@ -260,7 +290,7 @@ jobs:
 
   prepare-release:
     if: (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && github.ref_type != 'tag' && inputs.distribution_dry_run)
-    needs: [unix-release, windows-release, server-and-web]
+    needs: [release-platforms, unix-release, windows-release, server-and-web]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -289,25 +319,50 @@ jobs:
           path: release-assets/droppass-release-verifier-*
           retention-days: 90
           if-no-files-found: error
-      - name: Restore the reviewed bootstrap binaries for the first release
-        if: github.event_name == 'push' && github.ref_type == 'tag' && github.ref_name == 'v0.1.0'
+      - name: Find previously reviewed platform verifiers
+        id: bootstrap
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir reviewed-verifiers
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+            --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name as $tag | .assets[] | [$tag, .name] | @tsv' > published-assets.tsv
+          missing=false
+          for verifier in release-assets/droppass-release-verifier-*; do
+            name="${verifier##*/}"
+            previous=$(awk -v asset="$name" '$2 == asset && !found { print $1; found=1 }' published-assets.tsv)
+            if [[ -z "$previous" ]]; then
+              missing=true
+            else
+              gh release download "$previous" --repo "$GITHUB_REPOSITORY" --pattern "$name" --dir reviewed-verifiers
+            fi
+          done
+          echo "missing=$missing" >> "$GITHUB_OUTPUT"
+      - name: Restore frozen verifiers for platforms without a published verifier
+        if: steps.bootstrap.outputs.missing == 'true'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: droppass-installer-bootstrap
           github-token: ${{ github.token }}
           run-id: ${{ vars.DROPPASS_BOOTSTRAP_RUN_ID }}
           path: bootstrap-verifiers/
-      - name: Match release bootstrap bytes to the tagged installer
-        if: github.event_name == 'push' && github.ref_type == 'tag' && github.ref_name == 'v0.1.0'
+      - name: Match reviewed verifier bytes to the tagged installer
+        if: github.event_name == 'push' && github.ref_type == 'tag'
         run: |
           grep -Fxq "    public_key='$DROPPASS_RELEASE_PUBLIC_KEY_B64'" install.sh
-          for platform in linux-x64 macos-arm64; do
-            name="droppass-release-verifier-$platform"
-            entry=$(sha256sum "bootstrap-verifiers/$name")
+          for verifier in release-assets/droppass-release-verifier-*; do
+            name="${verifier##*/}"
+            platform="${name#droppass-release-verifier-}"
+            source="reviewed-verifiers/$name"
+            if [[ ! -f "$source" ]]; then source="bootstrap-verifiers/$name"; fi
+            entry=$(sha256sum "$source")
             grep -F "$platform; verifier_sha='${entry%% *}'" install.sh
-            mv "bootstrap-verifiers/$name" "release-assets/$name"
+            cp "$source" "$verifier"
           done
       - name: Generate the release manifest
+        env:
+          DROPPASS_RELEASE_MACOS: ${{ needs.release-platforms.outputs.macos }}
         run: |
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then
             version="${GITHUB_REF_NAME#v}"
@@ -399,9 +454,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="$GITHUB_REF_NAME"
-          if [[ "$tag" != v0.1.0 ]]; then
-            [[ "$(gh release view v0.1.0 --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" == false ]]
-          fi
           if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft >/dev/null; then
             gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --title "Droppass ${tag#v}" --draft
           fi

@@ -10,7 +10,6 @@ import tempfile
 
 assets = Path(sys.argv[1]).resolve()
 root = "https://github.com/AFK-surf/droppass/releases"
-verifier_tag = "v0.1.0"
 native_platform = {("Darwin", "arm64"): "macos-arm64", ("Linux", "x86_64"): "linux-x64"}[
     (platform.system(), platform.machine())
 ]
@@ -43,8 +42,13 @@ url=$1
 shift
 [ "$1" = --output ]
 relative=${url#"$DROPPASS_FIXTURE_ROOT"/}
+if [ "${DROPPASS_FIXTURE_MACOS_MISSING:-}" = 1 ]; then
+    [ "$relative" = latest/download/droppass-release-verifier-macos-arm64 ] || exit 1
+    printf 404
+    exit 22
+fi
 case "$relative" in
-  "download/$DROPPASS_FIXTURE_TAG/$DROPPASS_FIXTURE_VERIFIER") ;;
+  "latest/download/$DROPPASS_FIXTURE_VERIFIER") ;;
   latest/download/latest.json|latest/download/latest.json.sig) ;;
   "download/$DROPPASS_FIXTURE_VERSION/$DROPPASS_FIXTURE_ARCHIVE") ;;
   *) echo "Unexpected artifact URL: $url" >&2; exit 1 ;;
@@ -59,7 +63,6 @@ if [ "$name" = "$DROPPASS_FIXTURE_ALTER" ]; then printf X >> "$2"; fi
         os.environ,
         PATH=f"{scratch}{os.pathsep}{os.environ['PATH']}",
         DROPPASS_FIXTURE_ROOT=root,
-        DROPPASS_FIXTURE_TAG=verifier_tag,
         DROPPASS_FIXTURE_VERSION=f"v{signed_version}",
         DROPPASS_FIXTURE_VERIFIER=verifier,
         DROPPASS_FIXTURE_ARCHIVE=archive,
@@ -95,3 +98,15 @@ if [ "$name" = "$DROPPASS_FIXTURE_ALTER" ]; then printf X >> "$2"; fi
         assert result.returncode == expected, (name, result.returncode)
         assert (destination / "droppass").exists() == (expected == 0), name
         print(f"{name}: {'installed' if expected == 0 else 'rejected'}", flush=True)
+    fake_uname = scratch / "uname"
+    fake_uname.write_text('#!/bin/sh\ncase "$1" in -s) echo Darwin ;; -m) echo arm64 ;; *) exit 1 ;; esac\n')
+    fake_uname.chmod(0o700)
+    destination = scratch / "macos-omitted"
+    omitted = subprocess.run(
+        ["bash", str(installer_source)], capture_output=True, text=True,
+        env=dict(env, DROPPASS_INSTALL_DIR=str(destination), DROPPASS_FIXTURE_MACOS_MISSING="1"),
+        check=False,
+    )
+    assert omitted.returncode == 1 and "Droppass for macOS is coming soon." in omitted.stderr
+    assert not destination.exists()
+    print("macOS omitted: availability message, no install", flush=True)
