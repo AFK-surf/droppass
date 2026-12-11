@@ -361,7 +361,8 @@ fn attachment_round_trip(world : World, root : String) -> Result[Unit, String] {
 test "native CLI to Invar approval and SQLite vault" (world : World) {
   let binary = match env_get(world, "DROPPASS_E2E_CLI") { Some(path) => path; None => panic("Use scripts/local-e2e.sh") }
   debug_assert(env_get(world, "DROPPASS_DATA_DIR").is_some(), "Fixture directory is missing")
-  let dir = match ipc::private_data_dir(world) { Ok(path) => path; Err(error) => panic(error) }
+  let root = match ipc::private_data_dir(world) { Ok(path) => path; Err(error) => panic(error) }
+  let dir = match ipc::ensure_private_dir(world, root + "/local-e2e") { Ok(path) => path; Err(error) => panic(error) }
   let result = with_local_app(world, dir, fn(worker : ui::Worker[AppCommand, AppEvent]) -> Unit {
     let t = ui::Tester::tree(
       fn(root : view::View) -> Unit { build_view(root, worker) },
@@ -378,7 +379,8 @@ test "native CLI to Invar approval and SQLite vault" (world : World) {
 
 test "creating a vault publishes one complete unlocked view" (world : World) {
   debug_assert(env_get(world, "DROPPASS_DATA_DIR").is_some(), "Use an isolated vault fixture directory")
-  let dir = match ipc::private_data_dir(world) { Ok(path) => path; Err(error) => panic(error) }
+  let root = match ipc::private_data_dir(world) { Ok(path) => path; Err(error) => panic(error) }
+  let dir = match ipc::ensure_private_dir(world, root + "/create-unlocked") { Ok(path) => path; Err(error) => panic(error) }
   let result = with_local_app(world, dir, fn(worker : ui::Worker[AppCommand, AppEvent]) -> Unit {
     let _ = worker.send(.Create("Fixture vault", "synthetic test password"))
     wait_for_sync_event(world, worker, "Create vault", fn(event : AppEvent) -> Bool {
@@ -399,7 +401,8 @@ test "creating a vault publishes one complete unlocked view" (world : World) {
 test "native 1PUX import preserves attachment bytes and skips Trash duplicates" (world : World) {
   guard env_get(world, "DROPPASS_IMPORT_E2E_PATH") is Some(path) else { return }
   debug_assert(env_get(world, "DROPPASS_DATA_DIR").is_some(), "Use an isolated vault fixture directory")
-  let dir = match ipc::private_data_dir(world) { Ok(path) => path; Err(error) => panic(error) }
+  let root = match ipc::private_data_dir(world) { Ok(path) => path; Err(error) => panic(error) }
+  let dir = match ipc::ensure_private_dir(world, root + "/import-1pux") { Ok(path) => path; Err(error) => panic(error) }
   let password = "Synthetic import fixture password"
   let result = with_local_app(world, dir, fn(worker : ui::Worker[AppCommand, AppEvent]) -> Unit {
     let _ = worker.send(.Create("Import fixture", password))
