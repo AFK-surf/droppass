@@ -13,8 +13,8 @@ permissions:
 
 jobs:
   windows-ipc:
-    runs-on: windows-latest
-    timeout-minutes: 3
+    runs-on: windows-2022
+    timeout-minutes: 6
     steps:
       - name: Record start
         shell: pwsh
@@ -42,11 +42,28 @@ jobs:
             mingw-w64-ucrt-x86_64-sqlite3
             gzip
             diffutils
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: pion
+        with:
+          path: .pion/out
+          key: windows-validation-pion-vs2022-${{ runner.arch }}-0fdfa5699427b3e9aaa39ac91f7d421e529d51b0
       - name: Bootstrap Pion
+        if: steps.pion.outputs.cache-hit != 'true'
         shell: msys2 {0}
         working-directory: .pion
         run: sh scripts/test-windows.sh --bootstrap-only
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        if: steps.pion.outputs.cache-hit != 'true'
+        with:
+          path: .pion/out
+          key: ${{ steps.pion.outputs.cache-primary-key }}
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/droppass-windows-validation-cas
+          key: windows-validation-cas-${{ runner.os }}-${{ runner.arch }}-vs2022-0fdfa5699427b3e9aaa39ac91f7d421e529d51b0-${{ hashFiles('pion.lock', '**/pion.toml', '**/*.pion', '**/*.c', 'scripts/windows*.py', 'scripts/windows*.sh') }}
       - name: Run Windows IPC and approval integration
+        env:
+          PION_CACHE_DIR: ${{ runner.temp }}/droppass-windows-validation-cas
         shell: msys2 {0}
         run: |
           set -eu

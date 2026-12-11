@@ -1,3 +1,4 @@
+#ifndef _WIN32
 #define _GNU_SOURCE
 #define _DARWIN_C_SOURCE
 #define _DEFAULT_SOURCE
@@ -47,6 +48,16 @@ int droppass_private_dir(const char *path, int len) {
     int ok = lstat(dir, &status) == 0 && S_ISDIR(status.st_mode) &&
         status.st_uid == geteuid() && (status.st_mode & (S_IRWXG | S_IRWXO)) == 0;
     free(dir);
+    return ok ? 0 : -1;
+}
+
+int droppass_private_file(const char *path, int len) {
+    char *name = path_copy(path, len);
+    if (!name) return -1;
+    struct stat status;
+    int ok = lstat(name, &status) == 0 && S_ISREG(status.st_mode) &&
+        status.st_uid == geteuid() && (status.st_mode & (S_IRWXG | S_IRWXO)) == 0;
+    free(name);
     return ok ? 0 : -1;
 }
 
@@ -212,3 +223,6 @@ int droppass_peer_pid(int fd) {
     return 0;
 #endif
 }
+
+void droppass_lock_close(int fd) { droppass_fd_close(fd); }
+#endif
