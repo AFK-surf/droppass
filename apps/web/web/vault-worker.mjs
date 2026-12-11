@@ -280,11 +280,14 @@ async function verifyBlob(digest, bytes) {
 async function synchronize(db) {
   const transport = sessionEffect("transport");
   if (!transport) return;
+  publish({ event: "sync-status", status: "SYNCING" });
   try {
     await syncVault(db, transport, useService);
     sessionEffect("sync_result", { error: "" });
+    publish({ event: "sync-status", status: "SYNCED" });
   } catch (error) {
     sessionEffect("sync_result", { error: error.message });
+    publish({ event: "sync-status", status: "OFFLINE", detail: error.message });
   }
 }
 
