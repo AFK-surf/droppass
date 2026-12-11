@@ -21,7 +21,7 @@ On macOS arm64 and Linux x86-64, use the installer reviewed in the public
 release repository:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/AFK-surf/droppass-releases/main/install.sh | bash
+curl --proto-redir =https -fsSL https://raw.githubusercontent.com/AFK-surf/droppass-releases/main/install.sh | bash
 ```
 
 It authenticates the ML-DSA-87 manifest before downloading the tagged CLI
