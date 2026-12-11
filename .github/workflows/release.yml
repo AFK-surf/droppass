@@ -295,12 +295,15 @@ jobs:
           github-token: ${{ github.token }}
           run-id: ${{ vars.DROPPASS_BOOTSTRAP_RUN_ID }}
           path: bootstrap-verifiers/
-      - name: Match release bootstrap bytes to the public installer
+      - name: Match release bootstrap bytes to the reviewed public installer
         if: github.ref_type == 'tag' && github.ref_name == 'v0.1.0'
+        env:
+          INSTALLER_REVISION: ${{ vars.DROPPASS_BOOTSTRAP_INSTALLER_REV }}
         run: |
+          [[ "$INSTALLER_REVISION" =~ ^[0-9a-f]{40}$ ]]
           curl --proto '=https' --proto-redir '=https' -fsSL \
-            https://raw.githubusercontent.com/AFK-surf/droppass-releases/main/install.sh -o install-reviewed.sh
-          grep -Fxq "public_key='$DROPPASS_RELEASE_PUBLIC_KEY_B64'" install-reviewed.sh
+            "https://raw.githubusercontent.com/AFK-surf/droppass-releases/$INSTALLER_REVISION/install.sh" -o install-reviewed.sh
+          grep -Fxq "    public_key='$DROPPASS_RELEASE_PUBLIC_KEY_B64'" install-reviewed.sh
           for platform in linux-x64 macos-arm64; do
             name="droppass-release-verifier-$platform"
             entry=$(sha256sum "bootstrap-verifiers/$name")
