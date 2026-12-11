@@ -8,8 +8,8 @@ import re
 import sys
 
 
-RELEASE_BASE = "https://github.com/AFK-surf/droppass-releases/releases"
-INSTALL_BASE = "https://raw.githubusercontent.com/AFK-surf/droppass-releases/main"
+RELEASE_BASE = "https://github.com/AFK-surf/droppass/releases"
+INSTALL_BASE = "https://raw.githubusercontent.com/AFK-surf/droppass/main"
 
 
 def write_release_key():
@@ -28,6 +28,12 @@ def release_version(value):
     if not re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", value):
         raise SystemExit("Expected a stable release version in MAJOR.MINOR.PATCH format")
     return value
+
+
+def version_tuple(tag):
+    if not tag.startswith("v"):
+        raise SystemExit("Expected a vMAJOR.MINOR.PATCH tag")
+    return tuple(map(int, release_version(tag[1:]).split(".")))
 
 
 def digest(path):
@@ -66,10 +72,13 @@ def main(args):
             Path(output).write_text(json.dumps({
                 "version": release_version(version), "downloadBase": RELEASE_BASE
             }) + "\n")
+        case ["newer", candidate, current]:
+            candidate_version = version_tuple(candidate)
+            print("true" if not current or candidate_version > version_tuple(current) else "false")
         case ["manifest", version, directory]:
             manifest(Path(directory), release_version(version))
         case _:
-            raise SystemExit("Expected installer-base, release-key, desktop or manifest")
+            raise SystemExit("Expected installer-base, release-key, desktop, newer or manifest")
 
 
 if __name__ == "__main__":

@@ -21,7 +21,7 @@ On macOS arm64 and Linux x86-64, use the installer reviewed in the public
 release repository:
 
 ```sh
-curl --proto-redir =https -fsSL https://raw.githubusercontent.com/AFK-surf/droppass-releases/main/install.sh | bash
+curl --proto-redir =https -fsSL https://raw.githubusercontent.com/AFK-surf/droppass/main/install.sh | bash
 ```
 
 It authenticates the ML-DSA-87 manifest before downloading the tagged CLI
@@ -46,28 +46,37 @@ any static host that serves WebAssembly with the appropriate MIME type.
 ## Release workflow
 
 Run **Release Droppass** with `distribution_dry_run` enabled to build and
-sign acceptance artifacts, check access to the public destination, and exercise
-the public installer without publishing. Set `installer_revision` to a full
-public commit SHA to test an installer PR before it lands.
-Pushing an approved `vMAJOR.MINOR.PATCH` tag publishes to
-`AFK-surf/droppass-releases`. The workflow uploads assets to a draft before
-publishing and can replace an incomplete draft's assets.
+sign acceptance artifacts with an ephemeral key. Supply a temporary
+`release_public_key` for the packaged acceptance binaries. The signing job
+generates a separate one-time key to exercise the installer from the checked
+out commit. The dry run does not use the production signing seed or publish
+to GitHub Releases.
+
+Pushing an approved `vMAJOR.MINOR.PATCH` tag publishes to this repository.
+The publish job uses the workflow token with Contents write permission. It
+uploads into a draft and can retry an incomplete draft. Only a version newer
+than the current latest release receives the latest designation.
 
 - `DROPPASS_RELEASE_PUBLIC_KEY_B64` is the Base64 ML-DSA-87 public key
-  compiled into the CLI and desktop app and embedded in the public installer.
-- The private repository's Actions secret `DROPPASS_RELEASE_SIGNING_SEED_B64`
-  holds the matching 32-byte seed. The signer checks that the key matches.
-- `DROPPASS_RELEASES_TOKEN` is scoped to the public repository and grants
-  Contents write permission. Its protected `main` requires PR approval.
+  compiled into the CLI and desktop app and embedded in `install.sh`.
+- The `release` Actions environment accepts only `v*` tags. It holds
+  `DROPPASS_RELEASE_SIGNING_SEED_B64` as an environment secret. Keep the
+  matching 32-byte seed out of repository-level secrets. Only the tagged
+  signing and publishing jobs use this environment.
 
-The public installer verifies the digest of a fixed bootstrap verifier from
-the first release before running it. The first tag must carry the exact
-verifier bytes accepted by the installer PR. Set the repository Actions
-variable `DROPPASS_BOOTSTRAP_RUN_ID` to the dry run that built those bytes.
-For the initial setup, a first dry run produces the bootstrap artifact before
-the installer PR exists. Then run the complete dry-run check with the PR SHA. Once that commit has
-been reviewed, set `DROPPASS_BOOTSTRAP_INSTALLER_REV` to its full SHA. Publish
-the first tag’s verifier assets before merging the public installer PR.
+The installer pins the digest of the bootstrap verifier from `v0.1.0`.
+Set the Actions variable `DROPPASS_BOOTSTRAP_RUN_ID` to the dry run that
+built the reviewed verifier bytes. The artifact has a 90-day retention
+period. After it expires, run a new bootstrap dry-run and review the
+replacement installer hashes.
+
+The `v0.1.0` workflow checks the public key and both verifier digests
+against the `install.sh` checked out at the tag before packaging the
+pinned verifier binaries.
+
+The installer accepts older, correctly signed manifests served from
+GitHub's latest release. A party with release write access could replay one
+because the installer has no minimum version or manifest age check.
 
 Release jobs build the pinned Farview host and app alongside Droppass. The workflow's
 macOS job uses the company Developer ID signing keychain and its

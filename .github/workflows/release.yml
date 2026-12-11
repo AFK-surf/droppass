@@ -4,18 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       release_public_key:
-        description: Base64 ML-DSA-87 public key for a non-publishing build
-        required: false
+        description: Temporary Base64 ML-DSA-87 public key for a non-publishing build
+        required: true
         type: string
       distribution_dry_run:
-        description: Sign artifacts and verify the public upload target without publishing
+        description: Sign and verify artifacts with temporary keys without publishing
         required: false
         default: false
         type: boolean
-      installer_revision:
-        description: Public installer commit to test before the installer PR lands
-        required: false
-        type: string
   push:
     tags: ['v*']
 
@@ -28,12 +24,11 @@ concurrency:
 
 env:
   DROPPASS_RELEASE_PUBLIC_KEY_B64: >-
-    ${{ github.event_name == 'workflow_dispatch' && github.ref_type != 'tag'
-        && inputs.release_public_key || vars.DROPPASS_RELEASE_PUBLIC_KEY_B64 }}
+    ${{ github.ref_type == 'tag' && vars.DROPPASS_RELEASE_PUBLIC_KEY_B64
+        || inputs.release_public_key }}
   PION_REV: 0fdfa5699427b3e9aaa39ac91f7d421e529d51b0
   INVAR_REV: 313ae6eeb2f27c25ee996382a5aec0f716debadd
   FARVIEW_REV: 38396b7426e28f1f82544e2375040858b3f35176
-  DISTRIBUTION_REPOSITORY: AFK-surf/droppass-releases
   FARVIEW_PION_REV: f129eac69691cd6806934b4754442db4589c298b
 
 jobs:
@@ -257,7 +252,7 @@ jobs:
           path: acceptance-windows/
           if-no-files-found: warn
 
-  publish:
+  prepare-release:
     if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.distribution_dry_run)
     needs: [unix-release, windows-release, server-and-web]
     runs-on: ubuntu-24.04
@@ -286,6 +281,7 @@ jobs:
         with:
           name: droppass-installer-bootstrap
           path: release-assets/droppass-release-verifier-*
+          retention-days: 90
           if-no-files-found: error
       - name: Restore the reviewed bootstrap binaries for the first release
         if: github.ref_type == 'tag' && github.ref_name == 'v0.1.0'
@@ -295,19 +291,14 @@ jobs:
           github-token: ${{ github.token }}
           run-id: ${{ vars.DROPPASS_BOOTSTRAP_RUN_ID }}
           path: bootstrap-verifiers/
-      - name: Match release bootstrap bytes to the reviewed public installer
+      - name: Match release bootstrap bytes to the tagged installer
         if: github.ref_type == 'tag' && github.ref_name == 'v0.1.0'
-        env:
-          INSTALLER_REVISION: ${{ vars.DROPPASS_BOOTSTRAP_INSTALLER_REV }}
         run: |
-          [[ "$INSTALLER_REVISION" =~ ^[0-9a-f]{40}$ ]]
-          curl --proto '=https' --proto-redir '=https' -fsSL \
-            "https://raw.githubusercontent.com/AFK-surf/droppass-releases/$INSTALLER_REVISION/install.sh" -o install-reviewed.sh
-          grep -Fxq "    public_key='$DROPPASS_RELEASE_PUBLIC_KEY_B64'" install-reviewed.sh
+          grep -Fxq "    public_key='$DROPPASS_RELEASE_PUBLIC_KEY_B64'" install.sh
           for platform in linux-x64 macos-arm64; do
             name="droppass-release-verifier-$platform"
             entry=$(sha256sum "bootstrap-verifiers/$name")
-            grep -F "$platform; verifier_sha='${entry%% *}'" install-reviewed.sh
+            grep -F "$platform; verifier_sha='${entry%% *}'" install.sh
             mv "bootstrap-verifiers/$name" "release-assets/$name"
           done
       - name: Generate the release manifest
@@ -325,12 +316,11 @@ jobs:
             )
           fi
           python3 scripts/release/distribution.py manifest "$version" release-assets
-      - name: Sign the release manifest
-        env:
-          DROPPASS_RELEASE_SIGNING_SEED_B64: ${{ secrets.DROPPASS_RELEASE_SIGNING_SEED_B64 }}
+      - name: Sign and verify the dry-run manifest with an ephemeral key
+        if: github.ref_type != 'tag'
         run: |
-          : "${DROPPASS_RELEASE_SIGNING_SEED_B64:?missing the release signing seed}"
-          build/release-signer release-assets/latest.json release-assets/latest.json.sig
+          build/release-signer --dry-run release-assets/latest.json release-assets/latest.json.sig release-assets/dry-run-key.b64
+          bash scripts/release/verify-linux-cli.sh release-assets "$(cat release-assets/dry-run-key.b64)"
       - name: Archive signed dry-run outputs
         if: github.ref_type != 'tag'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -338,35 +328,91 @@ jobs:
           name: droppass-signed-dry-run
           path: release-assets/
           if-no-files-found: error
-      - name: Verify signed assets and upload destination
-        env:
-          GH_TOKEN: ${{ secrets.DROPPASS_RELEASES_TOKEN }}
-        run: |
-          verifier=release-assets/droppass-release-verifier-linux-x64
-          chmod 700 "$verifier"
-          archive=droppass-cli-linux-x64.tar.gz
-          asset=$("$verifier" "$DROPPASS_RELEASE_PUBLIC_KEY_B64" release-assets/latest.json release-assets/latest.json.sig "$archive")
-          read -r version digest <<< "$asset"
-          (cd release-assets && printf '%s  %s\n' "$digest" "$archive" | sha256sum --check)
-          : "${GH_TOKEN:?missing the scoped public release credential}"
-          [[ "$(gh api "repos/$DISTRIBUTION_REPOSITORY" --jq '.full_name + " " + (.private | tostring) + " " + (.permissions.push | tostring)')" == "$DISTRIBUTION_REPOSITORY false true" ]]
-      - name: Publish tag assets
+      - name: Stage unsigned tag assets and signer
         if: github.ref_type == 'tag'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: droppass-prepared-tag
+          path: |
+            build/release-signer
+            release-assets/
+          retention-days: 1
+          if-no-files-found: error
+
+  sign-release:
+    if: github.ref_type == 'tag'
+    needs: prepare-release
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: droppass-prepared-tag
+      - name: Sign the production manifest
         env:
-          GH_TOKEN: ${{ secrets.DROPPASS_RELEASES_TOKEN }}
+          DROPPASS_RELEASE_SIGNING_SEED_B64: ${{ secrets.DROPPASS_RELEASE_SIGNING_SEED_B64 }}
+        run: |
+          : "${DROPPASS_RELEASE_SIGNING_SEED_B64:?missing the release environment signing seed}"
+          chmod 700 build/release-signer
+          build/release-signer release-assets/latest.json release-assets/latest.json.sig
+      - name: Verify the signed manifest and CLI archive
+        run: bash scripts/release/verify-linux-cli.sh release-assets "$DROPPASS_RELEASE_PUBLIC_KEY_B64"
+      - name: Stage signed tag assets
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: droppass-tag-assets
+          path: release-assets/
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: sign-release
+    runs-on: ubuntu-24.04
+    environment: release
+    concurrency:
+      group: droppass-publish
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: droppass-tag-assets
+          path: release-assets/
+      - name: Publish tag assets
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           tag="$GITHUB_REF_NAME"
           if [[ "$tag" != v0.1.0 ]]; then
-            [[ "$(gh release view v0.1.0 --repo "$DISTRIBUTION_REPOSITORY" --json isDraft --jq .isDraft)" == false ]]
+            [[ "$(gh release view v0.1.0 --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" == false ]]
           fi
-          if ! gh release view "$tag" --repo "$DISTRIBUTION_REPOSITORY" --json isDraft >/dev/null; then
-            gh release create "$tag" --repo "$DISTRIBUTION_REPOSITORY" --title "Droppass ${tag#v}" --draft
+          if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft >/dev/null; then
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --title "Droppass ${tag#v}" --draft
           fi
-          if [[ "$(gh release view "$tag" --repo "$DISTRIBUTION_REPOSITORY" --json isDraft --jq .isDraft)" == true ]]; then
-            gh release upload "$tag" --repo "$DISTRIBUTION_REPOSITORY" --clobber release-assets/*
-            gh release edit "$tag" --repo "$DISTRIBUTION_REPOSITORY" --draft=false --latest
+          if [[ "$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" == true ]]; then
+            gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber release-assets/*
+            if latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name 2>latest-error); then
+              :
+            elif grep -Fq 'HTTP 404' latest-error; then
+              latest=""
+            else
+              cat latest-error >&2
+              exit 1
+            fi
+            mark_latest=$(python3 scripts/release/distribution.py newer "$tag" "$latest")
+            gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest="$mark_latest"
           else
-            existing="$(gh release view "$tag" --repo "$DISTRIBUTION_REPOSITORY" --json assets --jq '.assets[].name')"
+            existing="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
             for asset in release-assets/*; do
               if ! grep -Fxq "${asset##*/}" <<< "$existing"; then
                 echo "Published release is missing ${asset##*/}" >&2
@@ -377,8 +423,8 @@ jobs:
 
   installer-dry-run:
     # Exercise the public program in a job with no signing or upload credentials.
-    if: always() && github.event_name == 'workflow_dispatch' && inputs.distribution_dry_run
-    needs: publish
+    if: github.event_name == 'workflow_dispatch' && inputs.distribution_dry_run
+    needs: prepare-release
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -399,12 +445,5 @@ jobs:
           path: release-assets/
       - name: Verify the installer accepts authentic assets and rejects four substitutions
         env:
-          INSTALLER_REVISION: ${{ inputs.installer_revision }}
-        run: |
-          if [[ -n "$INSTALLER_REVISION" ]]; then
-            [[ "$INSTALLER_REVISION" =~ ^[0-9a-f]{40}$ ]]
-          fi
-          revision="${INSTALLER_REVISION:-main}"
-          curl --proto '=https' --proto-redir '=https' -fsSL \
-            "https://raw.githubusercontent.com/AFK-surf/droppass-releases/$revision/install.sh" -o install-reviewed.sh
-          python3 scripts/release/test-public-installer.py release-assets install-reviewed.sh
+          DROPPASS_PRODUCTION_PUBLIC_KEY_B64: ${{ vars.DROPPASS_RELEASE_PUBLIC_KEY_B64 }}
+        run: python3 scripts/release/test-public-installer.py release-assets install.sh
