@@ -139,6 +139,12 @@ register. Repeated uses of the same setting in one file share a row.
 | `.github/workflows/ci.yml` | `elapsed 60` | Pion CI slow-job warning threshold in seconds. |
 | `.github/workflows/ci.yml` | `actions/checkout 11d5960a326750d5838078e36cf38b85af677262` | Existing immutable checkout action. |
 | `.github/workflows/ci.yml` | `actions/cache 0057852bfaa89a56745cba8c7296529d2fc39830` | Existing immutable cache action. |
+| `.github/workflows/ci.yml` | `actions/cache/restore 0057852bfaa89a56745cba8c7296529d2fc39830` | Restore the Pion CAS on every run; same immutable action as the toolchain cache. |
+| `.github/workflows/ci.yml` | `actions/cache/save 0057852bfaa89a56745cba8c7296529d2fc39830` | Save the Pion CAS from main pushes only, so pull requests never evict main's entry. |
+| `.github/workflows/ci.yml` | `timeout-minutes 10` | Bounds the separate native vault E2E job (MinIO, Redis, Gleam sync servers, full `apps/vault` test suite) without consuming the main 3-minute budget. |
+| `.github/workflows/ci.yml` | `--health-retries 5` | Docker health check retries for the CI Redis service container (`redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe`). |
+| `.github/workflows/ci.yml` | `cgr.dev/chainguard/minio sha256:3eca1c5c75b305c0e37c68409620bfce0b3535927ff0fd948992b238e9edc7c1` | Immutable Chainguard MinIO image digest for the CI `vault-tests` S3 fixture. |
+| `.github/workflows/ci.yml` | `redis:7-alpine sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe` | Immutable Redis image digest for the CI `vault-tests` pub/sub and approval relay fixture. |
 | `.github/workflows/ci.yml` | `erlef/setup-beam 54075bcc5e249e4758d363f27d099f55d843f124` | Install the build tools from an immutable action revision. |
 | `.github/workflows/ci.yml` | `otp-version 29.1.2` | Same OTP as the native release pipeline. |
 | `.github/workflows/ci.yml` | `gleam-version 1.19.2` | Same compiler as the native release pipeline. |
