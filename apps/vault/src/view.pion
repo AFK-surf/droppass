@@ -449,6 +449,18 @@ fn detail_relative_time(timestamp : Int64, runtime : VaultViewRuntime) -> String
   count.to_string() + " " + unit + (if count == 1L { "" } else { "s" }) + " ago"
 }
 
+fn detail_grant_expiry(deadline : Option[Int64], runtime : VaultViewRuntime) -> String {
+  let time = match deadline { Some(time) => time; None => return "never re-ask" }
+  let remaining = time - runtime.now_seconds()
+  if remaining <= 0L { return "ask again now" }
+  let minutes = remaining / SECONDS_PER_MINUTE
+  let duration = if minutes < 1L { "<1 min" }
+    else if minutes < 60L { minutes.to_string() + " min" }
+    else if minutes < 1440L { (minutes / 60L).to_string() + "h" }
+    else { (minutes / 1440L).to_string() + "d" }
+  "ask again in " + duration
+}
+
 fn field_label_upper(label : String) -> String {
   let bytes = label.to_bytes()
   let mut i = 0
@@ -713,18 +725,24 @@ fn item_detail(
               for grant in agent.grants {
                 if grant.item_id != item.id { continue }
                 found = true
-                <ui::Col in={list} gap={4.0} pad={8.0} radius={6.0} ref_view={settings_card_border}>
-                  <ui::Row gap={6.0}>
-                    <DesktopText text={agent.name} size={13.0} weight={600} />
-                    <DesktopText text="Local" size={11.0} color=>{ ui::tree_theme().muted } />
-                  </ui::Row>
-                  <ui::Row gap={8.0} align={.Middle}>
-                    <ui::Col grow={1.0} min_width={0.0}>
-                      <DesktopText text={grant.reason} size={12.0} color=>{ ui::tree_theme().muted } wrap />
-                    </ui::Col>
+                <ui::Row in={list} gap={8.0} pad={8.0} radius={6.0} align={.Start} ref_view={fn(row : view::View) -> Unit {
+                  let _ = row.row(view::Live::By(fn() { !compact() }))
+                  settings_card_border(row)
+                }}>
+                  <ui::Col grow={1.0} min_width={0.0} gap={2.0}>
+                    <ui::Row gap={6.0}>
+                      <DesktopText text={agent.name} size={13.0} weight={600} />
+                      <DesktopText text="Local" size={11.0} color=>{ ui::tree_theme().muted } />
+                    </ui::Row>
+                    <DesktopText text={grant.reason} size={12.0} color=>{ ui::tree_theme().muted } wrap />
+                  </ui::Col>
+                  <ui::Col gap={2.0} ref_view={fn(side : view::View) -> Unit {
+                    let _ = side.lines_up(view::Live::By(fn() { Some(if compact() { .Start } else { .End }) }))
+                  }}>
+                    <DesktopText text=>{ detail_grant_expiry(grant.expires_at, runtime) } size={12.0} weight={500} />
                     <DesktopText text={"used " + detail_relative_time(grant.last_used_at, runtime)} size={11.0} color=>{ legacy_text_tertiary() } />
-                  </ui::Row>
-                </ui::Col>
+                  </ui::Col>
+                </ui::Row>
               }
             }
             if !found {
