@@ -43,13 +43,10 @@ cp -R "$helper/." "$dest/farview/"
 case "$platform" in
     macos-arm64)
         resources="$app/Contents/Resources"
-        mkdir -p "$resources/farview"
-        mv "$dest/DROPPASS_RELEASE.json" "$resources/"
+        mkdir -p "$resources"
+        mv "$dest/DROPPASS_RELEASE.json" "$dest/farview" "$resources/"
         ln -s ../Resources/DROPPASS_RELEASE.json "$dest/DROPPASS_RELEASE.json"
-        mv "$dest/farview/LICENSE" "$dest/farview/THIRD_PARTY_NOTICES.md" "$resources/farview/"
-        if [[ -d "$dest/farview/LICENSES" ]]; then
-            mv "$dest/farview/LICENSES" "$resources/farview/"
-        fi
+        ln -s ../Resources/farview "$dest/farview"
         : "${FARVIEW_SOURCE:?pass the checked-out pinned Farview source}"
         mac_archive="Droppass-$version-$platform"
         if [[ "${DROPPASS_MAC_AD_HOC:-}" == 1 ]]; then
@@ -85,12 +82,12 @@ PLIST
         while IFS= read -r -d '' file; do
             if file -b "$file" | grep -q 'Mach-O'; then
                 entitlements=()
-                if [[ "$file" == "$dest/farview/bin/host" ]]; then
+                if [[ "$file" == "$resources/farview/bin/host" ]]; then
                     entitlements=(--entitlements "$stage/FarviewHost.entitlements")
                 fi
                 codesign "${signing[@]}" ${entitlements[@]+"${entitlements[@]}"} "$file"
             fi
-        done < <(find "$dest/farview" -type f -print0)
+        done < <(find "$resources/farview" -type f -print0)
         codesign "${signing[@]}" ${app_entitlements[@]+"${app_entitlements[@]}"} "$app"
         codesign --verify --deep --strict "$app"
         archive="$mac_archive.dmg"

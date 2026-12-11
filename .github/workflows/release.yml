@@ -216,6 +216,7 @@ jobs:
           if-no-files-found: error
 
   publish:
+    if: github.ref_type == 'tag'
     needs: [unix-release, windows-release, server-and-web]
     runs-on: ubuntu-24.04
     permissions:
@@ -238,23 +239,14 @@ jobs:
           merge-multiple: true
       - name: Generate the release manifest and installers
         run: |
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' apps/vault/pion.toml)
-          if [[ "$GITHUB_REF_TYPE" == tag ]]; then version="${GITHUB_REF_NAME#v}"; fi
-          python3 scripts/release/distribution.py manifest "$version" release-assets
+          python3 scripts/release/distribution.py manifest "${GITHUB_REF_NAME#v}" release-assets
       - name: Sign the release manifest
         env:
           DROPPASS_RELEASE_SIGNING_SEED_B64: ${{ secrets.DROPPASS_RELEASE_SIGNING_SEED_B64 }}
         run: |
           : "${DROPPASS_RELEASE_SIGNING_SEED_B64:?missing the release signing seed}"
           build/release-signer release-assets/latest.json release-assets/latest.json.sig
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: github.ref_type != 'tag'
-        with:
-          name: droppass-signed-distribution
-          path: release-assets/
-          if-no-files-found: error
       - name: Publish tag assets
-        if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
