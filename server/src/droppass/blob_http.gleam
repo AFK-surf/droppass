@@ -31,7 +31,7 @@ pub fn handle(
               Put -> 409
               _ -> 410
             }, "tombstoned")
-            False -> dispatch(req, storage, vault, item, digest)
+            False -> dispatch(req, storage, vault, head.generation, item, digest)
           }
       }
   }
@@ -39,9 +39,9 @@ pub fn handle(
 
 fn dispatch(
   req: request.Request(mist.Connection), storage: Storage,
-  vault: String, item: String, digest: String,
+  vault: String, generation: String, item: String, digest: String,
 ) -> response.Response(mist.ResponseData) {
-  let path = sync_blob_store.object_path(vault, item, digest)
+  let path = sync_blob_store.object_path(sync_store.object_namespace(vault, generation), item, digest)
   case req.method {
     Head ->
       case storage.stat(path) {
@@ -56,7 +56,7 @@ fn dispatch(
             Error(_) -> error(400, "invalid_body")
             Ok(read) ->
               case storage.upload(path, length, digest, translate(read)) {
-                Ok(_) | Error(port.PreconditionFailed) -> confirm_upload(storage, vault, item, path)
+                Ok(_) | Error(port.PreconditionFailed) -> confirm_upload(storage, vault, generation, item, path)
                 Error(port.DigestMismatch) -> error(400, "digest_mismatch")
                 Error(port.InvalidBody) -> error(400, "invalid_body")
                 Error(_) -> error(503, "storage_unavailable")
@@ -86,9 +86,9 @@ fn translate(
   }
 }
 
-fn confirm_upload(storage: Storage, vault: String, item: String, path: String) -> response.Response(mist.ResponseData) {
+fn confirm_upload(storage: Storage, vault: String, generation: String, item: String, path: String) -> response.Response(mist.ResponseData) {
   case sync_store.read_head(storage, vault) {
-    Ok(#(head, _)) ->
+    Ok(#(head, _)) if head.generation == generation ->
       case dict.has_key(head.state.tombstones, item) {
         False -> empty(204)
         True -> {
@@ -96,6 +96,10 @@ fn confirm_upload(storage: Storage, vault: String, item: String, path: String) -
           error(409, "tombstoned")
         }
       }
+    Ok(_) | Error(sync_store.VaultDeleted) | Error(sync_store.Backend(port.NotFound)) -> {
+      let _ = storage.delete(path)
+      error(410, "vault_deleted")
+    }
     Error(_) -> error(503, "storage_unavailable")
   }
 }

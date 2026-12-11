@@ -32,7 +32,19 @@ fn read_remote_target(world : World, dir : String) -> Result[Option[RemoteTarget
   }
 }
 
-fn select_local_target(world : World, dir : String) -> Result[Unit, String] {
+fn local_socket_path(world : World, dir : String) -> Result[String, String] {
+  match fs::read_file(world, dir + "/socket-path") {
+    Ok(value) => Ok(value.to_string())
+    Err(error) if error.kind is .NotFound => Ok(dir + "/vault.sock")
+    Err(error) => Err(error.message),
+  }
+}
+
+fn select_local_target(world : World, dir : String, socket : String) -> Result[Unit, String] {
+  match fs::write_atomic(world, dir + "/socket-path", socket.to_bytes()) {
+    Err(error) => return Err(error.message)
+    Ok(_) => (),
+  }
   match fs::remove_file(world, dir + "/remote.cbor") {
     Ok(_) => Ok(())
     Err(error) if error.kind is .NotFound => Ok(())
@@ -97,7 +109,12 @@ fn remote_json_text(raw : String, key : String) -> Result[String, String] {
 fn remote_vault_share(world : World, target : RemoteTarget) -> Result[Bytes, String] {
   let endpoint = target.backend + "/v1/vaults/" + target.vault + "/bootstrap"
   let (status, raw) = relay_http(world, "GET", endpoint, "")?
-  if status != 200 { return Err("Could not find the remote vault") }
+  match status {
+    200 => (),
+    404 | 410 => return Err("Could not find the remote vault")
+    502 | 503 | 504 => return Err("Could not reach the remote approval relay")
+    _ => return Err("Remote vault lookup returned HTTP " + status.to_string()),
+  }
   let bootstrap = match base64::decode(remote_json_text(raw, "bootstrap")?) {
     Ok(bytes) => bytes
     Err(_) => return Err("Invalid remote vault bootstrap"),
@@ -177,10 +194,7 @@ fn exchange_remote_once(
   if status != 201 { return Err("Remote approval request was rejected") }
   let _ = os::stderr_write_str(world, "Waiting for remote approval…\n")
   let collect = json::stringify(.JObj([json::field("receipt", .JStr(receipt))]))
-  let (status, raw) = match collect_remote_reply(world, endpoint, collect, expiry) {
-    Ok((503, _)) | Err(_) => collect_remote_reply(world, endpoint, collect, expiry)?
-    Ok(response) => response,
-  }
+  let (status, raw) = collect_remote_reply(world, endpoint, collect, expiry)?
   if status != 200 || remote_unix_time(ptr_null()) >= expiry {
     return Err("Remote approval expired or became unavailable")
   }
@@ -207,8 +221,22 @@ fn exchange_remote_once(
 }
 
 fn collect_remote_reply(world : World, endpoint : String, body : String, expiry : Int64) -> Result[(Int, String), String] {
-  let remaining = expiry - remote_unix_time(ptr_null())
-  if remaining <= 0L { return Err("Remote approval expired") }
-  let budget = (remaining * 1000L).to_int()
-  relay_http(world, "POST", endpoint + "/receive", body, read_ms=budget, total_ms=budget)
+  while true {
+    let now = remote_unix_time(ptr_null())
+    if now < 0L { return Err("Could not read the system clock") }
+    let remaining = expiry - now
+    if remaining <= 0L { return Err("Remote approval expired") }
+    let budget = (remaining * 1000L).to_int()
+    match relay_http(world, "POST", endpoint + "/receive", body, read_ms=budget, total_ms=budget) {
+      Ok((502, _)) | Ok((503, _)) | Ok((504, _)) | Err(_) => {
+        let left_ms = (expiry - remote_unix_time(ptr_null())) * 1000L
+        if left_ms > 0L {
+          let pause = if left_ms < core::VAULT_RECONNECT_MS { left_ms } else { core::VAULT_RECONNECT_MS }
+          sleep_ms(world, pause.to_int())
+        }
+      }
+      Ok(response) => return Ok(response),
+    }
+  }
+  Err("Remote approval expired")
 }

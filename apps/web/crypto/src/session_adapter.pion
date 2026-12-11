@@ -13,7 +13,11 @@ fn commit_browser_vault(session : service::VaultSession[BrowserVault], request :
 
 fn browser_session(session : service::VaultSession[BrowserVault], request : json::JsonValue) -> Result[Bytes, String] {
   let kind = text(request, "kind")
-  if kind == "load" { configure_approvals(request)? }
+  if kind == "load" || kind == "preferences" {
+    configure_approvals(request)?
+    browser_idle_minutes.store(browser_minutes(request, "auto_lock_minutes", service::DEFAULT_TIMEOUT_MINUTES))
+    if kind == "preferences" { return Ok("null".to_bytes()) }
+  }
   if kind == "commit" { commit_browser_vault(session, request)? }
   let snapshot = match session.current {
     None if kind == "status" || kind == "load" || kind == "transport" => json::JsonValue::JNull
@@ -83,6 +87,8 @@ fn browser_command_effect(session : service::VaultSession[BrowserVault], request
   let effect = match command {
     "load" => "load"
     "touch" => "touch"
+    "preferences" => "preferences"
+    "switch" => "switch"
     "create" | "create-cloud" | "connect" => "open"
     "unlock" => "open-saved"
     "lock" => "lock"
@@ -93,10 +99,18 @@ fn browser_command_effect(session : service::VaultSession[BrowserVault], request
         "enable-sync" => if vault.cloud { "register" } else { "register-and-attach" }
         "sync" => "sync"
         "read" => "read"
+        "export" => "export"
         "activity" => "activity"
         "grant-list" | "grant-revoke-agent" | "grant-revoke" | "grant-expire" => "authorizations"
         "save" | "favorite" | "trash" => "write"
         "delete" => "erase"
+        "rename" => "rename"
+        "remove" => "remove"
+        "delete-remote" if vault.cloud => "delete-remote"
+        "delete-remote" => return Err("Sync is not enabled for this vault")
+        "import-preview" => "import-preview"
+        "import-apply" => "import-apply"
+        "import-discard" => "import-discard"
         _ => return Err("Unsupported vault command"),
       }
     }

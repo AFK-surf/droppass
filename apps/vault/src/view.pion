@@ -66,6 +66,13 @@ fn nav_icon(label : String) -> String {
 }
 
 #render_thread
+fn nav_button_background(compact : Bool, active : Bool) -> Int64 {
+  if compact { legacy_secondary() }
+  else if active { desktop_neutral(ui::rgba(227, 227, 229, 255), ui::rgba(29, 29, 31, 255)) }
+  else { ui::tree_theme().sidebar }
+}
+
+#render_thread
 fn nav_button(
   parent : view::View, label : String, active : () -> Bool, press : () -> Unit,
   compact~ : () -> Bool = fn() { false },
@@ -77,11 +84,7 @@ fn nav_button(
         .grow(view::Live::By(fn() { if compact() { 1.0 } else { 0.0 } }))
         .edge(view::Live::By(fn() { (1.0, if compact() { ui::tree_theme().border } else { ui::rgba(0, 0, 0, 0) }) }))
         .corners(view::Live::Is(Some((6.0, 6.0, 6.0, 6.0))))
-        .ground(view::Live::By(fn() {
-          if compact() { legacy_secondary() }
-          else if active() { desktop_neutral(ui::rgba(227, 227, 229, 255), ui::rgba(29, 29, 31, 255)) }
-          else { ui::tree_theme().sidebar }
-        }))
+        .ground(view::Live::By(fn() { nav_button_background(compact(), active()) }))
       <ui::Row in={node} align={.Middle} gap={8.0} ref_view={fn(row : view::View) -> Unit {
         let path = nav_icon(label)
         if path != "" { desktop_icon(row, path, 16.0, fn() { ui::tree_theme().muted }) }
@@ -648,11 +651,15 @@ fn item_detail(
                   let _ = controls.alpha(view::Live::By(fn() { if hovering() { 1.0 } else { 0.0 } }))
                 if field.kind == "file" {
                   <DesktopButton in={controls} label="Save File" on_press=>{
-                    let _ = ui::pick(.Folder, by_path=true, on_got=fn(picked) {
-                      if picked.length() > 0 {
-                        let _ = worker.send(.ExportAttachment(item.id, field.key, picked[0].src))
-                      }
-                    })
+                    if runtime.confirm_delete.is_some() {
+                      let _ = worker.send(.ExportAttachment(item.id, field.key, ""))
+                    } else {
+                      let _ = ui::pick(.Folder, by_path=true, on_got=fn(picked) {
+                        if picked.length() > 0 {
+                          let _ = worker.send(.ExportAttachment(item.id, field.key, picked[0].src))
+                        }
+                      })
+                    }
                   } />
                 } else {
                   if field.value.is_none() && field.kind != "website_auth" {
@@ -801,7 +808,7 @@ fn app_sidebar(
   parent : view::View, worker : ui::Worker[AppCommand, AppEvent], items : signals::Signal[ImmArray[ItemSummary]],
   vault_name : () -> String, vault_id : () -> String, filter : signals::Signal[ItemFilter], view_name : String, compact : () -> Bool,
   select_filter : (ItemFilter) -> Unit, manage : () -> Unit, settings : () -> Unit, agents : () -> Unit,
-  setup : () -> Unit, sync_status : () -> (String, String),
+  setup : () -> Unit, sync_status : () -> (String, String), browser : Bool,
 ) -> Unit {
     <ui::Col in={parent} shrink={0.0} gap={8.0} bg_by=>{ if compact() { legacy_elevated() } else { ui::tree_theme().sidebar } }
       ref_view={fn(sidebar : view::View) -> Unit {
@@ -836,14 +843,16 @@ fn app_sidebar(
           }} />
         </ui::Row>
       </ui::Col>
-      <ui::Col gap={4.0} ref_view={fn(nav : view::View) -> Unit {
-        <ui::Col in={nav} gap={4.0} ref_view={fn(first : view::View) -> Unit {
-          let _ = first.row(view::Live::By(compact))
+      <ui::Col ref_view={fn(nav : view::View) -> Unit {
+        let nav_gap = view::Live::By(fn() { if browser && !compact() { 2.0 } else { 4.0 } })
+        let _ = nav.gap(nav_gap)
+        <ui::Col in={nav} ref_view={fn(first : view::View) -> Unit {
+          let _ = first.row(view::Live::By(compact)).gap(nav_gap)
           nav_button(first, "All Items", fn() { view_name == "vault" && filter.get() == .All }, fn() { select_filter(.All) }, compact=compact)
           nav_button(first, "Favorites", fn() { view_name == "vault" && filter.get() == .Favorites }, fn() { select_filter(.Favorites) }, compact=compact)
         }} />
-        <ui::Col in={nav} gap={4.0} ref_view={fn(second : view::View) -> Unit {
-          let _ = second.row(view::Live::By(compact))
+        <ui::Col in={nav} ref_view={fn(second : view::View) -> Unit {
+          let _ = second.row(view::Live::By(compact)).gap(nav_gap)
           nav_button(second, "Agents", fn() { view_name == "agents" }, agents, compact=compact)
           nav_button(second, "Settings", fn() { view_name == "settings" }, settings, compact=compact)
         }} />
@@ -911,16 +920,17 @@ fn app_sidebar(
       </ui::Col>
       <ui::Col ref_view={fn(nav : view::View) -> Unit {
         let _ = nav.margin(view::Live::By(fn() { if compact() { (0.0, 0.0, 0.0, 0.0) } else { (0.0, 0.0, 0.0, 8.0) } }))
+        let trash_selected = fn() { view_name == "vault" && filter.get() == .Trash }
         let _ = headless::button(nav, fn() { "Trash" }, fn(_) { select_filter(.Trash) },
           fn(button : view::View, _ : headless::Button) -> Unit {
             let _ = button.padding(view::Live::By(fn() { if compact() { (9.0, 9.0, 9.0, 9.0) } else { (8.0, 6.0, 8.0, 6.0) } }))
               .width(view::Live::By(fn() { if compact() { Some((parent.window_w() - 4.0) / 2.0) } else { None } }))
               .edge(view::Live::By(fn() { (1.0, if compact() { ui::tree_theme().border } else { ui::rgba(0, 0, 0, 0) }) }))
               .corners(view::Live::Is(Some((6.0, 6.0, 6.0, 6.0))))
-              .ground(view::Live::By(fn() { if compact() { legacy_secondary() } else { ui::tree_theme().sidebar } }))
+              .ground(view::Live::By(fn() { nav_button_background(compact(), trash_selected()) }))
             <ui::Row in={button} gap={8.0} align={.Middle} ref_view={fn(row : view::View) -> Unit {
               desktop_icon(row, "Trash2", 16.0, fn() { ui::tree_theme().muted })
-              <DesktopText in={row} text="Trash" size={13.0} color=>{ ui::tree_theme().muted } />
+              <DesktopText in={row} text="Trash" size={13.0} color=>{ if trash_selected() { ui::tree_theme().fg } else { ui::tree_theme().muted } } />
               <ui::Spacer in={row} />
               <ui::Show in={row} when=>{ trash_count(items.get()) > 0 }>
                 <ui::Col radius={4.0} pad={4.0} bg_by={legacy_tertiary}>
@@ -972,7 +982,7 @@ fn vault_content(
     <ui::Show when=>{ !compact() }>
     <ui::Col ref_view={fn(sidebar : view::View) -> Unit {
       app_sidebar(sidebar, worker, items, vault_name, vault_id, filter, "vault", compact, select_filter,
-        manage, settings, agents, setup, sync_status)
+        manage, settings, agents, setup, sync_status, runtime.confirm_delete.is_some())
     }} />
     </ui::Show>
     <ui::Show when={list_open}>
@@ -1155,9 +1165,14 @@ fn vault_content(
         </ui::Row>
         <ui::Col bg_by=>{ ui::tree_theme().border } height={1.0} />
         <ui::Col ref_view={fn(sheet_sidebar : view::View) -> Unit {
+          let _ = sheet_sidebar.on_key(fn(key) {
+            if key.code != ui::key_escape || key.mods != 0 { return false }
+            browsing.set(false)
+            true
+          })
           let viewport = ui::scroll_box(sheet_sidebar, fn(content : view::View) -> Unit {
             app_sidebar(content, worker, items, vault_name, vault_id, filter, "vault", compact, select_filter,
-              manage, settings, agents, setup, sync_status)
+              manage, settings, agents, setup, sync_status, runtime.confirm_delete.is_some())
           }, fill=false)
           let _ = viewport.max_height(view::Live::By(fn() {
             let available = parent.window_h() * 0.9 - 60.0
@@ -1172,9 +1187,19 @@ fn vault_content(
       <ui::Show in={overlay} when=>{ !inline_draft.get() } children={fn(backdrop : view::View) -> Unit {
         let _ = backdrop.over(view::Live::Is(true)).ground(view::Live::By(legacy_modal_overlay))
           .says(view::Live::Is(Some(view::said(.Button, label="Dismiss new secret"))))
-          .on_press(fn() { editing.set(false) })
+          .on_press(fn() {
+            if connections.importing.untracked() is .Progress(_, _) { return }
+            let _ = worker.send(.DiscardImport)
+            editing.set(false)
+          })
       }} />
-      editor(overlay, worker, editing, draft_inspection, connections, None, inline_draft, reveal, initial_method=initial_method, runtime=runtime)
+      editor(overlay, worker, editing, draft_inspection, connections, None, inline_draft, reveal, initial_method=initial_method,
+        on_import_done=fn(first) {
+          if first != "" {
+            filter.set(.All)
+            active.set(first)
+          }
+        }, runtime=runtime)
     }} />
 }
 
@@ -1220,7 +1245,15 @@ pub fn build_view(root : view::View, worker : ui::Worker[AppCommand, AppEvent], 
     if unlocked.untracked() { let _ = worker.send(.Touch) }
   }
   root.reacts(fn() { root.window_taps() }, at_start=false, fn(_ : Int) { touch() })
-  let _ = root.on_key(fn(_) { touch(); false })
+  let _ = root.on_key(fn(key) {
+    touch()
+    if key.code != ui::key_escape || key.mods != 0 { return false }
+    if setup_open.untracked() { setup_open.set(false); return true }
+    if managing.untracked() { managing.set(false); return true }
+    if settings_open.untracked() { settings_open.set(false); return true }
+    if agents_open.untracked() { agents_open.set(false); return true }
+    false
+  })
   let open_settings = fn() -> Unit {
     agents_open.set(false)
     setup_open.set(false)
@@ -1247,6 +1280,7 @@ pub fn build_view(root : view::View, worker : ui::Worker[AppCommand, AppEvent], 
   let reveal : signals::Signal[Option[(FieldReadDestination, String, String, String)]] = signals::signal(None)
   let items : signals::Signal[ImmArray[ItemSummary]] = signals::signal([])
   let prompt : signals::Signal[Option[Prompt]] = signals::signal(None)
+  let create_requests : signals::Signal[ImmArray[(String, String, String)]] = signals::signal([])
 
   let approval_window = signals::signal(0)
   let queue : Array[Prompt] = []
@@ -1290,26 +1324,42 @@ pub fn build_view(root : view::View, worker : ui::Worker[AppCommand, AppEvent], 
     }
   })
 
+  let reset_session_view = fn() -> Unit {
+    active_item.set("")
+    reveal.set(None)
+    settings_open.set(false)
+    agents_open.set(false)
+    setup_open.set(false)
+    managing.set(false)
+    connections.importing.set(.Choose)
+    for pending in create_requests.untracked() { let _ = worker.send(.Decide(.Deny(pending.0))) }
+    create_requests.set([])
+    for pending in queue { let _ = worker.send(.Decide(.Deny(pending.request_id))) }
+    while queue.length() > 0 { let _ = queue.remove(queue.length() - 1) }
+    if prompt.untracked() is Some(pending) { answer(.Deny(pending.request_id)) }
+  }
   worker.bind(fn(event : AppEvent) -> Unit {
     ui::answered_from_outside(fn() -> Unit {
       match event {
         .VaultReady(initialized, locked_open) => {
           exists.set(initialized)
           unlocked.set(locked_open)
-          if !locked_open {
-            active_item.set("")
-            reveal.set(None)
-            settings_open.set(false)
-            agents_open.set(false)
-            setup_open.set(false)
-            managing.set(false)
-            for pending in queue { let _ = worker.send(.Decide(.Deny(pending.request_id))) }
-            while queue.length() > 0 { let _ = queue.remove(queue.length() - 1) }
-            match prompt.untracked() {
-              Some(pending) => answer(.Deny(pending.request_id))
-              None => ()
-            }
+          if !locked_open { reset_session_view() }
+          ready.set(true)
+          error.set("")
+        }
+        .VaultOpened(id, catalog, entries, grants, sync) => {
+          if active_vault.untracked() != id {
+            reset_session_view()
+            filter.set(.All)
           }
+          active_vault.set(id)
+          vaults.set(catalog)
+          items.set(entries)
+          agents.set(grants)
+          sync_status.set((sync, ""))
+          exists.set(true)
+          unlocked.set(true)
           ready.set(true)
           error.set("")
         }
@@ -1334,6 +1384,7 @@ pub fn build_view(root : view::View, worker : ui::Worker[AppCommand, AppEvent], 
         .CopyItemField(value) => ui::clipboard_set_then(value, fn(_) {})
         .CaptureStatus(status, message) => connections.capture.set((status, message))
         .CodexStatus(status, message) => connections.codex.set((status, message))
+        .ImportChanged(status) => connections.importing.set(status)
         .DraftInspection(id, result) => if draft_inspection.counter.untracked() == id { draft_inspection.result.set(Some((id, result))) },
         .ProviderInspection(id, result) => if active_item.untracked() == id { inspection.set((id, Some(result))) },
         .ActivityLoaded(id, rows) => if active_item.untracked() == id {
@@ -1352,13 +1403,23 @@ pub fn build_view(root : view::View, worker : ui::Worker[AppCommand, AppEvent], 
           if prompt.untracked().is_none() { present(pending) }
           else { queue.push(pending) }
         }
-        .Finished(id) => match prompt.untracked() {
-          Some(pending) if id == pending.request_id => close_approval()
-          _ => {
-            for i in 0..<queue.length() {
-              if queue[i].request_id == id {
-                let _ = queue.remove(i)
-                break
+        .CreateRequested(id, provider, name) => {
+          let requests = create_requests.untracked().to_array()
+          requests.push((id, provider, name))
+          create_requests.set(requests.to_imm())
+        }
+        .Finished(id) => {
+          let requests : Array[(String, String, String)] = []
+          for pending in create_requests.untracked() { if pending.0 != id { requests.push(pending) } }
+          create_requests.set(requests.to_imm())
+          match prompt.untracked() {
+            Some(pending) if id == pending.request_id => close_approval()
+            _ => {
+              for i in 0..<queue.length() {
+                if queue[i].request_id == id {
+                  let _ = queue.remove(i)
+                  break
+                }
               }
             }
           }
@@ -1396,7 +1457,7 @@ pub fn build_view(root : view::View, worker : ui::Worker[AppCommand, AppEvent], 
               <ui::Show when=>{ is_unlocked && node.window_w() > COMPACT_WIDTH }>
                 <ui::Col ref_view={fn(sidebar : view::View) -> Unit {
                   app_sidebar(sidebar, worker, items, vault_name, vault_id, filter, stage, fn() { false }, select_from_sidebar,
-                    open_manager, open_settings, open_agents, open_setup, current_sync)
+                    open_manager, open_settings, open_agents, open_setup, current_sync, runtime.confirm_delete.is_some())
                 }} />
               </ui::Show>
               <ui::Col grow={1.0} min_width={0.0} bg_by=>{ ui::tree_theme().surface } ref_view={fn(pane : view::View) -> Unit {
@@ -1432,6 +1493,19 @@ pub fn build_view(root : view::View, worker : ui::Worker[AppCommand, AppEvent], 
     <ui::Show when=>{ setup_open.get() } children={fn(modal : view::View) -> Unit {
       let _ = modal.over(view::Live::Is(true))
       setup_agent_view(modal, active_vault.untracked(), fn() { setup_open.set(false) })
+    }} />
+    <ui::Col ref_view={fn(slot : view::View) -> Unit {
+      let _ = slot.over(view::Live::Is(true))
+      slot.switch_by(fn() -> Option[(String, String, String)] {
+        let requests = create_requests.get()
+        if unlocked.get() && !requests.is_empty() { Some(requests[0]) } else { None }
+      }, fn(overlay : view::View, request : Option[(String, String, String)]) -> Unit {
+        if request.is_some() {
+          let _ = overlay.fill().center().ground(view::Live::By(legacy_modal_overlay)).on_press(fn() {})
+          editor(overlay, worker, signals::signal(true), draft_inspection, connections, None,
+            signals::signal(false), reveal, requested=request, runtime=runtime)
+        }
+      })
     }} />
     <ui::Show when=>{ error.get() != "" && !managing.get() && (unlocked.get() || settings_open.get()) }>
       <ui::Col pad={12.0}>

@@ -4,8 +4,9 @@ import "droppass_local_ipc" as ipc
 import "json"
 import "os"
 
-let USAGE : String = "Usage: droppass connect local --agent-name NAME --agent-description DESCRIPTION\n       droppass connect VAULT-ID --backend URL\n       droppass status\n       droppass get NAME [--fields FIELD,FIELD]\n       droppass get --id ID [--fields FIELD,FIELD]"
+let USAGE : String = "Usage: droppass connect local --agent-name NAME --agent-description DESCRIPTION\n       droppass connect VAULT-ID --backend URL\n       droppass status\n       droppass list [--provider ID] [--tags TAGS] [--limit N] [--offset N]\n       droppass search QUERY [--provider ID] [--tags TAGS] [--page N] [--limit N]\n       droppass get NAME [--fields FIELD,FIELD]\n       droppass get --id ID [--fields FIELD,FIELD]\n       droppass add [--app PROVIDER] [--secret-name NAME]\n       droppass version"
 let VERSION : String = "0.1.0"
+let DEFAULT_SEARCH_LIMIT : Int = 5
 
 struct Arguments {
   mut command : String
@@ -16,11 +17,27 @@ struct Arguments {
   mut agent_description : String
   mut json : Bool
   mut backend : String
+  mut socket : String
+  mut caller_name : String
+  mut provider : String
+  mut tags : String
+  mut limit : Option[Int]
+  mut offset : Int
+  mut page : Int
+  mut add_name : String
+}
+
+fn pagination_arg(value : String) -> Result[Int, String] {
+  if json::parse(value) is Ok(.JInt(number)) && number >= 0L && number.to_int().to_int64() == number {
+    return Ok(number.to_int())
+  }
+  Err("Invalid pagination value " + value)
 }
 
 fn args(world : World) -> Result[Arguments, String] {
   let argv = args_get(world)
-  let parsed = Arguments::{ command: "", target: "", id: "", fields: "", agent_name: "", agent_description: "", json: false, backend: "" }
+  let parsed = Arguments::{ command: "", target: "", id: "", fields: "", agent_name: "", agent_description: "", json: false,
+    backend: "", socket: "", caller_name: "", provider: "", tags: "", limit: None, offset: 0, page: 0, add_name: "" }
   let mut i = 1
   while i < argv.length() {
     let arg = argv[i]
@@ -33,7 +50,7 @@ fn args(world : World) -> Result[Arguments, String] {
       i += 1
       continue
     }
-    if arg == "--id" || arg == "--fields" || arg == "--agent-name" || arg == "--agent-description" || arg == "--backend" {
+    if ["--id", "--fields", "--agent-name", "--agent-description", "--backend", "--socket-path", "--name", "--provider", "--tags", "--limit", "--offset", "--page", "--app", "--secret-name"].contains(arg) {
       i += 1
       if i >= argv.length() || argv[i].starts_with("--") { return Err("Missing value for " + arg) }
       match arg {
@@ -41,6 +58,14 @@ fn args(world : World) -> Result[Arguments, String] {
         "--fields" => parsed.fields = argv[i]
         "--agent-name" => parsed.agent_name = argv[i]
         "--backend" => parsed.backend = argv[i]
+        "--socket-path" => parsed.socket = argv[i]
+        "--name" => parsed.caller_name = argv[i]
+        "--provider" | "--app" => parsed.provider = argv[i]
+        "--secret-name" => parsed.add_name = argv[i]
+        "--tags" => parsed.tags = argv[i]
+        "--limit" => parsed.limit = Some(pagination_arg(argv[i])?)
+        "--offset" => parsed.offset = pagination_arg(argv[i])?
+        "--page" => parsed.page = pagination_arg(argv[i])?
         _ => parsed.agent_description = argv[i]
       }
     } else if arg.starts_with("-") {
@@ -49,6 +74,8 @@ fn args(world : World) -> Result[Arguments, String] {
       parsed.command = arg
     } else if parsed.target == "" {
       parsed.target = arg
+    } else if parsed.command == "search" {
+      parsed.target += " " + arg
     } else {
       return Err("Unexpected argument " + arg)
     }
@@ -59,12 +86,30 @@ fn args(world : World) -> Result[Arguments, String] {
 
 fn wire_error() -> String { "The vault sent an invalid local response" }
 
-fn exchange(world : World, dir : String, identity : AgentIdentity, request : core::LocalRequest) -> Result[cbor::CborValue, String] {
-  if read_remote_target(world, dir)? is Some(target) { return exchange_remote(world, target, identity, request) }
-  let fd = ipc::connect_local(world, dir)?
+fn exchange(world : World, dir : String, identity : AgentIdentity, request : core::LocalRequest, socket : String) -> Result[cbor::CborValue, String] {
+  if socket == "" {
+    if read_remote_target(world, dir)? is Some(target) { return exchange_remote(world, target, identity, request) }
+  }
+  let socket = if socket == "" { local_socket_path(world, dir)? } else { socket }
+  let fd = ipc::connect_local_path(world, socket)?
   let result = exchange_connected(world, fd, identity, request)
   ipc::close_peer(world, fd)
   result
+}
+
+fn run_add(world : World, dir : String, identity : AgentIdentity, flags : Arguments) -> Result[Unit, String] {
+  if flags.target != "" { return Err("Unexpected argument " + flags.target) }
+  if flags.socket == "" && read_remote_target(world, dir)?.is_some() { return Err("Remote mode does not support this command") }
+  let result = exchange(world, dir, identity, request(identity, .Add(flags.provider, flags.add_name), "Create a vault item"), flags.socket)?
+  guard result is .Array(parts) && parts.length() == 2 else { return Err(wire_error()) }
+  guard parts[0] is .Text(request_id) && parts[1] is .Text(item) else { return Err(wire_error()) }
+  if flags.json {
+    return print_line(world, json::stringify(.JObj([
+      json::field("type", .JStr("add_secret_result")), json::field("request_id", .JStr(request_id)),
+      json::field("status", .JStr("ok")), json::field("secret_id", .JStr(item)),
+    ])))
+  }
+  print_line(world, "Secret added: " + item)
 }
 
 fn exchange_connected(world : World, fd : Int, identity : AgentIdentity, request : core::LocalRequest) -> Result[cbor::CborValue, String] {
@@ -117,8 +162,7 @@ fn print_line(world : World, text : String) -> Result[Unit, String] {
   }
 }
 
-fn format_entry(world : World, entry : core::SecretEntry, as_json : Bool) -> Result[Unit, String] {
-  if as_json {
+fn entry_json(entry : core::SecretEntry) -> json::JsonValue {
     let mut fields : Array[json::JsonValue] = []
     for field in entry.fields {
       let mut values : Array[json::JsonField] = [
@@ -130,6 +174,7 @@ fn format_entry(world : World, entry : core::SecretEntry, as_json : Bool) -> Res
         .Inline(value) => if value != "" { values.push(json::field("value", .JStr(value))) }
         .BlobReference(id) => values.push(json::field("blob_id", .JStr(id)))
       }
+      if field.preview != "" { values.push(json::field("preview", .JStr(field.preview))) }
       fields.push(.JObj(values))
     }
     let mut tags : Array[json::JsonValue] = []
@@ -137,12 +182,33 @@ fn format_entry(world : World, entry : core::SecretEntry, as_json : Bool) -> Res
     let mut item : Array[json::JsonField] = [
       json::field("id", .JStr(entry.id)), json::field("name", .JStr(entry.name)),
       json::field("tags", .JArr(tags)), json::field("fields", .JArr(fields)),
+      json::field("created_at", .JInt(entry.created_at)), json::field("updated_at", .JInt(entry.updated_at)),
     ]
     if entry.url != "" { item.push(json::field("url", .JStr(entry.url))) }
     if entry.auth_method is Some(method) { item.push(json::field("auth_method", .JStr(method))) }
+    .JObj(item)
+}
+
+fn print_entry_details(world : World, entry : core::SecretEntry) -> Result[Unit, String] {
+  if entry.url != "" { print_line(world, "    URL:      " + entry.url)? }
+  if entry.auth_method is Some(method) { print_line(world, "    Auth:     " + method)? }
+  print_line(world, "    ID:       " + entry.id)?
+  if !entry.tags.is_empty() { print_line(world, "    Tags:     " + entry.tags.to_array().join(", "))? }
+  for field in entry.fields {
+    let value = match field.value {
+      .Inline(value) => if value == "" { "—" } else { value }
+      .BlobReference(_) => if field.preview == "" { "••••••••" } else { field.preview }
+    }
+    print_line(world, "    " + field.label + ": " + value)?
+  }
+  Ok(())
+}
+
+fn format_entry(world : World, entry : core::SecretEntry, as_json : Bool) -> Result[Unit, String] {
+  if as_json {
     return print_line(world, json::stringify(.JObj([
       json::field("status", .JStr("ok")),
-      json::field("secret", .JObj(item)),
+      json::field("secret", entry_json(entry)),
     ])))
   }
   print_line(world, entry.name + " (" + entry.id + ")")?
@@ -156,6 +222,56 @@ fn format_entry(world : World, entry : core::SecretEntry, as_json : Bool) -> Res
     }
     print_line(world, value)?
   }
+  Ok(())
+}
+
+fn run_browse(world : World, dir : String, identity : AgentIdentity, flags : Arguments) -> Result[Unit, String] {
+  let search = flags.command == "search"
+  if search && flags.target == "" { return Err("Specify a search query") }
+  if !search && flags.target != "" { return Err("Unexpected argument " + flags.target) }
+  let mut limit = flags.limit.unwrap_or(if search { DEFAULT_SEARCH_LIMIT } else { 0 })
+  if flags.page > 0 && limit == 0 { limit = DEFAULT_SEARCH_LIMIT }
+  let page_offset = (flags.page.to_int64() - 1L) * limit.to_int64()
+  if flags.page > 0 && page_offset.to_int().to_int64() != page_offset { return Err("Search page is out of range") }
+  let tags : Array[String] = if flags.tags == "" { [] } else { flags.tags.split(",") }
+  let reason = if search { "Search vault items for " + json::stringify(.JStr(flags.target)) }
+    else if flags.provider != "" { "Browse " + flags.provider + " items" }
+    else if !tags.is_empty() { "Browse items tagged " + tags.join(", ") }
+    else { "Browse vault items" }
+  let query = core::MetadataQuery::{ provider: flags.provider, tags: tags.to_imm(), search: flags.target,
+    offset: if flags.page > 0 { page_offset.to_int() } else { flags.offset }, limit }
+  let result = exchange(world, dir, identity, request(identity, .MetadataList(query), reason), flags.socket)?
+  guard result is .Array(page) && page.length() == 3 else { return Err(wire_error()) }
+  guard page[0] is .Text(id) && page[1] is .Unsigned(total) && page[2] is .Array(rows) else { return Err(wire_error()) }
+  let entries : Array[json::JsonValue] = []
+  for index in 0..<rows.length() {
+    guard core::entry_from_value(rows[index]) is Ok(entry) else { return Err(wire_error()) }
+    if flags.json {
+      entries.push(entry_json(entry))
+    } else {
+      if index > 0 { print_line(world, "")? }
+      print_line(world, "[" + (query.offset + index + 1).to_string() + "] " + entry.name)?
+      print_entry_details(world, entry)?
+    }
+  }
+  if flags.json {
+    let fields : Array[json::JsonField] = [
+      json::field("type", .JStr("list_secrets_result")), json::field("status", .JStr("ok")), json::field("total", .JInt(total as Int64)),
+      json::field("request_id", .JStr(id)),
+    ]
+    if !entries.is_empty() { fields.push(json::field("secrets", .JArr(entries))) }
+    return print_line(world, json::stringify(.JObj(fields)))
+  }
+  if rows.is_empty() { return print_line(world, "No secrets found.") }
+  let count = total as Int64
+  let page_size = limit.to_int64()
+  let footer = if limit > 0 && count > page_size {
+    let pages = (count - 1L) / page_size + 1L
+    let page = query.offset / limit + 1
+    "Showing " + (query.offset + 1).to_string() + "–" + (query.offset + rows.length()).to_string() +
+      " of " + count.to_string() + " (page " + page.to_string() + "/" + pages.to_string() + ")"
+  } else { "Total: " + count.to_string() }
+  let _ = os::stderr_write_str(world, "\n" + footer + "\n")
   Ok(())
 }
 
@@ -183,7 +299,7 @@ fn run_get(world : World, dir : String, identity : AgentIdentity, flags : Argume
   let mut effective = flags.id
   if flags.fields == "" || effective == "" {
     let reason = if flags.id == "" { "View details for " + json::stringify(.JStr(query)) } else { "View item details" }
-    let response = exchange(world, dir, identity, request(identity, .Metadata(query, effective != ""), reason))?
+    let response = exchange(world, dir, identity, request(identity, .Metadata(query, effective != ""), reason), flags.socket)?
     let entry = match core::entry_from_value(response) {
       Ok(entry) => entry
       Err(_) => return Err(wire_error())
@@ -195,20 +311,32 @@ fn run_get(world : World, dir : String, identity : AgentIdentity, flags : Argume
   for field in fields { if field == "" { return Err("Field names must not be empty") } }
   let reason = if fields.length() == 1 { "Read sensitive field " + json::stringify(.JStr(fields[0])) }
   else { "Read " + fields.length().to_string() + " sensitive fields" }
-  let value = exchange(world, dir, identity, request(identity, .Blob(effective, fields), reason))?
+  let value = exchange(world, dir, identity, request(identity, .Blob(effective, fields), reason), flags.socket)?
   format_fields(world, value, flags.json)
 }
 
 fn run(world : World, flags : Arguments) -> Result[Unit, String] {
   match flags.command {
-    "help" | "" => return print_line(world, USAGE),
-    "version" => return print_line(world, VERSION),
-    "connect" | "status" | "get" => (),
+    "help" => return print_line(world, USAGE),
+    "" => return Err(USAGE),
+    "version" => return print_line(world, "droppass " + VERSION),
+    "connect" | "status" | "get" | "list" | "search" | "add" => (),
     _ => return Err("Unknown command " + flags.command),
   }
   let dir = ipc::private_data_dir(world)?
+  if flags.command == "status" && flags.socket == "" && read_remote_target(world, dir)? is Some(target) {
+    if flags.json {
+      return print_line(world, json::stringify(.JObj([
+        json::field("connected", .JBool(true)),
+        json::field("mode", .JStr("remote")),
+        json::field("backend_url", .JStr(target.backend)),
+        json::field("vault_id", .JStr(target.vault)),
+      ])))
+    }
+    return print_line(world, "Connected to droppass (remote mode)\nBackend URL: " + target.backend + "\nVault ID:    " + target.vault)
+  }
   let path = dir + "/agent.cbor"
-  let identity = if flags.command == "connect" {
+  let registered = if flags.command == "connect" {
     register_identity(world, dir, path, flags.agent_name, flags.agent_description)?
   } else {
     match read_identity(world, path)? {
@@ -216,16 +344,23 @@ fn run(world : World, flags : Arguments) -> Result[Unit, String] {
       None => return Err("Connect this agent to a vault first")
     }
   }
+  let identity = if flags.caller_name == "" { registered } else { AgentIdentity::{ ..registered, name: flags.caller_name } }
   if flags.command == "connect" {
     if flags.target != "local" {
       let backend = if flags.backend != "" { flags.backend }
         else { match env_get(world, "DROPPASS_BACKEND") { Some(value) => value; None => return Err("Remote connect requires --backend or DROPPASS_BACKEND") } }
       return connect_remote_target(world, dir, flags.target, backend)
     }
-    select_local_target(world, dir)?
+    let socket = if flags.socket == "" { dir + "/vault.sock" } else { flags.socket }
+    let response = exchange(world, dir, identity, request(identity, .Status, "Check vault status"), socket)?
+    guard response is .Text(status) else { return Err(wire_error()) }
+    select_local_target(world, dir, socket)?
+    return print_line(world, status)
   }
   if flags.command == "get" { return run_get(world, dir, identity, flags) }
-  let result = exchange(world, dir, identity, request(identity, .Status, "Check vault status"))?
+  if flags.command == "add" { return run_add(world, dir, identity, flags) }
+  if flags.command == "list" || flags.command == "search" { return run_browse(world, dir, identity, flags) }
+  let result = exchange(world, dir, identity, request(identity, .Status, "Check vault status"), flags.socket)?
   match result {
     .Text(status) => {
       if flags.json { print_line(world, json::stringify(.JObj([json::field("status", .JStr(status))]))) }
@@ -244,7 +379,12 @@ pub fn main(world : World) -> Int {
     Ok(_) => 0
     Err(error) => {
       let _ = os::stderr_write_str(world, error + "\n")
-      1
+      match error {
+        "Authorization denied" | "Authorization denied or expired" | "Remote approval expired" | "Remote approval expired or became unavailable" => 1
+        "Item not found" | "Requested field does not exist" | "Could not find the remote vault" => 2
+        "Could not connect to the local vault" | "Could not reach the remote approval relay" | "Connect this agent to a vault first" => 3
+        _ => 4,
+      }
     }
   }
 }

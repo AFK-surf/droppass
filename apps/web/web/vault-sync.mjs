@@ -25,7 +25,7 @@ function hex(bytes) {
   return Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
 }
 
-export async function requestVault(id, action = "", { bearer, body, method = "GET", binary = false } = {}) {
+export async function requestVault(id, action = "", { bearer, body, method = "GET", binary = false, missingIsEmpty = false } = {}) {
   if (!idPattern.test(id)) throw new Error("Invalid vault ID");
   const headers = {};
   if (bearer) headers.Authorization = "Bearer " + bearer;
@@ -35,7 +35,11 @@ export async function requestVault(id, action = "", { bearer, body, method = "GE
   });
   if (!response.ok) {
     const detail = await response.json().catch(() => ({}));
-    const error = new Error("Vault service returned HTTP " + response.status);
+    if (missingIsEmpty && response.status === 404 && detail.error === "not_found") return null;
+    const message = detail.error === "vault_deleted" ? "The cloud vault was deleted"
+      : detail.error === "not_found" ? "Cloud vault not found"
+        : "Vault service returned HTTP " + response.status;
+    const error = new Error(message);
     error.code = detail.error;
     throw error;
   }
@@ -77,12 +81,14 @@ export async function pullVault(db, { id, bearer }, planReplay) {
 }
 
 export async function queueItem(db, { id, cloud }, item, changes, useService) {
-  const [clock, outbox] = await Promise.all([
+  const [clock, cursor, outbox] = await Promise.all([
     readEncryptedRecord(db, [id, "sync", "clock"]),
+    readEncryptedRecord(db, [id, "sync", "cursor"]),
     listEncryptedRecords(db, [id, "outbox"]),
   ]);
   const edits = await useService("plan_indexed_outbox", {
-    cloud, item, clock: readJson(clock, 0), now: Math.floor(Date.now() / 1000), operation: randomHex(16),
+    cloud, item, clock: readJson(clock, 0), cursor: readJson(cursor, 0),
+    now: Math.floor(Date.now() / 1000), operation: randomHex(16),
     outbox: outbox.map(([key, value]) => ({ key, value: encodeBase64(value) })),
     changes: changes.map(({ key, value }) => ({ key, value: value === null ? null : encodeBase64(value) })),
   });
@@ -114,7 +120,7 @@ export async function syncVault(db, session, useService) {
         return { kind: "pulled", cursor: await pullVault(db, session, request => useService("plan_indexed_replay", request)) };
       case "read-pending": {
         const [entry] = await listEncryptedRecords(db, [id, "outbox"]);
-        return entry ? { kind: "pending", key: String(entry[0][2]), operation: { after: 0, ...readJson(entry[1]) } }
+        return entry ? { kind: "pending", key: String(entry[0][2]), operation: readJson(entry[1]) }
           : { kind: "pending", key: "" };
       }
       case "prepare":

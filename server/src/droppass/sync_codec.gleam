@@ -12,9 +12,16 @@ import gleam/json.{type Json}
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
+import gleam/string
 
 pub type VaultHead {
-  VaultHead(state: Head, bootstrap: BitArray, verifier: BitArray)
+  VaultHead(state: Head, bootstrap: BitArray, verifier: BitArray, generation: String)
+}
+
+pub type StoredHead {
+  LiveHead(VaultHead)
+  DeletedHead(verifier: BitArray, generation: String)
+  VacantHead
 }
 
 pub type SnapshotRecord {
@@ -74,11 +81,12 @@ pub fn snapshot_data_decoder() -> Decoder(SnapshotData) {
 }
 
 pub fn encode_head(head: VaultHead) -> BitArray {
-  let VaultHead(state, bootstrap, verifier) = head
+  let VaultHead(state, bootstrap, verifier, generation) = head
   json.object([
     #("profile", json.int(1)),
     #("bootstrap", encode_bytes(bootstrap)),
     #("verifier", encode_bytes(verifier)),
+    #("generation", json.string(generation)),
     #("sequence", json.int(state.sequence)),
     #("last_operation", nullable(state.last_operation, json.string)),
     #("snapshot", nullable(state.snapshot, encode_snapshot)),
@@ -96,18 +104,22 @@ pub fn encode_head(head: VaultHead) -> BitArray {
   |> bytes
 }
 
-pub fn decode_head(raw: BitArray) -> Result(VaultHead, String) {
+pub fn decode_stored_head(raw: BitArray) -> Result(StoredHead, String) {
   use value <- result.try(
     bit_array.to_string(raw) |> result.replace_error("Invalid head bytes"),
   )
-  json.parse(value, head_decoder())
-  |> result.replace_error("Invalid vault head")
+  let decoder = decode.one_of(deleted_head_decoder(), or: [
+    vacant_head_decoder(),
+    decode.map(head_decoder(), LiveHead),
+  ])
+  json.parse(value, decoder) |> result.replace_error("Invalid vault head")
 }
 
 fn head_decoder() -> Decoder(VaultHead) {
   use profile <- decode.field("profile", decode.int)
   use bootstrap <- decode.field("bootstrap", bytes_decoder())
   use verifier <- decode.field("verifier", bytes_decoder())
+  use generation <- decode.field("generation", decode.string)
   use sequence <- decode.field("sequence", decode.int)
   use last_operation <- decode.field(
     "last_operation",
@@ -129,9 +141,10 @@ fn head_decoder() -> Decoder(VaultHead) {
       dict.from_list(records),
       tombstones,
     )
-  let decoded = VaultHead(state, bootstrap, verifier)
+  let decoded = VaultHead(state, bootstrap, verifier, generation)
   case
     profile == 1
+    && valid_generation(generation)
     && sequence >= 0
     && replay_bytes >= 0
     && bit_array.byte_size(verifier) == 32
@@ -139,6 +152,56 @@ fn head_decoder() -> Decoder(VaultHead) {
   {
     True -> decode.success(decoded)
     False -> decode.failure(decoded, "vault head profile and required values")
+  }
+}
+
+fn valid_generation(generation: String) -> Bool {
+  string.length(generation) == 32
+  && list.all(string.to_graphemes(generation), fn(char) {
+    string.contains("0123456789abcdef", char)
+  })
+}
+
+pub fn deleted_head(verifier: BitArray, generation: String) -> BitArray {
+  json.object([
+    #("deleted", encode_bytes(verifier)),
+    #("generation", json.string(generation)),
+  ])
+  |> bytes
+}
+
+fn deleted_head_decoder() -> Decoder(StoredHead) {
+  use verifier <- decode.field("deleted", bytes_decoder())
+  use generation <- decode.field("generation", decode.string)
+  let head = DeletedHead(verifier, generation)
+  case bit_array.byte_size(verifier) == 32 && valid_generation(generation) {
+    True -> decode.success(head)
+    False -> decode.failure(head, "valid deletion marker")
+  }
+}
+
+pub fn vacant_head(generation: String) -> BitArray {
+  json.object([#("vacant", json.string(generation))]) |> bytes
+}
+
+fn vacant_head_decoder() -> Decoder(StoredHead) {
+  use generation <- decode.field("vacant", decode.string)
+  case valid_generation(generation) {
+    True -> decode.success(VacantHead)
+    False -> decode.failure(VacantHead, "valid vacant generation")
+  }
+}
+
+pub fn stored_candidate(candidate: Candidate, generation: String) -> BitArray {
+  json.object([#("generation", json.string(generation)), #("candidate", candidate_json(candidate))]) |> bytes
+}
+
+pub fn stored_candidate_decoder(expected: String) -> Decoder(Candidate) {
+  use generation <- decode.field("generation", decode.string)
+  use candidate <- decode.field("candidate", candidate_decoder())
+  case generation == expected {
+    True -> decode.success(candidate)
+    False -> decode.failure(candidate, "active vault generation")
   }
 }
 

@@ -1,9 +1,11 @@
 import "droppass_core" as core
+import "json"
 import "fetch"
 import "ui"
 
 // Catalog order, host patterns and colors from droppass-old/web/src/common/service-catalog.ts.
 struct DesktopService {
+  id : String
   name : String
   icon : String
   category : String
@@ -18,43 +20,43 @@ let DESKTOP_SERVICE_GROUPS : ImmArray[(String, String)] = [
 ]
 
 let DESKTOP_SERVICES : ImmArray[DesktopService] = [
-  DesktopService::{ name: "GitHub", icon: "Github", category: "developer",
+  DesktopService::{ id: "github", name: "GitHub", icon: "Github", category: "developer",
     dark: (240, 246, 252), light: (36, 41, 47), hosts: ["github.com"] },
-  DesktopService::{ name: "OpenAI", icon: "Sparkles", category: "ai",
+  DesktopService::{ id: "openai", name: "OpenAI", icon: "Sparkles", category: "ai",
     dark: (16, 163, 127), light: (16, 163, 127), hosts: ["openai.com"] },
-  DesktopService::{ name: "Anthropic", icon: "Brain", category: "ai",
+  DesktopService::{ id: "anthropic", name: "Anthropic", icon: "Brain", category: "ai",
     dark: (217, 119, 87), light: (217, 119, 87), hosts: ["anthropic.com"] },
-  DesktopService::{ name: "Slack", icon: "Slack", category: "productivity",
+  DesktopService::{ id: "slack", name: "Slack", icon: "Slack", category: "productivity",
     dark: (224, 30, 90), light: (224, 30, 90), hosts: ["slack.com"] },
-  DesktopService::{ name: "Linear", icon: "Waypoints", category: "developer",
+  DesktopService::{ id: "linear", name: "Linear", icon: "Waypoints", category: "developer",
     dark: (94, 106, 210), light: (94, 106, 210), hosts: ["linear.app"] },
-  DesktopService::{ name: "Notion", icon: "NotebookText", category: "productivity",
+  DesktopService::{ id: "notion", name: "Notion", icon: "NotebookText", category: "productivity",
     dark: (255, 255, 255), light: (0, 0, 0), hosts: ["notion.so"] },
-  DesktopService::{ name: "Google Calendar", icon: "CalendarDays", category: "productivity",
+  DesktopService::{ id: "google-calendar", name: "Google Calendar", icon: "CalendarDays", category: "productivity",
     dark: (66, 133, 244), light: (66, 133, 244), hosts: ["google.com"] },
-  DesktopService::{ name: "Vercel", icon: "Rocket", category: "developer",
+  DesktopService::{ id: "vercel", name: "Vercel", icon: "Rocket", category: "developer",
     dark: (255, 255, 255), light: (0, 0, 0), hosts: ["vercel.com"] },
-  DesktopService::{ name: "AWS", icon: "Cloud", category: "developer",
+  DesktopService::{ id: "aws", name: "AWS", icon: "Cloud", category: "developer",
     dark: (255, 153, 0), light: (255, 153, 0), hosts: ["aws.amazon.com", "amazonaws.com"] },
-  DesktopService::{ name: "Sentry", icon: "TriangleAlert", category: "developer",
+  DesktopService::{ id: "sentry", name: "Sentry", icon: "TriangleAlert", category: "developer",
     dark: (54, 45, 89), light: (54, 45, 89), hosts: ["sentry.io"] },
-  DesktopService::{ name: "小红书", icon: "BookHeart", category: "social",
+  DesktopService::{ id: "xiaohongshu", name: "小红书", icon: "BookHeart", category: "social",
     dark: (255, 36, 66), light: (255, 36, 66), hosts: ["xiaohongshu.com"] },
-  DesktopService::{ name: "X", icon: "Twitter", category: "social",
+  DesktopService::{ id: "x", name: "X", icon: "Twitter", category: "social",
     dark: (231, 233, 234), light: (15, 20, 25), hosts: ["x.com", "twitter.com"] },
-  DesktopService::{ name: "Bilibili", icon: "Tv", category: "social",
+  DesktopService::{ id: "bilibili", name: "Bilibili", icon: "Tv", category: "social",
     dark: (0, 161, 214), light: (0, 161, 214), hosts: ["bilibili.com"] },
-  DesktopService::{ name: "Instagram", icon: "Instagram", category: "social",
+  DesktopService::{ id: "instagram", name: "Instagram", icon: "Instagram", category: "social",
     dark: (228, 64, 95), light: (228, 64, 95), hosts: ["instagram.com"] },
-  DesktopService::{ name: "微博", icon: "MessageCircleHeart", category: "social",
+  DesktopService::{ id: "weibo", name: "微博", icon: "MessageCircleHeart", category: "social",
     dark: (230, 22, 45), light: (230, 22, 45), hosts: ["weibo.com"] },
-  DesktopService::{ name: "TikTok", icon: "Music2", category: "social",
+  DesktopService::{ id: "tiktok", name: "TikTok", icon: "Music2", category: "social",
     dark: (231, 233, 234), light: (1, 1, 1), hosts: ["tiktok.com"] },
-  DesktopService::{ name: "抖音", icon: "Music4", category: "social",
+  DesktopService::{ id: "douyin", name: "抖音", icon: "Music4", category: "social",
     dark: (231, 233, 234), light: (1, 1, 1), hosts: ["douyin.com"] },
-  DesktopService::{ name: "Website", icon: "Globe", category: "other",
+  DesktopService::{ id: "website", name: "Website", icon: "Globe", category: "other",
     dark: (10, 132, 255), light: (10, 132, 255), hosts: [] },
-  DesktopService::{ name: "Custom", icon: "Key", category: "other",
+  DesktopService::{ id: "custom", name: "Custom", icon: "Key", category: "other",
     dark: (191, 90, 242), light: (191, 90, 242), hosts: [] },
 ]
 
@@ -282,4 +284,28 @@ fn auth_method_field_label(key : String, method~ : String = "") -> String {
     "secret_access_key" => "Secret Access Key"
     _ => key
   }
+}
+
+
+pub fn browse_catalog_json() -> json::JsonValue {
+  let providers : Array[json::JsonValue] = []
+  let methods : Array[json::JsonValue] = []
+  for definition in DESKTOP_SERVICES {
+    let hosts : Array[json::JsonValue] = []
+    for host in definition.hosts { hosts.push(.JStr(host)) }
+    providers.push(.JObj([
+      json::field("id", .JStr(definition.id)), json::field("name", .JStr(definition.name)), json::field("hosts", .JArr(hosts)),
+    ]))
+  }
+  for method in DESKTOP_PROVIDER_METHODS {
+    let provider = desktop_service_named(method.service)
+    let ids = [method.id]
+    for alias in method.legacy_ids { ids.push(alias) }
+    for id in ids {
+      methods.push(.JObj([
+        json::field("id", .JStr(id)), json::field("name", .JStr(method.name)), json::field("provider", .JStr(provider.id)),
+      ]))
+    }
+  }
+  .JObj([json::field("providers", .JArr(providers)), json::field("methods", .JArr(methods))])
 }

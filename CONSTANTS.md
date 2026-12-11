@@ -146,6 +146,7 @@ register. Repeated uses of the same setting in one file share a row.
 | `pion.toml` | `rev 313ae6eeb2f27c25ee996382a5aec0f716debadd` | Shared Invar revision paired with the Pion pin. |
 | `apps/vault/pion.toml` | `rev 7d169228bc3a43dc801a65655f70e9ccd96411ec` | Existing date/time formatting package revision. |
 | `apps/cli/src/remote.pion` | `REMOTE_CONNECT_MS 15000` | Reuses the desktop sync HTTP connection budget. |
+| `apps/cli/src/main.pion` | `DEFAULT_SEARCH_LIMIT 5` | Preserves the legacy CLI search page size in `cli/cmd/search.go`. |
 | `apps/vault/src/browser_capture.pion` | `http_header_limit 10240` | Farview startup envelope described above. |
 | `apps/vault/src/codex_oauth.pion` | `CODEX_AUTH_TIMEOUT_MS 300000` | Inherited five-minute authorization window. |
 | `apps/vault/src/local_e2e_test.pion` | `E2E_BUDGET_MS 10000` | Guard for the end-to-end fixture described above. |
@@ -159,7 +160,7 @@ register. Repeated uses of the same setting in one file share a row.
 | `apps/vault/src/sync_wire.pion` | `max_body_bytes 2147483647L` | Pion Bytes' signed indexing range in place of fetch's implicit body cap. |
 | `packages/core/src/remote_wire.pion` | `REMOTE_APPROVAL_SECONDS 120UL` | Legacy approval lifetime used to sign expiry. |
 | `packages/vault_service/src/timing.pion` | `DEFAULT_TIMEOUT_MINUTES 5` | Existing desktop auto-lock preference. |
-| `packages/vault_service/src/timing.pion` | `SYNC_RECONNECT_MS 1000L` | Existing retry delay for desktop and browser sync. |
+| `packages/core/src/local_wire.pion` | `VAULT_RECONNECT_MS 1000L` | The existing reconnect delay shared by desktop and browser sync and CLI remote receive. The signed deadline bounds the CLI loop. |
 | `scripts/browser-capture-fixture.py` | `timeout 120` | Bound the instrumented browser capture integration run. |
 | `scripts/capture-legacy-auth-details.mjs` | `limit 1000` | Match the legacy Anthropic model-list request. |
 | `scripts/provider-validation-fixture.py` | `limit 1000` | Match the desktop provider request in a loopback fixture. |

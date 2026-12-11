@@ -1,0 +1,111 @@
+import "droppass_vault_service" as service
+import "json"
+
+fn browser_minutes(record : json::JsonValue, key : String, fallback : Int) -> Int {
+  let value = json::as_int(property(record, key)).unwrap_or(fallback.to_int64())
+  let minutes = value.to_int()
+  if value == minutes.to_int64() && service::supported_timeout(minutes) { minutes } else { fallback }
+}
+
+fn browser_catalog_plan(input : json::JsonValue) -> Result[Bytes, String] {
+  let operation = text(input, "kind")
+  let stored = property(input, "catalog")
+  let origin = text(input, "origin")
+  let mut active = text(input, "active")
+  let mut appearance = text(stored, "appearance")
+  if !["light", "dark", "system"].contains(appearance) { appearance = "system" }
+  let mut approval = browser_minutes(stored, "approval_minutes", service::DEFAULT_TIMEOUT_MINUTES)
+  let mut default_idle = browser_minutes(stored, "default_idle", service::DEFAULT_TIMEOUT_MINUTES)
+  let mut entries = list(stored, "vaults")
+  let mut selected = -1
+  for index in 0..<entries.length() { if text(entries[index], "id") == active { selected = index; break } }
+  if selected < 0 && active != "" && entries.is_empty() {
+    entries.push(browser_vault_entry(active, "My Vault", default_idle))
+    selected = 0
+  }
+  let mut removed = ""
+  match operation {
+    "read" => (),
+    "install" => {
+      let id = text(input, "id")
+      if !service::valid_sync_id(id) { return Err("Invalid vault identifier") }
+      let names : Array[String] = []
+      for row in entries {
+        if text(row, "id") == id { return Err("This vault is already on this device") }
+        names.push(text(row, "name"))
+      }
+      let label = text(input, "name").trim()
+      let mut name = if label == "" { "My Vault" } else { label }
+      let mut suffix = 2
+      while label == "" && names.contains(name) {
+        name = "My Vault " + suffix.to_string()
+        suffix += 1
+      }
+      entries.push(browser_vault_entry(id, name, default_idle))
+      active = id
+      selected = entries.length() - 1
+    }
+    "switch" => {
+      let id = text(input, "id")
+      selected = -1
+      for index in 0..<entries.length() { if text(entries[index], "id") == id { selected = index; break } }
+      if selected < 0 { return Err("Vault not found") }
+      active = id
+    }
+    "rename" => {
+      if selected < 0 { return Err("Vault not found") }
+      let label = text(input, "name").trim()
+      if label == "" { return Err("Enter a vault name") }
+      entries[selected] = browser_vault_entry(active, label, browser_minutes(entries[selected], "idle", default_idle))
+    }
+    "remove" => {
+      if selected < 0 { return Err("Vault not found") }
+      if text(input, "confirmation").trim() != active { return Err("Type the current vault ID to remove it") }
+      removed = active
+      let _ = entries.remove(selected)
+      selected = if entries.is_empty() { -1 } else { 0 }
+      active = if selected < 0 { "" } else { text(entries[selected], "id") }
+    }
+    "preferences" => {
+      let prefs = property(input, "preferences")
+      let selected_approval = service::sync_int(property(prefs, "approval_minutes"))?
+      let selected_idle = service::sync_int(property(prefs, "auto_lock_minutes"))?
+      if selected_approval.to_int().to_int64() != selected_approval || selected_idle.to_int().to_int64() != selected_idle {
+        return Err("Invalid timeout preference")
+      }
+      approval = selected_approval.to_int()
+      let idle = selected_idle.to_int()
+      appearance = text(prefs, "appearance")
+      service::validate_preferences(appearance, approval, idle)?
+      let server = text(prefs, "sync_server").trim()
+      if server != "" && server != origin && server != origin + "/" { return Err("The browser vault uses this site's sync server") }
+      if selected < 0 { default_idle = idle }
+      else { entries[selected] = browser_vault_entry(active, text(entries[selected], "name"), idle) }
+    }
+    _ => return Err("Invalid browser vault catalog command"),
+  }
+  let catalog : json::JsonValue = .JObj([
+    json::field("vaults", .JArr(entries)), json::field("appearance", .JStr(appearance)),
+    json::field("approval_minutes", .JInt(approval.to_int64())), json::field("default_idle", .JInt(default_idle.to_int64())),
+  ])
+  let idle = if selected < 0 { default_idle } else { browser_minutes(entries[selected], "idle", default_idle) }
+  let settings : json::JsonValue = .JObj([
+    json::field("appearance", .JStr(appearance)), json::field("sync_server", .JStr(origin)),
+    json::field("approval_minutes", .JInt(approval.to_int64())), json::field("auto_lock_minutes", .JInt(idle.to_int64())),
+  ])
+  Ok(json::stringify(.JObj([
+    json::field("active", .JStr(active)), json::field("removed", .JStr(removed)),
+    json::field("catalog", catalog), json::field("settings", settings),
+  ])).to_bytes())
+}
+
+fn browser_vault_entry(id : String, name : String, idle : Int) -> json::JsonValue {
+  .JObj([json::field("id", .JStr(id)), json::field("name", .JStr(name)), json::field("idle", .JInt(idle.to_int64()))])
+}
+
+pub extern "C" fn vault_browser_catalog(input : Ptr, size : Int) -> Ptr = "vault_browser_catalog" {
+  let body = bytes_from_ptr(input, size).to_string()
+  ptr_free(input)
+  guard json::parse(body) is Ok(request) else { return response(Err("Invalid browser vault catalog")) }
+  response(browser_catalog_plan(request))
+}

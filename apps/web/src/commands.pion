@@ -58,6 +58,29 @@ fn item_summary(value : json::JsonValue) -> vault::ItemSummary {
 
 fn item_command(command : vault::AppCommand) -> Option[Array[json::JsonField]] {
   let args = match command {
+    .Settings(settings) => [
+      json::field("kind", .JStr("preferences")), json::field("preferences", .JObj([
+        json::field("appearance", .JStr(settings.appearance)), json::field("sync_server", .JStr(settings.sync_server)),
+        json::field("approval_minutes", .JInt(settings.approval_minutes.to_int64())),
+        json::field("auto_lock_minutes", .JInt(settings.auto_lock_minutes.to_int64())),
+      ])),
+    ]
+    .RenameVault(name) => [json::field("kind", .JStr("rename")), json::field("name", .JStr(name))]
+    .RemoveVault(confirmation) => [json::field("kind", .JStr("remove")), json::field("confirmation", .JStr(confirmation))]
+    .DeleteRemoteVault(confirmation) => [json::field("kind", .JStr("delete-remote")), json::field("confirmation", .JStr(confirmation))]
+    .SwitchVault(id) => [json::field("kind", .JStr("switch")), json::field("id", .JStr(id))]
+    .Create(name, password) => [
+      json::field("kind", .JStr("create")), json::field("name", .JStr(name)), json::field("password", .JStr(password)),
+    ]
+    .ExportAttachment(id, field, _) => [
+      json::field("kind", .JStr("export")), json::field("id", .JStr(id)), json::field("field", .JStr(field)),
+    ]
+    .PreviewImport(name, .FileBytes(bytes)) => [
+      json::field("kind", .JStr("import-preview")), json::field("name", .JStr(name)),
+      json::field("archive", .JStr(base64::encode(bytes.to_bytes()))),
+    ]
+    .ApplyImport => [json::field("kind", .JStr("import-apply"))]
+    .DiscardImport => [json::field("kind", .JStr("import-discard"))]
     .Save(draft) => [json::field("kind", .JStr("save")), json::field("draft", draft_json(draft))]
     .ModifyItem(id, .Edit(draft)) => [json::field("kind", .JStr("save")), json::field("id", .JStr(id)), json::field("draft", draft_json(draft))]
     .ModifyItem(id, .Favorite(value)) => [json::field("kind", .JStr("favorite")), json::field("id", .JStr(id)), json::field("value", .JBool(value))]

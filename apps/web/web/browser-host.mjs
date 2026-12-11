@@ -18,7 +18,8 @@ host.env = (name) => {
 };
 
 const postHost = host.post;
-const worker = new Worker("./vault-worker.mjs", { type: "module" });
+const worker = new SharedWorker("./vault-worker.mjs", { type: "module" });
+const port = worker.port;
 const requests = new Set();
 let workerFault = null;
 function reply(message) {
@@ -26,7 +27,20 @@ function reply(message) {
   postHost("droppass:reply", JSON.stringify(message));
 }
 
-worker.onmessage = ({ data }) => reply(data);
+port.onmessage = ({ data }) => {
+  const download = data.result?.download;
+  if (download) {
+    const url = URL.createObjectURL(new Blob([download.data]));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = download.name;
+    link.click();
+    URL.revokeObjectURL(url);
+    reply({ request: data.request, result: { ignored: true } });
+  } else {
+    reply(data);
+  }
+};
 worker.onerror = () => {
   workerFault = "The vault worker could not start";
   for (const request of requests) reply({ request, error: workerFault });
@@ -40,5 +54,9 @@ host.post = (channel, json, bytes) => {
     return;
   }
   requests.add(command.request);
-  worker.postMessage(command);
+  port.postMessage(command);
 };
+
+globalThis.addEventListener("pagehide", event => {
+  if (!event.persisted) port.postMessage({ disconnect: true });
+});

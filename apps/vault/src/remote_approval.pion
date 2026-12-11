@@ -141,7 +141,7 @@ fn wait_for_remote_decision(
 ) -> Result[ImmBytes, String] {
   if !remote_request_live(expiry) { return Err("Remote approval expired") }
   let (reader, writer) = ipc::signal_pipe(world)?
-  let mailbox = DecisionMailbox::{ channel: Channel::new(), reader, writer }
+  let mailbox = DecisionMailbox::{ channel: Channel::new(), reader, writer, create_epoch: None }
   let id = approval.pending.request_id
   let registered = state.with_lock(fn(session : Session) -> Bool {
     if session.runtime.generation != approval.epoch || !remote_request_live(expiry) { return false }

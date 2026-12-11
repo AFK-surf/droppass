@@ -66,6 +66,7 @@ fn sync_request(
     Err(_) => return Err(protocol_failure("Could not connect to the sync server")),
   }
   let parsed = json::parse(response.body.to_string())
+  if response.status == 204 { return Ok(.JNull) }
   if response.status >= 200 && response.status < 300 {
     return match parsed {
       Ok(value) => Ok(value)
@@ -78,6 +79,7 @@ fn sync_request(
   }
   let message = match code {
     "not_found" => "Cloud vault not found"
+    "vault_deleted" => "The cloud vault was deleted"
     "unauthorized" => "The sync server rejected the vault credential"
     "tombstoned" => "The item was permanently deleted on another device"
     "vault_exists" => "This vault ID is already in use on the sync server"
@@ -85,6 +87,14 @@ fn sync_request(
     _ => "The sync server returned HTTP " + response.status.to_string()
   }
   Err(SyncFailure::{ message, status: response.status, code })
+}
+
+fn sync_delete_remote(world : World, client : SyncClient) -> Result[Unit, String] {
+  match sync_request(world, client, "DELETE", "", None) {
+    Ok(_) => Ok(())
+    Err(error) if error.status == 404 && error.code == "not_found" => Ok(())
+    Err(error) => Err(error.message),
+  }
 }
 
 fn sync_fetch_bootstrap(world : World, server : String, vault : String) -> Result[Bytes, String] {

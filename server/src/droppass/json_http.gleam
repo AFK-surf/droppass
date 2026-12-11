@@ -13,6 +13,10 @@ import mist
 pub type Response =
   response.Response(mist.ResponseData)
 
+pub fn empty(status: Int) -> Response {
+  response.new(status) |> response.set_body(mist.Bytes(bytes_tree.new()))
+}
+
 const read_chunk_bytes = 16_384
 
 pub fn read(

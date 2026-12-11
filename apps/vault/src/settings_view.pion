@@ -12,6 +12,11 @@ fn desktop_modal(
     let _ = overlay.over(view::Live::Is(true)).align_items(.Middle)
       .padding(view::Live::By(fn() { (0.0, 0.0, 0.0, if bottom() { 12.0 } else { 0.0 }) }))
       .lies_along(view::Live::By(fn() { if bottom() { .End } else { .Middle } }))
+      .on_key(fn(key) {
+        if key.code != ui::key_escape || key.mods != 0 { return false }
+        close()
+        true
+      })
     <ui::Col in={overlay} bg_by={legacy_modal_overlay} ref_view={fn(backdrop : view::View) -> Unit {
       let _ = backdrop.over(view::Live::Is(true))
         .says(view::Live::Is(Some(view::said(.Button, label="Dismiss " + label))))
@@ -359,27 +364,49 @@ fn settings_view(
         <ui::Col ref_view={fn(section : view::View) -> Unit {
           settings_input(section, confirmation, vault_id, fn(_) {})
         }} />
-        <ui::Col gap={6.0} pad={11.0} radius={6.0} ref_view={fn(card : view::View) -> Unit {
-          settings_subtle_border(card)
-          <DesktopText in={card} text="Remove from This Device" size={13.0} weight={600} />
-          <DesktopText in={card} text="Deletes the local vault database on this Mac. Other devices and any synced backend stay untouched."
-            size={13.0} line_height={1.5} color=>{ ui::tree_theme().muted } wrap />
+        <ui::Col gap={10.0} ref_view={fn(actions : view::View) -> Unit {
+          let _ = actions.row(view::Live::By(fn() {
+            sync_status().0 != "LOCAL ONLY" && parent.window_w() > COMPACT_WIDTH
+          }))
           let disabled = fn() { confirmation.text().trim() != vault_id }
-          let _ = headless::button(card, fn() { "Remove from This Device" }, fn(_) {
+          vault_deletion_card(actions, "Remove from This Device",
+            "Deletes the local vault database on this device. Other devices and any synced backend stay untouched.", disabled, fn() {
             let _ = worker.send(.RemoveVault(confirmation.text()))
-          }, fn(button : view::View, state : headless::Button) -> Unit {
-            let _ = button.center().min_height(view::Live::Is(Some(28.0)))
-              .corners(view::Live::Is(Some((6.0, 6.0, 6.0, 6.0))))
-              .ground(view::Live::By(fn() { if !disabled() && state.hovered() { legacy_tertiary() } else { ui::rgba(0, 0, 0, 0) } }))
-              .alpha(view::Live::By(fn() { if disabled() { 0.5 } else { 1.0 } }))
-            settings_subtle_border(button)
-            <DesktopText in={button} text="Remove from This Device" size={13.0} weight={500} />
-          }, disabled=disabled)
+          })
+          <ui::Show in={actions} when=>{ sync_status().0 != "LOCAL ONLY" } children={fn(remote : view::View) -> Unit {
+            let _ = remote.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+            vault_deletion_card(remote, "Delete Vault Everywhere",
+              "Deletes the synced vault from the backend and then removes it from this device. Other devices will lose access.", disabled, fn() {
+              let _ = worker.send(.DeleteRemoteVault(confirmation.text()))
+            }, remote=true)
+          }} />
         }} />
       </ui::Col>
       </ui::Show>
     </ui::Col>
   }} />
+}
+
+#render_thread
+fn vault_deletion_card(
+  parent : view::View, title : String, description : String, disabled : () -> Bool, confirm : () -> Unit,
+  remote~ : Bool = false,
+) -> Unit {
+  <ui::Col in={parent} gap={6.0} pad={11.0} radius={6.0} grow={1.0} min_width={0.0}
+    ref_view={fn(card : view::View) -> Unit {
+      settings_subtle_border(card)
+      <DesktopText in={card} text={title} size={13.0} weight={600} />
+      <DesktopText in={card} text={description} size={13.0} line_height={1.5} color=>{ ui::tree_theme().muted } wrap />
+      let _ = headless::button(card, fn() { title }, fn(_) { confirm() }, fn(button : view::View, state : headless::Button) -> Unit {
+        let _ = button.center().min_height(view::Live::Is(Some(28.0)))
+          .corners(view::Live::Is(Some((6.0, 6.0, 6.0, 6.0))))
+          .ground(view::Live::By(fn() { if !disabled() && state.hovered() { legacy_tertiary() } else { ui::rgba(0, 0, 0, 0) } }))
+          .alpha(view::Live::By(fn() { if disabled() { 0.5 } else { 1.0 } }))
+        settings_subtle_border(button)
+        <DesktopText in={button} text={title} size={13.0} weight={500}
+          color=>{ if remote { ui::tree_theme().danger } else { ui::tree_theme().fg } } />
+      }, disabled=disabled)
+    }} />
 }
 
 #render_thread

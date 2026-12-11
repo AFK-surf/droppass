@@ -17,7 +17,7 @@ fn with_local_app(
   let catalog = load_catalog(world, dir)?
   let settings = load_settings(world, dir)?
   let listener = ipc::listen_local(world, dir)?
-  let state = Mutex::new(Session::{ catalog, settings, runtime: vault_service::VaultSession::new(), access: [], capture: None, capture_generation: 0L, capture_cancel: -1 })
+  let state = Mutex::new(Session::{ catalog, settings, runtime: vault_service::VaultSession::new(), access: [], capture: None, capture_generation: 0L, capture_cancel: -1, pending_import: None })
   let provider_pending = Mutex::new(ProviderPending::{ active: false })
   let lock_changed : Channel[Unit] = Channel::new()
   let sync_changed : Channel[Unit] = Channel::new()
@@ -101,28 +101,39 @@ fn with_local_app(
               }
             } else { emit(.CaptureStatus("error", "A provider connection is already open")) }
           }
-          .ConnectCodex(name) => {
-            let epoch = state.with_lock(fn(session : Session) -> Option[Int64] {
-              if session.runtime.current.is_some() { Some(session.runtime.generation) } else { None }
+          .ConnectCodex(name, stage) => {
+            let epoch = state.with_lock(fn(session : Session) -> Option[(Int64, Int64)] {
+              if session.runtime.current.is_none() { return None }
+              if stage { discard_capture(world, session) }
+              Some((session.runtime.generation, session.capture_generation))
             })
-            if epoch is Some(expected) {
+            if epoch is Some((expected, connection)) {
               let admitted = provider_pending.with_lock(fn(busy : ProviderPending) -> Bool { let admitted = !busy.active; busy.active = true; admitted })
               if admitted {
                 emit(.CodexStatus("opening", "Waiting for Codex sign-in to complete..."))
                 spawn(tasks, fn() -> Unit {
-                  let result = match codex_connected_draft(world, listener.stop_reader) {
-                    Err(error) => Err(error)
-                    Ok(draft) => state.with_lock(fn(session : Session) -> Result[Unit, String] {
-                      if session.runtime.generation != expected { return Err("The vault changed while Codex was connecting") }
-                      let chosen = name.trim()
-                      apply_command(world, dir, session, .Save(ItemDraft::{ ..draft, name: if chosen == "" { draft.name } else { chosen } }),
-                        fn(event) { ctx.emit(event) })
+                  let result = codex_connected_draft(world, listener.stop_reader)
+                  let published = state.with_lock(fn(session : Session) -> Option[Result[Unit, String]] {
+                    if stage && session.capture_generation != connection { return None }
+                    if session.runtime.generation != expected { return Some(Err("The vault changed while Codex was connecting")) }
+                    Some(match result {
+                      Err(error) => Err(error)
+                      Ok(draft) => {
+                        let chosen = name.trim()
+                        let draft = ItemDraft::{ ..draft, name: if chosen == "" { draft.name } else { chosen } }
+                        if stage { session.capture = Some(draft); Ok(()) }
+                        else { apply_command(world, dir, session, .Save(draft), fn(event) { ctx.emit(event) }) }
+                      }
                     })
-                  }
+                  })
                   provider_pending.with_lock(fn(busy : ProviderPending) -> Unit { busy.active = false })
-                  match result {
-                    Ok(_) => { ctx.emit(.CodexStatus("saved", "")); signal_sync_change(world, sync_changed, sync_stream) }
-                    Err(error) => ctx.emit(.CodexStatus("error", error))
+                  match published {
+                    Some(Ok(_)) => {
+                      ctx.emit(.CodexStatus("saved", ""))
+                      if !stage { signal_sync_change(world, sync_changed, sync_stream) }
+                    }
+                    Some(Err(error)) => ctx.emit(.CodexStatus("error", error))
+                    None => (),
                   }
                 })
               } else { emit(.CodexStatus("error", "A provider connection is already open")) }
@@ -133,14 +144,40 @@ fn with_local_app(
             Ok(_) => { emit(.SyncStatus("SYNCING", "")); signal_sync_change(world, sync_changed, sync_stream) }
             Err(error) => emit(.Error(error))
           }
+          .DeleteRemoteVault(confirmation) => match delete_remote_active(world, dir, state, confirmation, emit) {
+            Ok(_) => { let _ = lock_changed.send(()); signal_sync_change(world, sync_changed, sync_stream) }
+            Err(error) => emit(.Error(error)),
+          }
           .Decide(decision) => {
             if !send_decision(world, answers, decision) { emit(.Error("Could not send the approval answer")) }
+          }
+          .SaveRequested(id, draft) => {
+            let saved = state.with_lock(fn(session : Session) -> Result[String, String] {
+              if !answers.with_lock(fn(inbox : vault_service::ApprovalInbox[DecisionMailbox]) {
+                inbox.matches(id, fn(mailbox : DecisionMailbox) { mailbox.create_epoch == Some(session.runtime.generation) })
+              }) {
+                return Err("The add request is no longer pending")
+              }
+              guard session.runtime.current is Some(vault) else { return Err("Unlock the vault first") }
+              let folder = active_directory(dir, session)?
+              let entry = save_item(world, folder, vault, draft, None)?
+              session.runtime.touch(clock_monotonic_us())
+              refresh(world, folder, vault, emit)?
+              Ok(entry.id)
+            })
+            match saved {
+              Ok(item) => {
+                let _ = send_decision(world, answers, .Allow(id, [item]))
+                signal_sync_change(world, sync_changed, sync_stream)
+              }
+              Err(error) => emit(.Error(error)),
+            }
           }
           _ => state.with_lock(fn(session : Session) -> Unit {
             match apply_command(world, dir, session, command, emit) {
               Ok(_) => match command {
                 .Create(_, _) | .Unlock(_) | .SwitchVault(_) | .RemoveVault(_) | .Settings(_) | .Lock => { let _ = lock_changed.send(()); signal_sync_change(world, sync_changed, sync_stream) }
-                .Save(_) | .SaveCapture(_) | .ModifyItem(_, _) => { signal_sync_change(world, sync_changed, sync_stream) }
+                .Save(_) | .SaveCapture(_) | .ModifyItem(_, _) | .ApplyImport => { signal_sync_change(world, sync_changed, sync_stream) }
                 _ => ()
               }
               Err(error) => emit(.Error(error))

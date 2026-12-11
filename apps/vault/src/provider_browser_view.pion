@@ -7,10 +7,11 @@ import "view"
 struct ProviderConnectionView {
   capture : signals::Signal[(String, String)]
   codex : signals::Signal[(String, String)]
+  importing : signals::Signal[ImportStatus]
 }
 
 fn provider_connection_view() -> ProviderConnectionView {
-  ProviderConnectionView::{ capture: signals::signal(("", "")), codex: signals::signal(("", "")) }
+  ProviderConnectionView::{ capture: signals::signal(("", "")), codex: signals::signal(("", "")), importing: signals::signal(.Choose) }
 }
 
 fn browser_setup_address(text : String) -> Option[String] {
@@ -107,6 +108,7 @@ fn connection_header(parent : view::View, service : DesktopService, title : Stri
 fn browser_setup_view(
   parent : view::View, worker : ui::Worker[AppCommand, AppEvent], method : DesktopAuthMethod, name : ui::Field,
   url : ui::Field, status : signals::Signal[(String, String)], back : () -> Unit, close : () -> Unit,
+  stage~ : Bool = false,
 ) -> Unit {
   let website = method.id == "website-cookie"
   let open = fn() -> Unit {
@@ -153,7 +155,7 @@ fn browser_setup_view(
   }} />
   <ui::Col in={parent} ref_view={fn(actions : view::View) -> Unit {
     connection_actions(actions, "Save", fn() {
-      let _ = worker.send(.SaveCapture(name.text()))
+      if !stage { let _ = worker.send(.SaveCapture(name.text())) }
       close()
     }, back, fn() { status.get().0 != "saved" })
   }} />
@@ -163,6 +165,7 @@ fn browser_setup_view(
 fn codex_setup_view(
   parent : view::View, worker : ui::Worker[AppCommand, AppEvent], name : ui::Field,
   status : signals::Signal[(String, String)], back : () -> Unit, close : () -> Unit,
+  stage~ : Bool = false,
 ) -> Unit {
   connection_header(parent, desktop_service_named("OpenAI"), "Connect Codex OAuth", back, codex=true)
   <ui::Col in={parent} ref_view={fn(list : view::View) -> Unit {
@@ -182,7 +185,7 @@ fn codex_setup_view(
   <ui::Col in={parent} ref_view={fn(actions : view::View) -> Unit {
     let busy = fn() { status.get().0 == "opening" }
     connection_actions(actions, "Connect with Codex", fn() {
-      let _ = worker.send(.ConnectCodex(name.text()))
+      let _ = worker.send(.ConnectCodex(name.text(), stage))
     }, back, busy, cancel_disabled=busy)
   }} />
   parent.reacts(fn() { status.get().0 }, at_start=false, fn(value) { if value == "saved" { close() } })

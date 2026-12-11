@@ -1,6 +1,8 @@
 import "droppass_vault_service" as service
 import "json"
 
+let browser_idle_minutes : AtomicInt = AtomicInt::new(service::DEFAULT_TIMEOUT_MINUTES)
+
 fn idle_timer(session : service::VaultSession[BrowserVault], request : json::JsonValue) -> Result[Bytes, String] {
   let now_us = service::sync_int(property(request, "now"))? * 1000L
   let generation = match text(request, "kind") {
@@ -12,7 +14,7 @@ fn idle_timer(session : service::VaultSession[BrowserVault], request : json::Jso
     _ => return Err("Invalid browser timer event"),
   }
   let (kind, delay) = if generation != session.idle_generation { ("ignore", 0L) } else {
-    match session.idle(service::DEFAULT_TIMEOUT_MINUTES, now_us) {
+    match session.idle(browser_idle_minutes.load(), now_us) {
       .NoTimer => ("cancel", 0L)
       .Wait(delay) => ("arm", delay)
       .Lock => ("lock", 0L)

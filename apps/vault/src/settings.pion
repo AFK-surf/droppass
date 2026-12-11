@@ -8,11 +8,11 @@ let DEFAULT_TIMEOUT_MINUTES : Int = vault_service::DEFAULT_TIMEOUT_MINUTES
 let SECONDS_PER_MINUTE : Int64 = vault_service::SECONDS_PER_MINUTE
 
 #derive(Eq)
-struct DesktopSettings {
-  appearance : String
-  sync_server : String
-  approval_minutes : Int
-  auto_lock_minutes : Int
+pub struct DesktopSettings {
+  pub appearance : String
+  pub sync_server : String
+  pub approval_minutes : Int
+  pub auto_lock_minutes : Int
 }
 
 pub fn default_approval_minutes() -> Int {
@@ -26,17 +26,8 @@ fn desktop_defaults() -> DesktopSettings {
   }
 }
 
-fn supported_timeout(value : Int) -> Bool {
-  vault_service::supported_timeout(value)
-}
-
 fn validate_settings(settings : DesktopSettings) -> Result[DesktopSettings, String] {
-  if settings.appearance != "light" && settings.appearance != "dark" && settings.appearance != "system" {
-    return Err("Invalid appearance preference")
-  }
-  if !supported_timeout(settings.approval_minutes) || !supported_timeout(settings.auto_lock_minutes) {
-    return Err("Invalid timeout preference")
-  }
+  vault_service::validate_preferences(settings.appearance, settings.approval_minutes, settings.auto_lock_minutes)?
   let value = settings.sync_server.trim()
   let server = if value == "" { DEFAULT_SYNC_SERVER } else { value }
   match fetch::parse_url(server) {

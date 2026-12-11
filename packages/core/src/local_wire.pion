@@ -9,11 +9,51 @@ let LOCAL_SIGN_CONTEXT : String = "droppass/local-request/v1"
 pub let AGENT_SEED_BYTES : Int = mldsa87::SEED_BYTES
 pub let AGENT_KEY_BYTES : Int = mldsa87::PUBLIC_KEY_BYTES
 pub let LOCAL_CHALLENGE_BYTES : Int = 32
+pub let VAULT_RECONNECT_MS : Int64 = 1000L
 
 pub enum LocalOperation {
   Status
+  MetadataList(MetadataQuery)
+  Add(String, String)
   Metadata(String, Bool)
   Blob(String, Array[String])
+}
+
+pub struct MetadataQuery {
+  pub provider : String
+  pub tags : ImmArray[String]
+  pub search : String
+  pub offset : Int
+  pub limit : Int
+}
+
+pub fn metadata_query_value(query : MetadataQuery) -> cbor::CborValue {
+  let tags : Array[cbor::CborValue] = []
+  for tag in query.tags { tags.push(.Text(tag)) }
+  .Array([.Text(query.provider), .Array(tags), .Text(query.search),
+    .Unsigned(query.offset as UInt64), .Unsigned(query.limit as UInt64)])
+}
+
+pub fn metadata_query_from_value(value : cbor::CborValue) -> Result[MetadataQuery, LocalWireError] {
+  let parts = wire_array(value)?
+  if parts.length() != 5 { return Err(.InvalidMessage) }
+  let tags : Array[String] = []
+  for tag in wire_array(parts[1])? { tags.push(wire_text(tag)?) }
+  match (parts[3], parts[4]) {
+    (.Unsigned(offset), .Unsigned(limit)) => {
+      let skip = offset as Int
+      let count = limit as Int
+      if skip < 0 || count < 0 || (skip as UInt64) != offset || (count as UInt64) != limit { return Err(.InvalidMessage) }
+      Ok(MetadataQuery::{ provider: wire_text(parts[0])?, tags: tags.to_imm(), search: wire_text(parts[2])?, offset: skip, limit: count })
+    }
+    _ => Err(.InvalidMessage),
+  }
+}
+
+pub fn metadata_page_value(request_id : String, total : Int, entries : Array[SecretEntry]) -> cbor::CborValue {
+  let items : Array[cbor::CborValue] = []
+  for entry in entries { items.push(entry_value(entry)) }
+  .Array([.Text(request_id), .Unsigned(total as UInt64), .Array(items)])
 }
 
 pub struct LocalRequest {
@@ -52,6 +92,8 @@ pub fn local_wire_decode(bytes : Bytes) -> Result[cbor::CborValue, LocalWireErro
 fn operation_value(operation : LocalOperation) -> cbor::CborValue {
   match operation {
     .Status => .Array([.Text("status")])
+    .MetadataList(query) => .Array([.Text("list_secrets"), metadata_query_value(query)])
+    .Add(provider, name) => .Array([.Text("add_secret"), .Text(provider), .Text(name)])
     .Metadata(item, by_id) => .Array([.Text("get_secret"), .Text(item), .Bool(by_id)])
     .Blob(item, fields) => {
       let mut names : Array[cbor::CborValue] = []
@@ -87,6 +129,8 @@ fn decode_operation(value : cbor::CborValue) -> Result[LocalOperation, LocalWire
   if values.length() == 0 { return Err(.InvalidMessage) }
   match (wire_text(values[0])?, values.length()) {
     ("status", 1) => Ok(.Status)
+    ("list_secrets", 2) => Ok(.MetadataList(metadata_query_from_value(values[1])?))
+    ("add_secret", 3) => Ok(.Add(wire_text(values[1])?, wire_text(values[2])?))
     ("get_secret", 3) => match values[2] {
       .Bool(by_id) => Ok(.Metadata(wire_text(values[1])?, by_id))
       _ => Err(.InvalidMessage)
@@ -150,6 +194,8 @@ pub fn verify_local_request(
 pub fn local_message_names(operation : LocalOperation) -> (String, String) {
   match operation {
     .Status => ("status_pending", "status_result")
+    .MetadataList(_) => ("list_secrets_pending", "list_secrets_result")
+    .Add(_, _) => ("add_secret_pending", "add_secret_result")
     .Metadata(_, _) => ("get_secret_pending", "get_secret_result")
     .Blob(_, _) => ("get_secret_blobs_pending", "get_secret_blobs_result")
   }
