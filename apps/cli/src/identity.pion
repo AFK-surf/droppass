@@ -1,3 +1,4 @@
+import "droppass_local_ipc" as identity_ipc
 import "cbor"
 import "droppass_core" as core
 import "fs"
@@ -18,7 +19,11 @@ fn read_identity(world : World, path : String) -> Result[Option[AgentIdentity], 
       return Err(error.message)
     }
   }
-  let result = read_identity_file(world, file)
+  let result = if identity_ipc::is_private_file(world, path) {
+    read_identity_file(world, file)
+  } else {
+    Err("Agent identity must be a private regular file")
+  }
   let _ = fs::close(world, file)
   result
 }
@@ -28,7 +33,7 @@ fn read_identity_file(world : World, file : fs::File) -> Result[Option[AgentIden
     Ok(meta) => meta
     Err(error) => return Err(error.message)
   }
-  if (meta.mode & 0x3F) != 0 || !(meta.kind is .File) {
+  if !(meta.kind is .File) {
     return Err("Agent identity must be a private regular file")
   }
   let length = meta.size.to_int()

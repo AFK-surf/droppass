@@ -1,0 +1,64 @@
+import "os"
+
+test "Windows local transport verifies peer identity and carries an approval decision" (world : World) {
+  if os::os_name() != "windows" { return }
+  let path = env_get(world, "DROPPASS_WINDOWS_IPC_FIXTURE").unwrap_or("")
+  debug_assert(path != "", "Run the Windows IPC validation workflow")
+  let shared = env_get(world, "DROPPASS_WINDOWS_SHARED_FIXTURE").unwrap_or("")
+  debug_assert(shared != "", "Run the Windows IPC validation workflow")
+  debug_assert(ensure_private_dir(world, shared).is_err(), "Reject a directory that another user can read")
+  let dir = match ensure_private_dir(world, path) {
+    Ok(dir) => dir
+    Err(message) => panic(message)
+  }
+  let listener = match listen_local(world, dir) {
+    Ok(listener) => listener
+    Err(message) => panic(message)
+  }
+  debug_assert(listen_local(world, dir).is_err(), "Only one listener may own the instance lock")
+  scope(world, fn(tasks : Scope) -> Unit {
+    spawn(tasks, fn() -> Unit {
+      let peer = match accept_local(world, listener) {
+        Some(peer) => peer
+        None => panic("Vault did not accept the client")
+      }
+      debug_assert(peer_pid(world, peer) > 0, "Winsock supplied the authenticated client PID")
+      match read_frame(world, peer, stop=listener.stop_reader) {
+        Ok(bytes) => debug_assert(bytes.to_string() == "request", "Vault received the request")
+        Err(message) => panic(message)
+      }
+      let (reader, writer) = match signal_pipe(world) {
+        Ok(pair) => pair
+        Err(message) => panic(message)
+      }
+      debug_assert(notify(world, writer), "Approval decision wakes the vault")
+      debug_assert(wait_for_decision(world, peer, listener.stop_reader, reader), "Vault observed the approval")
+      match write_frame(world, peer, "approved".to_bytes()) {
+        Ok(_) => ()
+        Err(message) => panic(message)
+      }
+      close_peer(world, reader)
+      close_peer(world, writer)
+      close_peer(world, peer)
+    })
+    let peer = match connect_local(world, dir) {
+      Ok(peer) => peer
+      Err(message) => {
+        stop_local(world, listener)
+        panic(message)
+      }
+    }
+    debug_assert(peer_pid(world, peer) > 0, "Winsock supplied the authenticated listener PID")
+    match write_frame(world, peer, "request".to_bytes()) {
+      Ok(_) => ()
+      Err(message) => panic(message)
+    }
+    match read_frame(world, peer) {
+      Ok(bytes) => debug_assert(bytes.to_string() == "approved", "Client received the vault decision")
+      Err(message) => panic(message)
+    }
+    close_peer(world, peer)
+  })
+  stop_local(world, listener)
+  close_listener(world, listener)
+}

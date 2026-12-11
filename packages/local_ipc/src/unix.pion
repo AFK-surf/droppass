@@ -2,7 +2,9 @@ import "fs"
 import "os"
 
 extern "C" fn c_private_dir(path : Ptr, len : Int) -> Int = "droppass_private_dir"
+extern "C" fn c_private_file(path : Ptr, len : Int) -> Int = "droppass_private_file"
 extern "C" fn c_instance_lock(path : Ptr, len : Int) -> Int = "droppass_instance_lock"
+extern "C" fn c_lock_close(fd : Int) -> Unit = "droppass_lock_close"
 extern "C" fn c_listen(path : Ptr, len : Int) -> Int = "droppass_unix_listen"
 extern "C" fn c_connect(path : Ptr, len : Int) -> Int = "droppass_unix_connect"
 extern "C" fn c_accept(listener : Int, stop : Int) -> Int = "droppass_unix_accept"
@@ -46,6 +48,11 @@ pub fn ensure_private_dir(world : World, path : String) -> Result[String, String
   }
 }
 
+pub fn is_private_file(world : World, path : String) -> Bool {
+  let _ = world
+  c_private_file(str_data_ptr(path), path.to_bytes().length()) == 0
+}
+
 pub fn listen_local(world : World, dir : String) -> Result[Listener, String] {
   let _ = world
   let file = dir + "/vault.lock"
@@ -54,7 +61,7 @@ pub fn listen_local(world : World, dir : String) -> Result[Listener, String] {
   let path = socket_path(dir)
   let socket = c_listen(str_data_ptr(path), path.to_bytes().length())
   if socket < 0 {
-    c_close(lock)
+    c_lock_close(lock)
     return Err("Could not listen on the local socket: " + path)
   }
   let (stop_reader, stop_writer) = match signal_pipe(world) {
@@ -62,7 +69,7 @@ pub fn listen_local(world : World, dir : String) -> Result[Listener, String] {
     Err(error) => {
       c_close(socket)
       c_remove(str_data_ptr(path), path.to_bytes().length())
-      c_close(lock)
+      c_lock_close(lock)
       return Err(error)
     }
   }
@@ -94,7 +101,7 @@ pub fn close_listener(world : World, listener : Listener) -> Unit {
   c_close(listener.stop_reader)
   c_close(listener.socket)
   c_remove(str_data_ptr(listener.path), listener.path.to_bytes().length())
-  c_close(listener.lock)
+  c_lock_close(listener.lock)
 }
 
 pub fn close_peer(world : World, fd : Int) -> Unit {
