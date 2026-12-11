@@ -31,6 +31,7 @@ env:
 jobs:
   unix-release:
     strategy:
+      fail-fast: false
       matrix:
         host: [ubuntu-24.04, macos-15]
     runs-on: ${{ matrix.host }}
@@ -78,7 +79,7 @@ jobs:
         if: runner.os == 'Linux'
         run: bash scripts/release/package-desktop.sh build/farview-stage build/release
       - name: Import macOS signing inputs
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && github.ref_type == 'tag'
         env:
           MACOS_DEVELOPER_ID_KEYCHAIN_B64_1: ${{ secrets.MACOS_DEVELOPER_ID_KEYCHAIN_B64_1 }}
           MACOS_DEVELOPER_ID_KEYCHAIN_B64_2: ${{ secrets.MACOS_DEVELOPER_ID_KEYCHAIN_B64_2 }}
@@ -99,11 +100,17 @@ jobs:
             printf '%s\n' "$keychain" "$identity"
           } >> "$GITHUB_ENV"
       - name: Sign and notarize macOS desktop
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && github.ref_type == 'tag'
         timeout-minutes: 12
         run: bash scripts/release/package-desktop.sh build/farview-stage build/release
+      - name: Package ad-hoc macOS desktop for acceptance
+        if: runner.os == 'macOS' && github.event_name == 'workflow_dispatch' && github.ref_type != 'tag'
+        env:
+          DROPPASS_MAC_AD_HOC: '1'
+          FARVIEW_SOURCE: ${{ github.workspace }}/build/farview
+        run: bash scripts/release/package-desktop.sh build/farview-stage build/release
       - name: Clear ephemeral signing inputs
-        if: always() && runner.os == 'macOS'
+        if: always() && runner.os == 'macOS' && github.ref_type == 'tag'
         run: |
           if [[ -n "${DROPPASS_MAC_PROFILE:-}" ]]; then rm -f "$DROPPASS_MAC_PROFILE"; fi
           if [[ -f build/farview/tools/mac_signing.sh ]]; then bash build/farview/tools/mac_signing.sh cleanup; fi

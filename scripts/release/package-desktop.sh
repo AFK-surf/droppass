@@ -42,14 +42,36 @@ cp -R "$helper/." "$dest/farview/"
 
 case "$platform" in
     macos-arm64)
-        : "${DROPPASS_MAC_PROFILE:?pass the Developer ID provisioning profile path}"
+        resources="$app/Contents/Resources"
+        mkdir -p "$resources/farview"
+        mv "$dest/DROPPASS_RELEASE.json" "$resources/"
+        ln -s ../Resources/DROPPASS_RELEASE.json "$dest/DROPPASS_RELEASE.json"
+        mv "$dest/farview/LICENSE" "$dest/farview/THIRD_PARTY_NOTICES.md" "$resources/farview/"
+        if [[ -d "$dest/farview/LICENSES" ]]; then
+            mv "$dest/farview/LICENSES" "$resources/farview/"
+        fi
         : "${FARVIEW_SOURCE:?pass the checked-out pinned Farview source}"
-        : "${FV_SIGN_KEYCHAIN:?import the company signing keychain}"
-        : "${FV_SIGN_IDENTITY:?import the company Developer ID identity}"
-        ditto "$DROPPASS_MAC_PROFILE" "$app/Contents/embedded.provisionprofile"
-        security cms -D -i "$app/Contents/embedded.provisionprofile" -o "$stage/profile.plist"
-        python3 "$root/scripts/release/macos-metadata.py" "$app/Contents/Info.plist" \
-            "$stage/Droppass.entitlements" "$stage/profile.plist" "$version"
+        mac_archive="Droppass-$version-$platform"
+        if [[ "${DROPPASS_MAC_AD_HOC:-}" == 1 ]]; then
+            if [[ "${GITHUB_REF_TYPE:-}" == tag ]]; then
+                echo "Tag builds require Developer ID signing and notarization" >&2
+                exit 1
+            fi
+            mac_archive="$mac_archive-unsigned"
+            python3 "$root/scripts/release/macos-metadata.py" "$app/Contents/Info.plist" "$version"
+            signing=(--force --sign -)
+            app_entitlements=()
+        else
+            : "${DROPPASS_MAC_PROFILE:?pass the Developer ID provisioning profile path}"
+            : "${FV_SIGN_KEYCHAIN:?import the company signing keychain}"
+            : "${FV_SIGN_IDENTITY:?import the company Developer ID identity}"
+            ditto "$DROPPASS_MAC_PROFILE" "$app/Contents/embedded.provisionprofile"
+            security cms -D -i "$app/Contents/embedded.provisionprofile" -o "$stage/profile.plist"
+            python3 "$root/scripts/release/macos-metadata.py" "$app/Contents/Info.plist" "$version" \
+                "$stage/Droppass.entitlements" "$stage/profile.plist"
+            signing=(--force --options runtime --timestamp --keychain "$FV_SIGN_KEYCHAIN" --sign "$FV_SIGN_IDENTITY")
+            app_entitlements=(--entitlements "$stage/Droppass.entitlements")
+        fi
         cat > "$stage/FarviewHost.entitlements" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -66,19 +88,27 @@ PLIST
                 if [[ "$file" == "$dest/farview/bin/host" ]]; then
                     entitlements=(--entitlements "$stage/FarviewHost.entitlements")
                 fi
-                codesign --force --options runtime --timestamp --keychain "$FV_SIGN_KEYCHAIN" \
-                    ${entitlements[@]+"${entitlements[@]}"} --sign "$FV_SIGN_IDENTITY" "$file"
+                codesign "${signing[@]}" ${entitlements[@]+"${entitlements[@]}"} "$file"
             fi
         done < <(find "$dest/farview" -type f -print0)
-        codesign --force --options runtime --timestamp --keychain "$FV_SIGN_KEYCHAIN" \
-            --entitlements "$stage/Droppass.entitlements" --sign "$FV_SIGN_IDENTITY" "$app"
+        codesign "${signing[@]}" ${app_entitlements[@]+"${app_entitlements[@]}"} "$app"
         codesign --verify --deep --strict "$app"
-        archive="Droppass-$version-$platform.dmg"
-        cp "$FARVIEW_SOURCE/tools/hdiutil_retry.sh" "$stage/"
-        sed 's/"Farview"/"Droppass"/; s/Farview.zip/Droppass.zip/g' \
-            "$FARVIEW_SOURCE/tools/mac_signing.sh" > "$stage/mac_signing.sh"
-        bash "$stage/mac_signing.sh" notarize "$app" "$output/$archive"
-        ditto -c -k --sequesterRsrc --keepParent "$app" "$output/Droppass-$version-$platform.app.zip"
+        archive="$mac_archive.dmg"
+        if [[ "${DROPPASS_MAC_AD_HOC:-}" == 1 ]]; then
+            mkdir "$stage/dmg"
+            mv "$app" "$stage/dmg/"
+            app="$stage/dmg/Droppass.app"
+            ln -s /Applications "$stage/dmg/Applications"
+            source "$FARVIEW_SOURCE/tools/hdiutil_retry.sh"
+            hdiutil_retry create -volname Droppass \
+                -srcfolder "$stage/dmg" -format UDZO "$output/$archive"
+        else
+            cp "$FARVIEW_SOURCE/tools/hdiutil_retry.sh" "$stage/"
+            sed 's/"Farview"/"Droppass"/; s/Farview.zip/Droppass.zip/g' \
+                "$FARVIEW_SOURCE/tools/mac_signing.sh" > "$stage/mac_signing.sh"
+            bash "$stage/mac_signing.sh" notarize "$app" "$output/$archive"
+        fi
+        ditto -c -k --sequesterRsrc --keepParent "$app" "$output/$mac_archive.app.zip"
         ;;
     linux-x64)
         archive="droppass-desktop-$platform.tar.gz"
@@ -103,7 +133,7 @@ esac
 (
     cd "$output"
     if [[ "$platform" == macos-arm64 ]]; then
-        shasum -a 256 "$archive" "Droppass-$version-$platform.app.zip" > "$archive.sha256"
+        shasum -a 256 "$archive" "$mac_archive.app.zip" > "$archive.sha256"
     else
         sha256sum "$archive" > "$archive.sha256"
     fi
