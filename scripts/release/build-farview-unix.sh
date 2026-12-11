@@ -5,7 +5,7 @@ source_dir="$(cd "${1:?pass the pinned Farview checkout}" && pwd)"
 toolchain="$(cd "${2:?pass the pinned Farview Pion checkout}" && pwd)"
 output="${3:?pass the helper staging directory}"
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-expected=c94256ae3aec56d7853f1c5d070b1e87c66f9471
+expected=c918f3d85ca9cc863a403018b8a26463ff4d60c5
 test "$(git -C "$source_dir" rev-parse HEAD)" = "$expected"
 # The dependency pins belong to the exact Farview checkout, not Droppass.
 . "$source_dir/tools/deps.env"
