@@ -742,15 +742,15 @@ fn item_detail(
           let _ = section.margin(view::Live::Is((0.0, 0.0, 0.0, 4.0)))
           <DesktopText in={section} text="authorization records" size={11.0} weight={500} color=>{ legacy_text_tertiary() } />
           section.switch_by(fn() { records.get() }, fn(list : view::View, agents : ImmArray[AgentSummary]) -> Unit {
-            let matches : Array[(String, GrantSummary)] = []
+            let matches : Array[GrantSummary] = []
             for agent in agents {
               for grant in agent.grants {
-                if grant.item_id == item.id { matches.push((agent.name, grant)) }
+                if grant.item_id == item.id { matches.push(grant) }
               }
             }
-            collections::arr_sort_by(matches, fn(a, b) { b.1.last_used_at.compare(a.1.last_used_at) })
+            collections::arr_sort_by(matches, fn(a, b) { b.last_used_at.compare(a.last_used_at) })
             for index in 0..<matches.length() {
-              let (name, grant) = matches[index]
+              let grant = matches[index]
               if index > 0 {
                 <ui::Col in={list} height={1.0} bg_by=>{ ui::tree_theme().border } />
               }
@@ -763,7 +763,7 @@ fn item_detail(
               }}>
                 <ui::Col grow={1.0} min_width={0.0} gap={2.0}>
                   <ui::Row gap={8.0} align={.Middle}>
-                    <DesktopText text={name} size={12.0} weight={500} />
+                    <DesktopText text={grant.name} size={12.0} weight={500} />
                     <ui::Row radius={999.0} pad_x={8.0} pad_y={2.0} bg_by={legacy_tertiary}>
                       <DesktopText text={if grant.remote { "Remote" } else { "Local" }} size={11.0} line_height={1.4} color=>{
                         if grant.remote { ui::tree_theme().accent }
