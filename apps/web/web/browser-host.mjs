@@ -6,15 +6,16 @@ const shortDate = new Intl.DateTimeFormat("en-US", {
 const fullDate = new Intl.DateTimeFormat("en-US", {
   year: "numeric", month: "short", day: "numeric", hour: "numeric", minute: "2-digit",
 });
+const monthDay = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric" });
 
 host.env = (name) => {
   if (name === "droppass:confirm-delete") return globalThis.confirm("This will permanently delete this secret. This action cannot be undone.") ? "yes" : "no";
   if (name === "droppass:now-milliseconds") return String(Date.now());
-  const date = /^droppass:date:(-?\d+)(:year)?$/.exec(name);
+  const date = /^droppass:date:(-?\d+)(?::(year|month-day))?$/.exec(name);
   if (!date) return readEnv(name);
   const instant = new Date(Number(date[1]) * 1000);
   if (!Number.isFinite(instant.getTime())) return "";
-  return (date[2] ? fullDate : shortDate).format(instant);
+  return (date[2] === "month-day" ? monthDay : date[2] === "year" ? fullDate : shortDate).format(instant);
 };
 
 const postHost = host.post;

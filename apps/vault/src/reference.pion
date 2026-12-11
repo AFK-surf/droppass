@@ -1,3 +1,4 @@
+import "droppass_core" as core
 import "signals"
 import "ui"
 import "view"
@@ -38,26 +39,27 @@ pub fn reference_view(
   let connections = provider_connection_view()
   let records : signals::Signal[ImmArray[AgentSummary]] = signals::signal([])
   if page == "item-detail-authorizations" {
-    records.set([
-      AgentSummary::{
-        fingerprint: "fixture-remote", name: "Remote Fixture", description: "",
-        device: "Cloud relay", caller: "",
-        grants: [GrantSummary::{ id: "fixture-remote-grant", item_id: "example-item", item_name: "Example workspace",
-          reason: "Cloud relay · item metadata", fields: "", expires_at: None, last_used_at: fixture_time - 691200L, remote: true }],
-      },
-      AgentSummary::{
-        fingerprint: "fixture-agent", name: "Fixture Agent", description: "",
-        device: "Example Mac", caller: "",
-        grants: [
-          GrantSummary::{ id: "fixture-permanent", item_id: "example-item", item_name: "Example workspace",
-            reason: "Example Mac · item metadata", fields: "", expires_at: None, last_used_at: fixture_time - 259200L, remote: false },
-          GrantSummary::{ id: "fixture-expired", item_id: "example-item", item_name: "Example workspace",
-            reason: "Example Mac · item metadata", fields: "", expires_at: Some(fixture_time - 60L), last_used_at: fixture_time - 7200L, remote: false },
-          GrantSummary::{ id: "fixture-timed", item_id: "example-item", item_name: "Example workspace",
-            reason: "Example Mac · item metadata", fields: "", expires_at: Some(fixture_time + 1860L), last_used_at: fixture_time - 300L, remote: false },
-        ],
-      },
-    ])
+    let local = core::AuthorizationRecord::{
+      id: "fixture-timed", name: "Fixture Agent", item_name: "Example workspace", description: "Maintains a workspace",
+      device: "Example Mac", caller: "/usr/local/bin/droppass", reason: "Deploy preview", remote: false,
+      grant: core::Grant::{ agent: "fixture-agent", grant_scope: .Metadata("example-item"),
+        expires_at: Some(fixture_time + 1860L), last_used_at: fixture_time - 300L },
+    }
+    let remote = core::AuthorizationRecord::{ ..local,
+      id: "fixture-remote", name: "Remote Fixture", device: "Cloud relay", caller: "", remote: true,
+      grant: core::Grant::{ ..local.grant, agent: "fixture-remote", expires_at: None, last_used_at: fixture_time - 691200L },
+    }
+    let permanent = core::AuthorizationRecord::{ ..local,
+      id: "fixture-permanent", device: "", caller: "", description: "Reads deployment configuration",
+      grant: core::Grant::{ ..local.grant, grant_scope: .Blob("example-item", ["password", "username"]),
+        expires_at: None, last_used_at: fixture_time - 259200L },
+    }
+    let expired = core::AuthorizationRecord::{ ..local,
+      id: "fixture-expired", device: "",
+      grant: core::Grant::{ ..local.grant, grant_scope: .Blob("example-item", ["password"]),
+        expires_at: Some(fixture_time - 60L), last_used_at: fixture_time - 7200L },
+    }
+    records.set(summarize_agents([remote, permanent, expired, local]))
   }
   let id = "8c44b96A"
   let local_sync = fn() { ("LOCAL ONLY", "") }
@@ -113,7 +115,8 @@ pub fn reference_view(
                 fingerprint: "fixture-agent", name: "Fixture Agent", description: "Reads an example item",
                 device: "Example Mac", caller: "/usr/local/bin/droppass",
                 grants: [GrantSummary::{ id: "fixture-grant", item_id: "", item_name: "Example workspace",
-                  reason: "View details for \"Example workspace\"", fields: "", expires_at: None, last_used_at: fixture_time, remote: false }],
+                  reason: "View details for \"Example workspace\"", fields: "", expires_at: None, last_used_at: fixture_time, remote: false,
+                  requester: "Example Mac", scope_label: "vault browsing" }],
               }]
             }
             agents_view(pane, worker, signals::signal(grants), fn() {}, fn(_) {}, runtime=runtime)

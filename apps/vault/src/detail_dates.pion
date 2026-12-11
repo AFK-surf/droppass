@@ -2,7 +2,7 @@ import "json"
 import "time"
 
 extern "C" fn unix_milliseconds() -> Int64 = "droppass_unix_milliseconds"
-extern "C" fn format_local_date(timestamp : Int64, show_year : Int, buffer : Ptr, capacity : Int) -> Int = "droppass_format_local_date"
+extern "C" fn format_local_date(timestamp : Int64, mode : Int, buffer : Ptr, capacity : Int) -> Int = "droppass_format_local_date"
 
 fn date_seconds(value : String) -> Option[Int64] {
   if json::parse(value) is Ok(.JInt(seconds)) {
@@ -18,10 +18,10 @@ fn date_seconds(value : String) -> Option[Int64] {
   }
 }
 
-fn local_absolute_date(timestamp : Int64, show_year : Bool) -> String {
+fn local_date(timestamp : Int64, mode : Int) -> String {
   let capacity = 64
   let buffer = ptr_alloc(capacity as Int64)
-  let result = if format_local_date(timestamp, if show_year { 1 } else { 0 }, buffer, capacity) != 0 {
+  let result = if format_local_date(timestamp, mode, buffer, capacity) != 0 {
     cstr_to_str(buffer)
   } else { "" }
   ptr_free(buffer)
@@ -38,6 +38,7 @@ pub struct VaultViewRuntime {
   now_seconds : () -> Int64
   now_milliseconds : () -> Int64
   absolute_date : (Int64, Bool) -> String
+  month_day : (Int64) -> String
   embedded_browser_auth : Bool
   native_oauth_callback : Bool
   privileged_http : Bool
@@ -47,7 +48,9 @@ pub struct VaultViewRuntime {
 
 fn desktop_view_runtime() -> VaultViewRuntime {
   VaultViewRuntime::{
-    now_seconds: unix_seconds, now_milliseconds: unix_milliseconds, absolute_date: local_absolute_date,
+    now_seconds: unix_seconds, now_milliseconds: unix_milliseconds,
+    absolute_date: fn(timestamp, year) { local_date(timestamp, if year { 1 } else { 0 }) },
+    month_day: fn(timestamp) { local_date(timestamp, 2) },
     embedded_browser_auth: true, native_oauth_callback: true,
     privileged_http: true, native_approval_window: true, confirm_delete: None,
   }
