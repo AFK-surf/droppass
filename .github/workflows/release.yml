@@ -455,7 +455,11 @@ jobs:
         run: |
           tag="$GITHUB_REF_NAME"
           if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft >/dev/null; then
-            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --title "Droppass ${tag#v}" --draft
+            notes=()
+            if [[ -f "docs/releases/$tag.md" ]]; then
+              notes=(--notes-file "docs/releases/$tag.md")
+            fi
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --title "Droppass ${tag#v}" --draft "${notes[@]}"
           fi
           if [[ "$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" == true ]]; then
             gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber release-assets/*
