@@ -473,6 +473,11 @@ async function answerApproval(db, command, reuse = false) {
   });
 }
 
+async function openedVaultState(db, state) {
+  if (!state.unlocked) return state;
+  return { ...state, items: await listItems(db), ...(await manageAuthorizations(db, { kind: "grant-list" })) };
+}
+
 async function openVault(db, command, readActive) {
   // Loading the active pointer and cloud marker is an IndexedDB host read.
   let id = command.id || "";
@@ -514,9 +519,8 @@ async function openVault(db, command, readActive) {
     sessionEffect("preferences", catalog.settings);
     await replaceSession(plan.cloud);
   }
-  if (!plan.synchronize) return status(db);
-  await synchronize(db);
-  return { ...(await status(db)), items: await listItems(db) };
+  if (plan.synchronize) await synchronize(db);
+  return openedVaultState(db, await status(db));
 }
 
 async function handle(command, onProgress) {
@@ -531,8 +535,7 @@ async function handle(command, onProgress) {
     case "load": {
       const catalog = await planCatalog(db, "read");
       sessionEffect("load", { ...command, ...catalog.settings });
-      const state = await status(db);
-      return state.unlocked ? { ...state, items: await listItems(db) } : state;
+      return openedVaultState(db, await status(db));
     }
     case "preferences":
     case "rename":
@@ -636,7 +639,7 @@ self.onconnect = ({ ports: [port] }) => {
           const state = Object.hasOwn(result, "unlocked") ? result : await status(db);
           const items = result.items ?? (state.unlocked ? await listItems(db) : []);
           const { id, unlocked, cloud, syncError, vaults, settings } = state;
-          publishState({ id, unlocked, cloud, syncError, vaults, settings, items }, port);
+          publishState({ id, unlocked, cloud, syncError, vaults, settings, items, authorizations: state.authorizations }, port);
         }
         port.postMessage({ request: data.request, result });
         if (data.kind === "load") {

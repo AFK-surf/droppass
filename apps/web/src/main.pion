@@ -91,7 +91,8 @@ fn apply_reply(reply : json::JsonValue, emit : (vault::AppEvent) -> Unit) -> Uni
     emit(.ImportChanged(outcome))
     return
   }
-  if property(result, "authorizations") is .JArr(records) {
+  let authorizations = json::as_arr(property(result, "authorizations"))
+  if authorizations is Some(records) && json::obj_get(result, "unlocked").is_none() {
     emit(.Agents(vault::summarize_agents(browser_authorizations(records))))
     return
   }
@@ -140,6 +141,9 @@ fn apply_reply(reply : json::JsonValue, emit : (vault::AppEvent) -> Unit) -> Uni
     for entry in entries { items.push(item_summary(entry)) }
     emit(.Items(items.to_imm()))
   } else if !unlocked { emit(.Items([])) }
+  if unlocked && authorizations is Some(records) {
+    emit(.Agents(vault::summarize_agents(browser_authorizations(records))))
+  }
   emit(.VaultReady(id != "", unlocked))
 }
 
