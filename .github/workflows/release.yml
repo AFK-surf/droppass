@@ -2,6 +2,11 @@ name: Release Droppass
 
 on:
   workflow_dispatch:
+    inputs:
+      release_public_key:
+        description: Base64 ML-DSA-87 public key for a non-publishing build
+        required: false
+        type: string
   push:
     tags: ['v*']
 
@@ -15,7 +20,9 @@ concurrency:
 env:
   DROPPASS_DOWNLOAD_BASE: ${{ vars.DROPPASS_DOWNLOAD_BASE }}
   DROPPASS_INSTALL_BASE: ${{ vars.DROPPASS_INSTALL_BASE }}
-  DROPPASS_RELEASE_PUBLIC_KEY_B64: ${{ vars.DROPPASS_RELEASE_PUBLIC_KEY_B64 }}
+  DROPPASS_RELEASE_PUBLIC_KEY_B64: >-
+    ${{ github.event_name == 'workflow_dispatch' && github.ref_type != 'tag'
+        && inputs.release_public_key || vars.DROPPASS_RELEASE_PUBLIC_KEY_B64 }}
   PION_REV: 0fdfa5699427b3e9aaa39ac91f7d421e529d51b0
   INVAR_REV: 313ae6eeb2f27c25ee996382a5aec0f716debadd
   FARVIEW_REV: c94256ae3aec56d7853f1c5d070b1e87c66f9471
