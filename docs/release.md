@@ -65,17 +65,13 @@ than the current latest release receives the latest designation.
   matching 32-byte seed out of repository-level secrets. Tagged Unix
   packaging, manifest signing, and publishing use this environment.
 
-The installer pins the digest of the bootstrap verifier from `v0.1.0`.
+The installer downloads the verifier from the latest release and pins its SHA-256 digest.
 Set the Actions variable `DROPPASS_BOOTSTRAP_RUN_ID` to the dry run that
-built the reviewed verifier bytes. The artifact has a 90-day retention
-period. After it expires, run a new bootstrap dry-run and review the
-replacement installer hashes.
+built the reviewed verifier bytes. The release reuses a platform verifier from a published release when available. For any platform without one, the workflow uses the frozen artifact, which expires after 90 days. If it has expired, run a new bootstrap dry-run and review the replacement installer hashes.
 Byte-for-byte Linux verifier rebuilds depend on the runner's binutils version,
 which supplies `strip --strip-unneeded`.
 
-The `v0.1.0` workflow checks the public key and both verifier digests
-against the `install.sh` checked out at the tag before packaging the
-pinned verifier binaries.
+The tag workflow checks the public key and verifier digest for each included platform against the tagged `install.sh`.
 
 The installer accepts older, correctly signed manifests served from
 GitHub's latest release. A party with release write access could replay one
@@ -90,8 +86,7 @@ these secrets in the `release` environment:
 - `DROPPASS_MAC_PROFILE_B64`, whose provisioning profile must authorize
   `D9AAN3VJK8.ai.droppass.vault` for the keychain access group
 
-Use environment secrets for these Apple credentials. Release jobs build
-the pinned Farview host and app alongside Droppass.
+Use environment secrets for these Apple credentials. If any are missing, tagged releases omit macOS packaging and all macOS artifacts. Otherwise the Developer ID signature and notarization are required. Linux and Windows remain required for every tagged release. The website artifact shows a macOS availability message when the tag omits that platform. Release jobs build the pinned Farview host and app alongside Droppass.
 
 ## Desktop updates
 

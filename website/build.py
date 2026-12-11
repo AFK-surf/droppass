@@ -1,6 +1,7 @@
 """Build the Invar landing page with same-origin scripts and brand assets."""
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -24,7 +25,10 @@ def main():
     base = subprocess.check_output(
         [sys.executable, source.parent / "scripts/release/distribution.py", "installer-base"], text=True
     ).strip()
-    (out / "distribution.mjs").write_text("export const installBase = " + json.dumps(base) + ";\n")
+    macos = os.environ.get("DROPPASS_RELEASE_MACOS") != "false"
+    (out / "distribution.mjs").write_text(
+        f"export const installBase = {json.dumps(base)};\nexport const macosAvailable = {json.dumps(macos)};\n"
+    )
     document = out / "index.html"
     pattern = re.compile(r'<script type="module">(.*?)</script>', re.DOTALL)
     html = document.read_text()

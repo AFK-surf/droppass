@@ -56,6 +56,10 @@ def manifest(directory, version):
         if size == 0:
             raise SystemExit(f"Release asset is empty: {name}")
         archives[name] = {"file": name, "sha256": digest(archive), "size": size}
+    if os.environ.get("DROPPASS_RELEASE_MACOS") == "false":
+        if any("macos" in asset.name for asset in directory.iterdir()):
+            raise SystemExit("Unexpected macOS archive while macOS is disabled")
+        del files["macos-arm64"]
     platforms = {platform: archives[name] for platform, name in files.items()}
     (directory / "latest.json").write_text(
         json.dumps({"version": version, "platforms": platforms, "archives": archives}, indent=2) + "\n"
