@@ -65,7 +65,9 @@ the first release before running it. The first tag must carry the exact
 verifier bytes accepted by the installer PR. Set the repository Actions
 variable `DROPPASS_BOOTSTRAP_RUN_ID` to the dry run that built those bytes.
 For the initial setup, a first dry run produces the bootstrap artifact before
-the installer PR exists. Then run the complete dry-run check with the PR SHA.
+the installer PR exists. Then run the complete dry-run check with the PR SHA. Once that commit has
+been reviewed, set `DROPPASS_BOOTSTRAP_INSTALLER_REV` to its full SHA. Publish
+the first tag’s verifier assets before merging the public installer PR.
 
 Release jobs build the pinned Farview host and app alongside Droppass. The workflow's
 macOS job uses the company Developer ID signing keychain and its

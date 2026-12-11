@@ -22,6 +22,7 @@ with tempfile.TemporaryDirectory(prefix="droppass-installer-test-") as directory
     fake_curl = scratch / "curl"
     fake_curl.write_text("""#!/bin/sh
 set -eu
+: > "$DROPPASS_FIXTURE_CURL_MARKER"
 while [ "$1" != "$DROPPASS_FIXTURE_ROOT" ] && [ "${1#"$DROPPASS_FIXTURE_ROOT"/}" = "$1" ]; do shift; done
 url=$1
 shift
@@ -48,7 +49,20 @@ if [ "$name" = "$DROPPASS_FIXTURE_ALTER" ]; then printf X >> "$2"; fi
         DROPPASS_FIXTURE_VERIFIER=verifier,
         DROPPASS_FIXTURE_ARCHIVE=archive,
         DROPPASS_FIXTURE_ASSETS=str(assets),
+        DROPPASS_FIXTURE_CURL_MARKER=str(scratch / "curl-called"),
     )
+    source = installer_source.read_bytes().rstrip()
+    body, separator, call = source.rpartition(b"\n")
+    assert separator and call == b'main "$@"', "Expected the only installer invocation at EOF"
+    for prefix in (body, body[:len(body) // 2]):
+        subprocess.run(
+            ["bash"], input=prefix,
+            env=dict(env, DROPPASS_INSTALL_DIR=str(scratch / "truncated"), DROPPASS_FIXTURE_ALTER=""),
+            capture_output=True, check=False,
+        )
+        assert not (scratch / "curl-called").exists(), "A truncated script attempted a download"
+        assert not (scratch / "truncated").exists(), "A truncated script created an install directory"
+    print("truncated script: no download or install", flush=True)
     cases = {
         "authentic": ("", 0),
         "verifier": (verifier, 1),
