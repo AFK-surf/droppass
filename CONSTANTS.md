@@ -217,7 +217,21 @@ register. Repeated uses of the same setting in one file share a row.
 | `.github/workflows/release.yml` | `rebar3-version 3.27.0` | Use the rebar3 version pinned in the native server build. |
 | `.github/workflows/release.yml` | `msys2/setup-msys2 3c51bf698df1e37b2261f53cb67797b97761185c` | Immutable UCRT64 setup action shared with manual Windows validation. |
 | `.github/workflows/release.yml` | `actions/cache/restore 0057852bfaa89a56745cba8c7296529d2fc39830` | Restore the Windows compiler prepared by manual validation. |
-| `apps/vault/src/desktop_update.pion` | `max_body_bytes core` | Use the shared 64 KiB manifest limit and the ML-DSA-87 signature size. |
+| `apps/vault/src/desktop_update.pion` | `DESKTOP_UPDATE_INTERVAL_MS 21600000L` | Six-hour periodic desktop update check interval inherited from the legacy Electron updater. |
+| `apps/vault/src/desktop_update.pion` | `follow_redirects fetch::DEFAULT_MAX_REDIRECTS` | Bounds HTTPS redirect hops when fetching release manifests and installers. |
+| `apps/vault/src/desktop_update.pion` | `max_body_bytes core::RELEASE_MANIFEST_MAX_BYTES` | Bounds release manifest response bodies to 64 KiB. |
+| `apps/vault/src/desktop_update.pion` | `max_body_bytes core::RELEASE_SIGNATURE_BYTES.to_int64()` | Bounds detached manifest signature responses to ML-DSA-87's fixed 4,627-byte signature size. |
+| `apps/vault/src/sync_blobs.pion` | `SYNC_STREAM_READ_BYTES 16384` | One maximum TLS record per desktop blob hashing chunk; bounds working memory, not file size. |
+| `apps/vault/src/sync_events.pion` | `header_end 8192` | Bounds incomplete WebSocket HTTP upgrade response headers to 8 KiB. |
+| `apps/vault/src/sync_events.pion` | `ws::Decoder::new 125` | Caps incoming sync WebSocket frame payloads at RFC 6455's 125-byte control-frame limit. |
+| `apps/vault/src/sync_events.pion` | `raw.length() 8192` | Rejects WebSocket HTTP upgrade responses exceeding the 8 KiB header envelope. |
+| `packages/core/src/release_signature.pion` | `RELEASE_MANIFEST_MAX_BYTES 65536L` | Bounds signed `latest.json` release manifests to 64 KiB before signature verification. |
+| `server/src/open_loop_redis_ffi.erl` | `retry 250` | Suppresses Redis publisher redial for 250 ms after a failed connect while S3 stays available. |
+| `server/src/open_loop_redis_ffi.erl` | `byte_size(Rest) 64` | Bounds incomplete RESP simple/status lines to 64 bytes. |
+| `server/src/open_loop_redis_ffi.erl` | `N byte_size(<<"droppass:sync:">>) + 32` | Caps non-GET Redis bulk replies to the sync channel prefix plus a 32-character vault ID. |
+| `server/src/open_loop_redis_ffi.erl` | `byte_size(Line) 20` | Bounds RESP integer lines to 20 bytes so 64-bit integers parse without unbounded input. |
+| `server/src/open_loop_s3_http.erl` | `STREAM_CHUNK 16384` | One maximum TLS record per S3 blob stream read; bounds working memory, not object size. |
+| `server/src/open_loop_s3_http.erl` | `byte_size(Clean) 20` | Bounds HTTP Content-Length and chunk-size digit strings to 20 bytes (64-bit unsigned range). |
 | `.github/workflows/release.yml` | `timeout-minutes 10` | Bounds the manual Windows package download, OCR setup and approval smoke test. |
 | `scripts/release/windows-package-acceptance.py` | `timeout 8` | Bounds one OCR attempt against an isolated window screenshot. |
 | `scripts/release/windows-package-acceptance.py` | `deadline 35` | Bounds the wait for a visible control during startup and approval. |
