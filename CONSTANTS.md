@@ -204,7 +204,7 @@ register. Repeated uses of the same setting in one file share a row.
 | `.github/workflows/windows-validation.yml` | `msys2/setup-msys2 3c51bf698df1e37b2261f53cb67797b97761185c` | Same UCRT64 environment action as the pinned Pion compiler's Windows bootstrap. |
 | `.github/workflows/release.yml` | `PION_REV 0fdfa5699427b3e9aaa39ac91f7d421e529d51b0` | Compiler revision paired with the workspace Invar dependency. |
 | `.github/workflows/release.yml` | `INVAR_REV 313ae6eeb2f27c25ee996382a5aec0f716debadd` | Build the web bundles with the same Invar revision as the workspace. |
-| `.github/workflows/release.yml` | `FARVIEW_REV c918f3d85ca9cc863a403018b8a26463ff4d60c5` | Use the exact browser implementation providing the desktop capture protocol. |
+| `.github/workflows/release.yml` | `FARVIEW_REV 38396b7426e28f1f82544e2375040858b3f35176` | Use the exact browser implementation providing the desktop capture protocol. |
 | `.github/workflows/release.yml` | `FARVIEW_PION_REV f129eac69691cd6806934b4754442db4589c298b` | Build Farview with the compiler revision pinned by that Farview source. |
 | `.github/workflows/release.yml` | `timeout-minutes 15` | Bounds cold Linux and Windows native packaging and the server/web build in the manual and tag workflow. |
 | `.github/workflows/release.yml` | `actions/checkout 11d5960a326750d5838078e36cf38b85af677262` | Immutable checkout action shared with CI. |
