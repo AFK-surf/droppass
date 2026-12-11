@@ -62,8 +62,8 @@ than the current latest release receives the latest designation.
   compiled into the CLI and desktop app and embedded in `install.sh`.
 - The `release` Actions environment accepts only `v*` tags. It holds
   `DROPPASS_RELEASE_SIGNING_SEED_B64` as an environment secret. Keep the
-  matching 32-byte seed out of repository-level secrets. Only the tagged
-  signing and publishing jobs use this environment.
+  matching 32-byte seed out of repository-level secrets. Tagged Unix
+  packaging, manifest signing, and publishing use this environment.
 
 The installer pins the digest of the bootstrap verifier from `v0.1.0`.
 Set the Actions variable `DROPPASS_BOOTSTRAP_RUN_ID` to the dry run that
