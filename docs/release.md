@@ -70,6 +70,8 @@ Set the Actions variable `DROPPASS_BOOTSTRAP_RUN_ID` to the dry run that
 built the reviewed verifier bytes. The artifact has a 90-day retention
 period. After it expires, run a new bootstrap dry-run and review the
 replacement installer hashes.
+Byte-for-byte Linux verifier rebuilds depend on the runner's binutils version,
+which supplies `strip --strip-unneeded`.
 
 The `v0.1.0` workflow checks the public key and both verifier digests
 against the `install.sh` checked out at the tag before packaging the
