@@ -104,7 +104,7 @@ fn indexed_attach_plan(vault : String, keys : core::VaultKeys, request : json::J
 
 pub extern "C" fn plan_indexed_attach(input : Ptr, size : Int) -> Ptr = "plan_indexed_attach" {
   let body = bytes_from_ptr(input, size).to_string()
-  ptr_free(input)
+  free_input(input, size)
   let request = match json::parse(body) {
     Ok(value) => value
     Err(_) => return response(Err("Invalid local vault synchronization request")),
@@ -114,14 +114,14 @@ pub extern "C" fn plan_indexed_attach(input : Ptr, size : Int) -> Ptr = "plan_in
 
 pub extern "C" fn plan_indexed_outbox(input : Ptr, size : Int) -> Ptr = "plan_indexed_outbox" {
   let body = bytes_from_ptr(input, size).to_string()
-  ptr_free(input)
+  free_input(input, size)
   let request = match json::parse(body) { Ok(value) => value; Err(_) => return response(Err("Invalid IndexedDB journal request")) }
   response(with_active_vault(fn(vault : String, _ : core::VaultKeys) { indexed_outbox_plan(vault, request) }))
 }
 
 pub extern "C" fn verify_ciphertext_blob(input : Ptr, size : Int) -> Ptr = "verify_ciphertext_blob" {
   let wire = bytes_from_ptr(input, size)
-  ptr_free(input)
+  free_input(input, size)
   if size < 64 { return response(Err("Invalid encrypted blob digest")) }
   let digest = wire.slice(0, 64).to_string()
   let payload = wire.slice(64, size)

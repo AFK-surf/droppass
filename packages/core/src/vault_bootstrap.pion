@@ -3,7 +3,10 @@ import "cbor"
 let BOOTSTRAP_PROFILE : UInt64 = 3UL
 
 fn derive_keys(password : String, salt : Bytes, kdf : VaultKdf) -> Result[VaultKeys, String] {
-  match derive_vault_keys(password.to_bytes(), salt, kdf) {
+  let bytes = password.to_bytes()
+  let derived = derive_vault_keys(bytes, salt, kdf)
+  zero_bytes(bytes)
+  match derived {
     Ok(keys) => Ok(keys)
     Err(_) => Err("Could not derive vault keys")
   }
@@ -11,7 +14,7 @@ fn derive_keys(password : String, salt : Bytes, kdf : VaultKdf) -> Result[VaultK
 
 pub fn vault_id_for_seed(seed : Bytes) -> Result[String, String] {
   match generate_agent_identity(seed) {
-    Ok((public_key, _)) => Ok(vault_signing_id(public_key))
+    Ok((public_key, private_key)) => { zero_bytes(private_key); Ok(vault_signing_id(public_key)) }
     Err(_) => Err("Invalid vault signing identity"),
   }
 }
@@ -67,7 +70,7 @@ pub fn unlock_bootstrap(bytes : Bytes, password : String, remote_id : Option[Str
 
   }
   let keys = derive_keys(password, salt, kdf)?
-  let _ = open_bootstrap_signing_seed(id, keys, values[4])?
+  zero_bytes(open_bootstrap_signing_seed(id, keys, values[4])?)
   Ok((id, keys))
 }
 
@@ -78,8 +81,10 @@ pub fn open_bootstrap_signing_seed(id : String, keys : VaultKeys, value : cbor::
   }
   match open_record(keys, id, .Check, "", "", check) {
     Ok(seed) => {
-      if vault_id_for_seed(seed)? == id { Ok(seed) }
-      else { Err("Vault signing identity does not match its identifier") }
+      match vault_id_for_seed(seed) {
+        Ok(actual) if actual == id => Ok(seed)
+        _ => { zero_bytes(seed); Err("Vault signing identity does not match its identifier") }
+      }
     }
     Err(_) => Err("Incorrect master password or damaged vault")
   }

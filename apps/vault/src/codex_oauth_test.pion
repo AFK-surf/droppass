@@ -44,6 +44,8 @@ test "Codex loopback listener rejects wrong state then accepts the active callba
   let listener = tcp_listen(world, "127.0.0.1", 0)
   debug_assert(listener >= 0, "opens a private loopback listener")
   let port = tcp_local_port(world, listener)
+  let idle = tcp_connect(world, "127.0.0.1", port)
+  debug_assert(idle >= 0, "preconnect")
   scope(world, fn(s : Scope) -> Unit {
     spawn(s, fn() -> Unit {
       let base = "http://127.0.0.1:" + port.to_string() + "/auth/callback"
@@ -60,7 +62,8 @@ test "Codex loopback listener rejects wrong state then accepts the active callba
         Err(_) => panic("could not reach the callback")
       }
     })
-    let code = codex_listen_for_code(world, listener, "fixture", 5000)
+    let code = codex_listen_for_code(world, listener, "fixture", 5000, read_ms=20)
+    tcp_close(world, idle)
     tcp_close(world, listener)
     debug_assert(code == Ok("accepted"), "accepts only the active state")
   })
@@ -112,7 +115,7 @@ fn verify_codex_refresh_persistence(
 ) -> Result[Unit, String] {
   let root = ipc::ensure_private_dir(world, path)?
   let (catalog, vault) = add_local_vault(world, root, load_catalog(world, root)?, "Codex fixture", "local fixture passphrase")?
-  let session = Session::{ catalog, settings: desktop_defaults(), access: [],
+  let session = Session::{ answers: Mutex::new(vault_service::ApprovalInbox::new()), catalog, settings: desktop_defaults(), access: [],
     runtime: vault_service::VaultSession::{ current: Some(vault), generation: 1L, idle_generation: 0L, last_activity_us: 0L }, capture: None, capture_generation: 0L, capture_cancel: -1, pending_import: None }
   let dir = active_directory(root, session)?
   let entry = save_item(world, dir, vault, ItemDraft::{

@@ -319,7 +319,7 @@ fn exercise_vault(
 fn verify_idle_lock(world : World, catalog : VaultCatalog, vault : UnlockedVault) -> Unit {
   let settings = desktop_defaults()
   let idle_us = settings.auto_lock_minutes.to_int64() * SECONDS_PER_MINUTE * 1000000L
-  let state = Mutex::new(Session::{
+  let state = Mutex::new(Session::{ answers: Mutex::new(vault_service::ApprovalInbox::new()),
     catalog, settings, runtime: vault_service::VaultSession::{ current: Some(vault), generation: 0L, idle_generation: 0L,
       last_activity_us: clock_monotonic_us() - idle_us }, access: [], capture: None, capture_generation: 0L, capture_cancel: -1, pending_import: None,
   })
@@ -443,7 +443,7 @@ test "native 1PUX import preserves attachment bytes and skips Trash duplicates" 
     auth_method: Some("openai-codex-oauth"), name: item.name, url: "https://example.test/",
     tags: [], fields: [FieldDraft::{ key: "access_token", kind: "token", label: "Access Token", value: .Text("synthetic OAuth fixture") }],
   }
-  let session = Session::{
+  let session = Session::{ answers: Mutex::new(vault_service::ApprovalInbox::new()),
     catalog, settings: desktop_defaults(), runtime: vault_service::VaultSession::new(), access: [],
     capture: Some(connected), capture_generation: 0L, capture_cancel: -1, pending_import: None,
   }

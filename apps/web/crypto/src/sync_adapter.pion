@@ -49,7 +49,7 @@ fn sync_outcome(request : json::JsonValue) -> Result[service::SyncResult, String
 
 pub extern "C" fn advance_web_sync(input : Ptr, size : Int) -> Ptr = "advance_web_sync" {
   let body = bytes_from_ptr(input, size).to_string()
-  ptr_free(input)
+  free_input(input, size)
   let request = match json::parse(body) { Ok(value) => value; Err(_) => return response(Err("Invalid synchronization result")) }
   response(web_sync.with_lock(fn(state : WebSync) -> Result[Bytes, String] {
     if text(request, "kind") == "begin" {
@@ -61,7 +61,7 @@ pub extern "C" fn advance_web_sync(input : Ptr, size : Int) -> Ptr = "advance_we
 
 pub extern "C" fn vault_sync_requires_blob(input : Ptr, size : Int) -> Ptr = "vault_sync_requires_blob" {
   let body = bytes_from_ptr(input, size).to_string()
-  ptr_free(input)
+  free_input(input, size)
   let request = match json::parse(body) {
     Ok(value) => value
     Err(_) => return response(Err("Invalid browser blob availability")),

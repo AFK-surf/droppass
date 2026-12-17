@@ -3,10 +3,10 @@ import "droppass_core" as core
 import "fs"
 import "json"
 
-fn verify_release_archive(world : World, argv : Array[String]) -> Result[Unit, String] {
-  if argv.length() != 5 { return Err("Usage: droppass verify-release MANIFEST SIGNATURE ARCHIVE") }
+fn verify_release_archive(world : World, argv : Array[String]) -> Result[Unit, CliError] {
+  if argv.length() != 5 { return Err(cli_error("Usage: droppass verify-release MANIFEST SIGNATURE ARCHIVE")) }
   guard fs::read_file(world, argv[2]) is Ok(manifest) && fs::read_file(world, argv[3]) is Ok(signature) &&
-    core::verify_release_manifest(manifest, signature) else { return Err("Droppass release signature did not verify") }
+    core::verify_release_manifest(manifest, signature) else { return Err(cli_error("Droppass release signature did not verify")) }
   let path = argv[4]
   let parts = path.replace("\\", "/").split("/")
   let name = parts[parts.length() - 1]
@@ -15,9 +15,9 @@ fn verify_release_archive(world : World, argv : Array[String]) -> Result[Unit, S
     json::obj_get(archives, name) is Some(asset) &&
     json::obj_get(asset, "sha256") is Some(.JStr(expected)) &&
     json::obj_get(asset, "size") is Some(.JInt(size)) && size > 0L else {
-    return Err("Archive is absent from the signed Droppass manifest")
+    return Err(cli_error("Archive is absent from the signed Droppass manifest"))
   }
-  guard fs::open_read(world, path) is Ok(file) else { return Err("Cannot open release archive") }
+  guard fs::open_read(world, path) is Ok(file) else { return Err(cli_error("Cannot open release archive")) }
   let hash = crypto::Sha256::new()
   let mut received = 0L
   let mut failed = false
@@ -34,7 +34,7 @@ fn verify_release_archive(world : World, argv : Array[String]) -> Result[Unit, S
   }
   let closed = fs::close(world, file)
   if failed || closed.is_err() || received != size || hash.finalize_hex() != expected {
-    return Err("Droppass archive checksum mismatch")
+    return Err(cli_error("Droppass archive checksum mismatch"))
   }
   print_line(world, "Verified " + name)
 }

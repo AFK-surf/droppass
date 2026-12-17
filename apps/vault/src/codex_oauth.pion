@@ -226,16 +226,18 @@ fn codex_callback_read_head(
   Err("Codex callback expired or exceeded the request head limit")
 }
 
-fn codex_listen_for_code(world : World, listener : Int, state : String, timeout_ms : Int, stop~ : Int = -1) -> Result[String, String] {
+let CODEX_CALLBACK_READ_TIMEOUT_MS : Int = 5000
+
+fn codex_listen_for_code(world : World, listener : Int, state : String, timeout_ms : Int, stop~ : Int = -1, read_ms~ : Int = CODEX_CALLBACK_READ_TIMEOUT_MS) -> Result[String, String] {
   let deadline = clock_monotonic_us() + timeout_ms.to_int64() * 1000L
   let poller = net::poller_new(world)?
-  let result = codex_accept_code(world, poller, listener, state, deadline, stop)
+  let result = codex_accept_code(world, poller, listener, state, deadline, stop, read_ms)
   net::poller_close(world, poller)
   result
 }
 
 fn codex_accept_code(
-  world : World, poller : net::Poller, listener : Int, state : String, deadline : Int64, stop : Int,
+  world : World, poller : net::Poller, listener : Int, state : String, deadline : Int64, stop : Int, read_ms : Int,
 ) -> Result[String, String] {
   if !tcp_set_nonblock(world, listener, true) || !net::poller_add(world, poller, listener, net::EV_READ) {
     return Err("Could not watch the Codex loopback listener")
@@ -244,7 +246,8 @@ fn codex_accept_code(
   while codex_callback_wait(world, poller, deadline, stop) {
     match net::tcp_accept_nb_result(world, listener) {
       .Accepted(fd) => {
-        let result = codex_callback_read(world, fd, state, deadline, stop)
+        let end = clock_monotonic_us() + read_ms.to_int64() * 1000L
+        let result = codex_callback_read(world, fd, state, if end < deadline { end } else { deadline }, stop)
         let response = if result is Ok(_) {
           http::HttpResponse::{ status: 200, status_text: "OK", content_type: "text/plain; charset=utf-8",
             body: "Authorization received. You can return to Droppass." }

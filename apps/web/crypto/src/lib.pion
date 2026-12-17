@@ -38,7 +38,13 @@ fn response(result : Result[Bytes, String]) -> Ptr {
   ptr_write_i32(pointer, 0L, status)
   ptr_write_i32(pointer, 4L, size)
   bytes_copy_to_ptr(payload, 0, ptr_offset(pointer, 8L), size)
+  core::zero_bytes(payload)
   pointer
+}
+
+fn free_input(input : Ptr, size : Int) -> Unit {
+  for offset in 0 ..< size { ptr_write_u8(input, offset.to_int64(), 0) }
+  ptr_free(input)
 }
 
 fn create(input : Bytes) -> Result[Bytes, String] {
@@ -50,16 +56,25 @@ fn create(input : Bytes) -> Result[Bytes, String] {
   let salt = input.slice(salt_start, nonce_start)
   let nonce = input.slice(nonce_start, password_start)
   let password = input.slice(password_start, input.length()).to_string()
-  let id = core::vault_id_for_seed(seed)?
-  let (keys, bootstrap) = core::create_bootstrap(id, seed, password, salt, nonce)?
+  let id = match core::vault_id_for_seed(seed) {
+    Ok(value) => value
+    Err(error) => { core::zero_bytes(seed); return Err(error) }
+  }
+  let created = core::create_bootstrap(id, seed, password, salt, nonce)
+  core::zero_bytes(seed)
+  let (keys, bootstrap) = created?
   let credential = activate_vault(id, keys)?
-  Ok(credential.concat(bootstrap))
+  let result = credential.concat(bootstrap)
+  core::zero_bytes(credential)
+  Ok(result)
 }
 
 pub extern "C" fn create_vault(input : Ptr, size : Int) -> Ptr = "create_vault" {
   let bytes = bytes_from_ptr(input, size)
-  ptr_free(input)
-  response(create(bytes))
+  free_input(input, size)
+  let result = create(bytes)
+  core::zero_bytes(bytes)
+  response(result)
 }
 
 fn activate_vault(id : String, keys : core::VaultKeys) -> Result[Bytes, String] {
@@ -69,26 +84,29 @@ fn activate_vault(id : String, keys : core::VaultKeys) -> Result[Bytes, String] 
   }
   let vault = BrowserVault::{ id, keys, bearer: base64::encode(bearer), cloud: false, sync_error: "" }
   staged_vault.with_lock(fn(staging : BrowserVaultStaging) { staging.candidate = Some(vault) })
-  Ok(id.to_bytes().concat(bearer))
+  let credential = id.to_bytes().concat(bearer)
+  core::zero_bytes(bearer)
+  Ok(credential)
 }
 
 fn unlock(input : Ptr, size : Int, remote : Bool) -> Ptr {
   let id_size = service::ID_RANDOM_BYTES * 2
   let header = 4 + id_size
   if size < header {
-    ptr_free(input)
+    free_input(input, size)
     return response(Err("Invalid unlock request"))
   }
   let bootstrap_size = ptr_read_i32(input, 0L)
   if bootstrap_size < 0 || bootstrap_size > size - header {
-    ptr_free(input)
+    free_input(input, size)
     return response(Err("Invalid unlock request"))
   }
   let expected = bytes_from_ptr(ptr_offset(input, 4L), id_size).to_string()
   let bytes = bytes_from_ptr(ptr_offset(input, header.to_int64()), size - header)
-  ptr_free(input)
+  free_input(input, size)
   let bootstrap = bytes.slice(0, bootstrap_size)
   let password = bytes.slice(bootstrap_size, bytes.length()).to_string()
+  core::zero_bytes(bytes)
   response(match service::open_known_bootstrap(bootstrap, password, expected, remote) {
     Ok((id, keys)) => activate_vault(id, keys)
     Err(message) => Err(message)

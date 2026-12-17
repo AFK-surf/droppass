@@ -1,5 +1,6 @@
 import "droppass_core" as core
 import "crypto"
+import "os"
 import "fs"
 import "droppass_local_ipc" as ipc
 import "ui"
@@ -201,10 +202,11 @@ test "remote CLI approval returns a vault-authenticated secret and reuses the lo
     let (connected, _, connect_error) = cli_result(world, connect, "remote connect")
     debug_assert(connected == 0, connect_error)
     let remote = cli_start(world, binary, cli, ["get", "--id", item, "--fields", "password", "--json"])
+    let expected_device = approval_device(match os::hostname(world) { Ok(name) => name; Err(_) => "Remote device" })
     let mut request_id = ""
     wait_for_sync_event(world, worker, "Remote CLI approval window requested", fn(event) {
       if event is .Prompt(prompt) {
-        debug_assert(prompt.agent == "Remote Fixture CLI" && prompt.remote && prompt.caller_pid == -1 && prompt.device_name == "Cloud relay", "remote From identity")
+        debug_assert(prompt.agent == "Remote Fixture CLI" && prompt.remote && prompt.caller_pid == -1 && prompt.device_name == expected_device, "remote From identity")
         request_id = prompt.request_id
         return true
       }

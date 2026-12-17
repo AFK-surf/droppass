@@ -95,7 +95,7 @@ fn unlock_bootstrap(bytes : Bytes, password : String, remote_id : Option[String]
 }
 
 fn validate_vault(vault : UnlockedVault, value : cbor::CborValue) -> Result[UnlockedVault, String] {
-  let _ = open_signing_seed(vault, value)?
+  core::zero_bytes(open_signing_seed(vault, value)?)
   Ok(vault)
 }
 
@@ -363,7 +363,7 @@ fn export_attachment(
       }
       let data = read_field(world, dir, vault, entry, key)?
       let path = folder + "/" + name
-      let file = match fs::create_new(world, path) {
+      let file = match fs::open(world, path, fs::OpenOptions::{ ..fs::open_options(), read: false, write: true, create_new: true, mode: 0x180 }) {
         Ok(file) => file
         Err(error) => return Err(error.message)
       }

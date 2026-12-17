@@ -131,13 +131,15 @@ fn read_exact(fd : Int, stop : Int, size : Int) -> Result[Bytes, String] {
   Ok(data)
 }
 
-pub fn read_frame(world : World, fd : Int, stop : Int = NO_STOP) -> Result[Bytes, String] {
+pub let UNAUTHENTICATED_FRAME_MAX_BYTES : Int = 1048576
+
+pub fn read_frame(world : World, fd : Int, stop : Int = NO_STOP, max_bytes~ : Int = 0) -> Result[Bytes, String] {
   let _ = world
   let header = read_exact(fd, stop, FRAME_HEADER_BYTES)?
   let mut size : Int64 = 0L
   for i in 0 ..< FRAME_HEADER_BYTES { size = (size << 8) | header[i].to_int().to_int64() }
   let length = size.to_int()
-  if length <= 0 || length.to_int64() != size {
+  if length <= 0 || length.to_int64() != size || (max_bytes > 0 && length > max_bytes) {
     return Err("Invalid local message length")
   }
   if length <= fs::CHUNK { return read_exact(fd, stop, length) }
@@ -209,4 +211,20 @@ extern "C" fn c_peer_pid(fd : Int) -> Int = "droppass_peer_pid"
 pub fn peer_pid(world : World, fd : Int) -> Int {
   let _ = world
   c_peer_pid(fd)
+}
+
+test "hardening same user IPC rejects excess length before payload" (world : World) {
+  guard fs::create_temp_dir(world, "", "dp-*") is Ok(dir) else { panic("private directory") }
+  guard listen_local(world, dir) is Ok(listener) else { panic("listen") }
+  guard connect_local(world, dir) is Ok(client) else { panic("same user connect") }
+  guard accept_local(world, listener) is Some(server) else { panic("same user accept") }
+  let header = Bytes::new(4)
+  header[1] = 16 as Byte
+  header[3] = 1 as Byte
+  debug_assert(write_exact(client, NO_STOP, header) is Ok(_), "header only")
+  close_peer(world, client)
+  debug_assert(receive_message(world, server, max_bytes=UNAUTHENTICATED_FRAME_MAX_BYTES) is Err("Invalid local message length"), "reject header before EOF")
+  close_peer(world, server)
+  close_listener(world, listener)
+  let _ = fs::remove_all(world, dir)
 }

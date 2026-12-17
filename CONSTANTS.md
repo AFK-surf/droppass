@@ -164,6 +164,22 @@ register. Repeated uses of the same setting in one file share a row.
 | `apps/vault/src/sync_store.pion` | `LIMIT 1` | Select the next durable outbox operation in order. |
 | `apps/vault/src/sync_wire.pion` | `SYNC_HTTP_TIMEOUT_MS 15000` | Inherited desktop HTTP and handshake deadline. |
 | `apps/vault/src/sync_wire.pion` | `max_body_bytes 2147483647L` | Pion Bytes' signed indexing range in place of fetch's implicit body cap. |
+| `packages/vault_service/src/metadata_browse_test.pion` | `limit 0` | Exercise all matching records without pagination in the historical preview fixture. |
+| `packages/core/src/crypto.pion` | `MIN_KDF_MEMORY_KIB 8192` | Match relay Argon2id policy during bootstrap decoding and derivation. Output must be the 32-byte AES key size. |
+| `packages/core/src/crypto.pion` | `MAX_KDF_MEMORY_KIB 1048576` | Match relay Argon2id policy during bootstrap decoding and derivation. Output must be the 32-byte AES key size. |
+| `packages/core/src/crypto.pion` | `MIN_KDF_PASSES 1` | Match relay Argon2id policy during bootstrap decoding and derivation. Output must be the 32-byte AES key size. |
+| `packages/core/src/crypto.pion` | `MAX_KDF_PASSES 32` | Match relay Argon2id policy during bootstrap decoding and derivation. Output must be the 32-byte AES key size. |
+| `packages/core/src/crypto.pion` | `MIN_KDF_LANES 1` | Match relay Argon2id policy during bootstrap decoding and derivation. Output must be the 32-byte AES key size. |
+| `packages/core/src/crypto.pion` | `MAX_KDF_LANES 16` | Match relay Argon2id policy during bootstrap decoding and derivation. Output must be the 32-byte AES key size. |
+| `packages/core/src/remote_wire.pion` | `REMOTE_APPROVAL_CLOCK_SKEW_SECONDS 30UL` | Accept a signed deadline up to 150 seconds ahead while rejecting expired requests. |
+| `packages/local_ipc/src/unix.pion` | `UNAUTHENTICATED_FRAME_MAX_BYTES 1048576` | Limit handshake and signed request frames before reading their payload. Authenticated replies can carry larger attachments. |
+| `apps/vault/src/browser_capture.pion` | `CAPTURE_MAX_BYTES 16777216` | Bound per-peer capture storage and parallel candidates while the host waits for Save or Cancel. |
+| `apps/vault/src/browser_capture.pion` | `CAPTURE_MAX_CONNECTIONS 16` | Bound per-peer capture storage and parallel candidates while the host waits for Save or Cancel. |
+| `apps/vault/src/browser_capture.pion` | `child_terminate 0` | Request immediate shutdown and use the process library’s bounded kill and reap fallback before removing the private profile. |
+| `apps/vault/src/codex_oauth.pion` | `CODEX_CALLBACK_READ_TIMEOUT_MS 5000` | Limit each preconnected socket within the overall authorization window. |
+| `apps/vault/src/sync_events.pion` | `SYNC_WS_PING_MS 30000` | Send a masked Ping after 30 seconds of inactivity. |
+| `apps/vault/src/sync_events.pion` | `SYNC_WS_PONG_TIMEOUT_MS 10000` | Reconnect after 10 seconds without data following a Ping. |
+| `apps/vault/src/store.pion` | `mode 0600` | Create exports exclusively with owner-only read and write permissions on Unix. |
 | `packages/core/src/remote_wire.pion` | `REMOTE_APPROVAL_SECONDS 120UL` | Legacy approval lifetime used to sign expiry. |
 | `packages/vault_service/src/timing.pion` | `DEFAULT_TIMEOUT_MINUTES 5` | Existing desktop auto-lock preference. |
 | `packages/core/src/local_wire.pion` | `VAULT_RECONNECT_MS 1000L` | The existing reconnect delay shared by desktop and browser sync and CLI remote receive. The signed deadline bounds the CLI loop. |

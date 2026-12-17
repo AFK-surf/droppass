@@ -10,6 +10,7 @@ import "proc"
 extern "C" fn unix_seconds() -> Int64 = "droppass_unix_seconds"
 
 struct Session {
+  answers : Mutex[vault_service::ApprovalInbox[DecisionMailbox]]
   mut catalog : VaultCatalog
   mut settings : DesktopSettings
   runtime : vault_service::VaultSession[UnlockedVault]
@@ -198,6 +199,7 @@ pub enum Decision {
 }
 
 struct DecisionMailbox {
+  answered : Bool
   channel : Channel[Decision]
   reader : Int
   writer : Int
@@ -244,6 +246,7 @@ fn installed_session(
   let grants = load_grants(world, dir, vault)?
   let synced = sync_server_for(world, dir)?.is_some()
   let items = item_summaries(world, dir, vault)?
+  cancel_pending_approvals(world, session.answers, emit)
   discard_capture(world, session)
   session.pending_import = None
   session.runtime.install(vault, clock_monotonic_us())
@@ -279,7 +282,23 @@ fn discard_capture(world : World, session : Session) -> Unit {
   }
 }
 
+// Called with state held. Notify before releasing answers so the waiter
+// cannot close and reuse its descriptors while cancellation is in flight.
+fn cancel_pending_approvals(
+  world : World, answers : Mutex[vault_service::ApprovalInbox[DecisionMailbox]], emit : (AppEvent) -> Unit,
+) -> Unit {
+  answers.with_lock(fn(boxes : vault_service::ApprovalInbox[DecisionMailbox]) -> Unit {
+    for entry in boxes.drain() {
+      let mailbox = entry.1
+      mailbox.channel.close()
+      let _ = ipc::notify(world, mailbox.writer)
+      emit(.Finished(entry.0))
+    }
+  })
+}
+
 fn clear_session(world : World, session : Session, emit : (AppEvent) -> Unit) -> Unit {
+  cancel_pending_approvals(world, session.answers, emit)
   discard_capture(world, session)
   session.pending_import = None
   emit(.ImportChanged(.Choose))
@@ -606,7 +625,7 @@ fn read_approved(
   world : World, dir : String, vault : UnlockedVault, item : core::SecretEntry, fields : Array[String],
 ) -> Result[cbor::CborValue, String] {
   if fields.length() == 0 {
-    return Ok(core::entry_value(core::SecretEntry::{ ..item, fields: vault_service::public_item_fields(item.fields) }, include_extensions=false))
+    return Ok(core::entry_value(core::SecretEntry::{ ..item, fields: vault_service::agent_metadata_fields(item.fields) }, include_extensions=false))
   }
   let mut result : Array[cbor::CborValue] = []
   for field in fields { result.push(.Array([.Text(field), .Bytes(read_field(world, dir, vault, item, field)?)])) }
@@ -622,6 +641,14 @@ fn native_browse_page(id : String, entries : Array[core::SecretEntry], query : c
   let catalog = browse_catalog_json()
   let (total, page) = vault_service::browse_records(entries, query, access, fn(entry) { vault_service::describe_browse_record(entry, catalog) })
   Ok(encode(core::metadata_page_value(id, total, page))?.to_imm())
+}
+
+fn approval_device(device : String) -> String {
+  if device.trim() == "" { "Cloud relay" } else { device }
+}
+
+test "hardening signed device" {
+  debug_assert(approval_device("Office") == "Office" && approval_device("  ") == "Cloud relay", "signed device")
 }
 
 fn begin_request(
@@ -653,7 +680,7 @@ fn begin_request(
     }
   }
   let (request_id, device_name) = match remote {
-    Some((id, _)) => (id, "Cloud relay")
+    Some((id, device)) => (id, approval_device(device))
     None => (random_id(world)?, match os::hostname(world) { Ok(name) => name; Err(_) => "This device" }),
   }
   let caller_executable = if peer <= 0 { "" }
@@ -765,7 +792,7 @@ fn complete_request(
 }
 
 fn receive_request(world : World, fd : Int, stop : Int) -> Result[(String, core::LocalRequest), String] {
-  let (hello, keys) = ipc::receive_message(world, fd, stop=stop)?
+  let (hello, keys) = ipc::receive_message(world, fd, stop=stop, max_bytes=ipc::UNAUTHENTICATED_FRAME_MAX_BYTES)?
   if hello != "handshake" || keys.length() != 1 { return Err("Invalid handshake") }
   let public_key = match keys[0] {
     .Bytes(key) => key
@@ -774,7 +801,7 @@ fn receive_request(world : World, fd : Int, stop : Int) -> Result[(String, core:
   if public_key.length() != core::AGENT_KEY_BYTES { return Err("Invalid agent public key") }
   let challenge = random_bytes(world, core::LOCAL_CHALLENGE_BYTES)?
   ipc::send_message(world, fd, "handshake_ack", [.Bytes(challenge)], stop=stop)?
-  let (kind, values) = ipc::receive_message(world, fd, stop=stop)?
+  let (kind, values) = ipc::receive_message(world, fd, stop=stop, max_bytes=ipc::UNAUTHENTICATED_FRAME_MAX_BYTES)?
   if kind != "request" || values.length() != 2 { return Err("Invalid signed request") }
   match (values[0], values[1]) {
     (.Bytes(data), .Bytes(signature)) => match core::verify_local_request(challenge, data, signature, public_key) {
@@ -795,7 +822,10 @@ fn send_decision(world : World, pending : Mutex[vault_service::ApprovalInbox[Dec
     // notification by this same lock, so a descriptor cannot be reused here.
     match boxes.take(id) {
       Some(mailbox) => {
-        mailbox.channel.send(decision) && ipc::notify(world, mailbox.writer)
+        // Keep the ID reserved until the waiter finishes, including the
+        // interval between forwarding the answer and reacquiring state.
+        let _ = boxes.offer(id, DecisionMailbox::{ ..mailbox, answered: true, create_epoch: None })
+        mailbox.answered || (mailbox.channel.send(decision) && ipc::notify(world, mailbox.writer))
       }
       None => true
     }
@@ -822,22 +852,28 @@ fn request_approval(
   approval : Approval, events : ui::WorkerCtx[AppCommand, AppEvent],
 ) -> Result[ImmBytes, String] {
   let (reader, writer) = ipc::signal_pipe(world)?
-  let mailbox = DecisionMailbox::{ channel: Channel::new(), reader, writer,
+  let mailbox = DecisionMailbox::{ answered: false, channel: Channel::new(), reader, writer,
     create_epoch: if approval.create_hint.is_some() { Some(approval.epoch) } else { None } }
   let id = approval.pending.request_id
-  let registered = pending.with_lock(fn(boxes : vault_service::ApprovalInbox[DecisionMailbox]) -> Bool {
-    boxes.offer(id, mailbox)
-  })
-  let reply = if registered {
+  let registered = state.with_lock(fn(session : Session) -> Bool {
+    if session.runtime.generation != approval.epoch { return false }
+    if !pending.with_lock(fn(boxes : vault_service::ApprovalInbox[DecisionMailbox]) { boxes.offer(id, mailbox) }) { return false }
     match approval.create_hint {
       Some((provider, name)) => events.emit(.CreateRequested(id, provider, name))
       None => events.emit(.Prompt(approval.pending)),
     }
+    true
+  })
+  let reply = if registered {
     let result = wait_for_approval(world, dir, fd, stop, state, mailbox, approval, events)
-    pending.with_lock(fn(boxes : vault_service::ApprovalInbox[DecisionMailbox]) -> Unit { let _ = boxes.take(id) })
-    events.emit(.Finished(id))
+    state.with_lock(fn(session : Session) -> Unit {
+      if session.runtime.generation == approval.epoch {
+        pending.with_lock(fn(boxes : vault_service::ApprovalInbox[DecisionMailbox]) -> Unit { let _ = boxes.take(id) })
+        events.emit(.Finished(id))
+      }
+    })
     result
-  } else { Err("Duplicate approval request") }
+  } else { Err("Duplicate or stale approval request") }
   mailbox.channel.close()
   ipc::close_peer(world, reader)
   ipc::close_peer(world, writer)

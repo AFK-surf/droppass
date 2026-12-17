@@ -14,7 +14,11 @@ pub fn requested_item(operation : core::LocalOperation) -> Option[RequestedItem]
       let canonical : Array[String] = []
       for field in fields { canonical.push(field) }
       canonical.sort()
-      Some(RequestedItem::{ filter, by_id: true, fields: canonical })
+      let unique : Array[String] = []
+      for field in canonical {
+        if unique.length() == 0 || unique[unique.length() - 1] != field { unique.push(field) }
+      }
+      Some(RequestedItem::{ filter, by_id: true, fields: unique })
     }
   }
 }
@@ -196,4 +200,11 @@ pub fn edit_grants(records : Array[core::AuthorizationRecord], change : GrantCha
     }
   }
   updated
+}
+
+test "hardening approval boundaries" {
+  debug_assert(remote_approval_live(235UL, 100L) && remote_approval_live(250UL, 100L), "clock skew")
+  debug_assert(!remote_approval_live(255UL, 100L) && !remote_approval_live(100UL, 100L), "expiry")
+  guard requested_item(.Blob("item", ["b", "a", "b"])) is Some(item) else { panic("item") }
+  debug_assert(item.fields.join(",") == "a,b", "unique canonical scope")
 }

@@ -38,3 +38,21 @@ test "an agent signature binds the request to a socket challenge" {
     }
   }
 }
+
+test "hardening password previews are independent of bytes and length" {
+  debug_assert(password_preview("") == "", "empty")
+  for value in ["短", "密碼🔑秘密令牌", "abcdefg1234"] {
+    debug_assert(password_preview(value) == "••••••••", "opaque preview")
+  }
+}
+
+test "hardening bound Argon2 before allocation" {
+  let valid = VaultKdf::{ memory_kib: 8192, passes: 1, lanes: 1, output_bytes: 32 }
+  for bad in [VaultKdf::{ ..valid, memory_kib: 4096 }, VaultKdf::{ ..valid, memory_kib: 2097152 },
+              VaultKdf::{ ..valid, passes: 64 }, VaultKdf::{ ..valid, lanes: 32 }, VaultKdf::{ ..valid, output_bytes: 16 }] {
+    debug_assert(vault_kdf_from_value(vault_kdf_value(bad)) is Err(.InvalidFormat), "wire bounds")
+    debug_assert(derive_vault_keys("test".to_bytes(), Bytes::new(16), bad) is Err(.InvalidFormat), "direct bounds")
+  }
+  debug_assert(vault_kdf_from_value(vault_kdf_value(valid)) is Ok(_), "fixture")
+  debug_assert(derive_vault_keys("test".to_bytes(), Bytes::new(16), valid) is Ok(_), "fixture derivation")
+}

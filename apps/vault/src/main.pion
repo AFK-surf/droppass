@@ -17,14 +17,14 @@ fn with_local_app(
   let catalog = load_catalog(world, dir)?
   let settings = load_settings(world, dir)?
   let listener = ipc::listen_local(world, dir)?
-  let state = Mutex::new(Session::{ catalog, settings, runtime: vault_service::VaultSession::new(), access: [], capture: None, capture_generation: 0L, capture_cancel: -1, pending_import: None })
+  let answers : Mutex[vault_service::ApprovalInbox[DecisionMailbox]] = Mutex::new(vault_service::ApprovalInbox::new())
+  let state = Mutex::new(Session::{ answers, catalog, settings, runtime: vault_service::VaultSession::new(), access: [], capture: None, capture_generation: 0L, capture_cancel: -1, pending_import: None })
   let provider_pending = Mutex::new(ProviderPending::{ active: false })
   let update_stop : Channel[Unit] = Channel::new()
   let lock_changed : Channel[Unit] = Channel::new()
   let sync_changed : Channel[Unit] = Channel::new()
   let sync_stream : Mutex[ActiveSyncStream] = Mutex::new(ActiveSyncStream::{ waker: None })
   let remote_requests : Channel[(ActiveSync, String)] = Channel::new()
-  let answers : Mutex[vault_service::ApprovalInbox[DecisionMailbox]] = Mutex::new(vault_service::ApprovalInbox::new())
   let (worker, ctx) : (ui::Worker[AppCommand, AppEvent], ui::WorkerCtx[AppCommand, AppEvent]) = ui::Worker::pair()
   scope(world, fn(tasks : Scope) -> Unit {
     spawn(tasks, fn() -> Unit {
@@ -207,9 +207,7 @@ fn with_local_app(
     remote_requests.close()
     state.with_lock(fn(session : Session) -> Unit {
       session.runtime.generation += 1L
-      answers.with_lock(fn(boxes : vault_service::ApprovalInbox[DecisionMailbox]) -> Unit {
-        for entry in boxes.drain() { entry.1.channel.close() }
-      })
+      cancel_pending_approvals(world, answers, fn(_event : AppEvent) { () })
     })
     wake_sync_stream(world, sync_stream)
     ipc::stop_local(world, listener)

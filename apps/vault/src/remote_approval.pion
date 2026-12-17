@@ -66,7 +66,9 @@ fn handle_remote_request(
     if session.runtime.generation != target.epoch { return Err("Remote approval is no longer current") }
     let vault = match session.runtime.current { Some(vault) => vault; None => return Err("Vault is locked") }
     let seed = read_remote_signing_seed(world, target.dir, vault)?
-    let plain = match core::open_remote_packet(vault.id, id, expires, seed, encrypted) {
+    let opened = core::open_remote_packet(vault.id, id, expires, seed, encrypted)
+    core::zero_bytes(seed)
+    let plain = match opened {
       Ok(bytes) => bytes
       Err(_) => return Err("Could not authenticate the encrypted remote request"),
     }
@@ -100,9 +102,23 @@ fn handle_remote_request(
   let encoded = state.with_lock(fn(session : Session) -> Result[Bytes, String] {
     if session.runtime.generation != target.epoch || !remote_request_live(signed.expires_at) { return Err("Remote approval is no longer current") }
     let vault = match session.runtime.current { Some(vault) => vault; None => return Err("Vault is locked") }
+    let nonce = random_bytes(world, core::RECORD_NONCE_BYTES)?
     let seed = read_remote_signing_seed(world, target.dir, vault)?
-    let envelope = match core::seal_remote_response(signed, packet.transcript, packet.signature, seed, plain,
-      random_bytes(world, 32)?, random_bytes(world, 32)?, random_bytes(world, core::RECORD_NONCE_BYTES)?) {
+    let random = random_bytes(world, 64)
+    let result = match random {
+      Ok(bytes) => {
+        let kem = bytes.slice(0, 32)
+        let secret = bytes.slice(32, 64)
+        core::zero_bytes(bytes)
+        let sealed = core::seal_remote_response(signed, packet.transcript, packet.signature, seed, plain, kem, secret, nonce)
+        core::zero_bytes(kem)
+        core::zero_bytes(secret)
+        sealed
+      }
+      Err(error) => { core::zero_bytes(seed); return Err(error) }
+    }
+    core::zero_bytes(seed)
+    let envelope = match result {
       Ok(value) => value
       Err(_) => return Err("Could not sign and encrypt remote approval"),
     }
@@ -110,7 +126,9 @@ fn handle_remote_request(
       Ok(bytes) => Ok(bytes)
       Err(_) => Err("Could not encode signed remote approval"),
     }
-  })?
+  })
+  core::zero_bytes(plain)
+  let encoded = encoded?
   let _ = remote_round_trip(world, target.client, "PUT", path + "/response",
     Some(.JObj([json::field("packet", .JStr(base64::encode(encoded)))])))?
   Ok(())
@@ -141,13 +159,13 @@ fn wait_for_remote_decision(
 ) -> Result[ImmBytes, String] {
   if !remote_request_live(expiry) { return Err("Remote approval expired") }
   let (reader, writer) = ipc::signal_pipe(world)?
-  let mailbox = DecisionMailbox::{ channel: Channel::new(), reader, writer, create_epoch: None }
+  let mailbox = DecisionMailbox::{ answered: false, channel: Channel::new(), reader, writer, create_epoch: None }
   let id = approval.pending.request_id
   let registered = state.with_lock(fn(session : Session) -> Bool {
     if session.runtime.generation != approval.epoch || !remote_request_live(expiry) { return false }
-    pending.with_lock(fn(boxes : vault_service::ApprovalInbox[DecisionMailbox]) -> Bool {
-      boxes.offer(id, mailbox)
-    })
+    if !pending.with_lock(fn(boxes : vault_service::ApprovalInbox[DecisionMailbox]) { boxes.offer(id, mailbox) }) { return false }
+    events.emit(.Prompt(approval.pending))
+    true
   })
   if !registered {
     mailbox.channel.close()
@@ -155,12 +173,15 @@ fn wait_for_remote_decision(
     ipc::close_peer(world, writer)
     return Err("Remote approval is no longer current")
   }
-  events.emit(.Prompt(approval.pending))
   let seconds = (expiry as Int64) - unix_seconds()
   let remaining = if seconds > 0L { seconds * 1000L } else { 0L }
   let decision = mailbox.channel.recv_timeout(remaining)
-  pending.with_lock(fn(boxes : vault_service::ApprovalInbox[DecisionMailbox]) -> Unit { let _ = boxes.take(id) })
-  events.emit(.Finished(id))
+  state.with_lock(fn(session : Session) -> Unit {
+    if session.runtime.generation == approval.epoch {
+      pending.with_lock(fn(boxes : vault_service::ApprovalInbox[DecisionMailbox]) -> Unit { let _ = boxes.take(id) })
+      events.emit(.Finished(id))
+    }
+  })
   mailbox.channel.close()
   ipc::close_peer(world, reader)
   ipc::close_peer(world, writer)
