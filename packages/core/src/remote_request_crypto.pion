@@ -12,7 +12,11 @@ fn derive_vault_recipient(seed : Bytes) -> Result[mlkem768::X25519MlKem768Client
   let x25519_secret = Bytes::new(32)
   derived.blit_to(mlkem_seed, 0, 0, mlkem_seed.length())
   derived.blit_to(x25519_secret, mlkem_seed.length(), 0, x25519_secret.length())
-  match mlkem768::x25519_mlkem768_client_keygen(mlkem_seed, x25519_secret) {
+  zero_bytes(derived)
+  let generated = mlkem768::x25519_mlkem768_client_keygen(mlkem_seed, x25519_secret)
+  zero_bytes(mlkem_seed)
+  zero_bytes(x25519_secret)
+  match generated {
     Ok(pair) => Ok(pair)
     Err(_) => Err(.InvalidMessage),
   }
@@ -20,11 +24,15 @@ fn derive_vault_recipient(seed : Bytes) -> Result[mlkem768::X25519MlKem768Client
 
 pub fn vault_request_descriptor(seed : Bytes) -> Result[Bytes, LocalWireError] {
   let (public_key, private_key) = generate_agent_identity(seed)?
-  let recipient = derive_vault_recipient(seed)?
+  let recipient = match derive_vault_recipient(seed) {
+    Ok(value) => value
+    Err(error) => { zero_bytes(private_key); return Err(error) }
+  }
   let result = match mldsa87::sign_deterministic(recipient.share, private_key, ctx="droppass/vault-request-kem/v1".to_bytes()) {
     Ok(signature) => local_wire_encode(.Array([.Bytes(public_key), .Bytes(recipient.share), .Bytes(signature)]))
     Err(_) => Err(.InvalidSignature),
   }
+  zero_bytes(private_key)
   recipient.zeroize()
   result
 }
@@ -66,8 +74,12 @@ pub fn seal_remote_packet(
     Ok(result) => result
     Err(_) => return Err(.InvalidMessage),
   }
-  let key = remote_request_key(encapsulated.shared_secret, aad)?
-  match crypto::aes256_gcm_seal(key, nonce, aad, packet) {
+  let derived = remote_request_key(encapsulated.shared_secret, aad)
+  zero_bytes(encapsulated.shared_secret)
+  let key = derived?
+  let result = crypto::aes256_gcm_seal(key, nonce, aad, packet)
+  zero_bytes(key)
+  match result {
     Ok(ciphertext) => local_wire_encode(.Array([.Bytes(encapsulated.share), .Bytes(nonce), .Bytes(ciphertext)]))
     Err(_) => Err(.InvalidMessage),
   }
@@ -90,8 +102,12 @@ pub fn open_remote_packet(
     Ok(secret) => secret
     Err(_) => return Err(.InvalidMessage),
   }
-  let key = remote_request_key(shared, aad)?
-  match crypto::aes256_gcm_open(key, nonce, aad, ciphertext) {
+  let derived = remote_request_key(shared, aad)
+  zero_bytes(shared)
+  let key = derived?
+  let result = crypto::aes256_gcm_open(key, nonce, aad, ciphertext)
+  zero_bytes(key)
+  match result {
     Ok(packet) => Ok(packet)
     Err(_) => Err(.InvalidSignature),
   }

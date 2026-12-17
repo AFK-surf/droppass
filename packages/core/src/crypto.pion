@@ -7,6 +7,17 @@ pub let RECORD_NONCE_BYTES : Int = 12
 let AES_KEY_BYTES : Int = 32
 let STORAGE_FORMAT : UInt64 = 1UL
 
+pub let MIN_KDF_MEMORY_KIB : Int = 8192
+pub let MAX_KDF_MEMORY_KIB : Int = 1048576
+pub let MIN_KDF_PASSES : Int = 1
+pub let MAX_KDF_PASSES : Int = 32
+pub let MIN_KDF_LANES : Int = 1
+pub let MAX_KDF_LANES : Int = 16
+
+pub fn zero_bytes(bytes : Bytes) -> Unit {
+  for index in 0 ..< bytes.length() { bytes[index] = 0 as Byte }
+}
+
 pub struct VaultKeys {
   priv metadata : ImmBytes
   priv blob : ImmBytes
@@ -43,7 +54,10 @@ fn subkey(root : Bytes, label : String) -> Result[Bytes, VaultError] {
 // The synchronization service receives a domain-separated credential,
 // never the vault synchronization key or the password.
 pub fn vault_sync_bearer(keys : VaultKeys, vault_id : String) -> Result[Bytes, VaultError] {
-  subkey(keys.sync.to_bytes(), "droppass/sync-auth/v1/" + vault_id)
+  let key = keys.sync.to_bytes()
+  let result = subkey(key, "droppass/sync-auth/v1/" + vault_id)
+  zero_bytes(key)
+  result
 }
 
 pub val struct VaultKdf {
@@ -75,11 +89,20 @@ fn kdf_int(value : cbor::CborValue) -> Result[Int, VaultError] {
   }
 }
 
+fn checked_kdf(kdf : VaultKdf) -> Result[VaultKdf, VaultError] {
+  if kdf.memory_kib < MIN_KDF_MEMORY_KIB || kdf.memory_kib > MAX_KDF_MEMORY_KIB ||
+     kdf.passes < MIN_KDF_PASSES || kdf.passes > MAX_KDF_PASSES ||
+     kdf.lanes < MIN_KDF_LANES || kdf.lanes > MAX_KDF_LANES || kdf.output_bytes != AES_KEY_BYTES {
+    return Err(.InvalidFormat)
+  }
+  Ok(kdf)
+}
+
 pub fn vault_kdf_from_value(value : cbor::CborValue) -> Result[VaultKdf, VaultError] {
   match value {
     .Array(values) => {
       if values.length() != 4 { return Err(.InvalidFormat) }
-      Ok(VaultKdf::{
+      checked_kdf(VaultKdf::{
         memory_kib: kdf_int(values[0])?, passes: kdf_int(values[1])?,
         lanes: kdf_int(values[2])?, output_bytes: kdf_int(values[3])?,
       })
@@ -89,16 +112,33 @@ pub fn vault_kdf_from_value(value : cbor::CborValue) -> Result[VaultKdf, VaultEr
 }
 
 pub fn derive_vault_keys(password : Bytes, salt : Bytes, kdf : VaultKdf) -> Result[VaultKeys, VaultError] {
-  if salt.length() != VAULT_SALT_BYTES || kdf.output_bytes != AES_KEY_BYTES { return Err(.InvalidFormat) }
+  if salt.length() != VAULT_SALT_BYTES { return Err(.InvalidFormat) }
+  let _ = checked_kdf(kdf)?
   let params = argon2::Params::new(kdf.memory_kib, kdf.passes, kdf.lanes, kdf.output_bytes)
   let root = match argon2::hash_raw(password, salt, .Argon2id, params) {
     Ok(key) => key
     Err(_) => return Err(.DerivationFailed)
   }
+  let result = expand_keys(root)
+  zero_bytes(root)
+  result
+}
+
+fn expand_keys(root : Bytes) -> Result[VaultKeys, VaultError] {
   let metadata = subkey(root, "droppass/metadata/v1")?
-  let blob = subkey(root, "droppass/blob/v1")?
-  let sync = subkey(root, "droppass/sync/v1")?
-  Ok(VaultKeys::{ metadata: metadata.to_imm(), blob: blob.to_imm(), sync: sync.to_imm() })
+  let blob = match subkey(root, "droppass/blob/v1") {
+    Ok(key) => key
+    Err(error) => { zero_bytes(metadata); return Err(error) }
+  }
+  let sync = match subkey(root, "droppass/sync/v1") {
+    Ok(key) => key
+    Err(error) => { zero_bytes(metadata); zero_bytes(blob); return Err(error) }
+  }
+  let keys = VaultKeys::{ metadata: metadata.to_imm(), blob: blob.to_imm(), sync: sync.to_imm() }
+  zero_bytes(metadata)
+  zero_bytes(blob)
+  zero_bytes(sync)
+  Ok(keys)
 }
 
 pub let VAULT_KEY_BUNDLE_BYTES : Int = AES_KEY_BYTES * 3
@@ -123,7 +163,11 @@ pub fn import_vault_keys(data : Bytes) -> Result[VaultKeys, VaultError] {
     blob[i] = data[AES_KEY_BYTES + i]
     sync[i] = data[AES_KEY_BYTES * 2 + i]
   }
-  Ok(VaultKeys::{ metadata: metadata.to_imm(), blob: blob.to_imm(), sync: sync.to_imm() })
+  let keys = VaultKeys::{ metadata: metadata.to_imm(), blob: blob.to_imm(), sync: sync.to_imm() }
+  zero_bytes(metadata)
+  zero_bytes(blob)
+  zero_bytes(sync)
+  Ok(keys)
 }
 
 fn record_aad(vault : String, kind : RecordKind, item : String, field : String) -> Result[Bytes, VaultError] {
@@ -154,7 +198,10 @@ pub fn seal_record(
 ) -> Result[Envelope, VaultError] {
   if nonce.length() != RECORD_NONCE_BYTES { return Err(.InvalidFormat) }
   let aad = record_aad(vault, kind, item, field)?
-  match crypto::aes256_gcm_seal(record_key(keys, kind), nonce, aad, plaintext) {
+  let key = record_key(keys, kind)
+  let result = crypto::aes256_gcm_seal(key, nonce, aad, plaintext)
+  zero_bytes(key)
+  match result {
     Ok(ciphertext) => Ok(Envelope::{ nonce, ciphertext })
     Err(_) => Err(.AuthenticationFailed)
   }
@@ -166,7 +213,10 @@ pub fn open_record(
 ) -> Result[Bytes, VaultError] {
   if envelope.nonce.length() != RECORD_NONCE_BYTES { return Err(.InvalidFormat) }
   let aad = record_aad(vault, kind, item, field)?
-  match crypto::aes256_gcm_open(record_key(keys, kind), envelope.nonce, aad, envelope.ciphertext) {
+  let key = record_key(keys, kind)
+  let result = crypto::aes256_gcm_open(key, envelope.nonce, aad, envelope.ciphertext)
+  zero_bytes(key)
+  match result {
     Ok(plaintext) => Ok(plaintext)
     Err(_) => Err(.AuthenticationFailed)
   }

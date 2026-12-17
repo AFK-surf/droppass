@@ -17,66 +17,66 @@ struct RemoteTarget {
   backend : String
 }
 
-fn read_remote_target(world : World, dir : String) -> Result[Option[RemoteTarget], String] {
+fn read_remote_target(world : World, dir : String) -> Result[Option[RemoteTarget], CliError] {
   let blob = match fs::read_file(world, dir + "/remote.cbor") {
     Ok(bytes) => bytes
     Err(error) if error.kind is .NotFound => return Ok(None)
-    Err(error) => return Err(error.message),
+    Err(error) => return Err(cli_error(error.message)),
   }
   match core::local_wire_decode(blob) {
     Ok(.Array(parts)) if parts.length() == 2 => match (parts[0], parts[1]) {
       (.Text(vault), .Text(backend)) => Ok(Some(RemoteTarget::{ vault, backend }))
-      _ => Err("Invalid remote connection configuration"),
+      _ => Err(cli_error("Invalid remote connection configuration")),
     }
-    _ => Err("Invalid remote connection configuration"),
+    _ => Err(cli_error("Invalid remote connection configuration")),
   }
 }
 
-fn local_socket_path(world : World, dir : String) -> Result[String, String] {
+fn local_socket_path(world : World, dir : String) -> Result[String, CliError] {
   match fs::read_file(world, dir + "/socket-path") {
     Ok(value) => Ok(value.to_string())
     Err(error) if error.kind is .NotFound => Ok(dir + "/vault.sock")
-    Err(error) => Err(error.message),
+    Err(error) => Err(cli_error(error.message)),
   }
 }
 
-fn select_local_target(world : World, dir : String, socket : String) -> Result[Unit, String] {
+fn select_local_target(world : World, dir : String, socket : String) -> Result[Unit, CliError] {
   match fs::write_atomic(world, dir + "/socket-path", socket.to_bytes()) {
-    Err(error) => return Err(error.message)
+    Err(error) => return Err(cli_error(error.message))
     Ok(_) => (),
   }
   match fs::remove_file(world, dir + "/remote.cbor") {
     Ok(_) => Ok(())
     Err(error) if error.kind is .NotFound => Ok(())
-    Err(error) => Err(error.message),
+    Err(error) => Err(cli_error(error.message)),
   }
 }
 
-fn connect_remote_target(world : World, dir : String, vault : String, backend : String) -> Result[Unit, String] {
-  if vault.length() != 32 { return Err("Invalid vault identifier") }
+fn connect_remote_target(world : World, dir : String, vault : String, backend : String) -> Result[Unit, CliError] {
+  if vault.length() != 32 { return Err(cli_error("Invalid vault identifier")) }
   let hex = "0123456789abcdef"
   for i in 0 ..< vault.length() {
-    if !hex.contains(vault.slice(i, i + 1)) { return Err("Invalid vault identifier") }
+    if !hex.contains(vault.slice(i, i + 1)) { return Err(cli_error("Invalid vault identifier")) }
   }
-  let url = fetch::parse_url(backend)?
-  if url.has_userinfo || url.target.contains("?") { return Err("Invalid remote backend URL") }
+  let url = cli_result(fetch::parse_url(backend))?
+  if url.has_userinfo || url.target.contains("?") { return Err(cli_error("Invalid remote backend URL")) }
   if url.scheme != "https" && !(url.scheme == "http" && ["localhost", "127.0.0.1", "::1"].contains(url.host)) {
-    return Err("Remote backend must use HTTPS")
+    return Err(cli_error("Remote backend must use HTTPS"))
   }
   let origin = fetch::url_to_string(url)
   let origin = if origin.ends_with("/") { origin.slice(0, origin.length() - 1) } else { origin }
   let _ = remote_vault_share(world, RemoteTarget::{ vault, backend: origin })?
   let bytes = match core::local_wire_encode(.Array([.Text(vault), .Text(origin)])) {
     Ok(value) => value
-    Err(_) => return Err("Could not encode remote connection configuration"),
+    Err(_) => return Err(cli_error("Could not encode remote connection configuration")),
   }
   match fs::write_atomic(world, dir + "/remote.cbor", bytes) {
     Ok(_) => print_line(world, "Connected in remote mode.\nBackend: " + origin + "\nVault ID: " + vault)
-    Err(error) => Err(error.message),
+    Err(error) => Err(cli_error(error.message)),
   }
 }
 
-fn relay_http(world : World, method : String, endpoint : String, body : String, read_ms~ : Int = REMOTE_CONNECT_MS, total_ms~ : Int = 0) -> Result[(Int, String), String] {
+fn relay_http(world : World, method : String, endpoint : String, body : String, read_ms~ : Int = REMOTE_CONNECT_MS, total_ms~ : Int = 0) -> Result[(Int, String), CliError] {
   let req = fetch::minimal(method, endpoint)
   req.connect_timeout_ms = REMOTE_CONNECT_MS
   req.read_timeout_ms = read_ms
@@ -84,79 +84,87 @@ fn relay_http(world : World, method : String, endpoint : String, body : String, 
   if endpoint.starts_with("http://") { fetch::allow_http(req) }
   if body != "" {
     if fetch::set_header(req, "Content-Type", "application/json") is Err(_) {
-      return Err("Could not prepare remote request")
+      return Err(cli_error("Could not prepare remote request"))
     }
     fetch::set_body_string(req, body)
   }
   match fetch::send(world, req) {
     Ok(response) => Ok((response.status, response.body.to_string()))
-    Err(_) => Err("Could not reach the remote approval relay"),
+    Err(_) => Err(cli_error("Could not reach the remote approval relay", code=3)),
   }
 }
 
-fn remote_json_text(raw : String, key : String) -> Result[String, String] {
+fn remote_json_text(raw : String, key : String) -> Result[String, CliError] {
   match json::parse(raw) {
     Ok(.JObj(fields)) => {
       for field in fields {
         if field.key == key && field.value is .JStr(value) { return Ok(value) }
       }
-      Err("Missing remote relay response field")
+      Err(cli_error("Missing remote relay response field"))
     }
-    _ => Err("Invalid remote relay response"),
+    _ => Err(cli_error("Invalid remote relay response")),
   }
 }
 
-fn remote_vault_share(world : World, target : RemoteTarget) -> Result[Bytes, String] {
+fn remote_vault_share(world : World, target : RemoteTarget) -> Result[Bytes, CliError] {
   let endpoint = target.backend + "/v1/vaults/" + target.vault + "/bootstrap"
   let (status, raw) = relay_http(world, "GET", endpoint, "")?
   match status {
     200 => (),
-    404 | 410 => return Err("Could not find the remote vault")
-    502 | 503 | 504 => return Err("Could not reach the remote approval relay")
-    _ => return Err("Remote vault lookup returned HTTP " + status.to_string()),
+    404 | 410 => return Err(cli_error("Could not find the remote vault", code=2))
+    502 | 503 | 504 => return Err(cli_error("Could not reach the remote approval relay", code=3))
+    _ => return Err(cli_error("Remote vault lookup returned HTTP " + status.to_string())),
   }
   let bootstrap = match base64::decode(remote_json_text(raw, "bootstrap")?) {
     Ok(bytes) => bytes
-    Err(_) => return Err("Invalid remote vault bootstrap"),
+    Err(_) => return Err(cli_error("Invalid remote vault bootstrap")),
   }
   match core::local_wire_decode(bootstrap) {
     Ok(.Array(parts)) if parts.length() == 6 => match (parts[0], parts[1], parts[5]) {
       (.Unsigned(version), .Text(id), .Bytes(descriptor)) if version == 3UL => {
-        if id != target.vault { return Err("Remote vault ID does not match") }
+        if id != target.vault { return Err(cli_error("Remote vault ID does not match")) }
         match core::verify_vault_request_descriptor(target.vault, descriptor) {
           Ok(share) => Ok(share)
-          Err(_) => Err("Remote vault encryption key did not authenticate"),
+          Err(_) => Err(cli_error("Remote vault encryption key did not authenticate")),
         }
       }
-      _ => Err("Invalid remote vault bootstrap"),
+      _ => Err(cli_error("Invalid remote vault bootstrap")),
     }
-    _ => Err("Invalid remote vault bootstrap"),
+    _ => Err(cli_error("Invalid remote vault bootstrap")),
   }
 }
 
-fn remote_random(world : World, size : Int) -> Result[Bytes, String] {
+fn remote_random(world : World, size : Int) -> Result[Bytes, CliError] {
   match rand::random_bytes(world, size) {
     Ok(bytes) => Ok(bytes)
-    Err(error) => Err(error.message),
+    Err(error) => Err(cli_error(error.message)),
   }
 }
 
-fn exchange_remote(world : World, target : RemoteTarget, identity : AgentIdentity, request : core::LocalRequest) -> Result[cbor::CborValue, String] {
+fn exchange_remote(world : World, target : RemoteTarget, identity : AgentIdentity, request : core::LocalRequest) -> Result[cbor::CborValue, CliError] {
   let vault_share = remote_vault_share(world, target)?
   let now = remote_unix_time(ptr_null())
-  if now < 0L { return Err("Could not read the system clock") }
+  if now < 0L { return Err(cli_error("Could not read the system clock")) }
   let expiry = now + (core::REMOTE_APPROVAL_SECONDS as Int64)
-  let id = match rand::random_hex(world, 16) { Ok(value) => value; Err(error) => return Err(error.message) }
+  let id = match rand::random_hex(world, 16) { Ok(value) => value; Err(error) => return Err(cli_error(error.message)) }
+  let random = remote_random(world, 96)?
   let (public_key, private_key) = match core::generate_agent_identity(identity.seed) {
     Ok(pair) => pair
-    Err(_) => return Err("Invalid CLI agent key"),
+    Err(_) => { core::zero_bytes(random); return Err(cli_error("Invalid CLI agent key")) },
   }
-  let recipient = match mlkem768::x25519_mlkem768_client_keygen(remote_random(world, 64)?, remote_random(world, 32)?) {
+  let seed = random.slice(0, 64)
+  let secret = random.slice(64, 96)
+  core::zero_bytes(random)
+  let generated = mlkem768::x25519_mlkem768_client_keygen(seed, secret)
+  core::zero_bytes(seed)
+  core::zero_bytes(secret)
+  let recipient = match generated {
     Ok(key) => key
-    Err(_) => return Err("Could not generate a remote recipient key"),
+    Err(_) => { core::zero_bytes(private_key); return Err(cli_error("Could not generate a remote recipient key")) },
   }
   let device_name = match os::hostname(world) { Ok(name) => name; Err(_) => "Remote device" }
   let result = exchange_remote_once(world, target, request, recipient, vault_share, id, expiry, device_name, public_key, private_key)
+  core::zero_bytes(private_key)
   recipient.zeroize()
   result
 }
@@ -164,25 +172,32 @@ fn exchange_remote(world : World, target : RemoteTarget, identity : AgentIdentit
 fn exchange_remote_once(
   world : World, target : RemoteTarget, request : core::LocalRequest, recipient : mlkem768::X25519MlKem768ClientKey, vault_share : Bytes,
   id : String, expiry : Int64, device_name : String, public_key : Bytes, private_key : Bytes,
-) -> Result[cbor::CborValue, String] {
+) -> Result[cbor::CborValue, CliError] {
   let transcript = match core::encode_remote_transcript(core::RemoteTranscript::{
     vault_id: target.vault, request_id: id, expires_at: expiry as UInt64, device_name, recipient_share: recipient.share, request,
   }) {
     Ok(value) => value
-    Err(_) => return Err("Could not encode remote request"),
+    Err(_) => return Err(cli_error("Could not encode remote request")),
   }
   let signature = match core::sign_remote_transcript(transcript, private_key) {
     Ok(value) => value
-    Err(_) => return Err("Could not sign remote request"),
+    Err(_) => return Err(cli_error("Could not sign remote request")),
   }
   let packet = match core::encode_remote_packet(core::RemotePacket::{ transcript, signature, agent_key: public_key }) {
     Ok(value) => value
-    Err(_) => return Err("Could not encode signed remote request"),
+    Err(_) => return Err(cli_error("Could not encode signed remote request")),
   }
-  let encrypted = match core::seal_remote_packet(target.vault, id, expiry as UInt64, vault_share, packet,
-    remote_random(world, 32)?, remote_random(world, 32)?, remote_random(world, core::RECORD_NONCE_BYTES)?) {
+  let nonce = remote_random(world, core::RECORD_NONCE_BYTES)?
+  let random = remote_random(world, 64)?
+  let kem = random.slice(0, 32)
+  let secret = random.slice(32, 64)
+  core::zero_bytes(random)
+  let sealed = core::seal_remote_packet(target.vault, id, expiry as UInt64, vault_share, packet, kem, secret, nonce)
+  core::zero_bytes(kem)
+  core::zero_bytes(secret)
+  let encrypted = match sealed {
     Ok(value) => value
-    Err(_) => return Err("Could not encrypt the signed remote request"),
+    Err(_) => return Err(cli_error("Could not encrypt the signed remote request")),
   }
   let receipt = base64::encode(remote_random(world, 32)?)
   let endpoint = target.backend + "/v1/vaults/" + target.vault + "/approvals/" + id
@@ -191,41 +206,41 @@ fn exchange_remote_once(
     json::field("packet", .JStr(base64::encode(encrypted))),
   ]))
   let (status, _) = relay_http(world, "PUT", endpoint + "/request", body)?
-  if status != 201 { return Err("Remote approval request was rejected") }
+  if status != 201 { return Err(cli_error("Remote approval request was rejected")) }
   let _ = os::stderr_write_str(world, "Waiting for remote approval…\n")
   let collect = json::stringify(.JObj([json::field("receipt", .JStr(receipt))]))
   let (status, raw) = collect_remote_reply(world, endpoint, collect, expiry)?
-  if status != 200 || remote_unix_time(ptr_null()) >= expiry {
-    return Err("Remote approval expired or became unavailable")
+  if status != 200 {
+    return Err(cli_error("Remote approval expired or became unavailable", code=1))
   }
   let payload = remote_json_text(raw, "packet")?
   let envelope = match base64::decode(payload) {
     Ok(value) => match core::decode_remote_envelope(value) {
       Ok(envelope) => envelope
-      Err(_) => return Err("Invalid remote approval response"),
+      Err(_) => return Err(cli_error("Invalid remote approval response")),
     }
-    Err(_) => return Err("Invalid remote approval response"),
+    Err(_) => return Err(cli_error("Invalid remote approval response")),
   }
   let plain = match core::open_remote_response(recipient, target.vault, transcript, signature, envelope) {
     Ok(value) => value
-    Err(_) => return Err("Remote approval did not authenticate as the requested vault"),
+    Err(_) => return Err(cli_error("Remote approval did not authenticate as the requested vault")),
   }
   match core::local_wire_decode(plain) {
     Ok(.Array(parts)) if parts.length() == 2 => match (parts[0], parts[1]) {
       (.Text("ok"), value) => return Ok(value)
-      (.Text("error"), .Text(error)) => return Err(error)
-      _ => return Err("Invalid remote approval response"),
+      (.Text("error"), .Text(error)) => return Err(peer_error(error))
+      _ => return Err(cli_error("Invalid remote approval response")),
     }
-    _ => return Err("Invalid remote approval response"),
+    _ => return Err(cli_error("Invalid remote approval response")),
   }
 }
 
-fn collect_remote_reply(world : World, endpoint : String, body : String, expiry : Int64) -> Result[(Int, String), String] {
+fn collect_remote_reply(world : World, endpoint : String, body : String, expiry : Int64) -> Result[(Int, String), CliError] {
   while true {
     let now = remote_unix_time(ptr_null())
-    if now < 0L { return Err("Could not read the system clock") }
+    if now < 0L { return Err(cli_error("Could not read the system clock")) }
     let remaining = expiry - now
-    if remaining <= 0L { return Err("Remote approval expired") }
+    if remaining <= 0L { return Err(cli_error("Remote approval expired", code=1)) }
     let budget = (remaining * 1000L).to_int()
     match relay_http(world, "POST", endpoint + "/receive", body, read_ms=budget, total_ms=budget) {
       Ok((502, _)) | Ok((503, _)) | Ok((504, _)) | Err(_) => {
@@ -238,5 +253,5 @@ fn collect_remote_reply(world : World, endpoint : String, body : String, expiry 
       Ok(response) => return Ok(response),
     }
   }
-  Err("Remote approval expired")
+  Err(cli_error("Remote approval expired", code=1))
 }

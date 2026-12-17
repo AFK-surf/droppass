@@ -17,6 +17,14 @@ fn signed_request(id : String, keys : core::VaultKeys, request : json::JsonValue
     _ => return Err("Invalid vault signing record"),
   }
   let seed = core::open_bootstrap_signing_seed(id, keys, bootstrap[4])?
+  let checked = verify_packet(id, seed, request_id, expires, request)
+  if checked is Err(_) { core::zero_bytes(seed) }
+  checked
+}
+
+fn verify_packet(
+  id : String, seed : Bytes, request_id : String, expires : Int64, request : json::JsonValue,
+) -> Result[(Bytes, core::RemotePacket, core::RemoteTranscript), String] {
   let ciphertext = binary(text(request, "packet"))?
   let plain = match core::open_remote_packet(id, request_id, expires as UInt64, seed, ciphertext) {
     Ok(data) => data
@@ -91,7 +99,7 @@ fn approved_value(id : String, keys : core::VaultKeys, request : json::JsonValue
     }
     .Metadata(target, by_id) => {
       let item = selected_entry(id, keys, request, target, by_id)?
-      Ok(core::entry_value(core::SecretEntry::{ ..item, fields: service::public_item_fields(item.fields) }, include_extensions=false))
+      Ok(core::entry_value(core::SecretEntry::{ ..item, fields: service::agent_metadata_fields(item.fields) }, include_extensions=false))
     }
     .Blob(target, fields) => {
       let item = selected_entry(id, keys, request, target, true)?
@@ -113,6 +121,15 @@ fn approved_value(id : String, keys : core::VaultKeys, request : json::JsonValue
 
 fn approval_reply(id : String, keys : core::VaultKeys, request : json::JsonValue) -> Result[Bytes, String] {
   let (seed, packet, signed) = signed_request(id, keys, request)?
+  let result = seal_approval(id, keys, request, seed, packet, signed)
+  core::zero_bytes(seed)
+  result
+}
+
+fn seal_approval(
+  id : String, keys : core::VaultKeys, request : json::JsonValue, seed : Bytes,
+  packet : core::RemotePacket, signed : core::RemoteTranscript,
+) -> Result[Bytes, String] {
   let decision = if property(request, "allow") is .JBool(true) {
     approved_value(id, keys, request, signed.request.operation)
   } else { Err("Authorization denied or expired") }
@@ -124,10 +141,24 @@ fn approval_reply(id : String, keys : core::VaultKeys, request : json::JsonValue
     Ok(data) => data
     Err(_) => return Err("Could not encode the approval"),
   }
-  let random = binary(text(request, "random"))?
-  if random.length() != 64 + core::RECORD_NONCE_BYTES { return Err("Invalid approval randomness") }
-  let secured = match core::seal_remote_response(signed, packet.transcript, packet.signature, seed, plain,
-    random.slice(0, 32), random.slice(32, 64), random.slice(64, random.length())) {
+  let random = match binary(text(request, "random")) {
+    Ok(bytes) => bytes
+    Err(error) => { core::zero_bytes(plain); return Err(error) }
+  }
+  if random.length() != 64 + core::RECORD_NONCE_BYTES {
+    core::zero_bytes(random)
+    core::zero_bytes(plain)
+    return Err("Invalid approval randomness")
+  }
+  let kem = random.slice(0, 32)
+  let secret = random.slice(32, 64)
+  let result = core::seal_remote_response(signed, packet.transcript, packet.signature, seed, plain,
+    kem, secret, random.slice(64, random.length()))
+  core::zero_bytes(plain)
+  core::zero_bytes(kem)
+  core::zero_bytes(secret)
+  core::zero_bytes(random)
+  let secured = match result {
     Ok(value) => value
     Err(_) => return Err("Could not sign and encrypt remote approval"),
   }
@@ -139,12 +170,13 @@ fn approval_reply(id : String, keys : core::VaultKeys, request : json::JsonValue
 
 fn approval_command(input : Ptr, size : Int, reply : Bool) -> Ptr {
   let body = bytes_from_ptr(input, size).to_string()
-  ptr_free(input)
+  free_input(input, size)
   let request = match json::parse(body) { Ok(value) => value; Err(_) => return response(Err("Invalid approval request")) }
   response(with_active_vault(fn(id : String, keys : core::VaultKeys) -> Result[Bytes, String] {
     if reply { approval_reply(id, keys, request) }
     else {
-      let (_, packet, signed) = signed_request(id, keys, request)?
+      let (seed, packet, signed) = signed_request(id, keys, request)?
+      core::zero_bytes(seed)
       approval_summary(packet, signed)
     }
   }))
@@ -156,4 +188,22 @@ pub extern "C" fn open_approval(input : Ptr, size : Int) -> Ptr = "open_approval
 
 pub extern "C" fn answer_approval(input : Ptr, size : Int) -> Ptr = "answer_approval" {
   approval_command(input, size, true)
+}
+
+test "hardening metadata preview" {
+  let old = core::Field::{ wire_tail: None, key: "password", label: "Secret", kind: "password",
+    value: .BlobReference("blob"), preview: "abcd...wxyz" }
+  let entry = core::SecretEntry::{ wire_tail: None, id: "item", name: "fixture", auth_method: None,
+    fields: [old, core::Field::{ ..old, key: "file", kind: "file", preview: "file.txt" },
+      core::Field::{ ..old, key: "auth", kind: "website_auth", preview: "2 cookies" }],
+    url: "", tags: [], favorite: false, trashed: false, created_at: 1L, updated_at: 1L }
+  guard core::import_vault_keys(Bytes::new(core::VAULT_KEY_BUNDLE_BYTES)) is Ok(keys) else { panic("keys") }
+  guard core::local_wire_encode(core::entry_value(entry)) is Ok(data) else { panic("encode") }
+  guard seal_bytes("vault", keys, .Metadata, entry.id, "", Bytes::new(core::RECORD_NONCE_BYTES), data) is Ok(cipher) else { panic("seal") }
+  let request : json::JsonValue = .JObj([json::field("item_id", .JStr(entry.id)), json::field("item_ciphertext", .JStr(cipher))])
+  guard approved_value("vault", keys, request, .Metadata(entry.id, true)) is Ok(value) else { panic("approve") }
+  guard core::entry_from_value(value) is Ok(result) else { panic("metadata") }
+  let fields = result.fields
+  debug_assert(fields.length() == 3 && fields[0].preview == "" && fields[1].preview == "file.txt" &&
+    fields[2].preview == "2 cookies" && old.preview == "abcd...wxyz", "filter only agent-visible secrets")
 }

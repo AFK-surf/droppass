@@ -20,9 +20,19 @@ fn capture_binary_dir(world : World) -> Result[String, String] {
   }
 }
 
-fn capture_terminate(world : World, child : proc::Child) -> Unit {
-  let _ = proc::child_terminate(world, child, 0)
+struct CaptureProfile {
+  path : String
+  mut active : Int
+}
+
+fn capture_terminate(world : World, child : proc::Child, profile : CaptureProfile) -> Result[Unit, String] {
+  // child_terminate waits and reaps, including its bounded kill fallback.
+  let result = proc::child_terminate(world, child, 0)
   proc::child_close(world, child)
+  match result {
+    Ok(_) => { profile.active -= 1; Ok(()) }
+    Err(error) => Err("Could not stop Farview: " + error.message)
+  }
 }
 
 fn capture_send_token(world : World, child : proc::Child, token : String) -> Result[Unit, String] {
@@ -73,8 +83,11 @@ fn capture_receive(world : World, listener : Int, stop : Int, cancel : Int, toke
   result
 }
 
+let CAPTURE_MAX_BYTES : Int = 16777216
+let CAPTURE_MAX_CONNECTIONS : Int = 16
+
 fn capture_receive_on(
-  world : World, poller : net::Poller, listener : Int, stop : Int, cancel : Int, token : String,
+  world : World, poller : net::Poller, listener : Int, stop : Int, cancel : Int, token : String, max_bytes~ : Int = CAPTURE_MAX_BYTES,
 ) -> Result[Option[String], String] {
   if !tcp_set_nonblock(world, listener, true) || !net::poller_add(world, poller, listener, net::EV_READ) {
     return Err("Could not watch the Farview result channel")
@@ -85,56 +98,76 @@ fn capture_receive_on(
   if cancel >= 0 && !net::poller_add(world, poller, cancel, net::EV_READ) {
     return Err("Could not watch Farview session cancellation")
   }
-  // The host connects at startup. This deadline only covers that connection;
-  // reading the user-triggered result has no login deadline.
-  if !capture_wait(world, poller, stop, cancel, SYNC_HTTP_TIMEOUT_MS) { return Ok(None) }
-  match net::tcp_accept_nb_result(world, listener) {
-    .Accepted(socket) => {
-      let _ = net::poller_del(world, poller, listener)
-      let result = capture_read_frame(world, poller, socket, stop, cancel, token)
-      tcp_close(world, socket)
-      result
-    }
-    _ => Err("Farview could not connect to its result channel")
-  }
+  let clients : Map[Int, StringBuilder] = Map::new()
+  let result = capture_frames(world, poller, listener, stop, cancel, token, clients, max_bytes)
+  for fd in clients.keys() { tcp_close(world, fd) }
+  result
 }
 
-fn capture_wait(world : World, poller : net::Poller, stop : Int, cancel : Int, timeout : Int) -> Bool {
-  let count = net::poller_wait(world, poller, timeout)
-  for i in 0 ..< count { if poller.fds[i] == stop || poller.fds[i] == cancel { return false } }
-  count > 0
-}
-
-fn capture_read_frame(
-  world : World, poller : net::Poller, socket : Int, stop : Int, cancel : Int, token : String,
+// Farview connects before the user starts browsing. Only apply a startup
+// deadline while there are no candidates. Idle peers cannot block accept.
+fn capture_frames(
+  world : World, poller : net::Poller, listener : Int, stop : Int, cancel : Int, token : String,
+  clients : Map[Int, StringBuilder], max_bytes : Int,
 ) -> Result[Option[String], String] {
-  if !net::poller_add(world, poller, socket, net::EV_READ) { return Err("Could not watch the Farview result") }
-  let input = StringBuilder::new()
-  while capture_wait(world, poller, stop, cancel, -1) {
-    match net::tcp_read_nb_result(world, socket, input, 65536) {
-      .Bytes(_) | .WouldBlock => ()
-      .Eof => {
-        let frame = input.to_string()
-        if frame == "" { return Ok(None) }
-        if frame == token + "\ncancel\n" { return Ok(None) }
-        let start = token + "\nsave\n"
-        if !frame.starts_with(start) { return Err("Farview result authentication failed") }
-        let state = frame.slice(start.length(), frame.length())
-        if json::parse(state) is Ok(parsed) {
-          if json::obj_get(parsed, "cookies") is Some(.JArr(_)) && json::obj_get(parsed, "origins") is Some(.JArr(_)) {
-            return Ok(Some(state))
+  let deadline = clock_monotonic_us() + SYNC_HTTP_TIMEOUT_MS.to_int64() * 1000L
+  let start = token + "\nsave\n"
+  while true {
+    let left = deadline - clock_monotonic_us()
+    if clients.length() == 0 && left <= 0L { return Ok(None) }
+    let timeout = if clients.length() == 0 { ((left + 999L) / 1000L).to_int() } else { -1 }
+    let count = net::poller_wait(world, poller, timeout)
+    if count < 0 { return Err("Could not watch the Farview result") }
+    if count == 0 { return Ok(None) }
+    for index in 0 ..< count {
+      if poller.fds[index] == stop || poller.fds[index] == cancel { return Ok(None) }
+    }
+    for index in 0 ..< count {
+      let fd = poller.fds[index]
+      if fd == listener {
+        match net::tcp_accept_nb_result(world, listener) {
+          .Accepted(peer) => {
+            if clients.length() >= CAPTURE_MAX_CONNECTIONS || !net::poller_add(world, poller, peer, net::EV_READ) {
+              tcp_close(world, peer)
+            } else { clients.set(peer, StringBuilder::new()) }
+          }
+          .WouldBlock => ()
+          .Error => return Err("Could not accept the Farview result")
+        }
+        continue
+      }
+      guard clients.get(fd) is Some(input) else { continue }
+      let before = input.length()
+      let remaining = max_bytes - before
+      match net::tcp_read_nb_result(world, fd, input, if remaining < 65536 { remaining + 1 } else { 65536 }) {
+        .WouldBlock => continue
+        .Bytes(_) => {
+          if input.length() <= max_bytes &&
+             (input.length() < token.length() || before >= token.length() || input.to_string().starts_with(token)) { continue }
+        }
+        .Eof => {
+          let frame = input.to_string()
+          if frame == token + "\ncancel\n" { return Ok(None) }
+          if frame.starts_with(start) {
+            let state = frame.slice(start.length(), frame.length())
+            if json::parse(state) is Ok(parsed) &&
+               json::obj_get(parsed, "cookies") is Some(.JArr(_)) && json::obj_get(parsed, "origins") is Some(.JArr(_)) {
+              return Ok(Some(state))
+            }
           }
         }
-        return Err("Farview returned invalid storageState")
+        .Error => ()
       }
-      .Error => return Err("Could not read the Farview result")
+      let _ = net::poller_del(world, poller, fd)
+      let _ = clients.remove(fd)
+      tcp_close(world, fd)
     }
   }
   Ok(None)
 }
 
 fn start_capture_process(
-  world : World, path : String, arguments : Array[String], options : proc::SpawnOptions, token : String,
+  world : World, path : String, arguments : Array[String], options : proc::SpawnOptions, token : String, profile : CaptureProfile,
 ) -> Result[proc::Child, String] {
   let argv = [path]
   for arg in arguments { argv.push(arg) }
@@ -142,40 +175,40 @@ fn start_capture_process(
     Ok(value) => value
     Err(_) => return Err("Could not start the installed Farview helper")
   }
+  profile.active += 1
   match capture_send_token(world, child, token) {
     Ok(_) => Ok(child)
-    Err(error) => { capture_terminate(world, child); Err(error) }
+    Err(error) => { capture_terminate(world, child, profile)?; Err(error) }
   }
 }
 
 fn capture_run_window(
-  world : World, dir : String, host : proc::Child, listener : Int, stop : Int, cancel : Int, token : String, profile : String,
+  world : World, dir : String, host : proc::Child, listener : Int, stop : Int, cancel : Int, token : String, profile : CaptureProfile,
 ) -> Result[Option[String], String] {
   let port = capture_host_port(world, host)?
   let opts = proc::SpawnOptions::{ ..proc::spawn_options(), new_process_group: true,
     stdin: .Pipe, stdout: .Null, stderr: .Null }
   opts.env_set.set("FV_APP_PORT", port.to_string())
-  opts.env_set.set("FV_PROFILE_DIR", profile)
-  opts.env_set.set("FV_STATE_DIR", profile)
-  let app = start_capture_process(world, fs::join(dir, capture_program("pion-app")), ["--capture-window"], opts, token)?
+  opts.env_set.set("FV_PROFILE_DIR", profile.path)
+  opts.env_set.set("FV_STATE_DIR", profile.path)
+  let app = start_capture_process(world, fs::join(dir, capture_program("pion-app")), ["--capture-window"], opts, token, profile)?
   let result = capture_receive(world, listener, stop, cancel, token)
-  capture_terminate(world, app)
+  capture_terminate(world, app, profile)?
   result
 }
 
-fn capture_in_profile(world : World, profile : String, start : String, stop : Int, cancel : Int, token : String) -> Result[Option[String], String] {
+fn capture_in_profile(world : World, profile : CaptureProfile, start : String, stop : Int, cancel : Int, token : String) -> Result[Option[String], String] {
   let dir = capture_binary_dir(world)?
   let listener = tcp_listen(world, "127.0.0.1", 0)
   if listener < 0 { return Err("Could not create a private Farview result channel") }
   let opts = proc::SpawnOptions::{ ..proc::spawn_options(), new_process_group: true,
     stdin: .Pipe, stdout: .Pipe, stderr: .Null }
   let result = match start_capture_process(world, fs::join(dir, capture_program("pion-host")),
-    ["--capture-tab", "0", tcp_local_port(world, listener).to_string(), profile, start], opts, token) {
+    ["--capture-tab", "0", tcp_local_port(world, listener).to_string(), profile.path, start], opts, token, profile) {
     Err(error) => Err(error)
     Ok(host) => {
       let state = capture_run_window(world, dir, host, listener, stop, cancel, token, profile)
-      capture_terminate(world, host)
-      state
+      match capture_terminate(world, host, profile) { Ok(_) => state; Err(error) => Err(error) }
     }
   }
   tcp_close(world, listener)
@@ -193,7 +226,9 @@ fn capture_browser_state(world : World, root : String, address : String, stop : 
     Err(_) => return Err("Could not create a Farview session token")
   }
   let profile = ipc::ensure_private_dir(world, fs::join(root, "capture-" + random_id(world)?))?
-  let result = capture_in_profile(world, profile, address, stop, cancel, token)
+  let usage = CaptureProfile::{ path: profile, active: 0 }
+  let result = capture_in_profile(world, usage, address, stop, cancel, token)
+  if usage.active != 0 { return result }
   if fs::remove_all(world, profile) is Err(_) { return Err("Could not clean up the browser capture profile") }
   result
 }

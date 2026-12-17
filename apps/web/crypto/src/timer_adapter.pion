@@ -28,7 +28,7 @@ fn idle_timer(session : service::VaultSession[BrowserVault], request : json::Jso
 
 pub extern "C" fn vault_idle_timer(input : Ptr, size : Int) -> Ptr = "vault_idle_timer" {
   let body = bytes_from_ptr(input, size).to_string()
-  ptr_free(input)
+  free_input(input, size)
   let request = match json::parse(body) { Ok(value) => value; Err(_) => return response(Err("Invalid browser timer event")) }
   response(active_vault.with_lock(fn(session : service::VaultSession[BrowserVault]) { idle_timer(session, request) }))
 }
@@ -61,14 +61,14 @@ fn notification_effect(watch : service::NotificationWatch, request : json::JsonV
 
 pub extern "C" fn vault_notification_effect(input : Ptr, size : Int) -> Ptr = "vault_notification_effect" {
   let body = bytes_from_ptr(input, size).to_string()
-  ptr_free(input)
+  free_input(input, size)
   let request = match json::parse(body) { Ok(value) => value; Err(_) => return response(Err("Invalid browser notification event")) }
   response(notifications.with_lock(fn(watch : service::NotificationWatch) { notification_effect(watch, request) }))
 }
 
 pub extern "C" fn vault_notification_message(input : Ptr, size : Int) -> Ptr = "vault_notification_message" {
   let message = bytes_from_ptr(input, size).to_string()
-  ptr_free(input)
+  free_input(input, size)
   let notice = match service::parse_vault_notice(message) {
     Ok(value) => value
     Err(error) => return response(Err(error)),

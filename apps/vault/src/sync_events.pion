@@ -112,29 +112,31 @@ fn upgrade_sync_stream(
     Err(_) => return Err("Invalid sync event URL")
   }
   write_sync_stream(world, stream, headers.to_bytes())?
-  let response = StringBuilder::new()
+  let response = Bytes::new(8192 + 4)
+  let mut used = 0
   let deadline = clock_monotonic_us() + SYNC_HTTP_TIMEOUT_MS.to_int64() * 1000L
   while true {
     let remaining_us = deadline - clock_monotonic_us()
     if remaining_us <= 0L { break }
     let remaining_ms = ((remaining_us + 999L) / 1000L).to_int()
     if read_sync_stream(world, stream, remaining_ms)? is Some(chunk) {
-      response.write_string(chunk.to_string())
-      let raw = response.to_string()
-      let header_end = raw.index_of("\r\n\r\n")
-      if header_end >= 0 && header_end <= 8192 {
-        let rest = header_end + 4
-        match ws::verify_server_handshake(raw.slice(0, rest), key, []) {
-          Ok(_) => {
-            write_sync_stream(world, stream, ws::encode_frame(ws::Frame::text(bearer, Some(sync_frame_mask(world)?))))?
-            let decoder = ws::Decoder::new(.Client, 125)
-            if raw.length() > rest { decoder.feed(raw.slice(rest, raw.length()).to_bytes()) }
-            return Ok(decoder)
+      for index in 0 ..< chunk.length() {
+        let byte = chunk[index]
+        if byte.to_int() > 127 || byte.to_int() == 0 { return Err("Invalid sync event response") }
+        response[used] = byte
+        used += 1
+        if used >= 4 && response[used - 4].to_int() == 13 && response[used - 3].to_int() == 10 &&
+           response[used - 2].to_int() == 13 && byte.to_int() == 10 {
+          if ws::verify_server_handshake(response.slice(0, used).to_string(), key, []) is Err(_) {
+            return Err("The server rejected the sync event connection")
           }
-          Err(_) => return Err("The server rejected the sync event connection"),
+          write_sync_stream(world, stream, ws::encode_frame(ws::Frame::text(bearer, Some(sync_frame_mask(world)?))))?
+          let decoder = ws::Decoder::new(.Client, 125)
+          if index + 1 < chunk.length() { decoder.feed(chunk.slice(index + 1, chunk.length())) }
+          return Ok(decoder)
         }
+        if used == response.length() { return Err("Invalid sync event response") }
       }
-      if raw.length() > 8192 { return Err("Invalid sync event response") }
     }
   }
   Err("The sync event connection timed out")
@@ -250,11 +252,41 @@ fn upload_operation_blobs(
   Ok(true)
 }
 
+let SYNC_WS_PING_MS : Int = 30000
+let SYNC_WS_PONG_TIMEOUT_MS : Int = 10000
+
+struct SyncHeartbeat {
+  mut deadline : Int64
+  mut awaiting : Bool
+}
+
+fn read_sync_event(
+  world : World, stream : SyncEventStream, heartbeat : SyncHeartbeat,
+  ping_ms~ : Int = SYNC_WS_PING_MS, pong_ms~ : Int = SYNC_WS_PONG_TIMEOUT_MS,
+) -> Result[Option[Bytes], String] {
+  let left = heartbeat.deadline - clock_monotonic_us()
+  let timeout = if left <= 0L { 0 } else { ((left + 999L) / 1000L).to_int() }
+  if read_sync_stream(world, stream, timeout)? is Some(bytes) {
+    heartbeat.awaiting = false
+    heartbeat.deadline = clock_monotonic_us() + ping_ms.to_int64() * 1000L
+    return Ok(Some(bytes))
+  }
+  // A waker interrupts reads for local work without resetting liveness.
+  if clock_monotonic_us() >= heartbeat.deadline {
+    if heartbeat.awaiting { return Err("The sync event connection timed out") }
+    write_sync_stream(world, stream, ws::encode_frame(ws::Frame::ping(Bytes::new(0), Some(sync_frame_mask(world)?))))?
+    heartbeat.awaiting = true
+    heartbeat.deadline = clock_monotonic_us() + pong_ms.to_int64() * 1000L
+  }
+  Ok(None)
+}
+
 fn watch_sync_events(
   world : World, stream : SyncEventStream, decoder : ws::Decoder,
   state : Mutex[Session], target : ActiveSync, wake : Channel[Unit], approvals : Channel[(ActiveSync, String)], events : ui::WorkerCtx[AppCommand, AppEvent],
 ) -> Result[Unit, String] {
   let mut cursor = exchange_active_sync(world, state, target, events)?
+  let heartbeat = SyncHeartbeat::{ awaiting: false, deadline: clock_monotonic_us() + SYNC_WS_PING_MS.to_int64() * 1000L }
   while state.with_lock(fn(session : Session) { session.runtime.generation == target.epoch }) {
     match wake.try_recv() {
       Ok(None) => return Ok(())
@@ -283,7 +315,7 @@ fn watch_sync_events(
       }
     }
     if head > cursor { cursor = exchange_active_sync(world, state, target, events)? }
-    if read_sync_stream(world, stream, -1)? is Some(chunk) { decoder.feed(chunk) }
+    if read_sync_event(world, stream, heartbeat)? is Some(chunk) { decoder.feed(chunk) }
   }
   Ok(())
 }

@@ -3,6 +3,7 @@ import "crypto"
 import "mlkem768"
 import "mldsa87"
 
+pub let REMOTE_APPROVAL_CLOCK_SKEW_SECONDS : UInt64 = 30UL
 pub let REMOTE_APPROVAL_SECONDS : UInt64 = 120UL
 
 pub struct RemoteTranscript {
@@ -104,13 +105,26 @@ pub fn seal_remote_response(
 ) -> Result[RemoteEnvelope, LocalWireError] {
   if nonce.length() != RECORD_NONCE_BYTES { return Err(.InvalidMessage) }
   let (signing_key, private_key) = generate_agent_identity(signing_seed)?
+  let result = seal_signed_response(request, transcript, request_signature, signing_key, private_key, message, mlkem_random, x25519_secret, nonce)
+  zero_bytes(private_key)
+  result
+}
+
+fn seal_signed_response(
+  request : RemoteTranscript, transcript : Bytes, request_signature : Bytes, signing_key : Bytes,
+  private_key : Bytes, message : Bytes, mlkem_random : Bytes, x25519_secret : Bytes, nonce : Bytes,
+) -> Result[RemoteEnvelope, LocalWireError] {
   if vault_signing_id(signing_key) != request.vault_id { return Err(.InvalidSignature) }
   let encapsulated = match mlkem768::x25519_mlkem768_server_encapsulate(request.recipient_share, mlkem_random, x25519_secret) {
     Ok(result) => result
     Err(_) => return Err(.InvalidMessage),
   }
-  let key = remote_response_key(encapsulated.shared_secret, transcript)?
-  let ciphertext = match crypto::aes256_gcm_seal(key, nonce, transcript, message) {
+  let derived = remote_response_key(encapsulated.shared_secret, transcript)
+  zero_bytes(encapsulated.shared_secret)
+  let key = derived?
+  let result = crypto::aes256_gcm_seal(key, nonce, transcript, message)
+  zero_bytes(key)
+  let ciphertext = match result {
     Ok(value) => value
     Err(_) => return Err(.InvalidMessage),
   }
@@ -137,8 +151,12 @@ pub fn open_remote_response(
     Ok(secret) => secret
     Err(_) => return Err(.InvalidMessage),
   }
-  let key = remote_response_key(shared, transcript)?
-  match crypto::aes256_gcm_open(key, envelope.nonce, transcript, envelope.ciphertext) {
+  let derived = remote_response_key(shared, transcript)
+  zero_bytes(shared)
+  let key = derived?
+  let result = crypto::aes256_gcm_open(key, envelope.nonce, transcript, envelope.ciphertext)
+  zero_bytes(key)
+  match result {
     Ok(message) => Ok(message)
     Err(_) => Err(.InvalidSignature),
   }

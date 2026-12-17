@@ -1,0 +1,26 @@
+struct CliError {
+  exit_code : Int
+  message : String
+}
+
+fn cli_error(message : String, code~ : Int = 4) -> CliError {
+  CliError::{ exit_code: code, message }
+}
+
+fn cli_result[T](result : Result[T, String], code~ : Int = 4) -> Result[T, CliError] {
+  match result {
+    Ok(value) => Ok(value)
+    Err(message) => Err(cli_error(message, code=code))
+  }
+}
+
+// The v1 IPC and encrypted relay error payloads contain only a message.
+fn peer_error(message : String) -> CliError {
+  let code = match message {
+    "Authorization denied" | "Authorization denied or expired" | "Remote approval expired" | "Remote approval expired or became unavailable" => 1
+    "Item not found" | "Requested field does not exist" | "Could not find the remote vault" => 2
+    "Could not connect to the local vault" | "Could not reach the remote approval relay" | "Connect this agent to a vault first" | "Unlock the vault to approve this request" => 3
+    _ => 4
+  }
+  cli_error(message, code=code)
+}

@@ -1,0 +1,137 @@
+import "droppass_core" as core
+import "droppass_local_ipc" as ipc
+import "droppass_vault_service" as service
+import "fetch"
+import "fs"
+import "net"
+import "os"
+import "ui"
+import "websocket" as ws
+
+test "hardening desktop metadata suppresses historical previews" (world : World) {
+  let old = core::Field::{ wire_tail: None, key: "password", label: "Secret", kind: "password",
+    value: .BlobReference("blob"), preview: "abcd...wxyz" }
+  let entry = core::SecretEntry::{ wire_tail: None, id: "item", name: "fixture", auth_method: None,
+    fields: [old, core::Field::{ ..old, key: "file", kind: "file", preview: "file.txt" },
+      core::Field::{ ..old, key: "auth", kind: "website_auth", preview: "2 cookies" }],
+    url: "", tags: [], favorite: false, trashed: false, created_at: 1L, updated_at: 1L }
+  guard core::import_vault_keys(Bytes::new(core::VAULT_KEY_BUNDLE_BYTES)) is Ok(keys) else { panic("keys") }
+  let vault = UnlockedVault::{ id: "vault", keys }
+  guard read_approved(world, "", vault, entry, []) is Ok(value) && core::entry_from_value(value) is Ok(result) else { panic("metadata") }
+  let fields = result.fields
+  debug_assert(fields[0].preview == "" && fields[1].preview == "file.txt" && fields[2].preview == "2 cookies", "preview policy")
+}
+
+test "hardening Farview tolerates preconnect forged and oversized frames" (world : World) {
+  let listener = tcp_listen(world, "127.0.0.1", 0)
+  let port = tcp_local_port(world, listener)
+  let idle = tcp_connect(world, "127.0.0.1", port)
+  let state = "{\"cookies\":[],\"origins\":[]}"
+  let valid = "token\nsave\n" + state
+  for frame in ["wrong\ncancel\n", "", valid + " ", valid] {
+    let peer = tcp_connect(world, "127.0.0.1", port)
+    debug_assert(peer >= 0, "connect")
+    if frame != "" { debug_assert(tcp_write(world, peer, frame) == frame.length(), "send frame") }
+    tcp_close(world, peer)
+  }
+  guard net::poller_new(world) is Ok(poller) else { panic("poller") }
+  let result = capture_receive_on(world, poller, listener, -1, -1, "token", max_bytes=valid.length())
+  net::poller_close(world, poller)
+  tcp_close(world, listener)
+  tcp_close(world, idle)
+  debug_assert(result == Ok(Some(state)), "valid result survives")
+}
+
+test "hardening sync upgrade preserves binary tail and silent server times out" (world : World) {
+  let listener = tcp_listen(world, "127.0.0.1", 0)
+  let port = tcp_local_port(world, listener)
+  guard fetch::parse_url("http://127.0.0.1:" + port.to_string() + "/events") is Ok(url) else { panic("url") }
+  guard open_sync_stream(world, url) is Ok(stream) else { panic("stream") }
+  let peer = tcp_accept(world, listener)
+  scope(world, fn(tasks : Scope) -> Unit {
+    spawn(tasks, fn() -> Unit {
+      let mut head = ""
+      while !head.contains("\r\n\r\n") {
+        let chunk = tcp_read(world, peer, 4096)
+        if chunk == "" { panic("missing upgrade") }
+        head += chunk
+      }
+      guard ws::parse_client_handshake(head) is Ok(request) else { panic("handshake") }
+      let bytes = Bytes::new(2)
+      bytes[0] = 255 as Byte
+      let packet = ws::build_server_handshake(request.key, None).to_bytes().concat(ws::encode_frame(ws::Frame::binary(bytes, None)))
+      debug_assert(tcp_write(world, peer, packet.to_string()) == packet.length(), "coalesced upgrade")
+    })
+    guard upgrade_sync_stream(world, stream, url, "credential") is Ok(decoder) else { panic("upgrade") }
+    guard decoder.next_message() is Ok(Some(.Binary(payload))) else { panic("frame") }
+    debug_assert(payload.length() == 2 && payload[0].to_int() == 255 && payload[1].to_int() == 0, "raw frame")
+    let heartbeat = SyncHeartbeat::{ deadline: clock_monotonic_us() + 2000L, awaiting: false }
+    while !heartbeat.awaiting {
+      debug_assert(read_sync_event(world, stream, heartbeat, ping_ms=2, pong_ms=5) is Ok(None), "ping")
+    }
+    let mut timed_out = false
+    while !timed_out {
+      match read_sync_event(world, stream, heartbeat, ping_ms=2, pong_ms=5) {
+        Err(message) => { debug_assert(message == "The sync event connection timed out", "timeout"); timed_out = true }
+        Ok(_) => ()
+      }
+    }
+  })
+  close_sync_stream(world, stream)
+  tcp_close(world, peer)
+  tcp_close(world, listener)
+}
+
+test "hardening lock wakes local approval and finishes prompt" (world : World) {
+  guard fs::create_temp_dir(world, "", "dp-*") is Ok(root) else { panic("temp") }
+  guard ipc::listen_local(world, root) is Ok(listener) && ipc::connect_local(world, root) is Ok(client) &&
+    ipc::accept_local(world, listener) is Some(server) else { panic("IPC") }
+  let answers : Mutex[service::ApprovalInbox[DecisionMailbox]] = Mutex::new(service::ApprovalInbox::new())
+  let state = Mutex::new(Session::{ answers, catalog: VaultCatalog::{ active: "", vaults: [] },
+    settings: desktop_defaults(), runtime: service::VaultSession::new(), access: [], capture: None,
+    capture_generation: 0L, capture_cancel: -1, pending_import: None })
+  let (worker, events) : (ui::Worker[AppCommand, AppEvent], ui::WorkerCtx[AppCommand, AppEvent]) = ui::Worker::pair()
+  let prompt = Prompt::{ request_id: "pending", agent: "test", agent_fingerprint: "", device_name: "",
+    remote: false, caller_pid: -1, caller_executable: "", description: "", reason: "", field_names: "",
+    requested: "", selection: .Fixed, options: [] }
+  let approval = Approval::{ epoch: 0L, fields: [], pending: prompt, browse: None, create_hint: None }
+  scope(world, fn(tasks : Scope) -> Unit {
+    spawn(tasks, fn() -> Unit {
+      let result = request_approval(world, root, server, listener.stop_reader, state, answers, approval, events)
+      guard result is Err(message) else { panic("approved after lock") }
+      let _ = ipc::send_message(world, server, "result", [.Text("error"), .Text(message)])
+      ipc::close_peer(world, server)
+    })
+    wait_for_sync_event(world, worker, "prompt", fn(event) { event is .Prompt(_) })
+    state.with_lock(fn(session : Session) -> Unit {
+      debug_assert(apply_command(world, root, session, .Lock, fn(event) { events.emit(event) }) is Ok(_), "lock")
+    })
+    wait_for_sync_event(world, worker, "finished", fn(event) { event is .Finished("pending") })
+    guard ipc::receive_message(world, client) is Ok(("result", data)) else { panic("no error") }
+    debug_assert(data[1] is .Text("Authorization denied"), "cancelled")
+  })
+  worker.close()
+  ipc::close_peer(world, client)
+  ipc::close_listener(world, listener)
+  let _ = fs::remove_all(world, root)
+}
+
+test "hardening private exclusive attachment export" (world : World) {
+  guard fs::create_temp_dir(world, "", "dp-*") is Ok(root) else { panic("temp") }
+  guard fs::canonicalize(world, root) is Ok(root) else { panic("canonical temp path") }
+  let (id, seed) = match vault_signing_identity(world) { Ok(pair) => pair; Err(error) => panic(error) }
+  let vault = match create_vault(world, root, id, seed, "fixture") { Ok(value) => value; Err(error) => panic(error) }
+  let draft = ItemDraft::{ auth_method: None, name: "attachment", url: "", tags: [],
+    fields: [FieldDraft::{ key: "", kind: "file", label: "file.bin", value: .FileBytes("data".to_bytes().to_imm()) }] }
+  guard save_item(world, root, vault, draft, None) is Ok(entry) else { panic("save") }
+  let path = root + "/file.bin"
+  debug_assert(export_attachment(world, root, vault, entry, "file", root) is Ok(_), "export")
+  debug_assert(export_attachment(world, root, vault, entry, "file", root) is Err(_), "exclusive")
+  if os::os_name() != "windows" {
+    guard fs::stat(world, path) is Ok(stat) else { panic("stat") }
+    debug_assert((stat.mode & 0x1ff) == 0x180, "0600")
+    debug_assert(fs::remove_file(world, path) is Ok(_) && fs::symlink(world, root + "/missing", path) is Ok(_), "link")
+    debug_assert(export_attachment(world, root, vault, entry, "file", root) is Err(_), "reject dangling link")
+  }
+  let _ = fs::remove_all(world, root)
+}

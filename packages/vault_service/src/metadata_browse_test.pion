@@ -1,0 +1,20 @@
+import "droppass_core" as core
+
+test "hardening metadata preview" {
+  let old = core::Field::{ wire_tail: None, key: "password", label: "Secret", kind: "password",
+    value: .BlobReference("blob"), preview: "abcd...wxyz" }
+  let entry = core::SecretEntry::{ wire_tail: None, id: "item", name: "fixture", auth_method: None,
+    fields: [old, core::Field::{ ..old, key: "file", kind: "file", preview: "file.txt" },
+      core::Field::{ ..old, key: "auth", kind: "website_auth", preview: "2 cookies" }],
+    url: "", tags: [], favorite: false, trashed: false, created_at: 1L, updated_at: 1L }
+  let malformed = core::Field::{ ..old, kind: "token", value: .Inline("legacy plaintext") }
+  let cleaned = agent_metadata_fields([malformed, old])
+  debug_assert(cleaned[0].value is .Inline("") && cleaned[1].value is .BlobReference("blob"), "sensitive inline")
+  append_import_origin(entry.fields, Some("hidden"))
+  debug_assert(agent_metadata_fields(entry.fields)[0].preview == "", "legacy preview")
+  let query = core::MetadataQuery::{ search: "", offset: 0, limit: 0, tags: [], provider: "" }
+  let (_, rows) = browse_records([entry], query, .All, fn(_item) { ("", "") })
+  let fields = rows[0].fields
+  debug_assert(fields.length() == 3 && fields[0].preview == "" && fields[1].preview == "file.txt" &&
+    fields[2].preview == "2 cookies" && old.preview == "abcd...wxyz", "filter only agent-visible secrets")
+}

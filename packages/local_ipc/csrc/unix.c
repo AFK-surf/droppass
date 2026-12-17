@@ -88,6 +88,24 @@ int droppass_instance_lock(const char *path, int len) {
     return fd;
 }
 
+static int authenticated_peer(int fd) {
+#ifdef __linux__
+    struct ucred cred;
+    socklen_t size = sizeof(cred);
+    return getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &size) == 0 &&
+        size == sizeof(cred) && cred.uid == geteuid();
+#else
+    uid_t uid;
+    gid_t gid;
+    return getpeereid(fd, &uid, &gid) == 0 && uid == geteuid();
+#endif
+}
+
+static int set_nonblock(int fd) {
+    int flags = fcntl(fd, F_GETFL);
+    return flags < 0 ? -1 : fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+}
+
 static int configure_socket(int fd) {
     if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) return -1;
 #ifdef SO_NOSIGPIPE
@@ -109,7 +127,7 @@ int droppass_unix_listen(const char *path, int len) {
     }
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return -1;
-    if (configure_socket(fd) != 0 ||
+    if (configure_socket(fd) != 0 || set_nonblock(fd) != 0 ||
         bind(fd, (const struct sockaddr *)&address, sizeof(address)) != 0) {
         return close_failure(fd);
     }
@@ -126,7 +144,8 @@ int droppass_unix_connect(const char *path, int len) {
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return -1;
     if (configure_socket(fd) != 0 ||
-        connect(fd, (const struct sockaddr *)&address, sizeof(address)) != 0) {
+        connect(fd, (const struct sockaddr *)&address, sizeof(address)) != 0 ||
+        !authenticated_peer(fd) || set_nonblock(fd) != 0) {
         return close_failure(fd);
     }
     return fd;
@@ -141,21 +160,27 @@ static int wait_readable(int fd, int stop) {
 }
 
 int droppass_unix_accept(int listener, int stop) {
-    if (!wait_readable(listener, stop)) return -1;
-    int fd;
-    do fd = accept(listener, NULL, NULL);
-    while (fd < 0 && errno == EINTR);
-    if (fd < 0) return -1;
-    if (configure_socket(fd) != 0) return close_failure(fd);
-    return fd;
+    while (wait_readable(listener, stop)) {
+        int fd = accept(listener, NULL, NULL);
+        if (fd >= 0) {
+            if (configure_socket(fd) != 0 || !authenticated_peer(fd) || set_nonblock(fd) != 0) {
+                close(fd);
+                continue;
+            }
+            return fd;
+        }
+        if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) break;
+    }
+    return -1;
 }
 
 int droppass_unix_recv(int fd, int stop, void *data, int offset, int len) {
-    if (!wait_readable(fd, stop)) return -1;
-    ssize_t count;
-    do count = recv(fd, (char *)data + offset, (size_t)len, 0);
-    while (count < 0 && errno == EINTR);
-    return (int)count;
+    while (wait_readable(fd, stop)) {
+        ssize_t count = recv(fd, (char *)data + offset, (size_t)len, 0);
+        if (count >= 0) return (int)count;
+        if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) break;
+    }
+    return -1;
 }
 
 int droppass_unix_send(int fd, int stop, const void *data, int offset, int len) {

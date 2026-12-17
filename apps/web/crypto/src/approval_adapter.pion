@@ -91,7 +91,7 @@ fn approval_inbox_reply(
 
 pub extern "C" fn vault_approval_inbox(input : Ptr, size : Int) -> Ptr = "vault_approval_inbox" {
   let body = bytes_from_ptr(input, size).to_string()
-  ptr_free(input)
+  free_input(input, size)
   let request = match json::parse(body) { Ok(value) => value; Err(_) => return response(Err("Invalid approval inbox action")) }
   response(browser_approvals.with_lock(fn(inbox : service::ApprovalInbox[BrowserApproval]) -> Result[Bytes, String] {
     Ok(json::stringify(approval_inbox_reply(inbox, request)?).to_bytes())
@@ -150,7 +150,7 @@ fn browser_approval_plan(
 
 pub extern "C" fn plan_browser_approval(input : Ptr, size : Int) -> Ptr = "plan_browser_approval" {
   let body = bytes_from_ptr(input, size).to_string()
-  ptr_free(input)
+  free_input(input, size)
   let request = match json::parse(body) { Ok(value) => value; Err(_) => return response(Err("Invalid browser approval request")) }
   response(with_active_vault(fn(vault : String, keys : core::VaultKeys) -> Result[Bytes, String] {
     let dispatch = browser_approval_dispatch(vault, keys, request)?
@@ -288,7 +288,7 @@ fn authorization_decision(
 
 pub extern "C" fn validate_browser_decision(input : Ptr, size : Int) -> Ptr = "validate_browser_decision" {
   let body = bytes_from_ptr(input, size).to_string()
-  ptr_free(input)
+  free_input(input, size)
   let request = match json::parse(body) { Ok(value) => value; Err(_) => return response(Err("Invalid browser approval decision")) }
   response(with_active_vault(fn(vault : String, keys : core::VaultKeys) { authorization_decision(vault, keys, request) }))
 }
