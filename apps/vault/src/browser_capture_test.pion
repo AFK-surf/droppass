@@ -1,3 +1,4 @@
+import "droppass_vault_service" as vault_service
 import "droppass_local_ipc" as ipc
 import "fs"
 import "ui"
@@ -36,10 +37,11 @@ test "native Farview capture persists isolated state as a vault blob" (world : W
     }
     let state = blob.to_string()
     debug_assert(state.contains("fixture-secret") && state.contains("fixture-storage"), "vault decryption recovers both browser state types")
-    let preview = website_auth_summary(state)
+    let preview = vault_service::website_auth_summary(state)
     debug_assert(preview.contains("1 cookies") && preview.contains("1 localStorage") && preview.contains("127.0.0.1"),
       "browser summary reports counts and origin without exposing values")
     debug_assert(!preview.contains("fixture-secret") && !preview.contains("fixture-storage"), "summary never contains captured values")
+    flush_db()
     let ciphertext = match fs::read_file(world, dir + "/vault.sqlite3") {
       Ok(value) => value
       Err(_) => panic("could not read the fixture SQLite file")

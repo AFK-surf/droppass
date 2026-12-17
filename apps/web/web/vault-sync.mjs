@@ -8,7 +8,10 @@ const digestPattern = /^[0-9a-f]{64}$/;
 
 export function encodeBase64(bytes) {
   let binary = "";
-  for (const byte of bytes) binary += String.fromCharCode(byte);
+  const chunkSize = 8192;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
+  }
   return btoa(binary);
 }
 
@@ -80,12 +83,16 @@ export async function pullVault(db, { id, bearer }, planReplay) {
   }
 }
 
-export async function queueItem(db, { id, cloud }, item, changes, useService) {
+export async function queueItem(db, { id, cloud }, item, changes, useService, live) {
   const [clock, cursor, outbox] = await Promise.all([
     readEncryptedRecord(db, [id, "sync", "clock"]),
     readEncryptedRecord(db, [id, "sync", "cursor"]),
     listEncryptedRecords(db, [id, "outbox"]),
   ]);
+  if (live) {
+    const keys = await listEncryptedKeys(db, [id, "blobs", item]);
+    changes.push(...obsoleteBlobs(keys, live, outbox.map(([, bytes]) => readJson(bytes))));
+  }
   const edits = await useService("plan_indexed_outbox", {
     cloud, item, clock: readJson(clock, 0), cursor: readJson(cursor, 0),
     now: Math.floor(Date.now() / 1000), operation: randomHex(16),
@@ -146,9 +153,25 @@ export async function syncVault(db, session, useService) {
           if (error.code === "tombstoned") return { kind: "tombstoned" };
           throw error;
         }
-      case "acknowledge":
-        await commitEncryptedRecords(db, [{ key: [id, "outbox", Number(effect.key)], value: null }]);
+      case "acknowledge": {
+        const key = [id, "outbox", Number(effect.key)];
+        const edits = [{ key, value: null }];
+        const operation = readJson(await readEncryptedRecord(db, key));
+        const item = operation?.mutations.find(m => m.blob)?.record.item;
+        if (item) {
+          const bytes = await readEncryptedRecord(db, [id, "items", item]);
+          const live = bytes ? await useService("change_record", {
+            operation: "references", id: item, ciphertext: encodeBase64(bytes),
+          }) : [];
+          const keys = await listEncryptedKeys(db, [id, "blobs", item]);
+          if (keys.some(key => !live.includes(key[3]))) {
+            const pending = await listEncryptedRecords(db, [id, "outbox"]);
+            edits.push(...obsoleteBlobs(keys, live, pending.filter(([k]) => k[2] !== key[2]).map(([, b]) => readJson(b))));
+          }
+        }
+        await commitEncryptedRecords(db, edits);
         return { kind: "acknowledged" };
+      }
       default:
         throw new Error("Invalid browser synchronization effect");
     }
@@ -171,28 +194,96 @@ export async function fetchBlob(db, { id, bearer }, item, blob, verify) {
   return bytes;
 }
 
-export function watchVault({ id, bearer }, signal, onMessage) {
+export function obsoleteBlobs(keys, live, pending) {
+  const keep = new Set(live);
+  for (const { mutations } of pending) {
+    for (const { record, blob } of mutations) {
+      if (blob && record.item === keys[0]?.[2]) keep.add(record.field);
+    }
+  }
+  return keys.filter(key => !keep.has(key[3])).flatMap(key => [
+    { key, value: null }, { key: digestKey(key[0], key[2], key[3]), value: null },
+  ]);
+}
+
+export function monitorPorts(discard, rejoin = () => {}) {
+  const clients = new Map();
+  const closed = new WeakSet();
+  const suspended = new WeakSet();
+  function suspend(port) {
+    if (!clients.delete(port)) return;
+    suspended.add(port);
+    discard(port);
+  }
+  function disconnect(port) {
+    if (closed.has(port)) return;
+    closed.add(port);
+    suspend(port);
+    suspended.delete(port);
+    port.close();
+  }
+  function send(port, message) {
+    // A request may still complete while its page is frozen. Broadcasts
+    // iterate active clients only, but its own response must stay queued.
+    if (closed.has(port)) return;
+    try { port.postMessage(message); } catch { disconnect(port); }
+  }
+  return {
+    get size() { return clients.size; },
+    touch(port) {
+      if (closed.has(port)) return "closed";
+      clients.set(port, 0);
+      if (!suspended.delete(port)) return "active";
+      rejoin(port);
+      return "rejoined";
+    },
+    tick() {
+      for (const [port, missed] of clients) {
+        if (missed >= 2) suspend(port);
+        else { clients.set(port, missed + 1); send(port, { event: "ping" }); }
+      }
+    },
+    [Symbol.iterator]() { return clients.keys(); },
+    send, disconnect,
+  };
+}
+
+export function watchVault({ id, bearer }, signal, onMessage, { idle = 30000, timeout = 10000 } = {}) {
   return new Promise(resolve => {
     if (signal.aborted) { resolve(); return; }
     const url = new URL("/v1/vaults/" + id + "/events", self.location.origin);
     url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
     const socket = new WebSocket(url);
-    const close = () => socket.close();
+    let timer;
+    let finished = false;
+    const finish = () => {
+      finished = true;
+      clearTimeout(timer);
+      signal.removeEventListener("abort", close);
+      resolve();
+    };
+    const close = () => { finish(); socket.close(); };
+    const reset = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = setTimeout(close, timeout);
+        try { socket.send("ping"); } catch { close(); }
+      }, idle);
+    };
     signal.addEventListener("abort", close, { once: true });
     socket.addEventListener("open", () => {
-      if (!signal.aborted) socket.send(bearer);
+      if (!finished) { socket.send(bearer); reset(); }
     });
     socket.addEventListener("message", ({ data }) => {
-      if (signal.aborted) return;
+      if (finished) return;
+      reset();
+      if (data === '{"pong":true}') return;
       try {
         onMessage(data);
       } catch {
         close();
       }
     });
-    socket.addEventListener("close", () => {
-      signal.removeEventListener("abort", close);
-      resolve();
-    }, { once: true });
+    socket.addEventListener("close", finish, { once: true });
   });
 }

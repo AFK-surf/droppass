@@ -187,6 +187,13 @@ register. Repeated uses of the same setting in one file share a row.
 | `scripts/capture-legacy-auth-details.mjs` | `limit 1000` | Match the legacy Anthropic model-list request. |
 | `scripts/provider-validation-fixture.py` | `limit 1000` | Match the desktop provider request in a loopback fixture. |
 | `scripts/web-e2e.mjs` | `timeout 15000` | Existing guard for UI attachment and asynchronous credential replies. |
+| `apps/vault/csrc/sqlite.c` | `busy_timeout 5000` | Wait up to five seconds on contention. Reuse one idle connection, prefer WAL with NORMAL synchronization. |
+| `apps/web/web/vault-sync.mjs` | `idle 30000` | Send a text ping after 30 seconds without inbound events. |
+| `apps/web/web/vault-sync.test.mjs` | `timeout 1` | Synthetic clock with a three-tick idle period and one-tick response deadline. |
+| `apps/web/web/vault-sync.mjs` | `timeout 10000` | Close after ten seconds without a pong or any other frame. |
+| `apps/web/web/vault-sync.mjs` | `chunkSize 8192` | Bound the number of arguments per Base64 conversion chunk. |
+| `apps/web/web/vault-worker.mjs` | `interval 30000` | Probe connected ports every 30 seconds. |
+| `apps/web/web/vault-sync.mjs` | `missed 2` | Discard port-owned imports after two missed replies. |
 | `scripts/web-e2e.mjs` | `timeout 10000` | Existing guard for UI, approval and decision events. |
 | `scripts/web-e2e.mjs` | `timeout 30000` | Existing guard for cross-device sync and vault startup. |
 | `scripts/web-reference-shots.mjs` | `timeout 5000` | Existing guard for attached controls, focus, dialog and shot state. |

@@ -153,11 +153,16 @@ fn exercise_vault(
   let allowed = cli_start(world, binary, dir, ["get", "Example workspace", "--fields", "password", "--json"])
   let _ = wait_visible(t, "View details for")
   click_text(t, "Allow")
+  // The next prompt and the activity read travel through separate queues.
+  let _ = wait_visible(t, "Fixture Agent viewed metadata")
   let _ = wait_visible(t, "Read sensitive field")
   click_text(t, "Allow")
   let (allowed_status, allowed_output, allowed_error) = cli_result(world, allowed, "approved access")
   debug_assert(allowed_status == 0 && allowed_output == "{\"password\":\"fixture item value\"}", allowed_error)
 
+  // The CLI has committed a grant outside the Tester. Observe the worker's
+  // activity reply before issuing another read and changing the selection.
+  let _ = wait_visible(t, "Fixture Agent accessed credentials")
   let reused = cli_start(world, binary, dir, ["get", "Example workspace", "--fields", "password", "--json"])
   let (reused_status, reused_output, reused_error) = cli_result(world, reused, "reused authorization")
   debug_assert(reused_status == 0 && reused_output == allowed_output && reused_error == "", reused_error)
@@ -387,7 +392,7 @@ test "creating a vault publishes one complete unlocked view" (world : World) {
       match event {
         .VaultReady(true, false) => panic("Create published an intermediate locked view")
         .VaultOpened(id, vaults, items, agents, _) => {
-          debug_assert(vaults.length() == 1 && vaults[0] == (id, "Fixture vault"), "publish the active vault and its name together")
+          debug_assert(vaults.length() == 1 && vaults[0] == (id, "Fixture vault", false), "publish the active vault and its name together")
           debug_assert(items.is_empty() && agents.is_empty(), "publish the new vault's own data")
           true
         }

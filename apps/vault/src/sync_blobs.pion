@@ -81,13 +81,13 @@ fn stage_sync_blob(
   let path = dir + "/sync-stage-" + random_id(world)?
   let req = blob_http_request(client, "GET", item, digest)?
   match fetch::download(world, req, path, fn(_, _) {}) {
-    Ok(response) if response.status == 410 => return Ok(None)
+    Ok(response) if response.status == 410 => { let _ = fs::remove_file(world, path); return Ok(None) }
     Ok(response) if response.status == 200 => (),
     Ok(response) => {
       let _ = fs::remove_file(world, path)
       return Err("The encrypted blob download returned HTTP " + response.status.to_string())
     }
-    Err(_) => return Err("Could not download the encrypted blob"),
+    Err(_) => { let _ = fs::remove_file(world, path); return Err("Could not download the encrypted blob") }
   }
   match read_verified_ciphertext(world, path, digest) {
     Ok(bytes) => Ok(Some(StagedBlob::{ item, id, digest, path, bytes }))

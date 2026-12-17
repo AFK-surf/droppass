@@ -140,6 +140,7 @@ fn indexed_replay(vault : String, keys : core::VaultKeys, request : json::JsonVa
       }
     }
   }
+  replay.collect_blobs(keys, page.snapshot.is_some())?
   replay.change(indexed_key(vault, "sync", "cursor", None), Some(page.through.to_string().to_bytes()))
   replay.change(indexed_key(vault, "sync", "clock", None), Some(replay.clock.to_string().to_bytes()))
   let edits : Array[json::JsonValue] = []
@@ -163,4 +164,78 @@ pub extern "C" fn plan_indexed_replay(input : Ptr, size : Int) -> Ptr = "plan_in
   free_input(input, size)
   let request = match json::parse(body) { Ok(value) => value; Err(_) => return response(Err("Invalid IndexedDB replay request")) }
   response(with_active_vault(fn(vault : String, keys : core::VaultKeys) { indexed_replay(vault, keys, request) }))
+}
+
+// Incremental pulls only supply ciphertext for changed items. A snapshot
+// rebuilds every live item, including unacknowledged local changes.
+fn IndexedReplay::collect_blobs(self : IndexedReplay, keys : core::VaultKeys, reset : Bool) -> Result[Unit, String] {
+  let changed : Map[String, Bool] = Map::new()
+  let live : Map[String, Bool] = Map::new()
+  for name in self.seen.keys() {
+    guard self.seen.get(name) is Some(row) else { continue }
+    if json::as_str(row.key[1]) == Some("items") && row.bytes is Some(bytes) {
+      let item = service::sync_string(row.key[2])?
+      changed.set(item, true)
+      let entry = open_entry(self.vault, keys, item, base64::encode(bytes))?
+      for id in service::item_blob_ids(entry) { live.set(item + ":" + id, true) }
+    }
+    if json::as_str(row.key[1]) == Some("outbox") && indexed_outbox(row)? is Some(operation) {
+      for mutation in operation.mutations {
+        if mutation is .Link(item, id, _, _) { live.set(item + ":" + id, true) }
+      }
+    }
+  }
+  for name in self.seen.keys() {
+    guard self.seen.get(name) is Some(row) && row.key.length() == 4 else { continue }
+    if !["blobs", "digests"].contains(json::as_str(row.key[1]).unwrap_or("")) { continue }
+    let item = service::sync_string(row.key[2])?
+    let id = service::sync_string(row.key[3])?
+    if (reset || changed.get(item).is_some()) && live.get(item + ":" + id).is_none() {
+      self.change(row.key, None)
+    }
+  }
+  Ok(())
+}
+
+test "snapshot removes orphaned cached blobs and digests" {
+  guard core::import_vault_keys(Bytes::new(core::VAULT_KEY_BUNDLE_BYTES)) is Ok(keys) else { panic("keys") }
+  let body = "{\"after\":0,\"page\":{\"head\":1,\"through\":1,\"changes\":[],\"snapshot\":{\"through\":1,\"records\":[],\"tombstones\":{}}},\"records\":[{\"key\":[\"v\",\"blobs\",\"i\",\"b\"]},{\"key\":[\"v\",\"digests\",\"i\",\"b\"]}]}"
+  guard json::parse(body) is Ok(request) && indexed_replay("v", keys, request) is Ok(bytes) else { panic("snapshot") }
+  guard indexed_json(bytes) is Ok(result) else { panic("edits") }
+  let removed : Array[String] = []
+  for edit in list(result, "edits") {
+    if property(edit, "value") is .JNull { removed.push(json::as_str(list(edit, "key")[1]).unwrap_or("")) }
+  }
+  debug_assert(removed.contains("blobs") && removed.contains("digests"), "both orphan keys removed")
+}
+
+test "snapshot replay retains cached matching ciphertext and pending uploads" {
+  guard core::import_vault_keys(Bytes::new(core::VAULT_KEY_BUNDLE_BYTES)) is Ok(keys) else { panic("keys") }
+  let vault = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let item = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  let blob = "cccccccccccccccccccccccccccccccc"
+  let pending = "dddddddddddddddddddddddddddddddd"
+  let digest = blob + blob
+  let entry = core::SecretEntry::{ id: item, name: "fixture", wire_tail: None, auth_method: None,
+    url: "", tags: [], favorite: false, trashed: false, created_at: 1L, updated_at: 1L,
+    fields: [core::Field::{ key: "file", kind: "file", label: "File", value: .BlobReference(blob), wire_tail: None, preview: "" }] }
+  guard core::local_wire_encode(core::entry_value(entry)) is Ok(plain) else { panic("entry") }
+  guard seal_bytes(vault, keys, .Metadata, item, "", Bytes::new(core::RECORD_NONCE_BYTES), plain) is Ok(encoded) &&
+    binary(encoded) is Ok(raw) else { panic("metadata") }
+  let op = service::SyncOperation::{ after: 0L, id: item, mutations: [
+    .Put(item, 1L, raw.to_imm()), .Link(item, blob, 1L, digest), .Link(item, pending, 1L, digest),
+  ] }
+  let rows : Array[json::JsonValue] = [
+    indexed_write([.JStr(vault), .JStr("outbox"), .JInt(1L)], Some(json::stringify(service::sync_operation_json(op)).to_bytes())),
+  ]
+  for id in [blob, pending] {
+    rows.push(indexed_write(indexed_key(vault, "blobs", item, Some(id)), None))
+    rows.push(indexed_write(indexed_key(vault, "digests", item, Some(id)), Some(digest.to_bytes())))
+  }
+  guard json::parse("{\"head\":1,\"through\":1,\"changes\":[],\"snapshot\":{\"through\":1,\"records\":[],\"tombstones\":{}}}") is Ok(page) else { panic("page") }
+  let request = json::JsonValue::JObj([json::field("after", .JInt(0L)), json::field("page", page), json::field("records", .JArr(rows))])
+  guard indexed_replay(vault, keys, request) is Ok(bytes) && indexed_json(bytes) is Ok(result) else { panic("replay") }
+  for edit in list(result, "edits") {
+    debug_assert(!(property(edit, "value") is .JNull), "keep both cached blobs and their digests")
+  }
 }

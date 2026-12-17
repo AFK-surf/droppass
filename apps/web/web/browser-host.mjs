@@ -29,6 +29,7 @@ function reply(message) {
 }
 
 port.onmessage = ({ data }) => {
+  if (data.event === "ping") { port.postMessage({ pong: true }); return; }
   const download = data.result?.download;
   if (download) {
     const url = URL.createObjectURL(new Blob([download.data]));
@@ -58,6 +59,9 @@ host.post = (channel, json, bytes) => {
   port.postMessage(command);
 };
 
+globalThis.addEventListener("pageshow", event => {
+  if (event.persisted) port.postMessage({ pong: true });
+});
 globalThis.addEventListener("pagehide", event => {
   if (!event.persisted) port.postMessage({ disconnect: true });
 });
