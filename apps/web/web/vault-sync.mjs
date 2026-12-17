@@ -208,22 +208,32 @@ export function obsoleteBlobs(keys, live, pending) {
 
 export function monitorPorts(discard) {
   const clients = new Map();
+  const closed = new WeakSet();
+  function suspend(port) {
+    if (clients.delete(port)) discard(port);
+  }
   function disconnect(port) {
-    if (!clients.delete(port)) return;
+    if (closed.has(port)) return;
+    closed.add(port);
+    suspend(port);
     port.close();
-    discard(port);
   }
   function send(port, message) {
-    if (!clients.has(port)) return;
+    // A request may still complete while its page is frozen. Broadcasts
+    // iterate active clients only, but its own response must stay queued.
+    if (closed.has(port)) return;
     try { port.postMessage(message); } catch { disconnect(port); }
   }
   return {
     get size() { return clients.size; },
-    add(port) { clients.set(port, 0); },
-    pong(port) { if (clients.has(port)) clients.set(port, 0); },
+    touch(port) {
+      if (closed.has(port)) return false;
+      clients.set(port, 0);
+      return true;
+    },
     tick() {
       for (const [port, missed] of clients) {
-        if (missed >= 2) disconnect(port);
+        if (missed >= 2) suspend(port);
         else { clients.set(port, missed + 1); send(port, { event: "ping" }); }
       }
     },

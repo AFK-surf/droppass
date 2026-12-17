@@ -16,24 +16,33 @@ test("local and cloud edits preserve kept and pending attachments", () => {
   assert.deepEqual(obsoleteBlobs(keys, ["kept"], []).map(edit => edit.key[3]), ["old", "old", "pending", "pending"]);
 });
 
-test("missed heartbeats, pagehide and failed sends discard a port exactly once", () => {
-  const discarded = [];
+test("frozen clients lose imports and broadcasts but can rejoin until disconnected", () => {
+  const discarded = [], closed = [], received = [];
   const ports = monitorPorts(port => discarded.push(port));
-  const port = () => ({ postMessage(message) { assert.equal(message.event, "ping"); }, close() {} });
-  const active = port(), dead = port(), broken = port();
-  broken.postMessage = () => { throw new Error("closed"); };
-  for (const client of [active, dead, broken]) ports.add(client);
+  const frozen = { postMessage(message) { received.push(message.event); }, close() { closed.push(this); } };
+  const broken = { postMessage() { throw new Error("closed"); }, close() { closed.push(this); } };
+  const broadcast = () => { for (const port of ports) ports.send(port, { event: "state" }); };
+  ports.touch(frozen);
+  ports.touch(broken);
   ports.tick();
   ports.tick();
   assert.deepEqual(discarded, [broken]);
-  ports.pong(active);
   ports.tick();
-  ports.pong(dead);
-  assert.deepEqual(discarded, [broken, dead]);
-  ports.disconnect(active);
-  ports.disconnect(active);
+  broadcast();
+  assert.deepEqual(received, ["ping", "ping"]);
+  assert.deepEqual(discarded, [broken, frozen]);
+  assert.deepEqual(closed, [broken]);
   assert.equal(ports.size, 0);
-  assert.deepEqual(discarded, [broken, dead, active]);
+  assert.equal(ports.touch(frozen), true);
+  broadcast();
+  assert.deepEqual(received, ["ping", "ping", "state"]);
+  ports.disconnect(frozen);
+  ports.disconnect(frozen);
+  assert.equal(ports.touch(frozen), false);
+  assert.equal(ports.touch(broken), false);
+  assert.deepEqual(closed, [broken, frozen]);
+  assert.deepEqual(discarded, [broken, frozen, frozen]);
+  assert.equal(ports.size, 0);
 });
 
 test("idle socket consumes pong, accepts normal responses and reconnects on silence", async t => {

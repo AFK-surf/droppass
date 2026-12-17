@@ -59,6 +59,9 @@ host.post = (channel, json, bytes) => {
   port.postMessage(command);
 };
 
+globalThis.addEventListener("pageshow", event => {
+  if (event.persisted) port.postMessage({ pong: true });
+});
 globalThis.addEventListener("pagehide", event => {
   if (!event.persisted) port.postMessage({ disconnect: true });
 });

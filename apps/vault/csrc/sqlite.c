@@ -11,6 +11,7 @@
 static sqlite3 *idle_db;
 
 static sqlite3 *exchange_idle(sqlite3 *next) {
+    if (sqlite3_initialize() != SQLITE_OK) return NULL;
     sqlite3_mutex *lock = sqlite3_mutex_alloc(SQLITE_MUTEX_STATIC_APP1);
     sqlite3_mutex_enter(lock);
     sqlite3 *previous = idle_db;

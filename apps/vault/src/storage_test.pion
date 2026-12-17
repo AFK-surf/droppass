@@ -59,6 +59,18 @@ fn storage_fixture(world : World, root : String) -> Result[Unit, String] {
   })?
   debug_assert(list_items(world, root, vault) is Err(_), "full scan encounters corrupt sibling")
   debug_assert(get_item(world, root, vault, live.id)? is Some(_), "indexed read ignores corrupt sibling")
+  let edited = save_item(world, root, vault, draft, Some(live))?
+  debug_assert(storage_counts(world, root)? == "4/0/4", "pending links survive an edit with a corrupt sibling")
+  while sync_first_pending(world, root)? is Some((key, _)) { sync_ack(world, root, vault, key)? }
+  debug_assert(storage_counts(world, root)? == "2/0/2", "ack collects only obsolete links despite corrupt sibling")
+  let _ = save_item(world, root, vault, draft, Some(edited))?
+  debug_assert(storage_counts(world, root)? == "2/0/2", "edit immediately collects acknowledged fields")
+  let catalog = VaultCatalog::{ active: vault.id, vaults: [
+    LocalVault::{ id: vault.id, name: "active", legacy_dir: true },
+    LocalVault::{ id: "missing", name: "other", legacy_dir: false },
+  ] }
+  let names = catalog_names(world, root, catalog)
+  debug_assert(names[0].2 && !names[1].2, "missing sibling directory cannot block the active vault")
   Ok(())
 }
 
@@ -124,4 +136,16 @@ test "storage concurrent download admission resets after completion" (world : Wo
   })
   finish_operation(downloading)
   debug_assert(admit_operation(downloading), "retry after completion")
+}
+
+test "storage removal clears stale WAL and shared memory files" (world : World) {
+  guard fs::create_temp_dir(world, "", "dp-*") is Ok(root) else { panic("temp") }
+  for name in ["vault.sqlite3", "vault.sqlite3-wal", "vault.sqlite3-shm"] {
+    debug_assert(fs::write_atomic(world, root + "/" + name, "fixture".to_bytes()) is Ok(_), "create stale file")
+  }
+  debug_assert(remove_vault_files(world, root) is Ok(_), "remove database and sidecars")
+  debug_assert(remove_vault_files(world, root) is Ok(_), "absent files are harmless")
+  guard fs::read_dir(world, root) is Ok(files) else { panic("directory") }
+  debug_assert(files.is_empty(), "no database files remain")
+  let _ = fs::remove_all(world, root)
 }

@@ -217,6 +217,24 @@ fn gc_unreferenced_local_blobs(db : Ptr, vault : UnlockedVault) -> Result[Unit, 
   Ok(())
 }
 
+// Blob ciphertext is bound to its item. Once that item drops a reference,
+// only a pending upload can still need the retired payload.
+fn collect_retired_blobs(db : Ptr, item : String, retired : Array[String]) -> Result[Unit, String] {
+  if retired.is_empty() { return Ok(()) }
+  let pending : Map[String, Bool] = Map::new()
+  for row in all_records(db, "sync_outbox")? {
+    for mutation in sync_decode_outbox(row.1)?.mutations {
+      if mutation is .Link(_, id, _, _) { pending.set(id, true) }
+    }
+  }
+  for id in retired {
+    if pending.get(id).is_some() { continue }
+    remove_encrypted_blob(db, id)?
+    remove_record(db, "sync_blobs:" + item, id)?
+  }
+  Ok(())
+}
+
 fn sync_ack(world : World, dir : String, vault : UnlockedVault, key : String) -> Result[Unit, String] {
   with_db(world, dir, fn(db : Ptr) -> Result[Unit, String] {
     transaction(db, fn() -> Result[Unit, String] {
@@ -229,12 +247,11 @@ fn sync_ack(world : World, dir : String, vault : UnlockedVault, key : String) ->
         Some(bytes) => vault_service::item_blob_ids(decode_entry(vault, item, bytes)?)
         None => []
       }
+      let retired : Array[String] = []
       for mutation in operation.mutations {
-        if mutation is .Link(_, id, _, _) && !current.contains(id) {
-          return gc_unreferenced_local_blobs(db, vault)
-        }
+        if mutation is .Link(_, id, _, _) && !current.contains(id) { retired.push(id) }
       }
-      Ok(())
+      collect_retired_blobs(db, item, retired)
     })
   })
 }
@@ -292,6 +309,7 @@ fn sync_apply_page(
   with_db(world, dir, fn(db : Ptr) -> Result[Unit, String] {
     transaction(db, fn() -> Result[Unit, String] {
       if sync_number(db, "cursor")? != after { return Err("The local vault sync cursor changed") }
+      let mut collect = page.snapshot.is_some()
       for step in vault_service::sync_replay_steps(page, blobs.deleted) {
         match step {
           .ResetSnapshot => {
@@ -300,7 +318,10 @@ fn sync_apply_page(
             }
           }
           .RemoveItem(item) => sync_remove_item(db, vault, item)?
-          .ApplyRemote(operation, mutation) => sync_apply_mutation(db, vault, operation, mutation, blobs.downloaded)?
+          .ApplyRemote(operation, mutation) => {
+            if mutation is .Put(_, _, _) { collect = true }
+            sync_apply_mutation(db, vault, operation, mutation, blobs.downloaded)?
+          }
           .ReplayLocalOutbox => {
             for row in all_records(db, "sync_outbox")? {
               let pending = sync_decode_outbox(row.1)?
@@ -309,7 +330,7 @@ fn sync_apply_page(
           }
         }
       }
-      if page.snapshot.is_some() || !page.changes.is_empty() { gc_unreferenced_local_blobs(db, vault)? }
+      if collect { gc_unreferenced_local_blobs(db, vault)? }
       set_sync_number(db, "cursor", page.through)
     })
   })

@@ -145,6 +145,7 @@ struct PreparedItem {
   metadata : Bytes
   blobs : Array[(String, Bytes)]
   replacing : Bool
+  retired : Array[String]
 }
 
 fn prepare_item(
@@ -211,7 +212,12 @@ fn prepare_item(
   vault_service::finish_item_fields(before, fields, origin)
   let entry = vault_service::timestamp_item_change(core::SecretEntry::{ ..before, name, auth_method: draft.auth_method, url: draft.url.trim(), tags: draft.tags, fields }, now)
   let metadata = seal(world, vault, .Metadata, id, "", encode(core::entry_value(entry))?)?
-  Ok(PreparedItem::{ entry, metadata: encode(core::envelope_value(metadata))?, blobs, replacing: current.is_some() })
+  let retained = vault_service::item_blob_ids(entry)
+  let retired : Array[String] = []
+  for blob in vault_service::item_blob_ids(before) {
+    if !retained.contains(blob) { retired.push(blob) }
+  }
+  Ok(PreparedItem::{ entry, metadata: encode(core::envelope_value(metadata))?, blobs, replacing: current.is_some(), retired })
 }
 
 fn store_prepared_item(world : World, db : Ptr, vault : UnlockedVault, item : PreparedItem) -> Result[core::SecretEntry, String] {
@@ -222,8 +228,8 @@ fn store_prepared_item(world : World, db : Ptr, vault : UnlockedVault, item : Pr
   append_activity(world, db, vault, id, ActivityEvent::{
     time: item.entry.updated_at, action: vault_service::item_save_activity(item.replacing), fields: "",
   })?
+  collect_retired_blobs(db, id, item.retired)?
   sync_queue_item(world, db, id, item.metadata, item.blobs)?
-  if item.replacing { gc_unreferenced_local_blobs(db, vault)? }
   Ok(item.entry)
 }
 

@@ -627,10 +627,12 @@ let nextPort = 0;
 self.onconnect = ({ ports: [port] }) => {
   const owner = ++nextPort;
   owners.set(port, owner);
-  ports.add(port);
+  ports.touch(port);
   port.onmessage = ({ data }) => {
-    if (data.pong) return ports.pong(port);
     if (data.disconnect) return ports.disconnect(port);
+    if (!ports.touch(port)) return;
+    owners.set(port, owner);
+    if (data.pong) return;
     pending = pending.then(async () => {
       try {
         const result = await navigator.locks.request("droppass:storage", () => handle({ ...data, owner }, event => ports.send(port, event)));

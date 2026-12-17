@@ -243,7 +243,7 @@ fn refresh(world : World, dir : String, vault : UnlockedVault, emit : (AppEvent)
 fn installed_session(
   world : World, root : String, dir : String, session : Session, vault : UnlockedVault, emit : (AppEvent) -> Unit,
 ) -> Result[Unit, String] {
-  let catalog = catalog_names(world, root, session.catalog)?
+  let catalog = catalog_names(world, root, session.catalog)
   let grants = load_grants(world, dir, vault)?
   let synced = sync_server_for(world, dir)?.is_some()
   let items = item_summaries(world, dir, vault)?
@@ -264,18 +264,17 @@ fn active_directory(root : String, session : Session) -> Result[String, String] 
   }
 }
 
-fn catalog_names(world : World, root : String, catalog : VaultCatalog) -> Result[ImmArray[(String, String, Bool)], String] {
+fn catalog_names(world : World, root : String, catalog : VaultCatalog) -> ImmArray[(String, String, Bool)] {
   let vaults : Array[(String, String, Bool)] = []
   for vault in catalog.vaults {
-    let synced = sync_server_for(world, local_vault_dir(root, vault))?.is_some()
+    let synced = sync_server_for(world, local_vault_dir(root, vault)) is Ok(Some(_))
     vaults.push((vault.id, vault.name, synced))
   }
-  Ok(vaults.to_imm())
+  vaults.to_imm()
 }
 
-fn emit_catalog(world : World, root : String, catalog : VaultCatalog, emit : (AppEvent) -> Unit) -> Result[Unit, String] {
-  emit(.Vaults(catalog.active, catalog_names(world, root, catalog)?))
-  Ok(())
+fn emit_catalog(world : World, root : String, catalog : VaultCatalog, emit : (AppEvent) -> Unit) -> Unit {
+  emit(.Vaults(catalog.active, catalog_names(world, root, catalog)))
 }
 
 fn discard_capture(world : World, session : Session) -> Unit {
@@ -322,7 +321,7 @@ fn open_replacement_vault(
     Ok(_) => Ok(())
     Err(error) => {
       clear_session(world, session, emit)
-      emit_catalog(world, root, session.catalog, emit)?
+      emit_catalog(world, root, session.catalog, emit)
       Err(error)
     }
   }
@@ -438,7 +437,7 @@ fn apply_command(
     }
     .Load => {
       emit(.SettingsLoaded(session.settings))
-      emit_catalog(world, root, session.catalog, emit)?
+      emit_catalog(world, root, session.catalog, emit)
       emit(.TouchIdAvailable(touch_id_available(world, session.catalog.active)))
       emit(.VaultReady(session.catalog.active != "", session.runtime.current is Some(_)))
     }
@@ -471,16 +470,16 @@ fn apply_command(
     .RenameVault(name) => {
       if session.runtime.current.is_none() { return Err("Unlock the vault first") }
       session.catalog = rename_local_vault(world, root, session.catalog, name)?
-      emit_catalog(world, root, session.catalog, emit)?
+      emit_catalog(world, root, session.catalog, emit)
     }
     .RemoveVault(confirmation) => {
       if session.runtime.current.is_none() { return Err("Unlock the vault first") }
       let next = remove_local_vault(world, root, session.catalog, confirmation)?
       session.catalog = next
       clear_session(world, session, emit)
-      emit_catalog(world, root, next, emit)?
-      emit(.TouchIdAvailable(touch_id_available(world, next.active)))
       save_catalog(world, root, next)?
+      emit_catalog(world, root, next, emit)
+      emit(.TouchIdAvailable(touch_id_available(world, next.active)))
     }
     .SwitchVault(id) => {
       if id == session.catalog.active { return Ok(()) }
@@ -489,7 +488,7 @@ fn apply_command(
       save_catalog(world, root, catalog)?
       session.catalog = catalog
       clear_session(world, session, emit)
-      emit_catalog(world, root, catalog, emit)?
+      emit_catalog(world, root, catalog, emit)
       emit(.TouchIdAvailable(touch_id_available(world, id)))
     }
     .Unlock(password) => {
@@ -1065,7 +1064,7 @@ fn enable_active_sync(world : World, root : String, state : Mutex[Session], expe
   state.with_lock(fn(session : Session) -> Result[Unit, String] {
     if session.runtime.generation == epoch && session.runtime.current is Some(vault) {
       sync_attach_existing(world, dir, vault, client.base)?
-      emit_catalog(world, root, session.catalog, emit)?
+      emit_catalog(world, root, session.catalog, emit)
       emit(.SyncStatus("SYNCING", ""))
       return Ok(())
     }
