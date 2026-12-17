@@ -236,8 +236,13 @@ fn clean_retired_object(storage: Storage, vault: String, generation: String, pat
   }
 }
 
-pub fn delete_vault(storage: Storage, vault: String, verifier: BitArray) -> Result(String, SyncError) {
-  delete_generation(storage, vault, verifier, None)
+pub fn delete_vault(
+  storage: Storage,
+  vault: String,
+  verifier: BitArray,
+  on_deleted: fn(String) -> Nil,
+) -> Result(Nil, SyncError) {
+  delete_generation(storage, vault, verifier, None, on_deleted)
 }
 
 fn delete_generation(
@@ -245,7 +250,8 @@ fn delete_generation(
   vault: String,
   verifier: BitArray,
   expected: Option(String),
-) -> Result(String, SyncError) {
+  on_deleted: fn(String) -> Nil,
+) -> Result(Nil, SyncError) {
   let key = head_path(vault)
   use object <- result.try(storage.read_object(key) |> result.map_error(Backend))
   use decoded <- result.try(sync_codec.decode_stored_head(object.bytes) |> result.map_error(InvalidObject))
@@ -256,13 +262,19 @@ fn delete_generation(
     }
     DeletedHead(stored, generation) -> {
       use _ <- result.try(check_deletion(generation, expected, stored, verifier))
-      purge_vault(storage, vault, generation, object.etag) |> result.replace(generation)
+      // An earlier attempt may have stopped just after committing deletion.
+      on_deleted(generation)
+      purge_vault(storage, vault, generation, object.etag)
     }
     LiveHead(head) -> {
       use _ <- result.try(check_deletion(head.generation, expected, head.verifier, verifier))
       case storage.put_if_match(key, object.etag, sync_codec.deleted_head(verifier, head.generation)) {
-        Ok(etag) -> purge_vault(storage, vault, head.generation, etag) |> result.replace(head.generation)
-        Error(port.PreconditionFailed) -> delete_generation(storage, vault, verifier, Some(head.generation))
+        Ok(etag) -> {
+          on_deleted(head.generation)
+          purge_vault(storage, vault, head.generation, etag)
+        }
+        Error(port.PreconditionFailed) ->
+          delete_generation(storage, vault, verifier, Some(head.generation), on_deleted)
         Error(error) -> Error(Backend(error))
       }
     }

@@ -58,9 +58,9 @@ jobs:
           otp-version: '29.1.2'
           gleam-version: '1.19.2'
           rebar3-version: '3.27.0'
-      - name: Check Gleam server
+      - name: Test Gleam server
         working-directory: server
-        run: gleam check
+        run: gleam test
       - name: Install native vault test dependencies
         run: |
           sudo apt-get update
@@ -158,6 +158,11 @@ jobs:
       - name: Build Gleam sync server
         working-directory: server
         run: gleam build
+      - name: Test Mist routes with local and Redis coordination
+        working-directory: server
+        run: |
+          python3 test/hardening.py
+          python3 test/hardening.py --redis-url redis://127.0.0.1:6379
       - name: Run full native vault tests
         env:
           PION_CACHE_DIR: ${{ runner.temp }}/droppass-pion-cas

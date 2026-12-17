@@ -1,4 +1,4 @@
-"""Loopback Mist regression suite. Run from server with Python websockets >= 12."""
+"""Loopback Mist regression suite. Run from server after gleam build using only the Python standard library."""
 import argparse
 import base64
 from contextlib import contextmanager
@@ -8,6 +8,7 @@ import json
 import os
 import secrets
 import socket
+import struct
 import subprocess
 import tempfile
 import threading
@@ -16,8 +17,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from websockets.exceptions import ConnectionClosed
-from websockets.sync.client import connect
 
 objects = {}
 calls = []
@@ -40,7 +39,7 @@ class S3(BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         with lock:
             calls.append((self.command, self.path))
-            if self.fault == self.command:
+            if self.fault == self.command or (self.fault == "LIST" and url.query):
                 return
             value = objects.get(key)
             if url.query:
@@ -88,13 +87,15 @@ class S3(BaseHTTPRequestHandler):
 
 
 token = base64.b64encode(secrets.token_bytes(32)).decode()
-vault = hashlib.sha256(bytes(2592)).hexdigest()[:32]
+public_key = secrets.token_bytes(2592)
+vault = hashlib.sha256(public_key).hexdigest()[:32]
 root = "/v1/vaults/" + vault
-approval = "/approvals/" + "a" * 32
+approval_id = secrets.token_hex(16)
+approval = "/approvals/" + approval_id
 head_key = f"vaults/{vault}/head"
 
 
-def bootstrap(kdf="1a0001000003041820", key=bytes(2592)):
+def bootstrap(kdf="1a0001000003041820", key=public_key):
     wire = (bytes.fromhex("86037820") + vault.encode() + b"\x50" + bytes(16)
             + bytes.fromhex("84" + kdf + "824c") + bytes(12)
             + bytes.fromhex("5830") + bytes(48)
@@ -155,51 +156,116 @@ def controls():
     check("revalidation", call("GET", "/", headers={"If-None-Match": headers["ETag"]})[:2], (304, b""))
 
 
+class WebSocket:
+    """Only the short, unfragmented client messages used by this fixture."""
+
+    def __init__(self, sock, stream):
+        self.sock = sock
+        self.stream = stream
+
+    def send(self, text):
+        self.frame(1, text.encode())
+
+    def frame(self, opcode, data):
+        assert len(data) <= 125
+        mask = secrets.token_bytes(4)
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+        self.sock.sendall(bytes([0x80 | opcode, 0x80 | len(data)]) + mask + masked)
+
+    def read(self, size):
+        data = self.stream.read(size)
+        assert len(data) == size, "truncated WebSocket frame"
+        return data
+
+    def recv(self):
+        while True:
+            header = self.stream.read(2)
+            if not header:
+                return None
+            flags, size = header
+            assert flags in (0x81, 0x88, 0x89, 0x8A) and size < 128
+            if size == 126:
+                size, = struct.unpack("!H", self.read(2))
+            elif size == 127:
+                size, = struct.unpack("!Q", self.read(8))
+            data = self.read(size)
+            if flags == 0x81:
+                return data.decode()
+            if flags == 0x88:
+                return None
+            if flags == 0x89:
+                self.frame(10, data)
+
+
+@contextmanager
+def connect():
+    key = base64.b64encode(secrets.token_bytes(16))
+    guid = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+    with socket.create_connection(("127.0.0.1", port), timeout=3) as sock, sock.makefile("rb") as stream:
+        sock.sendall((
+            f"GET {root}/events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+            "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
+            f"Sec-WebSocket-Key: {key.decode()}\r\n\r\n"
+        ).encode())
+        assert stream.readline().split()[1] == b"101"
+        headers = http.client.parse_headers(stream)
+        assert headers["Upgrade"].lower() == "websocket"
+        assert headers["Sec-WebSocket-Accept"] == base64.b64encode(hashlib.sha1(key + guid).digest()).decode()
+        yield WebSocket(sock, stream)
+
+
 def redis(*args):
-    return int(subprocess.check_output(
-        ["redis-cli", "-h", "127.0.0.1", "-p", str(redis_port), *args], timeout=3
-    ))
+    # The CI service supplies Redis, but the runner need not have redis-cli.
+    url = urlsplit(redis_url)
+    assert url.scheme == "redis" and url.hostname and not url.username and not url.password
+    with socket.create_connection((url.hostname, url.port or 6379), timeout=3) as sock, sock.makefile("rb") as stream:
+        if url.path.strip("/"):
+            sock.sendall(f"SELECT {int(url.path.strip('/'))}\r\n".encode())
+            assert stream.readline() == b"+OK\r\n"
+        # TTL and PUBLISH use only space-free ASCII fixture values.
+        sock.sendall((" ".join(args) + "\r\n").encode())
+        reply = stream.readline()
+        assert reply.startswith(b":"), reply
+        return int(reply[1:])
 
 
 def events():
     check("register", call("PUT", root, bootstrap())[0], 201)
     check("same bootstrap", call("PUT", root, bootstrap())[0], 200)
-    url = f"ws://127.0.0.1:{port}{root}/events"
-    with connect(url) as ws:
+    with connect() as ws:
         ws.send(token)
-        check("head", json.loads(ws.recv(timeout=3)), {"head": 0})
+        check("head", json.loads(ws.recv()), {"head": 0})
         check("clock +35", call("PUT", root + approval + "/request", pending(155))[0], 400)
         check("clock +15, key still free", call("PUT", root + approval + "/request", pending(135))[0], 201)
-        check("approval", json.loads(ws.recv(timeout=3)), {"approval": "a"*32})
+        check("approval", json.loads(ws.recv()), {"approval": approval_id})
         generation = json.loads(objects[head_key])["generation"]
         channel = f"droppass:sync:{vault}:{generation}"
-        if redis_port:
-            ttl = redis("TTL", f"droppass:approval:{vault}:" + "a"*32)
+        if redis_url:
+            ttl = redis("TTL", f"droppass:approval:{vault}:" + approval_id)
             print("broker TTL", ttl)
             assert 0 < ttl <= 120
             check("79 byte channel", len(channel), 79)
             check("old untyped payload", redis("PUBLISH", channel, "f"*32), 1)
             check("head publication", redis("PUBLISH", channel, "head:7"), 1)
-            check("typed head", json.loads(ws.recv(timeout=3)), {"head": 7})
+            check("typed head", json.loads(ws.recv()), {"head": 7})
         check("relay response", call("PUT", root + approval + "/response", {"packet": "answer"})[0], 200)
         check("relay receive", call("POST", root + approval + "/receive", {"receipt": token})[:2],
               (200, b'{"packet":"answer"}'))
-        check("purge", call("DELETE", root)[0], 204)
+        S3.fault = "LIST"
+        check("purge interrupted", call("DELETE", root)[0], 503)
+        check("retired generation disconnected before retry", ws.recv(), None)
+        S3.fault = None
+        check("purge retry", call("DELETE", root)[0], 204)
         check("re-register", call("PUT", root, bootstrap())[0], 201)
-        try:
-            ws.recv(timeout=3)
-            raise AssertionError("retired subscriber received an event")
-        except ConnectionClosed:
-            print("retired generation disconnected")
-    if redis_port:
-        with connect(url) as ws:
+    if redis_url:
+        with connect() as ws:
             ws.send(token)
-            check("new generation", json.loads(ws.recv(timeout=3)), {"head": 0})
+            check("new generation", json.loads(ws.recv()), {"head": 0})
             redis("PUBLISH", channel, "head:99")
             new = json.loads(objects[head_key])["generation"]
             assert new != generation
             redis("PUBLISH", f"droppass:sync:{vault}:{new}", "head:1")
-            check("isolated generation", json.loads(ws.recv(timeout=3)), {"head": 1})
+            check("isolated generation", json.loads(ws.recv()), {"head": 1})
     check("purged generation", len(objects), 1)
 
 
@@ -291,7 +357,7 @@ def run():
                    DROPPASS_BIND="127.0.0.1", DROPPASS_WEB_ROOT=web,
                    DROPPASS_S3_ENDPOINT=f"http://127.0.0.1:{s3.server_port}",
                    DROPPASS_S3_REGION="us-east-1", DROPPASS_S3_ACCESS_KEY_ID="fixture",
-                   DROPPASS_S3_SECRET_ACCESS_KEY="fixture", DROPPASS_REDIS_URL=f"redis://127.0.0.1:{redis_port}" if redis_port else "")
+                   DROPPASS_S3_SECRET_ACCESS_KEY="fixture", DROPPASS_REDIS_URL=redis_url or "")
         # Invoke gleam run's generated entry directly so we own the BEAM PID.
         command = ["erl", "-noshell", "-pa", *map(str, Path("build/dev/erlang").glob("*/ebin")),
                    "-eval", "droppass@@main:run(droppass)"]
@@ -316,6 +382,10 @@ def run():
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--redis", action="store_true", help="start a private redis-server and check Pub/Sub")
-    with broker(parser.parse_args().redis) as redis_port:
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--redis", action="store_true", help="start a private redis-server and check Pub/Sub")
+    group.add_argument("--redis-url", help="use an existing unauthenticated redis://host:port[/db] test service")
+    args = parser.parse_args()
+    with broker(args.redis) as redis_port:
+        redis_url = f"redis://127.0.0.1:{redis_port}" if redis_port else args.redis_url
         run()

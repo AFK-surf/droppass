@@ -36,11 +36,10 @@ pub fn handle(
         case bearer(req) {
           Error(_) -> error(401, "unauthorized")
           Ok(token) ->
-            case sync_store.delete_vault(storage, vault, crypto.hash(crypto.Sha256, token)) {
-              Ok(generation) -> {
-                disconnect(vault, generation)
-                json_http.empty(204)
-              }
+            case sync_store.delete_vault(
+              storage, vault, crypto.hash(crypto.Sha256, token), disconnect(vault, _),
+            ) {
+              Ok(_) -> json_http.empty(204)
               Error(failure) -> sync_error(failure)
             }
         }
