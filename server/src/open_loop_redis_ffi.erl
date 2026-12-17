@@ -3,7 +3,7 @@
 -module(open_loop_redis_ffi).
 -behaviour(gen_server).
 
--export([parse_url/1, named/0, start/2, cast_command/2, subscribe/3, unsubscribe/1, put_once/3, read_value/1, replace_value/4]).
+-export([parse_url/1, named/0, start/2, cast_command/2, subscribe/3, unsubscribe/1, put_once_capped/5, read_value/1, replace_value/5]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, format_status/1]).
 
 -define(COMMAND, open_loop_redis_command).
@@ -65,10 +65,25 @@ start(Config, Named) ->
     end.
 
 %% Approval state lives only until the original request expires.
-put_once(Key, Value, TtlSeconds) ->
-    case command([<<"SET">>, Key, Value, <<"NX">>, <<"EX">>, integer_to_binary(TtlSeconds)]) of
-        {ok, {text, <<"OK">>}} -> {ok, true};
-        {ok, null} -> {ok, false};
+put_once_capped({Scope, Id}, Key, Value, TtlSeconds, Limit) ->
+    %% Match Redis expiry precision. Rounding TIME down to seconds could
+    %% release a slot while the corresponding request is still live.
+    Script = <<"if redis.call('EXISTS',KEYS[1]) == 1 then return 'duplicate' end "
+               "local t = redis.call('TIME') "
+               "local now = t[1]*1000 + math.floor(t[2]/1000) "
+               "local ttl = tonumber(ARGV[3])*1000 "
+               "redis.call('ZREMRANGEBYSCORE',KEYS[2],'-inf',now) "
+               "if redis.call('ZCARD',KEYS[2]) >= tonumber(ARGV[4]) then return 'rate_limited' end "
+               "redis.call('SET',KEYS[1],ARGV[2],'PX',ttl,'NX') "
+               "redis.call('ZADD',KEYS[2],now+ttl,ARGV[1]) "
+               "if redis.call('PTTL',KEYS[2]) < ttl then redis.call('PEXPIRE',KEYS[2],ttl) end "
+               "return 'created'">>,
+    case command([<<"EVAL">>, Script, <<"2">>, Key, Scope, Id, Value,
+                  integer_to_binary(TtlSeconds), integer_to_binary(Limit)]) of
+        {ok, {text, <<"created">>}} -> {ok, created};
+        {ok, {text, <<"duplicate">>}} -> {ok, duplicate};
+        {ok, {text, <<"rate_limited">>}} -> {ok, rate_limited};
+        {ok, _} -> rejected();
         Error -> Error
     end.
 
@@ -79,11 +94,12 @@ read_value(Key) ->
         Error -> Error
     end.
 
-replace_value(Key, Previous, Next, Channel) ->
+replace_value(Key, Previous, Next, Channel, {Scope, Id}) ->
     Script = <<"if redis.call('GET',KEYS[1]) ~= ARGV[1] then return 0 end "
                "redis.call('SET',KEYS[1],ARGV[2],'KEEPTTL') "
+               "if KEYS[2] ~= '' and ARGV[4] ~= '' then redis.call('ZREM',KEYS[2],ARGV[4]) end "
                "if ARGV[3] ~= '' then redis.call('PUBLISH',ARGV[3],'ready') end return 1">>,
-    case command([<<"EVAL">>, Script, <<"1">>, Key, Previous, Next, Channel]) of
+    case command([<<"EVAL">>, Script, <<"2">>, Key, Scope, Previous, Next, Channel, Id]) of
         {ok, {number, 1}} -> {ok, true};
         {ok, {number, 0}} -> {ok, false};
         Error -> Error

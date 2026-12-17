@@ -210,6 +210,8 @@ register. Repeated uses of the same setting in one file share a row.
 | `server/src/droppass/sync_http.gleam` | `bootstrap_max_bytes 16_384` | Fixed profile 3 bootstrap plus Base64 and JSON framing. |
 | `server/src/droppass/blob_http.gleam` | `retry-after 1` | Match the sync API retry advice for temporary storage failures. |
 | `server/src/droppass/sync_http.gleam` | `retry-after 1` | Give transient storage failures one second before retry. |
+| `server/src/droppass/remote_relay.gleam` | `max_pending_approvals 16` | Bound anonymous pending requests to 1 MiB of input per vault at 64 KiB each. A response or expiry frees a slot. |
+| `server/src/droppass/remote_relay.gleam` | `retry-after 1` | Allow a retry after one second since a reply can free capacity immediately. |
 | `server/src/droppass/remote_relay.gleam` | `approval_max_bytes 65_536` | Allow signed and encrypted approvals with JSON framing. |
 | `server/src/droppass/remote_relay.gleam` | `clock_skew_seconds 30` | Tolerate fast clients without extending the broker TTL. |
 | `server/src/droppass_compaction_ffi.erl` | `MAX_CONCURRENT 4` | Bound background S3 work across vaults with one worker per active vault. |

@@ -22,6 +22,8 @@ const approval_seconds = 120
 
 const clock_skew_seconds = 30
 
+const max_pending_approvals = 16
+
 const approval_max_bytes = 65_536
 
 type Pending {
@@ -85,12 +87,16 @@ pub fn handle(
           let authorize = fn() { sync_http.authorize(req, storage, vault) |> result.replace(Nil) }
           use packet <- with_json(req, authorize, decode.at(["packet"], decode.string))
           use value, pending <- with_pending(bus, key)
-          transition(bus, key, value, "reply:" <> encode_pending(Pending(..pending, packet:)), channel, json.null())
+          transition(bus, key, value, "reply:" <> encode_pending(Pending(..pending, packet:)), channel, slot(vault, id), json.null())
         }
         _, _ -> error(404, "not_found")
       }
     }
   }
+}
+
+fn slot(vault: String, id: String) -> #(String, String) {
+  #("droppass:approval_pending:" <> vault, id)
 }
 
 fn register(
@@ -100,12 +106,15 @@ fn register(
   let remaining = int.min(pending.expires - unix_seconds(), approval_seconds)
   case remaining > 0 {
     False -> error(400, "invalid_request")
-    True -> case sync_events.put_once(bus, key, "pending:" <> encode_pending(pending), remaining) {
-      Ok(True) -> {
+    True -> case sync_events.put_once_capped(
+      bus, slot(vault, id), key, "pending:" <> encode_pending(pending), remaining, max_pending_approvals,
+    ) {
+      Ok(sync_events.Created) -> {
         sync_events.publish_approval(bus, vault, generation, id)
         reply(201, json.null())
       }
-      Ok(False) -> error(409, "request_already_exists")
+      Ok(sync_events.RateLimited) -> error(429, "rate_limited") |> response.set_header("retry-after", "1")
+      Ok(sync_events.Duplicate) -> error(409, "request_already_exists")
       Error(_) -> error(503, "relay_unavailable")
     }
   }
@@ -195,7 +204,7 @@ fn read_collection(bus: Bus, key: String, receipt: String) -> Collection {
     }
     Ok(Some("reply:" <> raw)) -> case json.parse(raw, pending_decoder()) {
       Ok(pending) -> case receipt_matches(receipt, pending) {
-        True -> Finished(transition(bus, key, "reply:" <> raw, "consumed", "",
+        True -> Finished(transition(bus, key, "reply:" <> raw, "consumed", "", #("", ""),
           json.object([#("packet", json.string(pending.packet))])))
         False -> Finished(error(410, "request_unavailable"))
       }
@@ -211,8 +220,8 @@ fn receipt_matches(receipt: String, pending: Pending) -> Bool {
   && crypto.secure_compare(bit_array.from_string(receipt), bit_array.from_string(pending.receipt))
 }
 
-fn transition(bus: Bus, key: String, previous: String, next: String, channel: String, body: json.Json) -> Response {
-  case sync_events.replace_value(bus, key, previous, next, channel) {
+fn transition(bus: Bus, key: String, previous: String, next: String, channel: String, release: #(String, String), body: json.Json) -> Response {
+  case sync_events.replace_value(bus, key, previous, next, channel, release) {
     Ok(True) -> reply(200, body)
     Ok(False) -> error(410, "request_unavailable")
     Error(_) -> error(503, "relay_unavailable")
