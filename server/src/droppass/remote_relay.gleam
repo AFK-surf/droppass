@@ -26,15 +26,18 @@ const max_pending_approvals = 16
 
 const approval_max_bytes = 65_536
 
+// `lease` is an unauthenticated capability hint from the CLI. Dropping it
+// only withholds a lease, and an older CLI never sets it.
 type Pending {
-  Pending(expires: Int, receipt: String, packet: String)
+  Pending(expires: Int, receipt: String, packet: String, lease: Bool)
 }
 
 fn pending_decoder() -> Decoder(Pending) {
   use expires <- decode.field("expires", decode.int)
   use receipt <- decode.field("receipt", decode.string)
   use packet <- decode.field("packet", decode.string)
-  decode.success(Pending(expires, receipt, packet))
+  use lease <- decode.optional_field("lease", False, decode.bool)
+  decode.success(Pending(expires, receipt, packet, lease))
 }
 
 fn encode_pending(pending: Pending) -> String {
@@ -42,6 +45,7 @@ fn encode_pending(pending: Pending) -> String {
     #("expires", json.int(pending.expires)),
     #("receipt", json.string(pending.receipt)),
     #("packet", json.string(pending.packet)),
+    #("lease", json.bool(pending.lease)),
   ])
   |> json.to_string
 }
@@ -85,7 +89,10 @@ pub fn handle(
           case sync_http.authorize(req, storage, vault) {
             Error(rejection) -> rejection
             Ok(_) -> with_pending(bus, key, fn(_, pending) {
-              reply(200, json.object([#("packet", json.string(pending.packet)), #("expires", json.int(pending.expires))]))
+              reply(200, json.object([
+                #("packet", json.string(pending.packet)), #("expires", json.int(pending.expires)),
+                #("lease", json.bool(pending.lease)),
+              ]))
             })
           }
         Put, "response" -> {

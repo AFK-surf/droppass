@@ -149,3 +149,174 @@ test "storage removal clears stale WAL and shared memory files" (world : World) 
   debug_assert(files.is_empty(), "no database files remain")
   let _ = fs::remove_all(world, root)
 }
+
+fn lease_record(item : String, fields : Array[String], lease : String) -> core::AuthorizationRecord {
+  core::AuthorizationRecord::{
+    wire_tail: None, id: "grant-" + lease, item_name: "fixture", reason: "", caller: "", name: "Agent", description: "",
+    device: "Cloud relay", remote: true, lease_id: Some(lease),
+    grant: core::Grant::{ wire_tail: None, agent: "agent", grant_scope: if fields.is_empty() { .Metadata(item) } else { .Blob(item, fields.to_imm()) },
+      expires_at: None, last_used_at: 1L },
+  }
+}
+
+fn queued_lease_ops(world : World, root : String) -> Result[Array[String], String] {
+  with_db(world, root, fn(db : Ptr) -> Result[Array[String], String] {
+    let ids : Array[String] = []
+    for row in all_records(db, LEASE_OUTBOX)? { ids.push(row.0) }
+    Ok(ids)
+  })
+}
+
+fn lease_storage_fixture(world : World, root : String) -> Result[Unit, String] {
+  guard core::import_vault_keys(Bytes::new(core::VAULT_KEY_BUNDLE_BYTES)) is Ok(keys) else { panic("keys") }
+  let vault = UnlockedVault::{ id: random_id(world)?, keys }
+  let draft = ItemDraft::{ name: "fixture", url: "", tags: [], auth_method: None, fields: [
+    FieldDraft::{ key: "password", kind: "password", label: "Password", value: .Text("password") },
+  ] }
+  let item = save_item(world, root, vault, draft, None)?
+  let a = "0123456789abcdef0123456789abcdef"
+  let b = "fedcba9876543210fedcba9876543210"
+  save_grants(world, root, vault, [lease_record(item.id, [], a), lease_record(item.id, ["password"], b)])?
+  let grants = load_grants(world, root, vault)?
+
+  // A lease being published while the item changes is never attached.
+  guard lease_candidate(world, root, grants[0], item, .Metadata("fixture", false), 1L)? is Some(candidate) else {
+    return Err("A reusable remote grant should issue a lease")
+  }
+  debug_assert(lease_still_current(world, root, candidate)?, "unchanged item")
+  update_item(world, root, vault, core::SecretEntry::{ ..item, favorite: true })?
+  debug_assert(!lease_still_current(world, root, candidate)?, "an edit during publication")
+  debug_assert(queued_lease_ops(world, root)?.is_empty(), "a favorite keeps leases")
+
+  // An edit and its lease erasures commit together.
+  guard get_item(world, root, vault, item.id)? is Some(current) else { return Err("item") }
+  let edited = save_item(world, root, vault, draft, Some(current))?
+  let queued = queued_lease_ops(world, root)?
+  debug_assert(queued.length() == 2 && queued.contains(a) && queued.contains(b), "an edit queues both erasures")
+  for record in load_grants(world, root, vault)? { debug_assert(record.lease_id.is_none(), "an edit clears lease IDs") }
+  with_db(world, root, fn(db : Ptr) -> Result[Unit, String] {
+    for id in [a, b] { remove_record(db, LEASE_OUTBOX, id)? }
+    Ok(())
+  })?
+
+  // Moving to Trash and deleting end leases the same way.
+  save_grants(world, root, vault, [lease_record(item.id, [], a)])?
+  guard lease_candidate(world, root, load_grants(world, root, vault)?[0], edited, .Metadata("fixture", false), 1L)? is Some(fresh) else {
+    return Err("lease")
+  }
+  update_item(world, root, vault, core::SecretEntry::{ ..edited, trashed: true }, forget_leases=true)?
+  debug_assert(!lease_still_current(world, root, fresh)? && queued_lease_ops(world, root)? == [a], "Trash queues an erasure")
+  save_grants(world, root, vault, [lease_record(item.id, ["password"], b)])?
+  guard get_item(world, root, vault, item.id)? is Some(trashed) else { return Err("item") }
+  delete_item(world, root, vault, trashed)?
+  let deleted = queued_lease_ops(world, root)?
+  debug_assert(deleted.length() == 2 && deleted.contains(b), "deletion queues an erasure")
+
+  // A pulled snapshot that no longer holds an item ends its leases with the
+  // cursor, in the same transaction.
+  let other = save_item(world, root, vault, draft, None)?
+  save_grants(world, root, vault, [lease_record(other.id, [], "00112233445566778899aabbccddeeff")])?
+  let page = service::SyncPull::{ head: 1L, through: 1L, snapshot: Some(service::SyncSnapshot::{ through: 1L, changes: [], tombstones: [] }), changes: [] }
+  debug_assert(sync_apply_page(world, root, vault, sync_cursor(world, root)?, page, PreparedSyncBlobs::{ downloaded: [], deleted: [] })?,
+    "a snapshot without the item ends its lease")
+  debug_assert(queued_lease_ops(world, root)?.contains("00112233445566778899aabbccddeeff") && sync_cursor(world, root)? == 1L,
+    "erasure and cursor commit together")
+  Ok(())
+}
+
+test "lease erasures commit with item changes and pulled snapshots" (world : World) {
+  guard fs::create_temp_dir(world, "", "dp-*") is Ok(root) else { panic("temp") }
+  guard fs::canonicalize(world, root) is Ok(root) else { panic("path") }
+  let result = lease_storage_fixture(world, root)
+  flush_db()
+  let _ = fs::remove_all(world, root)
+  if result is Err(error) { panic(error) }
+}
+
+test "lease change retries back off and wake the sync stream when due" {
+  let retry = LeaseRetry::new()
+  debug_assert(retry.wait_ms(0L, 30000) == 30000, "nothing pending waits for the heartbeat")
+  retry.record(Err("offline"))
+  guard retry.due_us is Some(first) else { panic("a failure schedules a retry") }
+  debug_assert(retry.wait_ms(first - 2000000L, 30000) == 2000, "the stream wakes at the retry")
+  debug_assert(retry.wait_ms(first, 30000) == 0 && retry.wait_ms(first - 60000000L, 30000) == 30000, "capped by the heartbeat")
+  retry.record(Err("offline"))
+  retry.record(Err("offline"))
+  debug_assert(retry.delay_ms == LEASE_RETRY_MIN_MS * 8L, "doubling backoff")
+  for _ in 0 ..< 20 { retry.record(Err("offline")) }
+  debug_assert(retry.delay_ms == LEASE_RETRY_MAX_MS, "bounded backoff")
+  retry.record(Ok(()))
+  debug_assert(retry.due_us.is_none() && retry.delay_ms == LEASE_RETRY_MIN_MS, "success resets")
+}
+
+test "a result too large to carry twice gets the plain reply" {
+  let small = 2048
+  let large = 32768
+  // A bundle holds the sealed result plus its fixed context.
+  let bundle = fn(result : Int) { result + 300 }
+  debug_assert(core::remote_reply_fits(lease_reply_bytes(small, bundle(small))), "a small result carries a lease")
+  debug_assert(!core::remote_reply_fits(lease_reply_bytes(large, bundle(large))), "a 32 KiB result skips the lease")
+  debug_assert(core::remote_reply_fits(large + 4), "the plain 32 KiB reply still fits")
+}
+
+// A network that passes HTTPS but blocks the WebSocket upgrade must not
+// strand a revocation: the sync worker sends queued lease changes before
+// it tries the event stream.
+test "queued lease erasures go out when the event stream is refused" (world : World) {
+  guard fs::create_temp_dir(world, "", "dp-*") is Ok(root) else { panic("temp") }
+  guard fs::canonicalize(world, root) is Ok(root) else { panic("path") }
+  let listener = tcp_listen(world, "127.0.0.1", 0)
+  let server = "http://127.0.0.1:" + tcp_local_port(world, listener).to_string()
+  guard vault_signing_identity(world) is Ok((id, seed)) && create_vault(world, root, id, seed, "fixture") is Ok(vault) else {
+    panic("vault")
+  }
+  let lease = "0123456789abcdef0123456789abcdef"
+  guard with_db(world, root, fn(db : Ptr) { insert_record(db, "sync", "server", server.to_bytes()) }) is Ok(_) &&
+    queue_lease_deletion(world, root, lease) is Ok(_) else { panic("fixture") }
+  let runtime : service::VaultSession[UnlockedVault] = service::VaultSession::new()
+  runtime.install(vault, clock_monotonic_us())
+  let state = Mutex::new(Session::{ answers: Mutex::new(service::ApprovalInbox::new()),
+    catalog: VaultCatalog::{ active: id, vaults: [LocalVault::{ id, name: "fixture", legacy_dir: true }] },
+    settings: desktop_defaults(), runtime, access: [], capture: None, capture_generation: 0L, capture_cancel: -1,
+    pending_import: None, leases: Map::new(), lease_changes: false })
+  let (_worker, raw) : (ui::Worker[AppCommand, AppEvent], ui::WorkerCtx[AppCommand, AppEvent]) = ui::Worker::pair()
+  let wake : Channel[Unit] = Channel::new()
+  let approvals : Channel[(ActiveSync, String)] = Channel::new()
+  let active = Mutex::new(ActiveSyncStream::{ waker: None })
+  let erased : Channel[String] = Channel::new()
+  scope(world, fn(tasks : Scope) -> Unit {
+    spawn(tasks, fn() -> Unit {
+      run_sync_worker(world, root, state, wake, active, approvals, AppEvents::{ ctx: raw, notify: None })
+    })
+    spawn(tasks, fn() -> Unit {
+      // Refuse every event stream; answer the erasure.
+      for _ in 0 ..< 8 {
+        let peer = tcp_accept(world, listener)
+        let mut head = ""
+        while !head.contains("\r\n\r\n") {
+          let chunk = tcp_read(world, peer, 4096)
+          if chunk == "" { break }
+          head += chunk
+        }
+        if head.starts_with("DELETE /v1/vaults/" + id + "/leases/" + lease + " ") {
+          let _ = tcp_write(world, peer, "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+          tcp_close(world, peer)
+          let _ = erased.send(lease)
+          return
+        }
+        let _ = tcp_write(world, peer, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+        tcp_close(world, peer)
+      }
+      let _ = erased.send("")
+    })
+    let sent = erased.recv_timeout(5000L)
+    wake.close()
+    approvals.close()
+    debug_assert(sent is Ok(Some(value)) && value == lease, "the erasure was sent without an event stream")
+  })
+  tcp_close(world, listener)
+  debug_assert(with_db(world, root, fn(db : Ptr) { all_records(db, LEASE_OUTBOX) }) is Ok(rows) && rows.is_empty(),
+    "the settled erasure left the queue")
+  flush_db()
+  let _ = fs::remove_all(world, root)
+}

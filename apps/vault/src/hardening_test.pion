@@ -90,14 +90,14 @@ test "hardening lock wakes local approval and finishes prompt" (world : World) {
   let answers : Mutex[service::ApprovalInbox[DecisionMailbox]] = Mutex::new(service::ApprovalInbox::new())
   let state = Mutex::new(Session::{ answers, catalog: VaultCatalog::{ active: "", vaults: [] },
     settings: desktop_defaults(), runtime: service::VaultSession::new(), access: [], capture: None,
-    capture_generation: 0L, capture_cancel: -1, pending_import: None })
+    capture_generation: 0L, capture_cancel: -1, pending_import: None, leases: Map::new(), lease_changes: false })
   let (worker, raw) : (ui::Worker[AppCommand, AppEvent], ui::WorkerCtx[AppCommand, AppEvent]) = ui::Worker::pair()
   let notify : Channel[Unit] = Channel::new()
   let events = AppEvents::{ ctx: raw, notify: Some(notify) }
   let prompt = Prompt::{ request_id: "pending", agent: "test", agent_fingerprint: "", device_name: "",
     remote: false, caller_pid: -1, caller_executable: "", description: "", reason: "", field_names: "",
     requested: "", selection: .Fixed, options: [] }
-  let approval = Approval::{ epoch: 0L, fields: [], pending: prompt, browse: None, create_hint: None }
+  let approval = Approval::{ epoch: 0L, filter: ("", false), fields: [], pending: prompt, browse: None, create_hint: None }
   scope(world, fn(tasks : Scope) -> Unit {
     spawn(tasks, fn() -> Unit {
       let result = request_approval(world, root, server, listener.stop_reader, state, answers, approval, events)
@@ -148,7 +148,7 @@ test "hardening discard only unauthentic remote packets from the current unlocke
   let runtime : service::VaultSession[UnlockedVault] = service::VaultSession::new()
   let state = Mutex::new(Session::{ answers, catalog: VaultCatalog::{ active: "", vaults: [] },
     settings: desktop_defaults(), runtime, access: [], capture: None,
-    capture_generation: 0L, capture_cancel: -1, pending_import: None })
+    capture_generation: 0L, capture_cancel: -1, pending_import: None, leases: Map::new(), lease_changes: false })
   let (worker, raw) : (ui::Worker[AppCommand, AppEvent], ui::WorkerCtx[AppCommand, AppEvent]) = ui::Worker::pair()
   let events = AppEvents::{ ctx: raw, notify: None }
   let client = SyncClient::{ base: "", vault: id, bearer: "fixture" }

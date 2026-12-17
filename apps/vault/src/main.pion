@@ -45,7 +45,7 @@ fn with_local_app(
   let settings = load_settings(world, dir)?
   let listener = ipc::listen_local(world, dir)?
   let answers : Mutex[vault_service::ApprovalInbox[DecisionMailbox]] = Mutex::new(vault_service::ApprovalInbox::new())
-  let state = Mutex::new(Session::{ answers, catalog, settings, runtime: vault_service::VaultSession::new(), access: [], capture: None, capture_generation: 0L, capture_cancel: -1, pending_import: None })
+  let state = Mutex::new(Session::{ answers, catalog, settings, runtime: vault_service::VaultSession::new(), access: [], capture: None, capture_generation: 0L, capture_cancel: -1, pending_import: None, leases: Map::new(), lease_changes: false })
   let vault_pending = Mutex::new(PendingOperation::{ active: false })
   let downloading = Mutex::new(PendingOperation::{ active: false })
   let provider_pending = Mutex::new(PendingOperation::{ active: false })
@@ -223,7 +223,9 @@ fn with_local_app(
             match apply_command(world, dir, session, command, emit) {
               Ok(_) => match command {
                 .Create(_, _) | .Unlock(_) | .SwitchVault(_) | .RemoveVault(_) | .Settings(_) | .Lock => { let _ = lock_changed.send(()); signal_sync_change(world, sync_changed, sync_stream) }
-                .Save(_) | .SaveCapture(_) | .ModifyItem(_, _) | .ApplyImport => { signal_sync_change(world, sync_changed, sync_stream) }
+                .Save(_) | .SaveCapture(_) | .ModifyItem(_, _) | .ApplyImport | .RevokeAgent(_) | .RevokeGrant(_) | .ExpireGrant(_, _) => {
+                  signal_sync_change(world, sync_changed, sync_stream)
+                }
                 _ => ()
               }
               Err(error) => emit(.Error(error))
@@ -233,9 +235,11 @@ fn with_local_app(
       })
     })
     spawn(tasks, fn() -> Unit { run_sync_worker(world, dir, state, sync_changed, sync_stream, remote_requests, ctx) })
-    spawn(tasks, fn() -> Unit { serve_remote_requests(world, dir, remote_requests, state, answers, ctx) })
+    spawn(tasks, fn() -> Unit { serve_remote_requests(world, dir, remote_requests, state, answers, ctx, sync_wake=Some((sync_changed, sync_stream))) })
     spawn(tasks, fn() -> Unit { run_auto_lock(world, state, lock_changed, ctx, fn() { signal_sync_change(world, sync_changed, sync_stream) }) })
-    spawn(tasks, fn() -> Unit { serve(world, dir, listener, state, answers, ctx) })
+    spawn(tasks, fn() -> Unit {
+      serve(world, dir, listener, state, answers, ctx, sync_wake=Some((sync_changed, sync_stream)))
+    })
     spawn(tasks, fn() -> Unit { run_desktop_update_checks(world, update_stop, fn(event) { ctx.emit(event) }) })
     run(worker)
     worker.close()

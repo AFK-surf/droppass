@@ -303,12 +303,17 @@ fn sync_apply_mutation(
   }
 }
 
+// Applies one pulled page with its cursor. Items whose stored metadata
+// changed or disappeared, whether by an incremental change or a snapshot,
+// end their leases in the same transaction. Returns whether that changed
+// the stored grants.
 fn sync_apply_page(
   world : World, dir : String, vault : UnlockedVault, after : Int64, page : vault_service::SyncPull, blobs : PreparedSyncBlobs,
-) -> Result[Unit, String] {
-  with_db(world, dir, fn(db : Ptr) -> Result[Unit, String] {
-    transaction(db, fn() -> Result[Unit, String] {
+) -> Result[Bool, String] {
+  with_db(world, dir, fn(db : Ptr) -> Result[Bool, String] {
+    transaction(db, fn() -> Result[Bool, String] {
       if sync_number(db, "cursor")? != after { return Err("The local vault sync cursor changed") }
+      let before = all_records(db, "entries")?
       let mut collect = page.snapshot.is_some()
       for step in vault_service::sync_replay_steps(page, blobs.deleted) {
         match step {
@@ -331,7 +336,16 @@ fn sync_apply_page(
         }
       }
       if collect { gc_unreferenced_local_blobs(db, vault)? }
-      set_sync_number(db, "cursor", page.through)
+      let changed : Array[String] = []
+      for row in before {
+        match read_record(db, "entries", row.0)? {
+          Some(current) if current == row.1 => ()
+          _ => changed.push(row.0),
+        }
+      }
+      let forgot = forget_leases_in(world, db, vault, changed)?
+      set_sync_number(db, "cursor", page.through)?
+      Ok(forgot)
     })
   })
 }
@@ -412,7 +426,7 @@ fn stage_cloud_vault(
       })?
       let applied = sync_apply_page(world, dir, vault, after, page, blobs)
       clear_staged_sync_blobs(world, blobs.downloaded)
-      applied
+      match applied { Ok(_) => Ok(()); Err(error) => Err(error) }
     })?
   Ok((descriptor, vault))
 }

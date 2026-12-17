@@ -1,5 +1,6 @@
 import "droppass_vault_service" as vault_service
 import "base64"
+import "cbor"
 import "droppass_core" as core
 import "droppass_local_ipc" as ipc
 import "json"
@@ -7,11 +8,12 @@ import "json"
 fn serve_remote_requests(
   world : World, root : String, requests : Channel[(ActiveSync, String)], state : Mutex[Session],
   answers : Mutex[vault_service::ApprovalInbox[DecisionMailbox]], events : AppEvents,
+  sync_wake~ : Option[(Channel[Unit], Mutex[ActiveSyncStream])] = None,
 ) -> Unit {
   scope(world, fn(tasks : Scope) -> Unit {
     while requests.recv() is Some((target, id)) {
       spawn(tasks, fn() -> Unit {
-        let _ = handle_remote_request(world, root, target, id, state, answers, events, remote_round_trip)
+        let _ = handle_remote_request(world, root, target, id, state, answers, events, remote_round_trip, sync_wake=sync_wake)
       })
     }
   })
@@ -79,10 +81,13 @@ fn handle_remote_request(
   world : World, root : String, target : ActiveSync, id : String, state : Mutex[Session],
   answers : Mutex[vault_service::ApprovalInbox[DecisionMailbox]], events : AppEvents,
   relay : (World, SyncClient, String, String, Option[json::JsonValue]) -> Result[json::JsonValue, String],
+  sync_wake~ : Option[(Channel[Unit], Mutex[ActiveSyncStream])] = None,
 ) -> Result[Unit, String] {
   if !valid_approval_id(id) { return Err("Invalid remote approval ID") }
   let path = "/approvals/" + id
   let incoming = relay(world, target.client, "GET", path + "/request", None)?
+  // Only a CLI that announced lease support receives the three-element reply.
+  let accepts_lease = vault_service::sync_key(incoming, "lease") is .JBool(true)
   // Local failures cannot establish that another device should drop this request.
   let checked = state.with_lock(fn(session : Session) -> Result[Result[(core::RemotePacket, core::RemoteTranscript), String], String] {
     if session.runtime.generation != target.epoch { return Err("Remote approval is no longer current") }
@@ -111,11 +116,33 @@ fn handle_remote_request(
     Ok(.Pending(approval)) => wait_for_remote_decision(world, root, state, answers, approval, signed.expires_at, events)
     Err(error) => Err(error),
   }
-  let plain = match approved {
-    Ok(value) => encode(.Array([.Text("ok"), decode(value.to_bytes())?]))?
-    Err(error) => encode(.Array([.Text("error"), .Text(error)]))?,
+  let candidate = state.with_lock(fn(session : Session) -> Option[LeaseCandidate] {
+    let found = session.leases.get(id)
+    let _ = session.leases.remove(id)
+    found
+  })
+  let leasing = candidate.is_some() && accepts_lease && approved is Ok(_)
+  let lease = match (approved, candidate) {
+    (Ok(value), Some(grant)) if accepts_lease => issue_remote_lease(world, state, target, grant, value)
+    _ => None,
   }
-  let encoded = state.with_lock(fn(session : Session) -> Result[Bytes, String] {
+  // The sync worker is the only sender of queued lease changes, so they
+  // reach the service in order. Wake it for anything this approval queued:
+  // a renewal's deadline change or a lease that was replaced or dropped.
+  let queued = state.with_lock(fn(session : Session) { let flagged = session.lease_changes; session.lease_changes = false; flagged })
+  if (leasing || queued) && sync_wake is Some((changed, active)) { signal_sync_change(world, changed, active) }
+  let reply_plain = fn(with_lease : Bool) -> Result[Bytes, String] {
+    match approved {
+      Ok(value) => {
+        let reply : Array[cbor::CborValue] = [.Text("ok"), decode(value.to_bytes())?]
+        if with_lease && lease is Some(bundle) { reply.push(.Bytes(bundle)) }
+        encode(.Array(reply))
+      }
+      Err(error) => encode(.Array([.Text("error"), .Text(error)])),
+    }
+  }
+  let mut plain = reply_plain(true)?
+  let seal = fn(plain : Bytes) -> Result[Bytes, String] { state.with_lock(fn(session : Session) -> Result[Bytes, String] {
     if session.runtime.generation != target.epoch || !remote_request_live(signed.expires_at) { return Err("Remote approval is no longer current") }
     let vault = match session.runtime.current { Some(vault) => vault; None => return Err("Vault is locked") }
     let nonce = random_bytes(world, core::RECORD_NONCE_BYTES)?
@@ -142,7 +169,21 @@ fn handle_remote_request(
       Ok(bytes) => Ok(bytes)
       Err(_) => Err("Could not encode signed remote approval"),
     }
-  })
+  }) }
+  let mut encoded = seal(plain)
+  // Should a lease reply still exceed the relay limit, erase its half and
+  // answer with the plain reply.
+  if lease.is_some() && encoded is Ok(bytes) && core::remote_reply_body_bytes(bytes.length()) > core::REMOTE_APPROVAL_MAX_BYTES {
+    if lease is Some(bundle) && core::decode_lease_bundle(bundle) is Ok(opened) {
+      let _ = queue_lease_deletion(world, target.dir, opened.lease_id)
+      core::zero_lease_bundle(opened)
+      if sync_wake is Some((changed, active)) { signal_sync_change(world, changed, active) }
+    }
+    core::zero_bytes(plain)
+    plain = reply_plain(false)?
+    encoded = seal(plain)
+  }
+  if lease is Some(bundle) { core::zero_bytes(bundle) }
   core::zero_bytes(plain)
   let encoded = encoded?
   let _ = relay(world, target.client, "PUT", path + "/response",

@@ -84,6 +84,41 @@ test("Web Crypto plugin opens encrypted records, plans replay and resets shared 
     assert.deepEqual(reset.edits.find(row => row.key[1] === "items"), { ...item, value: null });
   });
 
+  await t.test("a reusable remote grant records a lease that revocation and item edits erase", () => {
+    const agent = "SHA256:fixture-agent";
+    const grant = (grants, extra) => json("change_record", { now: 100, nonce: nonce(), ciphertext: grants, ...extra });
+    const saved = json("change_record", {
+      operation: "grant-save", agent, item: id, fields: [], name: "fixture agent", now: 100, nonce: nonce(),
+      ciphertext: "", selected: [{ id, name: "Fixture", grant: identifier() }],
+    }).ciphertext;
+    const signed = { operation: "metadata", item: "Fixture", by_id: false, fields: [] };
+    const request = { operation: "grant-lease", signed, agent, item: id, item_name: "Fixture", fields: [] };
+    const lease = identifier();
+    const issued = grant(saved, { ...request, lease });
+    assert.equal(issued.lease.id, lease);
+    assert.ok(issued.lease.expires === null || issued.lease.expires > 100);
+    assert.deepEqual(issued.leases, []);
+    // A one-time read or another agent's grant never carries a lease.
+    assert.equal(grant(saved, { ...request, lease: identifier(), agent: "SHA256:other" }).lease, null);
+    // A second lease for the same grant replaces and erases the first.
+    const replaced = grant(issued.ciphertext, { ...request, lease: identifier() });
+    assert.deepEqual(replaced.leases, [{ id: lease, op: "delete" }]);
+    // Renewing the grant later moves the lease's server deadline with it.
+    const renewed = json("change_record", { operation: "grant-renew", agent, item: id, fields: [], now: 160, nonce: nonce(),
+      ciphertext: issued.ciphertext });
+    assert.equal(renewed.leases.length, 1);
+    assert.equal(renewed.leases[0].id, lease);
+    assert.equal(renewed.leases[0].op, "patch");
+    const edited = grant(issued.ciphertext, { operation: "grant-forget-items", targets: [id] });
+    assert.deepEqual(edited.leases, [{ id: lease, op: "delete" }]);
+    assert.deepEqual(grant(edited.ciphertext, { operation: "grant-forget-items", targets: [id] }).leases, []);
+    const listed = grant(issued.ciphertext, { operation: "grant-list" }).authorizations;
+    const revoked = grant(issued.ciphertext, { operation: "grant-revoke-agent", target: agent });
+    assert.equal(listed.length, 1);
+    assert.deepEqual(revoked.leases, [{ id: lease, op: "delete" }]);
+    assert.deepEqual(revoked.authorizations, []);
+  });
+
   await t.test("vault_idle_timer ignores the first tab's stale expiry after a second-tab touch", () => {
     const timer = (kind, now, generation) => json("vault_idle_timer", { kind, now, generation });
     const first = timer("replace", 0);

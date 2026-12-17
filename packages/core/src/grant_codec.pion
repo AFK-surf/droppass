@@ -68,15 +68,20 @@ pub struct AuthorizationRecord {
   pub description : String
   pub device : String
   pub remote : Bool
+  // A live two-of-two remote lease for this grant. Written as the tenth
+  // element only when present, so records without one keep their bytes.
+  pub lease_id : Option[String]
 }
 
 pub fn authorization_records_value(records : Array[AuthorizationRecord]) -> cbor::CborValue {
   let values : Array[cbor::CborValue] = []
   for record in records {
-    values.push(with_wire_tail([
+    let parts : Array[cbor::CborValue] = [
       grant_value(record.grant), .Text(record.name), .Text(record.description), .Text(record.device),
       .Text(record.id), .Text(record.item_name), .Text(record.reason), .Text(record.caller), .Bool(record.remote),
-    ], record.wire_tail))
+    ]
+    if record.lease_id is Some(lease) { parts.push(.Text(lease)) }
+    values.push(with_wire_tail(parts, record.wire_tail))
   }
   .Array(values)
 }
@@ -88,8 +93,13 @@ pub fn authorization_records_from_value(value : cbor::CborValue) -> Result[Array
     let parts = wire_array(value)?
     if parts.length() < 9 { return Err(.InvalidMessage) }
     guard parts[8] is .Bool(remote) else { return Err(.InvalidMessage) }
+    // Position ten is reserved for the lease ID text. Any other value there
+    // belongs to the preserved extension tail.
+    let (lease_id, known) = if parts.length() > 9 && parts[9] is .Text(lease) && valid_lease_id(lease) {
+      (Some(lease), 10)
+    } else { (None, 9) }
     records.push(AuthorizationRecord::{
-      wire_tail: read_wire_tail(parts, 9)?, grant: grant_from_value(parts[0])?, name: wire_text(parts[1])?, description: wire_text(parts[2])?,
+      lease_id, wire_tail: read_wire_tail(parts, known)?, grant: grant_from_value(parts[0])?, name: wire_text(parts[1])?, description: wire_text(parts[2])?,
       device: wire_text(parts[3])?, id: wire_text(parts[4])?, item_name: wire_text(parts[5])?,
       reason: wire_text(parts[6])?, caller: wire_text(parts[7])?, remote,
     })
@@ -101,13 +111,22 @@ test "authorization source survives storage" {
   let grant = Grant::{ wire_tail: None, agent: "fixture", grant_scope: .Metadata("item"), expires_at: None, last_used_at: 10L }
   let remote = AuthorizationRecord::{
     wire_tail: None, id: "remote", item_name: "Example", reason: "Deploy preview", caller: "", grant,
-    name: "Fixture", description: "", device: "Cloud relay", remote: true,
+    name: "Fixture", description: "", device: "Cloud relay", remote: true, lease_id: None,
   }
   let local = AuthorizationRecord::{ ..remote, id: "local", remote: false }
-  let records = [remote, local]
+  let leased = AuthorizationRecord::{ ..remote, id: "leased", lease_id: Some("0123456789abcdef0123456789abcdef") }
+  let records = [remote, local, leased]
   guard authorization_records_from_value(authorization_records_value(records)) is Ok(roundtrip) else {
     debug_assert(false, "Nine-field records should decode")
     return
   }
   debug_assert(roundtrip[0].remote && !roundtrip[1].remote, "Preserve both explicit sources")
+  debug_assert(roundtrip[0].lease_id.is_none() && roundtrip[1].lease_id.is_none(), "Nine-field records have no lease")
+  debug_assert(roundtrip[2].lease_id == Some("0123456789abcdef0123456789abcdef") && roundtrip[2].wire_tail.is_none(), "Lease ID round trip")
+  guard authorization_records_value([remote]) is .Array(rows) && rows[0] is .Array(fields) else { panic("encode") }
+  debug_assert(fields.length() == 9, "Records without a lease keep the nine-field encoding")
+  guard local_wire_encode(.Array([.Bool(true)])) is Ok(tail) else { panic("tail") }
+  let with_tail = AuthorizationRecord::{ ..leased, wire_tail: Some(tail.to_imm()) }
+  guard authorization_records_from_value(authorization_records_value([with_tail])) is Ok(tailed) else { panic("tail") }
+  debug_assert(tailed[0].lease_id == leased.lease_id && tailed[0].wire_tail.is_some(), "Lease ID precedes the extension tail")
 }

@@ -457,6 +457,7 @@ def scenario(command, minio_binary, directory, native_vault_repo=None, redis_url
             assert after_delete["snapshot"]["tombstones"][item] == 6
         print("S3 tombstone rejected offline writes and removed the encrypted object", flush=True)
 
+        lease_key = lease_round_trip(call, writer, peer, minio, bucket, objects)
         gate.hold(f"/{bucket}/{objects}/log/1", method="DELETE", condition=None)
         deleting = pool.submit(call, writer, "", "DELETE")
         assert gate.paused.wait(20), "vault deletion did not reach the cleanup phase"
@@ -471,6 +472,8 @@ def scenario(command, minio_binary, directory, native_vault_repo=None, redis_url
         head_key = f"vaults/{vault}/head"
         remaining = list(minio.list_objects(bucket, prefix=f"vaults/{vault}/"))
         assert remaining == [head_key]
+        assert lease_key not in remaining
+        print("S3 vault deletion erased its lease halves", flush=True)
 
         gate.hold(key)
         competing_registration = pool.submit(call, writer, "", "PUT", bootstrap)
@@ -508,6 +511,20 @@ def scenario(command, minio_binary, directory, native_vault_repo=None, redis_url
         assert call(peer, "/append", "POST", fresh_operation) == (200, {"sequence": 1, "head": 1})
         assert call(peer, "/pull?after=0")[1]["changes"][0]["operation"] == fresh_operation["operation"]
         print("S3 vault deletion hid the old head and rejected late writers and a foreign-generation candidate", flush=True)
+
+        # A lease written after deletion listed the generation must not survive.
+        racing = secrets.token_hex(16)
+        racing_key = f"vaults/{vault}/objects/{generation}/lease/{racing}"
+        gate.hold(f"/{bucket}/{racing_key}", condition="If-None-Match")
+        late_lease = pool.submit(call, writer, "/leases/" + racing, "PUT", lease_body(None)[0])
+        assert gate.paused.wait(20), "lease creation did not reach its conditional PUT"
+        assert call(peer, method="DELETE") == (204, None)
+        gate.release.set()
+        assert late_lease.result(timeout=20) == (410, {"error": "vault_deleted"})
+        wait_deleted_object(minio, bucket, racing_key)
+        assert call(peer, method="PUT", data=bootstrap) == (201, {"sequence": 0})
+        generation = vault_generation(minio, bucket, vault)
+        print("S3 lease created during vault deletion was erased by its writer", flush=True)
 
         gate.hold(f"/{bucket}/{head_key}", body_has=b'"deleted"')
         stale_delete = pool.submit(call, writer, "", "DELETE")
@@ -672,6 +689,55 @@ def approval_relay_invariants(port, endpoint, token, redis_url):
         assert receive(lost, lost_body)[0] == 410
     assert request(port, endpoint + "/bootstrap")[0] == 200
     print("Redis approval long poll woke for an answer, expired, and recovered safely after lost state", flush=True)
+
+
+def lease_body(expires):
+    claim_token = secrets.token_bytes(32)
+    share = secrets.token_bytes(32)
+    return ({"verifier": base64.b64encode(sha256(claim_token).digest()).decode(),
+             "share": base64.b64encode(share).decode(), "expires": expires},
+            base64.b64encode(claim_token).decode(), base64.b64encode(share).decode())
+
+
+def lease_round_trip(call, writer, peer, minio, bucket, objects):
+    """Create on one instance, claim through another and erase through MinIO."""
+    lease = secrets.token_hex(16)
+    route = "/leases/" + lease
+    key = f"{objects}/lease/{lease}"
+    deadline = int(time.time()) + 120
+    body, token, share = lease_body(deadline)
+    assert call(writer, route, "PUT", body) == (201, None)
+    stored = json.loads(minio.get_object(bucket, key))
+    assert sorted(stored) == ["expires", "share", "v", "verifier"] and token not in json.dumps(stored)
+    assert call(peer, route + "/claim", "POST", {"claim_token": token}) == (200, {"share": share, "expires": deadline})
+    wrong = base64.b64encode(secrets.token_bytes(32)).decode()
+    assert call(peer, route + "/claim", "POST", {"claim_token": wrong}) == (410, {"error": "lease_unavailable"})
+    assert call(peer, route, "PATCH", {"expires": deadline + 60}) == (200, {"expires": deadline + 60})
+    assert call(writer, route + "/claim", "POST", {"claim_token": token})[1]["expires"] == deadline + 60
+    assert call(peer, route, "PATCH", {"expires": int(time.time()) - 1}) == (204, None)
+    wait_deleted_object(minio, bucket, key)
+    assert call(writer, route + "/claim", "POST", {"claim_token": token}) == (410, {"error": "lease_unavailable"})
+
+    expired = secrets.token_hex(16)
+    body, token, _ = lease_body(int(time.time()) + 120)
+    assert call(writer, "/leases/" + expired, "PUT", body) == (201, None)
+    record = json.loads(minio.get_object(bucket, f"{objects}/lease/{expired}"))
+    record["expires"] = int(time.time()) - 1
+    minio.put_object(bucket, f"{objects}/lease/{expired}", json.dumps(record).encode())
+    assert call(peer, f"/leases/{expired}/claim", "POST", {"claim_token": token}) == (410, {"error": "lease_expired"})
+    wait_deleted_object(minio, bucket, f"{objects}/lease/{expired}")
+
+    revoked = secrets.token_hex(16)
+    body, token, _ = lease_body(None)
+    assert call(writer, "/leases/" + revoked, "PUT", body) == (201, None)
+    assert call(peer, "/leases/" + revoked, "DELETE") == (204, None)
+    wait_deleted_object(minio, bucket, f"{objects}/lease/{revoked}")
+    assert call(peer, "/leases/" + revoked, "DELETE") == (204, None)
+
+    kept = secrets.token_hex(16)
+    assert call(writer, "/leases/" + kept, "PUT", lease_body(None)[0]) == (201, None)
+    print("S3 lease halves: cross-instance claim, PATCH, lazy expiry and DELETE erased MinIO objects", flush=True)
+    return f"{objects}/lease/{kept}"
 
 
 def wait_deleted_object(minio, bucket, key):

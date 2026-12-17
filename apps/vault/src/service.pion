@@ -18,6 +18,10 @@ struct Session {
   mut capture_generation : Int64
   mut capture_cancel : Int
   mut pending_import : Option[ImmBytes]
+  // Remote request ID to the grant that answered it, for issuing a lease.
+  mut leases : Map[String, LeaseCandidate]
+  // Set when a grant change queued lease changes that no sync has sent yet.
+  mut lease_changes : Bool
 }
 
 #derive(Eq)
@@ -212,6 +216,8 @@ enum RequestStage {
 
 struct Approval {
   epoch : Int64
+  // The signed request's item filter, kept to bind a lease to the request.
+  filter : (String, Bool)
   fields : ImmArray[String]
   pending : Prompt
   browse : Option[core::MetadataQuery]
@@ -307,6 +313,7 @@ fn clear_session(world : World, session : Session, emit : (AppEvent) -> Unit) ->
   emit(.ImportChanged(.Choose))
   session.runtime.clear()
   session.access = []
+  session.leases = Map::new()
   emit(.Items([]))
   emit(.Agents([]))
   emit(.SyncStatus("LOCAL ONLY", ""))
@@ -528,9 +535,12 @@ fn apply_command(
           emit(.CaptureStatus("", ""))
         }
         .Favorite(favorite) => update_item(world, dir, vault, core::SecretEntry::{ ..entry, favorite }, record_update=true)?
-        .Trash(trashed) => update_item(world, dir, vault, core::SecretEntry::{ ..entry, trashed })?
+        // Moving to Trash ends the item's leases; restoring changes no content.
+        .Trash(trashed) => update_item(world, dir, vault, core::SecretEntry::{ ..entry, trashed }, forget_leases=trashed)?
         .Delete => delete_item(world, dir, vault, entry)?
       }
+      // Edits, Trash and deletion ended leases with the item change itself.
+      if !(change is .Favorite(_) || change is .Trash(false)) { session.access = load_grants(world, dir, vault)? }
       session.runtime.touch(clock_monotonic_us())
       refresh(world, dir, vault, emit)?
     }
@@ -585,15 +595,28 @@ fn prompt_touch_id(
   })
 }
 
+// Saves grants after a change, turning every lease whose grant ended or
+// whose deadline moved into a pending deletion or deadline change.
+fn commit_grants(
+  world : World, dir : String, vault : UnlockedVault, session : Session, after : Array[core::AuthorizationRecord], now : Int64,
+  activity~ : Option[(String, ActivityEvent)] = None,
+) -> Result[Array[core::AuthorizationRecord], String] {
+  let (kept, leases) = vault_service::reconcile_leases(session.access, after, now)
+  save_grants(world, dir, vault, kept, activity=activity, leases=leases)?
+  session.access = kept
+  if !leases.is_empty() { session.lease_changes = true }
+  Ok(kept)
+}
+
 fn change_grants(
   world : World, root : String, session : Session, emit : (AppEvent) -> Unit,
   change : vault_service::GrantChange,
 ) -> Result[Unit, String] {
   let vault = match session.runtime.current { Some(vault) => vault; None => return Err("Vault locked") }
   let dir = active_directory(root, session)?
-  let kept = vault_service::edit_grants(session.access, change)
-  save_grants(world, dir, vault, kept)?
-  session.access = kept
+  let now = unix_seconds()
+  if now < 0L { return Err("Could not read the system clock") }
+  let kept = commit_grants(world, dir, vault, session, vault_service::edit_grants(session.access, change), now)?
   emit(.Agents(summarize_agents(kept)))
   Ok(())
 }
@@ -694,9 +717,8 @@ fn begin_request(
   if browse is Some(query) {
     let access = vault_service::browse_access(session.access, agent, now)
     if !(access is .Ask) {
-      let renewed = vault_service::renew_browse_grants(session.access, agent, access, now, session.settings.approval_minutes)
-      save_grants(world, dir, vault, renewed)?
-      session.access = renewed
+      let renewed = commit_grants(world, dir, vault, session,
+        vault_service::renew_browse_grants(session.access, agent, access, now, session.settings.approval_minutes), now)?
       events.emit(.Agents(summarize_agents(renewed)))
       let id = match remote { Some((id, _)) => id; None => random_id(world)? }
       return Ok(.Result(native_browse_page(id, entries, query, access)?))
@@ -715,11 +737,11 @@ fn begin_request(
   }
   if request.operation is .Add(provider, name) {
     if remote.is_some() { return Err("Remote mode does not support this command") }
-    return Ok(.Pending(Approval::{ epoch: session.runtime.generation, fields: [], pending: browse_or_item,
+    return Ok(.Pending(Approval::{ epoch: session.runtime.generation, filter: approval_filter(request.operation), fields: [], pending: browse_or_item,
       browse: None, create_hint: Some((provider, name)) }))
   }
   if browse.is_some() {
-    return Ok(.Pending(Approval::{ epoch: session.runtime.generation, fields: [], pending: browse_or_item, browse, create_hint: None }))
+    return Ok(.Pending(Approval::{ epoch: session.runtime.generation, filter: approval_filter(request.operation), fields: [], pending: browse_or_item, browse, create_hint: None }))
   }
   let multiple = fn(method_id : Option[String]) -> Bool {
     match desktop_auth_method(method_id) { Some(method) => method.selection == .Multiple; None => false }
@@ -742,9 +764,14 @@ fn begin_request(
           vault_service::renew_approval(current, now, session.settings.approval_minutes)
         } else { current })
       }
-      save_grants(world, dir, vault, grants, activity=Some((item.id, read_activity(request.agent_name, fields, now))))?
+      let grants = commit_grants(world, dir, vault, session, grants, now,
+        activity=Some((item.id, read_activity(request.agent_name, fields, now))))?
       events.emit(.ActivityChanged(item.id))
-      session.access = grants
+      if remote is Some((id, _)) && vault_service::approval_grant_index(grants, agent,
+        vault_service::approval_grant_scope(item.id, fields)) is Some(renewed) &&
+        lease_candidate(world, dir, grants[renewed], item, request.operation, now)? is Some(candidate) {
+        session.leases.set(id, candidate)
+      }
       events.emit(.Agents(summarize_agents(grants)))
       return Ok(.Result(encode(result)?.to_imm()))
     }
@@ -757,7 +784,16 @@ fn begin_request(
     ..browse_or_item, requested: item.id,
     field_names: fields.join(", "), selection, options: candidates.to_imm(),
   }
-  Ok(.Pending(Approval::{ epoch: session.runtime.generation, fields: fields.to_imm(), pending: prompt, browse: None, create_hint: None }))
+  Ok(.Pending(Approval::{ epoch: session.runtime.generation, filter: approval_filter(request.operation), fields: fields.to_imm(), pending: prompt, browse: None, create_hint: None }))
+}
+
+fn approval_filter(operation : core::LocalOperation) -> (String, Bool) {
+  match vault_service::requested_item(operation) { Some(target) => (target.filter, target.by_id); None => ("", false) }
+}
+
+fn approved_operation(approval : Approval) -> core::LocalOperation {
+  let (filter, by_id) = approval.filter
+  if approval.fields.is_empty() { .Metadata(filter, by_id) } else { .Blob(filter, approval.fields.to_array()) }
 }
 
 fn complete_request(
@@ -784,8 +820,7 @@ fn complete_request(
       fingerprint: pending.agent_fingerprint, name: pending.agent, description: pending.description,
       device: pending.device_name, caller: pending.caller_executable, reason: pending.reason, remote: pending.remote,
     }, random_id(world)?, now, session.settings.approval_minutes)
-    save_grants(world, dir, vault, grants)?
-    session.access = grants
+    let grants = commit_grants(world, dir, vault, session, grants, now)?
     events.emit(.Agents(summarize_agents(grants)))
     return native_browse_page(pending.request_id, entries, query, .All)
   }
@@ -816,9 +851,14 @@ fn complete_request(
     vault_service::set_approval_grant(grants, principal, item.id, item.name, fields, new_id, now, session.settings.approval_minutes)
   }
   let used_item = granted[0].id
-  save_grants(world, dir, vault, grants, activity=Some((used_item, read_activity(approval.pending.agent, fields, now))))?
+  let grants = commit_grants(world, dir, vault, session, grants, now,
+    activity=Some((used_item, read_activity(approval.pending.agent, fields, now))))?
   events.emit(.ActivityChanged(used_item))
-  session.access = grants
+  if pending.remote && vault_service::approval_grant_index(grants, principal.fingerprint,
+    vault_service::approval_grant_scope(used_item, fields)) is Some(index) &&
+    lease_candidate(world, dir, grants[index], granted[0], approved_operation(approval), now)? is Some(candidate) {
+    session.leases.set(pending.request_id, candidate)
+  }
   events.emit(.Agents(summarize_agents(grants)))
   Ok(encode(result)?.to_imm())
 }
@@ -914,7 +954,7 @@ fn request_approval(
 
 fn serve_peer(
   world : World, dir : String, fd : Int, stop : Int, state : Mutex[Session], answers : Mutex[vault_service::ApprovalInbox[DecisionMailbox]],
-  events : AppEvents,
+  events : AppEvents, sync_wake : Option[(Channel[Unit], Mutex[ActiveSyncStream])],
 ) -> Result[Unit, String] {
   let (agent, request) = receive_request(world, fd, stop)?
   let (pending, result) = core::local_message_names(request.operation)
@@ -929,6 +969,11 @@ fn serve_peer(
       request_approval(world, dir, fd, stop, state, answers, approval, events)
     }
   }
+  // A renewal can move a lease deadline. Let the sync worker send it.
+  if state.with_lock(fn(session : Session) { let queued = session.lease_changes; session.lease_changes = false; queued }) &&
+    sync_wake is Some((changed, active)) {
+    signal_sync_change(world, changed, active)
+  }
   match reply {
     Ok(value) => ipc::send_message(world, fd, result, [.Text("ok"), decode(value.to_bytes())?], stop=stop)
     Err(error) => ipc::send_message(world, fd, result, [.Text("error"), .Text(error)], stop=stop)
@@ -937,14 +982,14 @@ fn serve_peer(
 
 fn serve(
   world : World, dir : String, listener : ipc::Listener, state : Mutex[Session], answers : Mutex[vault_service::ApprovalInbox[DecisionMailbox]],
-  events : AppEvents,
+  events : AppEvents, sync_wake~ : Option[(Channel[Unit], Mutex[ActiveSyncStream])] = None,
 ) -> Unit {
   scope(world, fn(peers : Scope) -> Unit {
     while true {
       match ipc::accept_local(world, listener) {
         None => break
         Some(fd) => spawn(peers, fn() -> Unit {
-          let _ = serve_peer(world, dir, fd, listener.stop_reader, state, answers, events)
+          let _ = serve_peer(world, dir, fd, listener.stop_reader, state, answers, events, sync_wake)
           ipc::close_peer(world, fd)
         })
       }
@@ -1101,5 +1146,6 @@ fn save_codex_refresh(
   }
   let draft = ItemDraft::{ auth_method: entry.auth_method, name: entry.name, url: entry.url, tags: entry.tags, fields: fields.to_imm() }
   let _ = save_item(world, dir, vault, draft, Some(entry))?
+  session.access = load_grants(world, dir, vault)?
   refresh(world, dir, vault, emit)
 }

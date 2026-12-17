@@ -128,6 +128,7 @@ pub struct ItemDraft {
 
 fn sensitive_field(kind : String) -> Bool { core::sensitive_field(kind) }
 
+// An edit of an existing item ends its leases in the same transaction.
 fn save_item(
   world : World, dir : String, vault : UnlockedVault, draft : ItemDraft, current : Option[core::SecretEntry],
   import_source~ : Option[String] = None, initial_favorite~ : Bool = false,
@@ -135,7 +136,9 @@ fn save_item(
   let prepared = prepare_item(world, vault, draft, current, import_source, initial_favorite)?
   with_db(world, dir, fn(db : Ptr) -> Result[core::SecretEntry, String] {
     transaction(db, fn() -> Result[core::SecretEntry, String] {
-      store_prepared_item(world, db, vault, prepared)
+      let saved = store_prepared_item(world, db, vault, prepared)?
+      if current is Some(entry) { let _ = forget_leases_in(world, db, vault, [entry.id])? }
+      Ok(saved)
     })
   })
 }
@@ -299,7 +302,10 @@ fn list_items(world : World, dir : String, vault : UnlockedVault) -> Result[Arra
   })
 }
 
-fn update_item(world : World, dir : String, vault : UnlockedVault, entry : core::SecretEntry, record_update~ : Bool = false) -> Result[Unit, String] {
+fn update_item(
+  world : World, dir : String, vault : UnlockedVault, entry : core::SecretEntry, record_update~ : Bool = false,
+  forget_leases~ : Bool = false,
+) -> Result[Unit, String] {
   let now = unix_seconds()
   if now < 0L { return Err("Could not read the system clock") }
   let entry = vault_service::timestamp_item_change(entry, now)
@@ -311,6 +317,7 @@ fn update_item(world : World, dir : String, vault : UnlockedVault, entry : core:
       if record_update {
         append_activity(world, db, vault, entry.id, ActivityEvent::{ time: now, action: "Updated", fields: "" })?
       }
+      if forget_leases { let _ = forget_leases_in(world, db, vault, [entry.id])? }
       sync_queue_item(world, db, entry.id, bytes, [])
     })
   })
@@ -320,6 +327,7 @@ fn delete_item(world : World, dir : String, vault : UnlockedVault, entry : core:
   vault_service::require_trashed_item(entry)?
   with_db(world, dir, fn(db : Ptr) -> Result[Unit, String] {
     transaction(db, fn() -> Result[Unit, String] {
+      let _ = forget_leases_in(world, db, vault, [entry.id])?
       if sync_association(db)?.is_some() {
         sync_remove_item(db, vault, entry.id)?
         return sync_queue_delete(world, db, entry.id)
@@ -353,27 +361,51 @@ fn read_field(
 }
 
 fn load_grants(world : World, dir : String, vault : UnlockedVault) -> Result[Array[core::AuthorizationRecord], String] {
-  with_db(world, dir, fn(db : Ptr) -> Result[Array[core::AuthorizationRecord], String] {
-    let bytes = match read_record(db, "local", "grants")? {
-      Some(record) => record
-      None => return Ok([])
-    }
-    let value = decode(open_envelope(vault, .Grant, "", "grants", bytes)?)?
-    match core::authorization_records_from_value(value) {
-      Ok(records) => Ok(records)
-      Err(_) => Err("Invalid authorization records")
-    }
-  })
+  with_db(world, dir, fn(db : Ptr) { read_grants_in(db, vault) })
 }
 
+fn read_grants_in(db : Ptr, vault : UnlockedVault) -> Result[Array[core::AuthorizationRecord], String] {
+  let bytes = match read_record(db, "local", "grants")? {
+    Some(record) => record
+    None => return Ok([])
+  }
+  let value = decode(open_envelope(vault, .Grant, "", "grants", bytes)?)?
+  match core::authorization_records_from_value(value) {
+    Ok(records) => Ok(records)
+    Err(_) => Err("Invalid authorization records")
+  }
+}
+
+// Ends, inside the caller's transaction, every lease that answers for an
+// item whose content changed, so the change and the pending erasure of its
+// server halves commit together. Returns whether the stored grants changed.
+fn forget_leases_in(world : World, db : Ptr, vault : UnlockedVault, items : Array[String]) -> Result[Bool, String] {
+  if items.is_empty() { return Ok(false) }
+  let mut records = read_grants_in(db, vault)?
+  let ops : Array[vault_service::LeaseOp] = []
+  for item in items {
+    let (kept, forgotten) = vault_service::forget_item_leases(records, item)
+    records = kept
+    for op in forgotten { ops.push(op) }
+  }
+  if ops.is_empty() { return Ok(false) }
+  let record = seal(world, vault, .Grant, "", "grants", encode(core::authorization_records_value(records))?)?
+  queue_lease_ops(db, ops)?
+  replace_record(db, "local", "grants", encode(core::envelope_value(record))?)?
+  Ok(true)
+}
+
+// Lease changes commit with the grants that cause them, so a revoked grant
+// can never leave its server half without a pending deletion.
 fn save_grants(
   world : World, dir : String, vault : UnlockedVault, grants : Array[core::AuthorizationRecord],
-  activity~ : Option[(String, ActivityEvent)] = None,
+  activity~ : Option[(String, ActivityEvent)] = None, leases~ : Array[vault_service::LeaseOp] = [],
 ) -> Result[Unit, String] {
   let record = seal(world, vault, .Grant, "", "grants", encode(core::authorization_records_value(grants))?)?
   let bytes = encode(core::envelope_value(record))?
   with_db(world, dir, fn(db : Ptr) -> Result[Unit, String] {
     transaction(db, fn() -> Result[Unit, String] {
+      queue_lease_ops(db, leases)?
       replace_record(db, "local", "grants", bytes)?
       if activity is Some((item, event)) { append_activity(world, db, vault, item, event)? }
       Ok(())

@@ -3,6 +3,7 @@ import "cbor"
 import "droppass_core" as core
 import "droppass_vault_service" as service
 import "json"
+import "mlkem768"
 
 fn signed_request(id : String, keys : core::VaultKeys, request : json::JsonValue) -> Result[(Bytes, core::RemotePacket, core::RemoteTranscript), String] {
   let now = json::as_int(property(request, "now")).unwrap_or(0L)
@@ -133,11 +134,22 @@ fn seal_approval(
   let decision = if property(request, "allow") is .JBool(true) {
     approved_value(id, keys, request, signed.request.operation)
   } else { Err("Authorization denied or expired") }
+  let mut lease : Option[Bytes] = None
   let value : cbor::CborValue = match decision {
-    Ok(data) => .Array([.Text("ok"), data])
+    Ok(data) => {
+      let reply : Array[cbor::CborValue] = [.Text("ok"), data]
+      // A lease that cannot be sealed is withheld; the approval still answers.
+      if browser_lease(id, keys, request, packet, signed, data) is Ok(Some(bundle)) {
+        reply.push(.Bytes(bundle))
+        lease = Some(bundle)
+      }
+      .Array(reply)
+    }
     Err(message) => .Array([.Text("error"), .Text(message)])
   }
-  let plain = match core::local_wire_encode(value) {
+  let encoded = core::local_wire_encode(value)
+  if lease is Some(bundle) { core::zero_bytes(bundle) }
+  let plain = match encoded {
     Ok(data) => data
     Err(_) => return Err("Could not encode the approval"),
   }
@@ -165,6 +177,66 @@ fn seal_approval(
   match core::encode_remote_envelope(secured) {
     Ok(packet) => Ok(packet)
     Err(_) => Err("Could not encode the encrypted approval")
+  }
+}
+
+// Seals the approved result for a lease whose server half the host has
+// already published. The scope comes from the item this approval returns,
+// and must answer the signed request exactly.
+fn browser_lease(
+  id : String, keys : core::VaultKeys, request : json::JsonValue, packet : core::RemotePacket,
+  signed : core::RemoteTranscript, data : cbor::CborValue,
+) -> Result[Option[Bytes], String] {
+  let offer = property(request, "lease")
+  guard offer is .JObj(_) else { return Ok(None) }
+  let access_scope : core::LeaseScope = match signed.request.operation {
+    .Metadata(target, by_id) => {
+      let item = selected_entry(id, keys, request, target, by_id)?
+      .Metadata(item.id, item.name)
+    }
+    .Blob(target, fields) => {
+      let item = selected_entry(id, keys, request, target, true)?
+      .Blob(item.id, core::canonical_fields(fields).to_imm())
+    }
+    _ => return Ok(None),
+  }
+  if !core::lease_scope_covers(access_scope, signed.request.operation) { return Ok(None) }
+  let expires : Option[Int64] = match property(offer, "expires") {
+    .JInt(time) => Some(time)
+    .JNull => None
+    _ => return Err("Invalid lease deadline"),
+  }
+  let random = binary(text(offer, "random"))?
+  if random.length() != core::LEASE_SECRET_RANDOM_BYTES {
+    core::zero_bytes(random)
+    return Err("Invalid lease randomness")
+  }
+  let key_end = core::LEASE_KEY_BYTES * 2
+  let token_end = key_end + core::LEASE_TOKEN_BYTES
+  let k_cli = random.slice(0, core::LEASE_KEY_BYTES)
+  let k_srv = random.slice(core::LEASE_KEY_BYTES, key_end)
+  let claim = random.slice(key_end, token_end)
+  let nonce = random.slice(token_end, token_end + core::RECORD_NONCE_BYTES)
+  core::zero_bytes(random)
+  let payload = match core::local_wire_encode(data) {
+    Ok(bytes) => bytes
+    Err(_) => { core::zero_bytes(k_cli); core::zero_bytes(k_srv); core::zero_bytes(claim); return Err("Could not encode the lease") }
+  }
+  let sealed = core::seal_lease(id, text(offer, "id"), core::agent_fingerprint(packet.agent_key), access_scope, expires,
+    k_cli, k_srv, claim, nonce, payload)
+  core::zero_bytes(payload)
+  core::zero_bytes(k_cli)
+  core::zero_bytes(k_srv)
+  core::zero_bytes(claim)
+  let bundle = match sealed {
+    Ok(bundle) => bundle
+    Err(_) => return Err("Could not seal the lease"),
+  }
+  let encoded = core::encode_lease_bundle(bundle)
+  core::zero_lease_bundle(bundle)
+  match encoded {
+    Ok(bytes) => Ok(Some(bytes))
+    Err(_) => Err("Could not encode the lease"),
   }
 }
 
@@ -206,4 +278,101 @@ test "hardening metadata preview" {
   let fields = result.fields
   debug_assert(fields.length() == 3 && fields[0].preview == "" && fields[1].preview == "file.txt" &&
     fields[2].preview == "2 cookies" && old.preview == "abcd...wxyz", "filter only agent-visible secrets")
+}
+
+struct LeaseApprovalFixture {
+  id : String
+  keys : core::VaultKeys
+  entry : core::SecretEntry
+  recipient : mlkem768::X25519MlKem768ClientKey
+  transcript : Bytes
+  signature : Bytes
+  agent : String
+  leased : json::JsonValue
+  plain : json::JsonValue
+  k_srv : Bytes
+}
+
+// A signed remote metadata request for one item, as a browser vault would
+// answer it with and without a lease offer.
+fn lease_approval_fixture(url : String) -> LeaseApprovalFixture {
+  let seed = Bytes::new(core::AGENT_SEED_BYTES)
+  seed[0] = 7 as Byte
+  guard core::vault_id_for_seed(seed) is Ok(id) else { panic("vault ID") }
+  guard core::create_bootstrap(id, seed, "fixture password", Bytes::new(core::VAULT_SALT_BYTES),
+    Bytes::new(core::RECORD_NONCE_BYTES)) is Ok((keys, bootstrap)) else { panic("bootstrap") }
+  let entry = core::SecretEntry::{ wire_tail: None, id: "0123456789abcdef0123456789abcdef", name: "Fixture", auth_method: None,
+    fields: [], url, tags: [], favorite: false, trashed: false, created_at: 1L, updated_at: 1L }
+  guard core::local_wire_encode(core::entry_value(entry)) is Ok(plain_entry) &&
+    seal_bytes(id, keys, .Metadata, entry.id, "", Bytes::new(core::RECORD_NONCE_BYTES), plain_entry) is Ok(cipher) else { panic("item") }
+  guard core::generate_agent_identity(Bytes::new(core::AGENT_SEED_BYTES)) is Ok((agent_key, agent_private)) else { panic("agent") }
+  guard mlkem768::x25519_mlkem768_client_keygen(Bytes::new(64), Bytes::new(32)) is Ok(recipient) else { panic("recipient") }
+  let request_id = "fedcba9876543210fedcba9876543210"
+  let signed = core::RemoteTranscript::{ vault_id: id, request_id, expires_at: 200UL, device_name: "Fixture",
+    recipient_share: recipient.share, request: core::LocalRequest::{ agent_name: "agent", agent_description: "",
+      reason: "Read metadata", operation: .Metadata("Fixture", false) } }
+  guard core::encode_remote_transcript(signed) is Ok(transcript) &&
+    core::sign_remote_transcript(transcript, agent_private) is Ok(signature) &&
+    core::encode_remote_packet(core::RemotePacket::{ transcript, signature, agent_key }) is Ok(packet) &&
+    core::vault_request_descriptor(seed) is Ok(descriptor) &&
+    core::verify_vault_request_descriptor(id, descriptor) is Ok(share) &&
+    core::seal_remote_packet(id, request_id, 200UL, share, packet, Bytes::new(32), Bytes::new(32),
+      Bytes::new(core::RECORD_NONCE_BYTES)) is Ok(encrypted) else { panic("request") }
+  core::zero_bytes(agent_private)
+  let random = Bytes::new(core::LEASE_SECRET_RANDOM_BYTES)
+  for i in 0 ..< random.length() { random[i] = (i % 251) as Byte }
+  let base = fn() { [
+    json::field("now", .JInt(100L)), json::field("expires", .JInt(200L)), json::field("request_id", .JStr(request_id)),
+    json::field("bootstrap", .JStr(base64::encode(bootstrap))), json::field("packet", .JStr(base64::encode(encrypted))),
+    json::field("allow", .JBool(true)), json::field("item_id", .JStr(entry.id)), json::field("item_ciphertext", .JStr(cipher)),
+    json::field("random", .JStr(base64::encode(Bytes::new(64 + core::RECORD_NONCE_BYTES)))),
+  ] }
+  let offered = base()
+  offered.push(json::field("lease", .JObj([json::field("id", .JStr("00112233445566778899aabbccddeeff")),
+    json::field("expires", .JInt(400L)), json::field("random", .JStr(base64::encode(random)))])))
+  LeaseApprovalFixture::{ id, keys, entry, recipient, transcript, signature, agent: core::agent_fingerprint(agent_key),
+    leased: .JObj(offered), plain: .JObj(base()), k_srv: random.slice(core::LEASE_KEY_BYTES, core::LEASE_KEY_BYTES * 2) }
+}
+
+fn fixture_reply(fixture : LeaseApprovalFixture, request : json::JsonValue) -> (Int, Array[cbor::CborValue]) {
+  guard approval_reply(fixture.id, fixture.keys, request) is Ok(reply) && core::decode_remote_envelope(reply) is Ok(envelope) &&
+    core::open_remote_response(fixture.recipient, fixture.id, fixture.transcript, fixture.signature, envelope) is Ok(plain) &&
+    core::local_wire_decode(plain) is Ok(.Array(parts)) else { panic("reply") }
+  (reply.length(), parts)
+}
+
+test "a browser approval carries a lease that opens only with its server half" {
+  let fixture = lease_approval_fixture("")
+  let id = fixture.id
+  let lease_id = "00112233445566778899aabbccddeeff"
+  let (_, parts) = fixture_reply(fixture, fixture.leased)
+  guard parts.length() == 3 && parts[2] is .Bytes(wire) && core::decode_lease_bundle(wire) is Ok(bundle) else { panic("bundle") }
+  debug_assert(bundle.lease_id == lease_id && bundle.vault_id == id && bundle.agent == fixture.agent &&
+    bundle.expires_at == Some(400L) && core::same_lease_scope(bundle.access_scope, .Metadata(fixture.entry.id, "Fixture")), "lease context")
+  guard core::open_lease_payload(id, lease_id, bundle.agent, bundle.access_scope, bundle.expires_at, bundle.k_cli, fixture.k_srv,
+    bundle.nonce, bundle.ciphertext) is Ok(payload) && core::local_wire_decode(payload) is Ok(value) &&
+    core::entry_from_value(value) is Ok(leased) else { panic("open lease") }
+  debug_assert(leased.id == fixture.entry.id && leased.name == "Fixture", "lease holds the approved result")
+  debug_assert(core::open_lease_payload(id, lease_id, bundle.agent, bundle.access_scope, bundle.expires_at, bundle.k_cli,
+    Bytes::new(core::LEASE_KEY_BYTES), bundle.nonce, bundle.ciphertext) is Err(_), "erased server half")
+  let (_, fields) = fixture_reply(fixture, fixture.plain)
+  debug_assert(fields.length() == 2, "no lease without an offer")
+  core::zero_lease_bundle(bundle)
+  fixture.recipient.zeroize()
+}
+
+test "a 32 KiB result fits the relay only without a lease" {
+  let filler = Bytes::new(32768)
+  for i in 0 ..< filler.length() { filler[i] = (97 + i % 26) as Byte }
+  let fixture = lease_approval_fixture(filler.to_string())
+  let (with_lease, _) = fixture_reply(fixture, fixture.leased)
+  let (without, parts) = fixture_reply(fixture, fixture.plain)
+  debug_assert(core::remote_reply_body_bytes(with_lease) > core::REMOTE_APPROVAL_MAX_BYTES, "a doubled result exceeds the relay")
+  debug_assert(core::remote_reply_body_bytes(without) <= core::REMOTE_APPROVAL_MAX_BYTES && parts.length() == 2,
+    "the plain reply still fits")
+  let small = lease_approval_fixture("")
+  let (leased, _) = fixture_reply(small, small.leased)
+  debug_assert(core::remote_reply_body_bytes(leased) <= core::REMOTE_APPROVAL_MAX_BYTES, "a small result carries a lease")
+  fixture.recipient.zeroize()
+  small.recipient.zeroize()
 }

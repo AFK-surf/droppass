@@ -44,6 +44,7 @@ export async function requestVault(id, action = "", { bearer, body, method = "GE
         : "Vault service returned HTTP " + response.status;
     const error = new Error(message);
     error.code = detail.error;
+    error.status = response.status;
     throw error;
   }
   if (response.status === 204) return null;
@@ -76,10 +77,10 @@ const blobKey = (vault, item, blob) => [vault, "blobs", item, blob];
 const digestKey = (vault, item, blob) => [vault, "digests", item, blob];
 const tombstoneKey = (vault, item) => [vault, "deleted", item];
 
-async function readReplayIndex(db, vault) {
+async function readReplayIndex(db, vault, store = indexedStore) {
   const [keys, ...values] = await Promise.all([
-    listEncryptedKeys(db, [vault]),
-    ...["versions", "digests", "deleted", "outbox"].map(collection => listEncryptedRecords(db, [vault, collection])),
+    store.listEncryptedKeys(db, [vault]),
+    ...["versions", "digests", "deleted", "outbox"].map(collection => store.listEncryptedRecords(db, [vault, collection])),
   ]);
   const records = keys.map(key => ({ key, value: null }));
   for (const rows of values) {
@@ -88,21 +89,119 @@ async function readReplayIndex(db, vault) {
   return records;
 }
 
-export async function pullVault(db, { id, bearer }, planReplay) {
+const indexedStore = { commitEncryptedRecords, listEncryptedKeys, listEncryptedRecords, readEncryptedRecord };
+
+function sameBytes(left, right) {
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i++) if (left[i] !== right[i]) return false;
+  return true;
+}
+
+// Items whose stored metadata a page's edits change or remove, whether the
+// page carries incremental changes or a snapshot. New items and records a
+// replay rewrites with the same ciphertext are not changes.
+export async function changedItems(edits, readCurrent) {
+  const finalValues = new Map();
+  for (const { key, value } of edits) {
+    if (key[1] === "items") finalValues.set(key[2], value);
+  }
+  const changed = [];
+  for (const [item, value] of finalValues) {
+    const current = await readCurrent(item);
+    if (current && (value === null || !sameBytes(current, decodeBase64(value)))) changed.push(item);
+  }
+  return changed;
+}
+
+// Commits each page with its cursor and, in the same transaction, the
+// grant and lease-outbox writes `forget` returns for the items it changed.
+export async function pullVault(db, { id, bearer }, planReplay, { forget = async () => [], store = indexedStore, request = requestVault } = {}) {
   const cursorKey = [id, "sync", "cursor"];
-  let cursor = readJson(await readEncryptedRecord(db, cursorKey), 0);
+  let cursor = readJson(await store.readEncryptedRecord(db, cursorKey), 0);
   const clockKey = [id, "sync", "clock"];
   while (true) {
-    const page = await requestVault(id, "/pull?after=" + cursor, { bearer });
-    const records = await readReplayIndex(db, id);
-    const clock = readJson(await readEncryptedRecord(db, clockKey), 0);
+    const page = await request(id, "/pull?after=" + cursor, { bearer });
+    const records = await readReplayIndex(db, id, store);
+    const clock = readJson(await store.readEncryptedRecord(db, clockKey), 0);
     const replay = await planReplay({ after: cursor, clock, records, page });
-    await commitEncryptedRecords(db, replay.edits.map(({ key, value }) => ({
+    const changed = await changedItems(replay.edits, item => store.readEncryptedRecord(db, [id, "items", item]));
+    const leases = changed.length ? await forget(changed) : [];
+    await store.commitEncryptedRecords(db, [...replay.edits.map(({ key, value }) => ({
       key, value: value === null ? null : decodeBase64(value),
-    })));
+    })), ...leases]);
     cursor = replay.through;
     if (replay.complete) return cursor;
   }
+}
+
+// The relay accepts approval bodies up to this size.
+const REMOTE_APPROVAL_MAX_BYTES = 65_536;
+
+// Whether a sealed approval reply fits the relay's {"packet":"<Base64>"} body.
+export function approvalReplyFits(sealed) {
+  return Math.ceil(sealed.length / 3) * 4 + '{"packet":""}'.length <= REMOTE_APPROVAL_MAX_BYTES;
+}
+
+// Seals an approval reply, with a lease when one is offered and the doubled
+// reply fits the relay and `publish` confirms the server half; otherwise
+// with the plain reply. Each seal draws fresh KEM, X25519 and nonce
+// randomness, so a fallback never reuses the first seal's. `state.erasing`
+// tells the caller a published or possibly published half must be erased.
+export async function sealLeaseReply(args, lease, { invoke, publish, fits = approvalReplyFits, state = {} }) {
+  const seal = async () => {
+    const random = crypto.getRandomValues(new Uint8Array(64 + 12));
+    args.random = encodeBase64(random);
+    try {
+      return await invoke(args);
+    } finally {
+      random.fill(0);
+      delete args.random;
+    }
+  };
+  state.erasing = false;
+  if (!lease) return { sealed: await seal(), leased: false };
+  args.lease = lease;
+  let sealed;
+  try {
+    sealed = await seal();
+  } finally {
+    delete args.lease;
+  }
+  if (fits(sealed) && await publish()) return { sealed, leased: true };
+  state.erasing = true;
+  return { sealed: await seal(), leased: false };
+}
+
+// Whether the service settled a lease change for good: it succeeded, or it
+// reports the half or its vault gone. Any other answer, including a 404 or
+// 410 a proxy sent, keeps the change queued.
+export function leaseChangeSettled(status, code) {
+  if (status === 404) return code === "lease_unavailable" || code === "vault_not_found";
+  if (status === 410) return code === "lease_expired" || code === "lease_unavailable" || code === "vault_deleted";
+  return false;
+}
+
+// Sends every queued lease change, even after one fails, and removes a change
+// only once settled and unless a newer change replaced it meanwhile. Throws
+// the first failure after trying them all.
+export async function flushLeaseOutbox(db, { id, bearer }, { store = indexedStore, request = requestVault } = {}) {
+  let failure = null;
+  for (const [key, raw] of await store.listEncryptedRecords(db, [id, "lease-outbox"])) {
+    const op = readJson(raw);
+    const change = op.op === "patch" ? { method: "PATCH", bearer, body: { expires: op.expires ?? null } }
+      : { method: "DELETE", bearer };
+    try {
+      await request(id, "/leases/" + key[2], change);
+    } catch (error) {
+      if (!leaseChangeSettled(error.status, error.code)) {
+        failure ??= error;
+        continue;
+      }
+    }
+    const current = await store.readEncryptedRecord(db, key);
+    if (current && sameBytes(current, raw)) await store.commitEncryptedRecords(db, [{ key, value: null }]);
+  }
+  if (failure) throw failure;
 }
 
 export async function queueItem(db, { id, cloud }, item, changes, useService, live) {
@@ -140,13 +239,15 @@ export async function attachVault(db, id, useService) {
   })));
 }
 
-export async function syncVault(db, session, useService) {
+// `forget` returns the writes that end the leases of items other devices
+// changed; they commit with the page that changed them.
+export async function syncVault(db, session, useService, forget) {
   const advance = event => useService("advance_web_sync", event);
   const { id, bearer } = session;
   const perform = async effect => {
     switch (effect.kind) {
       case "pull":
-        return { kind: "pulled", cursor: await pullVault(db, session, request => useService("plan_indexed_replay", request)) };
+        return { kind: "pulled", cursor: await pullVault(db, session, request => useService("plan_indexed_replay", request), { forget }) };
       case "read-pending": {
         const [entry] = await listEncryptedRecords(db, [id, "outbox"]);
         return entry ? { kind: "pending", key: String(entry[0][2]), operation: readJson(entry[1]) }

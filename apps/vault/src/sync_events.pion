@@ -162,7 +162,7 @@ fn sync_epoch(session : Session, target : ActiveSync) -> Result[UnlockedVault, S
 }
 
 fn exchange_active_sync(
-  world : World, state : Mutex[Session], target : ActiveSync, events : AppEvents,
+  world : World, state : Mutex[Session], target : ActiveSync, events : AppEvents, retry : LeaseRetry,
 ) -> Result[Int64, String] {
   let cursor = fn() -> Result[Int64, String] {
     state.with_lock(fn(session : Session) -> Result[Int64, String] {
@@ -179,13 +179,22 @@ fn exchange_active_sync(
         })
       })?
       let applied = state.with_lock(fn(session : Session) -> Result[Unit, String] {
-        sync_apply_page(world, target.dir, sync_epoch(session, target)?, after, page, blobs)
+        let vault = sync_epoch(session, target)?
+        // Content changed elsewhere ended its leases in the page's transaction.
+        if sync_apply_page(world, target.dir, vault, after, page, blobs)? {
+          session.access = load_grants(world, target.dir, vault)?
+          events.emit(.Agents(summarize_agents(session.access)))
+        }
+        Ok(())
       })
       clear_staged_sync_blobs(world, blobs.downloaded)
       applied
     })
   }
   let before = cursor()?
+  // Lease erasures queued while offline go out with the next exchange. A
+  // failure keeps them queued without blocking item synchronization.
+  let _ = flush_lease_outbox(world, state, target)
   let mut step : vault_service::SyncStep = .PullBefore
   while true {
     let result : vault_service::SyncResult = match step {
@@ -214,6 +223,9 @@ fn exchange_active_sync(
     }
     step = vault_service::advance_sync(step, result)?
   }
+  // Erasures queued by this exchange's pulls go out before it reports
+  // SYNCED. Any that fail are retried with backoff.
+  retry.record(flush_lease_outbox(world, state, target))
   state.with_lock(fn(session : Session) -> Result[Int64, String] {
     let vault = sync_epoch(session, target)?
     let through = sync_cursor(world, target.dir)?
@@ -261,10 +273,13 @@ struct SyncHeartbeat {
 
 fn read_sync_event(
   world : World, stream : SyncEventStream, heartbeat : SyncHeartbeat,
-  ping_ms~ : Int = SYNC_WS_PING_MS, pong_ms~ : Int = SYNC_WS_PONG_TIMEOUT_MS,
+  ping_ms~ : Int = SYNC_WS_PING_MS, pong_ms~ : Int = SYNC_WS_PONG_TIMEOUT_MS, retry~ : Option[LeaseRetry] = None,
 ) -> Result[Option[Bytes], String] {
-  let left = heartbeat.deadline - clock_monotonic_us()
-  let timeout = if left <= 0L { 0 } else { ((left + 999L) / 1000L).to_int() }
+  let now = clock_monotonic_us()
+  let left = heartbeat.deadline - now
+  let beat = if left <= 0L { 0 } else { ((left + 999L) / 1000L).to_int() }
+  // A due lease retry wakes the stream no later than its deadline.
+  let timeout = match retry { Some(pending) => pending.wait_ms(now, beat); None => beat }
   if read_sync_stream(world, stream, timeout)? is Some(bytes) {
     heartbeat.awaiting = false
     heartbeat.deadline = clock_monotonic_us() + ping_ms.to_int64() * 1000L
@@ -283,15 +298,16 @@ fn read_sync_event(
 fn watch_sync_events(
   world : World, stream : SyncEventStream, decoder : ws::Decoder,
   state : Mutex[Session], target : ActiveSync, wake : Channel[Unit], approvals : Channel[(ActiveSync, String)], events : AppEvents,
+  retry : LeaseRetry,
 ) -> Result[Unit, String] {
-  let mut cursor = exchange_active_sync(world, state, target, events)?
+  let mut cursor = exchange_active_sync(world, state, target, events, retry)?
   let heartbeat = SyncHeartbeat::{ awaiting: false, deadline: clock_monotonic_us() + SYNC_WS_PING_MS.to_int64() * 1000L }
   while state.with_lock(fn(session : Session) { session.runtime.generation == target.epoch }) {
     match wake.try_recv() {
       Ok(None) => return Ok(())
       Ok(Some(_)) => {
         while wake.try_recv() is Ok(Some(_)) {}
-        cursor = exchange_active_sync(world, state, target, events)?
+        cursor = exchange_active_sync(world, state, target, events, retry)?
       }
       Err(_) => (),
     }
@@ -313,8 +329,9 @@ fn watch_sync_events(
         _ => return Err("Invalid vault synchronization event"),
       }
     }
-    if head > cursor { cursor = exchange_active_sync(world, state, target, events)? }
-    if read_sync_event(world, stream, heartbeat)? is Some(chunk) { decoder.feed(chunk) }
+    if head > cursor { cursor = exchange_active_sync(world, state, target, events, retry)? }
+    retry_lease_outbox(world, state, target, retry)
+    if read_sync_event(world, stream, heartbeat, retry=Some(retry))? is Some(chunk) { decoder.feed(chunk) }
   }
   Ok(())
 }
@@ -322,14 +339,18 @@ fn watch_sync_events(
 fn run_sync_worker(
   world : World, root : String, state : Mutex[Session], wake : Channel[Unit], active : Mutex[ActiveSyncStream], approvals : Channel[(ActiveSync, String)], events : AppEvents,
 ) -> Unit {
+  // This worker is the only sender of queued lease changes.
+  let retry = LeaseRetry::new()
   while true {
+    let mut wait_ms = vault_service::SYNC_RECONNECT_MS
     match sync_target(world, root, state) {
       Ok(None) => {
         if wake.recv().is_none() { return }
         continue
       }
       Ok(Some(target)) => {
-        match follow_sync_target(world, state, target, wake, active, approvals, events) {
+        send_lease_outbox(world, state, target, retry)
+        match follow_sync_target(world, state, target, wake, active, approvals, events, retry) {
           Ok(_) => {
             if wake.try_recv() is Ok(None) { return }
             continue
@@ -338,10 +359,12 @@ fn run_sync_worker(
             if session.runtime.generation == target.epoch { events.emit(.SyncStatus("OFFLINE", message)) }
           }),
         }
+        // Reconnect no later than a due lease retry.
+        wait_ms = retry.wait_ms(clock_monotonic_us(), wait_ms.to_int()).to_int64()
       }
       Err(_) => (),
     }
-    match wake.recv_timeout(vault_service::SYNC_RECONNECT_MS) {
+    match wake.recv_timeout(wait_ms) {
       Ok(None) => return
       _ => (),
     }
@@ -350,7 +373,7 @@ fn run_sync_worker(
 
 fn follow_sync_target(
   world : World, state : Mutex[Session], target : ActiveSync, wake : Channel[Unit], active : Mutex[ActiveSyncStream], approvals : Channel[(ActiveSync, String)],
-  events : AppEvents,
+  events : AppEvents, retry : LeaseRetry,
 ) -> Result[Unit, String] {
   discard_abandoned_sync_downloads(world, target.dir)
   let url = fetch::parse_url(target.client.base + "/v1/vaults/" + target.client.vault + "/events")?
@@ -361,7 +384,7 @@ fn follow_sync_target(
   }
   active.with_lock(fn(current : ActiveSyncStream) -> Unit { current.waker = Some(handle) })
   let result = match upgrade_sync_stream(world, stream, url, target.client.bearer) {
-    Ok(decoder) => watch_sync_events(world, stream, decoder, state, target, wake, approvals, events),
+    Ok(decoder) => watch_sync_events(world, stream, decoder, state, target, wake, approvals, events, retry),
     Err(error) => Err(error),
   }
   active.with_lock(fn(current : ActiveSyncStream) -> Unit { current.waker = None })
