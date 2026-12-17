@@ -53,9 +53,9 @@ The local slice introduces no item-count quota or field-size preference. CBOR de
 
 | Name | Value | Location | Purpose |
 | --- | --- | --- | --- |
-| Service API and access | `/v1/vaults`, 32-byte bearer, canonical CBOR profile 3 | [sync_http.gleam](server/src/droppass/sync_http.gleam), [sync_wire.pion](apps/vault/src/sync_wire.pion) | Versions the sync API. Bootstrap must match the exact wire shape, path vault ID, four positive KDF parameters, salt, nonce and authentication tag lengths. HKDF derives the bearer from the sync key and the vault ID. |
+| Service API and access | `/v1/vaults`, 32-byte bearer, canonical CBOR profile 3 | [sync_http.gleam](server/src/droppass/sync_http.gleam), [sync_wire.pion](apps/vault/src/sync_wire.pion) | Versions the sync API. Bootstrap must match the exact wire shape, path vault ID, the signing key SHA-256 prefix (16 bytes, lowercase hex), bounded Argon2id parameters, salt, nonce and authentication tag lengths. HKDF derives the bearer from the sync key and the vault ID. |
 | Automatic snapshot threshold | Compared using persisted encoded bytes. No segment-count threshold. | [sync_state.gleam](server/src/droppass/sync_state.gleam), [sync_store.gleam](server/src/droppass/sync_store.gleam) | Replaces the proposed 128-segment limit. The compactor wakes when the log bytes since the last checkpoint exceed that checkpoint’s size. It publishes only if a new snapshot reduces the bytes a new client must replay. |
-| Removed Wisp request cap | 8,000,000 bytes | [Wisp 2.2.2 connection defaults](https://github.com/gleam-wisp/wisp/blob/v2.2.2/src/wisp/internal.gleam) | Removed from vault registration, append, compact, approval request, response and receive. Mist reads to the end of the framed body. The JSON API still decodes in memory. |
+| Removed Wisp request cap | 8,000,000 bytes | [Wisp 2.2.2 connection defaults](https://github.com/gleam-wisp/wisp/blob/v2.2.2/src/wisp/internal.gleam) | Only append and compact accept JSON without a size cap. Registration accepts up to 16 KiB and approval request, response and receive each accept up to 64 KiB. The JSON API still decodes in memory. |
 | JSON request working buffer | 16 KiB | [json_http.gleam](server/src/droppass/json_http.gleam) | One maximum TLS record per read, consistent with the blob stream buffer. Independent of accepted document size. |
 | Individual log segment and blob object | No application file-size quota | [sync_http.gleam](server/src/droppass/sync_http.gleam), [blob_http.gleam](server/src/droppass/blob_http.gleam) | Removes the proposed 16 MiB segment limit. The journal holds encrypted metadata and digest references. Blob bytes stream separately and use the storage provider’s object contract. |
 | Pull unit | One snapshot or one committed log segment per response | [sync_store.gleam](server/src/droppass/sync_store.gleam), [sync_store.pion](apps/vault/src/sync_store.pion) | Removes the proposed 32 MiB and segment-count page budgets. Each response ends at an atomic boundary the desktop can verify, apply and persist as its next cursor. |
@@ -75,7 +75,7 @@ The local slice introduces no item-count quota or field-size preference. CBOR de
 | S3 connect (10 s) and request (15 s) | **Keep.** These are the inherited transport deadlines for unavailable DNS/TCP/TLS peers and stalled HTTP exchanges. The buffered request has one overall deadline. Blob transfer uses a fresh I/O deadline for each stage or chunk, independent of total file size. |
 | Redis command/subscribe timeout (1.8 s) | **Keep.** This inherited deadline bounds waiting for the optional broker, including authentication and subscription acknowledgment. It also bounds the time budget for a queued publication. The S3 head is durable if publication fails. |
 | Redis heartbeat (5 s) | **Keep.** A silent half-open Redis connection can otherwise strand subscribed devices. A missing pong on the next heartbeat triggers the same reconnect path as TCP close, so the desktop resumes from its durable cursor. |
-| Redis 4 MiB frame, 16384 array elements | **Replace with protocol shape.** Pub/Sub accepts two-field pong and three-field message or subscription replies, with scalar fields only. The longest bulk value is a channel prefix plus a 32-character vault ID. Simple/status lines are bounded at 64 bytes because the supported success tokens and signed 64-bit integer replies fit in that buffer. |
+| Redis 4 MiB frame, 16384 array elements | **Replace with protocol shape.** Pub/Sub accepts two-field pong and three-field message or subscription replies, with scalar fields only. The longest bulk value is the 79-byte generation channel (14-byte prefix, 32-byte vault ID, colon and 32-byte generation). Simple/status lines are bounded at 64 bytes because the supported success tokens and signed 64-bit integer replies fit in that buffer. |
 | Redis reconnect and readiness timing | **Keep the inherited broker recovery defaults.** Reconnect starts at 100 ms and caps at the heartbeat interval to avoid spinning while Redis is absent. The publisher suppresses redial for 250 ms after a failed connect while S3 remains available. The 100 ms subscription call margin and 500 ms startup scheduling margin keep the caller deadline outside the corresponding socket deadlines. |
 | S3 pool idle (10 s) and log suppression (1 s) | **Remove.** Each request closes its socket and emits its own categorized failure without a pool timer or aggregation timer. |
 | Desktop idle socket wait (250 ms) | **Remove.** TLS uses its own wake fd, and the loopback poller waits on both the socket and the wake fd. Edits, lock and shutdown signal the worker immediately. |
@@ -93,7 +93,7 @@ The local slice introduces no item-count quota or field-size preference. CBOR de
 | Vault ID and request ID | The vault ID is the first 16 bytes of the SHA-256 hash of the ML-DSA-87 public key, encoded as 32 lowercase hex characters to preserve the existing connect format. Request IDs are independent random 16-byte hex values, matching the existing record identifier width. |
 | Vault bootstrap profile | Profile 3 stores the 32-byte random signing seed under the existing encrypted verifier domain. The 48-byte ciphertext is the seed plus the AES-GCM tag. The public descriptor contains the 2592-byte ML-DSA-87 public key, 1216-byte X25519MLKEM768 recipient share, and 4627-byte signature. The exact 8445-byte CBOR descriptor follows from those three offsets and their deterministic headers. |
 | Hybrid seed derivation | Domain-separated HKDF expands the vault seed to 96 bytes, consumed as a 64-byte ML-KEM seed followed by a 32-byte X25519 seed. The official hybrid package determines the key-share formats and validation. |
-| Approval lifetime | 120 seconds, inherited from the legacy remote approval timeout. Request expiry is signed and AEAD-bound. Redis and the single-instance OTP bus preserve the original TTL across pending, answered and consumed transitions. |
+| Approval lifetime | 120 seconds, inherited from the legacy remote approval timeout. Allow 30 seconds of positive clock skew while capping storage at 120 seconds. Request expiry is signed and AEAD-bound. Redis and the single-instance OTP bus preserve the original TTL across pending, answered and consumed transitions. |
 | Collection token | 32 random bytes, separate from agent and vault identity. It prevents unintended collection from an honest relay and grants no decrypting capability. |
 
 The result subscription uses a 32-character base64url prefix of the SHA-256 hash of the vault-scoped approval key. This fits the same RESP channel envelope as vault sync; it is a wake-up identifier, and collection still checks the separate receipt and expiring approval state.
@@ -182,6 +182,18 @@ register. Repeated uses of the same setting in one file share a row.
 | `server/scripts/fetch-beamc.sh` | `--speed-time 10` | Existing ten-second observation window for a stalled download. |
 | `server/scripts/fetch-otp-src.sh` | `--retry 5` | Existing artifact-fetch policy for transient network failures. |
 | `server/scripts/fetch-otp-src.sh` | `--connect-timeout 10` | Existing ten-second artifact connection deadline. |
+| `server/src/droppass/bootstrap.gleam` | `8192..1048576 KiB, 1..32 passes, 1..16 lanes, 32 output bytes` | Bound Argon2id work and enforce the profile key size, including the 8 MiB test fixture. |
+| `server/src/droppass/sync_http.gleam` | `bootstrap_max_bytes 16_384` | Fixed profile 3 bootstrap plus Base64 and JSON framing. |
+| `server/src/droppass/blob_http.gleam` | `retry-after 1` | Match the sync API retry advice for temporary storage failures. |
+| `server/src/droppass/sync_http.gleam` | `retry-after 1` | Give transient storage failures one second before retry. |
+| `server/src/droppass/remote_relay.gleam` | `approval_max_bytes 65_536` | Allow signed and encrypted approvals with JSON framing. |
+| `server/src/droppass/remote_relay.gleam` | `clock_skew_seconds 30` | Tolerate fast clients without extending the broker TTL. |
+| `server/src/droppass_compaction_ffi.erl` | `MAX_CONCURRENT 4` | Bound background S3 work across vaults with one worker per active vault. |
+| `server/src/droppass/web_http.gleam` | `SHA-256 prefix 32 hex digits` | Strong validator for the exact static representation. |
+| `server/test/hardening.py` | `timeout 3` | Local HTTP and WebSocket test guard in seconds. |
+| `server/test/hardening.py` | `deadline 3` | Isolated Redis startup deadline in seconds. |
+| `server/test/hardening.py` | `deadline 10` | Local Mist startup deadline in seconds. |
+| `server/test/droppass_test.gleam` | `receive 20, 1000, 2000` | Millisecond guards for duplicate work, worker startup and worker release. |
 | `server/src/droppass/json_http.gleam` | `read_chunk_bytes 16_384` | One maximum TLS record per JSON input read. |
 | `server/src/droppass/remote_relay.gleam` | `approval_seconds 120` | Same legacy lifetime as the signed client request. |
 | `server/src/droppass/sync_events.gleam` | `send_after 15_000` | Existing first-frame authentication deadline. |
@@ -234,7 +246,7 @@ register. Repeated uses of the same setting in one file share a row.
 | `packages/core/src/release_signature.pion` | `RELEASE_MANIFEST_MAX_BYTES 65536L` | Bounds signed `latest.json` release manifests to 64 KiB before signature verification. |
 | `server/src/open_loop_redis_ffi.erl` | `retry 250` | Suppresses Redis publisher redial for 250 ms after a failed connect while S3 stays available. |
 | `server/src/open_loop_redis_ffi.erl` | `byte_size(Rest) 64` | Bounds incomplete RESP simple/status lines to 64 bytes. |
-| `server/src/open_loop_redis_ffi.erl` | `N byte_size(<<"droppass:sync:">>) + 32` | Caps non-GET Redis bulk replies to the sync channel prefix plus a 32-character vault ID. |
+| `server/src/open_loop_redis_ffi.erl` | `N byte_size(<<"droppass:sync:">>) + 32` | The scanner records the first addend. Full Pub/Sub bound is `byte_size(<<"droppass:sync:">>) + 32 + 1 + 32` = 79 bytes including the generation separator and ID. |
 | `server/src/open_loop_redis_ffi.erl` | `byte_size(Line) 20` | Bounds RESP integer lines to 20 bytes so 64-bit integers parse without unbounded input. |
 | `server/src/open_loop_s3_http.erl` | `STREAM_CHUNK 16384` | One maximum TLS record per S3 blob stream read; bounds working memory, not object size. |
 | `server/src/open_loop_s3_http.erl` | `byte_size(Clean) 20` | Bounds HTTP Content-Length and chunk-size digit strings to 20 bytes (64-bit unsigned range). |

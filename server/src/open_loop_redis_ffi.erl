@@ -1,5 +1,5 @@
-%% Two independently connected RESP2 clients. Neither connection replays
-%% commands with uncertain outcomes. Pub/Sub restores its subscriptions.
+%% Short-lived RESP2 command connections never replay uncertain outcomes.
+%% The dedicated Pub/Sub connection restores its subscriptions.
 -module(open_loop_redis_ffi).
 -behaviour(gen_server).
 
@@ -116,13 +116,14 @@ init({command, Config, Named}) ->
     mark_sensitive(),
     case connect(Config, deadline()) of
         {ok, Socket} ->
+            close(Socket),
             Start = case Named of
                 true -> gen_server:start_link({local, ?SUBSCRIBER}, ?MODULE, {subscriber, Config}, []);
                 false -> gen_server:start_link(?MODULE, {subscriber, Config}, [])
             end,
             case Start of
                 {ok, Sub} ->
-                    {ok, #{config => Config, socket => Socket, sub => Sub, retry => none}};
+                    {ok, #{config => Config, socket => none, sub => Sub, retry => none}};
                 _ -> ignore
             end;
         error -> ignore
@@ -145,9 +146,9 @@ init({subscriber, Config}) ->
 
 handle_call(subscriber, _, #{sub := Sub} = State) ->
     {reply, Sub, State};
-handle_call({command, Parts, Deadline}, _, State) ->
-    {Response, Next} = run(Parts, Deadline, State),
-    {reply, Response, Next};
+handle_call({command, Parts, Deadline}, From, State) ->
+    dispatch(From, Parts, Deadline, State),
+    {noreply, State};
 handle_call({subscribe, Channel, Pid, Handler}, From, #{channels := Channels} = State) ->
     Prev = maps:get(Channel, Channels, #{}),
     Watch = case maps:find(Pid, Prev) of
@@ -158,11 +159,13 @@ handle_call({subscribe, Channel, Pid, Handler}, From, #{channels := Channels} = 
     add_subscription(Channel, map_size(Prev) =:= 0, From, Next).
 
 handle_cast({command, Parts, Deadline}, State) ->
-    {_, Next} = run(Parts, Deadline, State),
-    {noreply, Next};
+    dispatch(none, Parts, Deadline, State),
+    {noreply, State};
 handle_cast({unsubscribe, Channel, Pid}, State) ->
     {noreply, remove_subscription(Channel, Pid, State)}.
 
+handle_info(dial_failed, #{retry := _} = State) ->
+    {noreply, State#{retry := now_ms() + 250}};
 handle_info({tcp, Handle, Data}, #{socket := {tcp, Handle}} = State) ->
     {noreply, incoming(Data, State)};
 handle_info({ssl, Handle, Data}, #{socket := {tls, Handle}} = State) ->
@@ -305,7 +308,7 @@ disconnected(#{socket := Socket, acknowledgements := Acks, channels := Channels}
     %% resume from the S3 cursor if this subscription had a gap.
     maps:foreach(fun(_, Subscribers) ->
         maps:foreach(fun(_, {_, Handler}) ->
-            try Handler(<<"-1">>) catch _:_ -> ok end
+            try Handler(<<"disconnect">>) catch _:_ -> ok end
         end, Subscribers)
     end, Channels),
     lists:foreach(fun(From) -> gen_server:reply(From, unavailable()) end,
@@ -319,33 +322,33 @@ schedule_reconnect(#{backoff := Delay} = State) ->
 
 tick() -> erlang:send_after(?HEARTBEAT, self(), heartbeat).
 
-run(Parts, Deadline, State) ->
-    case time_left(Deadline) of
-        0 -> {unavailable(), State};
-        _ ->
-            case command_socket(Deadline, State) of
-                {ok, Sock, Next} ->
-                    case exchange(Sock, Parts, Deadline) of
-                        {ok, redis_error} -> {rejected(), Next};
-                        {ok, Value} -> {{ok, Value}, Next};
-                        error ->
-                            close(Sock),
-                            {unavailable(), Next#{socket := none, retry := none}}
-                    end;
-                {error, Next} -> {unavailable(), Next}
-            end
+%% The coordinator owns the shared dial cooldown. Each command owns its
+%% socket, so a stalled exchange cannot delay unrelated calls or publications.
+dispatch(From, Parts, Deadline, #{config := Config, retry := Retry}) ->
+    case time_left(Deadline) > 0 andalso (Retry =:= none orelse now_ms() >= Retry) of
+        false -> reply_command(From, unavailable());
+        true ->
+            Owner = self(),
+            spawn(fun() ->
+                mark_sensitive(),
+                Response = case connect(Config, Deadline) of
+                    {ok, Sock} ->
+                        try exchange(Sock, Parts, Deadline) of
+                            {ok, redis_error} -> rejected();
+                            {ok, Value} -> {ok, Value};
+                            error -> unavailable()
+                        after close(Sock)
+                        end;
+                    error ->
+                        Owner ! dial_failed,
+                        unavailable()
+                end,
+                reply_command(From, Response)
+            end)
     end.
 
-command_socket(Deadline, #{socket := none, retry := Retry, config := Config} = State) ->
-    case Retry =:= none orelse now_ms() >= Retry of
-        false -> {error, State};
-        true ->
-            case connect(Config, Deadline) of
-                {ok, Sock} -> {ok, Sock, State#{socket := Sock, retry := none}};
-                error -> {error, State#{retry := now_ms() + 250}}
-            end
-    end;
-command_socket(_, #{socket := Socket} = State) -> {ok, Socket, State}.
+reply_command(none, _) -> ok;
+reply_command(From, Response) -> gen_server:reply(From, Response).
 
 connect(Config, Deadline) ->
     try open_socket(Config, time_left(Deadline)) of
@@ -465,7 +468,7 @@ parse_line($:, Line, Tail, _) ->
 parse_line($$, Line, Tail, Shape) ->
     case number(Line) of
         -1 -> {ok, null, Tail};
-        N when is_integer(N), N >= 0, Shape =:= value orelse N =< byte_size(<<"droppass:sync:">>) + 32 ->
+        N when is_integer(N), N >= 0, Shape =:= value orelse N =< byte_size(<<"droppass:sync:">>) + 32 + 1 + 32 ->
             case Tail of
                 <<Value:N/binary, "\r\n", Rest/binary>> -> {ok, {text, Value}, Rest};
                 _ when byte_size(Tail) < N + 2 -> more;

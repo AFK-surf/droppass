@@ -168,7 +168,6 @@ pub fn new(config: Config) -> Result(Storage, String) {
     delete: fn(path) {
       let object = Some(key(client, path))
       // DeleteObject is idempotent and by itself reports success for missing keys.
-      use _ <- result.try(send(client, Head, object, [], [], <<>>))
       send(client, Delete, object, [], [], <<>>) |> result.map(fn(_) { Nil })
     },
     stat: fn(path) {
@@ -396,10 +395,10 @@ fn send(
   use #(status, headers, body) <- result.try(
     http_request(method, url, headers, body, connect_timeout_ms, request_timeout_ms)
     |> result.map_error(fn(_) {
-      port.ConnectionFailed(case conditional_write {
-        True -> "S3 conditional write outcome unknown"
-        False -> "S3 transport error"
-      })
+      case conditional_write {
+        True -> port.OutcomeUnknown("S3 conditional write outcome unknown")
+        False -> port.ConnectionFailed("S3 transport error")
+      }
     }),
   )
   let response = Response(status:, headers:, body:)

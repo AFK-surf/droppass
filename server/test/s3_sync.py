@@ -168,12 +168,12 @@ def proxy(target_port):
         server.server_close()
 
 
-def bootstrap_for(endpoint):
+def bootstrap_for(endpoint, public_key=bytes(2592)):
     vault = endpoint.rsplit("/", 1)[-1].encode("ascii")
     wire = (bytes.fromhex("86037820") + vault + b"\x50" + secrets.token_bytes(16)
             + bytes.fromhex("841a0001000003041820824c") + secrets.token_bytes(12)
             + bytes.fromhex("5830") + secrets.token_bytes(48)
-            + bytes.fromhex("5920fd83590a20") + bytes(2592)
+            + bytes.fromhex("5920fd83590a20") + public_key
             + bytes.fromhex("5904c0") + bytes(1216)
             + bytes.fromhex("591213") + bytes(4627))
     return {"bootstrap": base64.b64encode(wire).decode()}
@@ -219,7 +219,7 @@ def scenario(binary, minio_binary, directory, native_vault_repo=None, redis_url=
     access = secrets.token_hex(12)
     secret = secrets.token_hex(24)
     token = base64.b64encode(secrets.token_bytes(32)).decode()
-    vault = secrets.token_hex(16)
+    vault = sha256(bytes(2592)).hexdigest()[:32]
     endpoint = f"/v1/vaults/{vault}"
     bucket = "droppass-test"
     key = f"/{bucket}/vaults/{vault}/head"
@@ -286,6 +286,8 @@ def scenario(binary, minio_binary, directory, native_vault_repo=None, redis_url=
         invalid = bootstrap_for("/" + secrets.token_hex(16))
         assert call(peer, method="PUT", data=invalid) == (400, {"error": "invalid_bootstrap"})
         gate.hold(key, condition="If-None-Match")
+        wrong_key = bootstrap_for(endpoint, secrets.token_bytes(2592))
+        assert call(peer, method="PUT", data=wrong_key) == (400, {"error": "invalid_bootstrap"})
         first_registration = pool.submit(call, writer, "", "PUT", bootstrap)
         assert gate.paused.wait(20), "first registration did not use If-None-Match"
         gate.release.set()
@@ -482,8 +484,9 @@ def scenario(binary, minio_binary, directory, native_vault_repo=None, redis_url=
         print("S3 delayed cleanup could not replace a newer generation's marker with vacant", flush=True)
 
 
-        automatic = f"/v1/vaults/{secrets.token_hex(16)}"
-        assert request(peer, automatic, "PUT", bootstrap_for(automatic), token)[0] == 201
+        public_key = secrets.token_bytes(2592)
+        automatic = f"/v1/vaults/{sha256(public_key).hexdigest()[:32]}"
+        assert request(peer, automatic, "PUT", bootstrap_for(automatic, public_key), token)[0] == 201
         for after, text in enumerate(("seed", "metadata update for byte-triggered checkpoint")):
             update = operation(after, [put(item, after, text)])
             assert request(peer, automatic + "/append", "POST", update, token)[0] == 200

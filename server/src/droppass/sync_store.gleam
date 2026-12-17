@@ -54,18 +54,7 @@ pub fn pull(storage: Storage, vault: String, generation: String, after: Int) -> 
     False ->
       case head.state.snapshot {
         Some(Snapshot(id, through, _)) if after < through -> {
-          use object <- result.try(
-            storage.read_object(snapshot_path(objects, id))
-            |> result.map_error(Backend),
-          )
-          use text <- result.try(
-            bit_array.to_string(object.bytes)
-            |> result.replace_error(InvalidObject("invalid snapshot bytes")),
-          )
-          use snapshot <- result.map(
-            json.parse(text, sync_codec.snapshot_data_decoder())
-            |> result.replace_error(InvalidObject("invalid snapshot")),
-          )
+          use snapshot <- result.map(read_snapshot(storage, objects, id, through))
           Pull(committed, through, Some(snapshot), [])
         }
         _ -> {
@@ -247,8 +236,13 @@ fn clean_retired_object(storage: Storage, vault: String, generation: String, pat
   }
 }
 
-pub fn delete_vault(storage: Storage, vault: String, verifier: BitArray) -> Result(Nil, SyncError) {
-  delete_generation(storage, vault, verifier, None)
+pub fn delete_vault(
+  storage: Storage,
+  vault: String,
+  verifier: BitArray,
+  on_deleted: fn(String) -> Nil,
+) -> Result(Nil, SyncError) {
+  delete_generation(storage, vault, verifier, None, on_deleted)
 }
 
 fn delete_generation(
@@ -256,6 +250,7 @@ fn delete_generation(
   vault: String,
   verifier: BitArray,
   expected: Option(String),
+  on_deleted: fn(String) -> Nil,
 ) -> Result(Nil, SyncError) {
   let key = head_path(vault)
   use object <- result.try(storage.read_object(key) |> result.map_error(Backend))
@@ -267,13 +262,19 @@ fn delete_generation(
     }
     DeletedHead(stored, generation) -> {
       use _ <- result.try(check_deletion(generation, expected, stored, verifier))
+      // An earlier attempt may have stopped just after committing deletion.
+      on_deleted(generation)
       purge_vault(storage, vault, generation, object.etag)
     }
     LiveHead(head) -> {
       use _ <- result.try(check_deletion(head.generation, expected, head.verifier, verifier))
       case storage.put_if_match(key, object.etag, sync_codec.deleted_head(verifier, head.generation)) {
-        Ok(etag) -> purge_vault(storage, vault, head.generation, etag)
-        Error(port.PreconditionFailed) -> delete_generation(storage, vault, verifier, Some(head.generation))
+        Ok(etag) -> {
+          on_deleted(head.generation)
+          purge_vault(storage, vault, head.generation, etag)
+        }
+        Error(port.PreconditionFailed) ->
+          delete_generation(storage, vault, verifier, Some(head.generation), on_deleted)
         Error(error) -> Error(Backend(error))
       }
     }
@@ -425,7 +426,11 @@ fn validate_blob_links(storage: Storage, vault: String, mutations: List(Mutation
 fn delete_committed_blobs(storage: Storage, vault: String, mutations: List(Mutation)) -> Nil {
   list.each(mutations, fn(mutation) {
     case mutation {
-      sync_state.Delete(item) -> sync_blob_store.delete_item(storage, vault, item)
+      sync_state.Delete(item) -> {
+        // Immediate best effort. The durable pending set survives a crash.
+        let _ = sync_blob_store.delete_item(storage, vault, item)
+        Nil
+      }
       _ -> Nil
     }
   })
@@ -444,37 +449,66 @@ pub fn compact_if_due(storage: Storage, vault: String, snapshot_id: String) -> R
   }
 }
 
+fn read_snapshot(storage: Storage, objects: String, id: String, through: Int) -> Result(SnapshotData, SyncError) {
+  use object <- result.try(storage.read_object(snapshot_path(objects, id)) |> result.map_error(Backend))
+  use text <- result.try(bit_array.to_string(object.bytes)
+    |> result.replace_error(InvalidObject("invalid snapshot bytes")))
+  use snapshot <- result.try(json.parse(text, sync_codec.snapshot_data_decoder())
+    |> result.replace_error(InvalidObject("invalid snapshot")))
+  case snapshot.through == through {
+    True -> Ok(snapshot)
+    False -> Error(InvalidObject("snapshot cursor mismatch"))
+  }
+}
+
+// Consume each winning revision exactly once, whether from the previous
+// checkpoint or a newer immutable segment. Never publish a partial snapshot.
+fn collect(records: List(sync_codec.SnapshotRecord), wanted: dict.Dict(sync_state.RecordKey, sync_state.Revision),
+  found: List(sync_codec.SnapshotRecord)) {
+  list.fold(records, #(wanted, found), fn(acc, record) {
+    let #(missing, entries) = acc
+    case record.mutation {
+      sync_state.Delete(_) -> acc
+      sync_state.Put(key, timestamp, _) -> case dict.get(missing, key) {
+        Ok(rev) if rev.sequence == record.sequence && rev.operation == record.operation && rev.timestamp == timestamp ->
+          #(dict.delete(missing, key), [record, ..entries])
+        _ -> acc
+      }
+    }
+  })
+}
+
 fn compact_head(
   storage: Storage, vault: String, snapshot_id: String, head: VaultHead,
   etag: String, only_if_smaller: Bool,
 ) -> Result(Int, SyncError) {
   let sequence = head.state.sequence
   let objects = object_namespace(vault, head.generation)
-  let references =
-    list.group(dict.to_list(head.state.records), fn(row) { row.1.sequence })
-  use entries <- result.try(
-    list.try_fold(dict.to_list(references), [], fn(found, group) {
-      use source <- result.try(read_candidate(storage, objects, head.generation, group.0))
-      let wanted = dict.from_list(group.1)
-      let entries =
-        list.filter(source.mutations, fn(mutation) {
-          case mutation {
-            sync_state.Put(key, _, _) -> dict.has_key(wanted, key)
-            sync_state.Delete(_) -> False
-          }
-        })
-      case list.length(entries) == dict.size(wanted) {
+  use #(through, previous) <- result.try(case head.state.snapshot {
+    None -> Ok(#(0, []))
+    Some(snapshot) -> {
+      use data <- result.map(read_snapshot(storage, objects, snapshot.key, snapshot.through))
+      #(snapshot.through, data.records)
+    }
+  })
+  let #(missing, retained) = collect(previous, head.state.records, [])
+  let sequences = dict.values(missing) |> list.map(fn(rev) { rev.sequence }) |> list.unique
+  use #(missing, entries) <- result.try(
+    list.try_fold(sequences, #(missing, retained), fn(acc, seq) {
+      case seq > through && seq <= sequence {
+        False -> Error(InvalidObject("a checkpoint revision is missing"))
         True -> {
-          let versioned =
-            list.map(entries, fn(entry) {
-              SnapshotRecord(entry, source.operation, group.0)
-            })
-          Ok(list.append(found, versioned))
+          use source <- result.map(read_candidate(storage, objects, head.generation, seq))
+          let records = list.map(source.mutations, fn(m) { SnapshotRecord(m, source.operation, seq) })
+          collect(records, acc.0, acc.1)
         }
-        False -> Error(InvalidObject("a committed revision is missing"))
       }
     }),
   )
+  use _ <- result.try(case dict.size(missing) {
+    0 -> Ok(Nil)
+    _ -> Error(InvalidObject("a committed revision is missing"))
+  })
   let object =
     SnapshotData(sequence, entries, head.state.tombstones)
     |> sync_codec.snapshot_json
@@ -501,17 +535,23 @@ fn publish_snapshot(
     storage.put_if_none_match(path, object)
     |> result.map_error(Backend),
   )
+  // Tombstones are irrevocable. A lost CAS or failed delete keeps the
+  // cleanup obligation durable, and no live item's digest is reclaimed.
+  let pending = dict.filter(head.state.pending_tombstone_cleanup, fn(item, _) {
+    case sync_blob_store.delete_item(storage, objects, item) {
+      Ok(_) -> False
+      Error(_) -> True
+    }
+  })
   let state =
     sync_state.Head(
       ..head.state,
       snapshot: Some(Snapshot(snapshot_id, sequence, encoded_bytes)),
       replay_bytes: 0,
+      pending_tombstone_cleanup: pending,
     )
   case publish(storage, vault, etag, VaultHead(..head, state:)) {
-    Ok(_) -> {
-      sync_blob_store.delete_tombstoned(storage, objects, state.tombstones)
-      Ok(sequence)
-    }
+    Ok(_) -> Ok(sequence)
     Error(error) -> {
       clean_retired_object(storage, vault, head.generation, path)
       Error(error)

@@ -1,6 +1,7 @@
 import droppass/json_http.{type Response, error, reply}
 import droppass/sync_events.{type Bus}
 import droppass/sync_http
+import droppass/sync_store
 import gleam/bit_array
 import gleam/crypto
 import gleam/dynamic/decode.{type Decoder}
@@ -8,14 +9,20 @@ import gleam/erlang/process
 import gleam/http.{Get, Post, Put}
 import gleam/http/request
 import gleam/http/response
+import gleam/int
 import gleam/json
 import gleam/option.{Some}
 import gleam/string
+import gleam/result
 import open_loop/storage/port.{type Storage}
 import mist
 
 // The legacy interactive approval window expires after two minutes.
 const approval_seconds = 120
+
+const clock_skew_seconds = 30
+
+const approval_max_bytes = 65_536
 
 type Pending {
   Pending(expires: Int, receipt: String, packet: String)
@@ -54,39 +61,52 @@ pub fn handle(
         0, 32,
       )
       case req.method, action {
-        Put, "request" -> with_json(req, pending_decoder(), fn(pending) {
+        Put, "request" -> {
+          use pending <- with_json(req, fn() { Ok(Nil) }, pending_decoder())
           let ttl = pending.expires - unix_seconds()
-          case ttl > 0 && ttl <= approval_seconds && valid_receipt(pending.receipt) {
+          case ttl > 0 && ttl <= approval_seconds + clock_skew_seconds && valid_receipt(pending.receipt) {
             False -> error(400, "invalid_request")
-            True -> case sync_events.put_once(bus, key, "pending:" <> encode_pending(pending), ttl) {
-              Ok(True) -> {
-                sync_events.publish_approval(bus, vault, id)
-                reply(201, json.null())
-              }
-              Ok(False) -> error(409, "request_already_exists")
-              Error(_) -> error(503, "relay_unavailable")
-            }
-          }
-        })
-        Post, "receive" -> with_json(req,
-          decode.at(["receipt"], decode.string), fn(receipt) { collect(bus, key, receipt, channel) })
-        Get, "request" | Put, "response" -> {
-          case sync_http.authorize(req, storage, vault) {
-            Error(rejection) -> rejection
-            Ok(_) -> case req.method {
-              Get -> with_pending(bus, key, fn(_, pending) {
-                reply(200, json.object([#("packet", json.string(pending.packet)), #("expires", json.int(pending.expires))]))
-              })
-              _ -> with_json(req, decode.at(["packet"], decode.string), fn(packet) {
-                with_pending(bus, key, fn(value, pending) {
-                  transition(bus, key, value, "reply:" <> encode_pending(Pending(..pending, packet:)), channel, json.null())
-                })
-              })
+            True -> case sync_store.read_head(storage, vault) {
+              Error(reason) -> sync_http.sync_error(reason)
+              Ok(#(head, _)) -> register(bus, vault, head.generation, key, id, pending)
             }
           }
         }
+        Post, "receive" -> with_json(req, fn() { Ok(Nil) },
+          decode.at(["receipt"], decode.string), fn(receipt) { collect(bus, key, receipt, channel) })
+        Get, "request" ->
+          case sync_http.authorize(req, storage, vault) {
+            Error(rejection) -> rejection
+            Ok(_) -> with_pending(bus, key, fn(_, pending) {
+              reply(200, json.object([#("packet", json.string(pending.packet)), #("expires", json.int(pending.expires))]))
+            })
+          }
+        Put, "response" -> {
+          let authorize = fn() { sync_http.authorize(req, storage, vault) |> result.replace(Nil) }
+          use packet <- with_json(req, authorize, decode.at(["packet"], decode.string))
+          use value, pending <- with_pending(bus, key)
+          transition(bus, key, value, "reply:" <> encode_pending(Pending(..pending, packet:)), channel, json.null())
+        }
         _, _ -> error(404, "not_found")
       }
+    }
+  }
+}
+
+fn register(
+  bus: Bus, vault: String, generation: String, key: String, id: String, pending: Pending,
+) -> Response {
+  // Storage lookup may have consumed the remainder of the signed window.
+  let remaining = int.min(pending.expires - unix_seconds(), approval_seconds)
+  case remaining > 0 {
+    False -> error(400, "invalid_request")
+    True -> case sync_events.put_once(bus, key, "pending:" <> encode_pending(pending), remaining) {
+      Ok(True) -> {
+        sync_events.publish_approval(bus, vault, generation, id)
+        reply(201, json.null())
+      }
+      Ok(False) -> error(409, "request_already_exists")
+      Error(_) -> error(503, "relay_unavailable")
     }
   }
 }
@@ -146,7 +166,7 @@ fn await_collection(
   case read_collection(bus, key, receipt) {
     Finished(response) -> response
     Awaiting(expires) -> {
-      let remaining = expires - unix_seconds()
+      let remaining = int.min(expires - unix_seconds(), approval_seconds)
       case remaining > 0 {
         False -> error(410, "request_expired")
         True -> case process.receive(subject, remaining * 1000) {
@@ -199,14 +219,17 @@ fn transition(bus: Bus, key: String, previous: String, next: String, channel: St
   }
 }
 
-fn with_json(req: request.Request(mist.Connection), decoder: Decoder(a), next: fn(a) -> Response) -> Response {
-  case request.get_header(req, "content-type") {
-    Ok("application/json") ->
-      case json_http.read(req, decoder) {
+fn with_json(req: request.Request(mist.Connection), authorize: fn() -> Result(Nil, Response),
+  decoder: Decoder(a), next: fn(a) -> Response) -> Response {
+  use read <- json_http.with_limited(req, approval_max_bytes, decoder)
+  case authorize(), request.get_header(req, "content-type") {
+    Error(rejection), _ -> rejection
+    Ok(_), Ok("application/json") ->
+      case read() {
         Ok(value) -> next(value)
-        Error(_) -> error(400, "invalid_request")
+        Error(reason) -> json_http.rejection(reason, "invalid_request")
       }
-    _ -> error(400, "invalid_request")
+    _, _ -> error(400, "invalid_request")
   }
 }
 

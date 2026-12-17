@@ -1,6 +1,5 @@
 //// Paths are scoped to the record's item, so tombstones fence every digest.
 
-import gleam/dict
 import gleam/list
 import gleam/result
 import gleam/string
@@ -17,24 +16,17 @@ pub fn valid_digest(digest: String) -> Bool {
   })
 }
 
-pub fn delete_item(storage: Storage, vault: String, item: String) -> Nil {
+pub fn delete_item(
+  storage: Storage,
+  vault: String,
+  item: String,
+) -> Result(Nil, port.StorageError) {
   let prefix = "vaults/" <> vault <> "/blob/" <> item
-  let _ =
-    storage.list(prefix)
-    |> result.map(fn(entries) {
-      list.each(entries, fn(entry) {
-        case entry.is_dir {
-          True -> Nil
-          False -> {
-            let _ = storage.delete(entry.path)
-            Nil
-          }
-        }
-      })
-    })
-  Nil
-}
-
-pub fn delete_tombstoned(storage: Storage, vault: String, tombstones: dict.Dict(String, Int)) -> Nil {
-  dict.keys(tombstones) |> list.each(delete_item(storage, vault, _))
+  use entries <- result.try(storage.list(prefix))
+  list.try_fold(entries, Nil, fn(_, entry) {
+    case entry.is_dir {
+      True -> Error(port.IoError("unexpected directory in item blobs"))
+      False -> storage.delete(entry.path)
+    }
+  })
 }

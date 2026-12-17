@@ -9,6 +9,7 @@ import gleam/crypto
 import gleam/dynamic/decode.{type Decoder}
 import gleam/http.{Delete, Get, Post, Put}
 import gleam/http/request
+import gleam/http/response
 import gleam/int
 import gleam/json
 import gleam/list
@@ -18,10 +19,13 @@ import gleam/string
 import open_loop/storage/port.{type Storage}
 import mist
 
+const bootstrap_max_bytes = 16_384
+
 pub fn handle(
   req: request.Request(mist.Connection),
   storage: Storage,
-  publish: fn(String, Int, Bool) -> Nil,
+  publish: fn(String, String, Int, Bool) -> Nil,
+  disconnect: fn(String, String) -> Nil,
 ) -> Response {
   case req.method, request.path_segments(req) {
     Get, ["healthz"] -> reply(200, json.object([#("ok", json.bool(True))]))
@@ -32,7 +36,9 @@ pub fn handle(
         case bearer(req) {
           Error(_) -> error(401, "unauthorized")
           Ok(token) ->
-            case sync_store.delete_vault(storage, vault, crypto.hash(crypto.Sha256, token)) {
+            case sync_store.delete_vault(
+              storage, vault, crypto.hash(crypto.Sha256, token), disconnect(vault, _),
+            ) {
               Ok(_) -> json_http.empty(204)
               Error(failure) -> sync_error(failure)
             }
@@ -80,13 +86,13 @@ fn with_vault_id(
 }
 
 fn create(req: request.Request(mist.Connection), storage: Storage, vault: String) -> Response {
+  use read <- json_http.with_limited(req, bootstrap_max_bytes, decode.at(["bootstrap"], sync_codec.bytes_decoder()))
   case bearer(req) {
     Error(_) -> error(401, "unauthorized")
     Ok(token) ->
-      with_body(
-        req,
-        decode.at(["bootstrap"], sync_codec.bytes_decoder()),
-        fn(bootstrap) {
+      case read() {
+        Error(reason) -> json_http.rejection(reason, "invalid_json")
+        Ok(bootstrap) -> {
           let verifier = crypto.hash(crypto.Sha256, token)
           case bootstrap.valid(vault, bootstrap) {
             True -> {
@@ -114,8 +120,8 @@ fn create(req: request.Request(mist.Connection), storage: Storage, vault: String
             }
             False -> error(400, "invalid_bootstrap")
           }
-        },
-      )
+        }
+      }
   }
 }
 
@@ -142,10 +148,9 @@ pub fn authorize_event_bearer(
   storage: Storage,
   vault: String,
   encoded: String,
-) -> Result(Nil, Nil) {
+) -> Result(VaultHead, Nil) {
   use token <- result.try(decode_bearer(encoded))
   authorize_token(storage, vault, token)
-  |> result.map(fn(_) { Nil })
   |> result.replace_error(Nil)
 }
 
@@ -180,7 +185,7 @@ fn authorized(
   vault: String,
   generation: String,
   action: String,
-  publish: fn(String, Int, Bool) -> Nil,
+  publish: fn(String, String, Int, Bool) -> Nil,
 ) -> Response {
   case req.method, action {
     Post, "append" ->
@@ -197,7 +202,7 @@ fn authorized(
                 after,
                 operation,
                 mutations,
-                fn(sequence, due) { publish(vault, sequence, due) },
+                fn(sequence, due) { publish(vault, generation, sequence, due) },
               )
             {
               Ok(result) -> {
@@ -288,7 +293,7 @@ fn with_body(
   }
 }
 
-fn sync_error(err: sync_store.SyncError) -> Response {
+pub fn sync_error(err: sync_store.SyncError) -> Response {
   case err {
     sync_store.VaultDeleted -> error(410, "vault_deleted")
     sync_store.Unauthorized -> error(401, "unauthorized")
@@ -300,7 +305,8 @@ fn sync_error(err: sync_store.SyncError) -> Response {
     sync_store.Conflict(_) | sync_store.ReusedOperation ->
       error(409, "invalid_operation")
     sync_store.InvalidCursor -> error(400, "invalid_cursor")
+    sync_store.Backend(port.OutcomeUnknown(_)) -> error(504, "outcome_unknown")
     sync_store.Backend(_) | sync_store.InvalidObject(_) ->
-      error(503, "storage_unavailable")
+      error(503, "storage_unavailable") |> response.set_header("retry-after", "1")
   }
 }

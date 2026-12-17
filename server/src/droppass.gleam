@@ -59,13 +59,13 @@ fn init() -> Result(Nil, String) {
     case request.path_segments(req) {
       ["v1", "vaults", vault, "approvals", id, action] ->
         remote_relay.handle(req, storage, vault, id, action, bus)
-      _ -> sync_http.handle(req, storage, fn(vault, head, due) {
-        sync_events.publish(bus, vault, head)
+      _ -> sync_http.handle(req, storage, fn(vault, generation, head, due) {
+        sync_events.publish(bus, vault, generation, head)
         case due {
           True -> sync_compaction.request(storage, vault)
           False -> Nil
         }
-      })
+      }, fn(vault, generation) { sync_events.disconnect(bus, vault, generation) })
     }
   }
   let web_root = envoy.get("DROPPASS_WEB_ROOT") |> result.unwrap("")
@@ -78,7 +78,7 @@ fn init() -> Result(Nil, String) {
         }
       _, ["v1", "vaults", vault, "blob", item, digest] -> blob_http.handle(req, storage, vault, item, digest)
       Get, path if web_root != "" ->
-        case web_http.serve(web_root, path) {
+        case web_http.serve(web_root, path, request.get_header(req, "if-none-match") |> result.unwrap("")) {
           Some(page) -> page
           None -> http(req)
         }

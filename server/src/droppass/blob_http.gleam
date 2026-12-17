@@ -137,13 +137,20 @@ fn download(req: request.Request(mist.Connection), stream: port.BlobStream) -> r
   )
 }
 
+fn new_response(status: Int) {
+  case status {
+    503 -> response.new(status) |> response.set_header("retry-after", "1")
+    _ -> response.new(status)
+  }
+}
+
 fn empty(status: Int) -> response.Response(mist.ResponseData) {
-  response.new(status)
+  new_response(status)
   |> response.set_body(mist.Bytes(bytes_tree.new()))
 }
 
 fn error(status: Int, code: String) -> response.Response(mist.ResponseData) {
-  response.new(status)
+  new_response(status)
   |> response.set_header("content-type", "application/json")
   |> response.set_body(mist.Bytes(bytes_tree.from_string("{\"error\":\"" <> code <> "\"}")))
 }

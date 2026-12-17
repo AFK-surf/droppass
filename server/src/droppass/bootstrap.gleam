@@ -2,7 +2,9 @@
 //// wire schema used here, with shortest-form heads and no trailing data.
 
 import gleam/bit_array
+import gleam/crypto
 import gleam/result
+import gleam/string
 
 const unsigned = 0
 
@@ -26,17 +28,26 @@ fn check(vault: String, bootstrap: BitArray) -> Result(Nil, Nil) {
   })
   use #(_, rest) <- result.try(read_string(rest, byte_string, 16))
   use rest <- result.try(expect(rest, array, 4))
-  use rest <- result.try(positive_uint(rest))
-  use rest <- result.try(positive_uint(rest))
-  use rest <- result.try(positive_uint(rest))
-  use rest <- result.try(positive_uint(rest))
+  use rest <- result.try(bounded_uint(rest, 8192, 1_048_576))
+  use rest <- result.try(bounded_uint(rest, 1, 32))
+  use rest <- result.try(bounded_uint(rest, 1, 16))
+  use rest <- result.try(expect(rest, unsigned, 32))
   use rest <- result.try(expect(rest, array, 2))
   use #(_, rest) <- result.try(read_string(rest, byte_string, 12))
   use #(_, rest) <- result.try(read_string(rest, byte_string, 48))
   use #(descriptor, rest) <- result.try(read_string(rest, byte_string, 8445))
   use _ <- result.try(empty(rest))
   use rest <- result.try(expect(descriptor, array, 3))
-  use #(_, rest) <- result.try(read_string(rest, byte_string, 2592))
+  use #(public_key, rest) <- result.try(read_string(rest, byte_string, 2592))
+  let id =
+    crypto.hash(crypto.Sha256, public_key)
+    |> bit_array.base16_encode
+    |> string.lowercase
+    |> string.slice(0, 32)
+  use _ <- result.try(case id == vault {
+    True -> Ok(Nil)
+    False -> Error(Nil)
+  })
   use #(_, rest) <- result.try(read_string(rest, byte_string, 1216))
   use #(_, rest) <- result.try(read_string(rest, byte_string, 4627))
   empty(rest)
@@ -70,15 +81,12 @@ fn expect(input: BitArray, kind: Int, value: Int) -> Result(BitArray, Nil) {
   }
 }
 
-fn positive_uint(input: BitArray) -> Result(BitArray, Nil) {
-  case input {
-    // A canonical uint64 has a nonzero upper word. Its value is opaque here.
-    <<27, upper:size(32), _:size(32), rest:bytes>> if upper > 0 -> Ok(rest)
-    _ ->
-      case head(input) {
-        Ok(#(kind, value, rest)) if kind == unsigned && value > 0 -> Ok(rest)
-        _ -> Error(Nil)
-      }
+fn bounded_uint(input: BitArray, low: Int, high: Int) -> Result(BitArray, Nil) {
+  case head(input) {
+    Ok(#(kind, value, rest))
+      if kind == unsigned && value >= low && value <= high
+    -> Ok(rest)
+    _ -> Error(Nil)
   }
 }
 

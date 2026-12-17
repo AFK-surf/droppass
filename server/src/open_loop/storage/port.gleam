@@ -24,6 +24,7 @@ pub type StorageError {
   InvalidPath(String)
   PermissionDenied
   ConnectionFailed(String)
+  OutcomeUnknown(String)
   IoError(String)
   DigestMismatch
   InvalidBody
@@ -88,7 +89,11 @@ pub fn new(
     put_if_none_match: fn(path, bytes) { put(path, Absent, bytes) },
     delete: fn(path) {
       use _ <- result.try(validate(path))
-      delete(path)
+      // Cleanup is idempotent, including an already absent object.
+      case delete(path) {
+        Error(NotFound) -> Ok(Nil)
+        other -> other
+      }
     },
     stat: fn(path) {
       use _ <- result.try(validate(path))

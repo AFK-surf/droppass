@@ -39,6 +39,7 @@ pub type Head {
     replay_bytes: Int,
     records: Dict(RecordKey, Revision),
     tombstones: Dict(String, Int),
+    pending_tombstone_cleanup: Dict(String, Nil),
   )
 }
 
@@ -59,7 +60,7 @@ pub type Conflict {
 }
 
 pub fn empty() -> Head {
-  Head(0, None, None, 0, dict.new(), dict.new())
+  Head(0, None, None, 0, dict.new(), dict.new(), dict.new())
 }
 
 pub fn snapshot_due(head: Head) -> Bool {
@@ -163,7 +164,8 @@ fn apply_mutations(
           let tombstones = dict.insert(head.tombstones, item, head.sequence)
           apply_mutations(
             rest,
-            Head(..head, records:, tombstones:),
+            Head(..head, records:, tombstones:,
+              pending_tombstone_cleanup: dict.insert(head.pending_tombstone_cleanup, item, Nil)),
             operation,
             puts,
             dict.insert(deletes, item, Nil),
