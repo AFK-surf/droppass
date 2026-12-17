@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Run the native sync service against an isolated MinIO process."""
+"""Run the sync service against an isolated MinIO bucket."""
 
 import argparse
 import base64
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from hashlib import sha256
+import hmac
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -20,10 +20,78 @@ from threading import Event, Thread
 import time
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlencode, urlsplit
+import xml.etree.ElementTree as ET
 
-from minio import Minio
-from minio.error import S3Error
+
+class Minio:
+    """Path-style SigV4 for the isolated, loopback MinIO fixture."""
+
+    def __init__(self, host, access, secret, secure=False):
+        self.host = host
+        self.access = access
+        self.secret = secret
+        self.connection = http.client.HTTPSConnection if secure else http.client.HTTPConnection
+
+    def request(self, method, bucket, key="", data=b"", **params):
+        path = "/" + bucket + ("/" + quote(key, safe="/") if key else "")
+        query = urlencode(sorted(params.items()), quote_via=quote, safe="")
+        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+        scope = [stamp[:8], "us-east-1", "s3", "aws4_request"]
+        digest = sha256(data).hexdigest()
+        headers = {"host": self.host, "x-amz-content-sha256": digest, "x-amz-date": stamp}
+        signed = ";".join(sorted(headers))
+        canonical = "".join(f"{k}:{headers[k]}\n" for k in sorted(headers))
+        request = "\n".join([method, path, query, canonical, signed, digest])
+        sign = "\n".join(["AWS4-HMAC-SHA256", stamp, "/".join(scope), sha256(request.encode()).hexdigest()])
+        signing_key = ("AWS4" + self.secret).encode()
+        for component in scope:
+            signing_key = hmac.digest(signing_key, component.encode(), "sha256")
+        signature = hmac.digest(signing_key, sign.encode(), "sha256").hex()
+        headers["Authorization"] = (
+            f"AWS4-HMAC-SHA256 Credential={self.access}/{'/'.join(scope)}, "
+            f"SignedHeaders={signed}, Signature={signature}"
+        )
+        conn = self.connection(self.host, timeout=25)
+        try:
+            conn.request(method, path + ("?" + query if query else ""), data, headers)
+            response = conn.getresponse()
+            body = response.read()
+            if response.status == 404 and method == "HEAD":
+                # S3 does not send an XML NoSuchKey body for HEAD.
+                raise FileNotFoundError(path)
+            if not 200 <= response.status < 300:
+                raise AssertionError((method, path, response.status, body))
+            return response.headers, body
+        finally:
+            conn.close()
+
+    def make_bucket(self, bucket):
+        self.request("PUT", bucket)
+
+    def get_object(self, bucket, key):
+        return self.request("GET", bucket, key)[1]
+
+    def stat_object(self, bucket, key):
+        return int(self.request("HEAD", bucket, key)[0]["Content-Length"])
+
+    def put_object(self, bucket, key, data):
+        self.request("PUT", bucket, key, data)
+
+    def remove_object(self, bucket, key):
+        self.request("DELETE", bucket, key)
+
+    def list_objects(self, bucket, prefix):
+        params = {"list-type": "2", "prefix": prefix}
+        while True:
+            page = ET.fromstring(self.request("GET", bucket, **params)[1])
+            for entry in page.findall("{*}Contents"):
+                yield entry.findtext("{*}Key")
+            if page.findtext("{*}IsTruncated") == "false":
+                return
+            token = page.findtext("{*}NextContinuationToken")
+            assert token and token != params.get("continuation-token")
+            params["continuation-token"] = token
 
 
 def free_port():
@@ -207,36 +275,33 @@ def wait_snapshot(call, through):
 
 
 def vault_generation(minio, bucket, vault):
-    response = minio.get_object(bucket, f"vaults/{vault}/head")
-    try:
-        return json.load(response)["generation"]
-    finally:
-        response.close()
-        response.release_conn()
+    return json.loads(minio.get_object(bucket, f"vaults/{vault}/head"))["generation"]
 
 
-def scenario(binary, minio_binary, directory, native_vault_repo=None, redis_url=None, large_blob=False, single_instance=False):
-    access = secrets.token_hex(12)
-    secret = secrets.token_hex(24)
+def scenario(command, minio_binary, directory, native_vault_repo=None, redis_url=None,
+             large_blob=False, single_instance=False, s3_port=None, access=None, secret=None):
     token = base64.b64encode(secrets.token_bytes(32)).decode()
     vault = sha256(bytes(2592)).hexdigest()[:32]
     endpoint = f"/v1/vaults/{vault}"
-    bucket = "droppass-test"
+    bucket = "droppass-test-" + secrets.token_hex(8)
     key = f"/{bucket}/vaults/{vault}/head"
 
     with ExitStack() as stack:
-        s3_port = free_port()
-        s3_log = directory / "minio.log"
-        s3 = stack.enter_context(
-            running(
-                [str(minio_binary), "server", "--address", f"127.0.0.1:{s3_port}",
-                 "--console-address", "127.0.0.1:0", str(directory / "objects")],
-                {**os.environ, "MINIO_ROOT_USER": access, "MINIO_ROOT_PASSWORD": secret,
-                 "MINIO_BROWSER": "off", "MINIO_UPDATE": "off"},
-                s3_log,
+        if minio_binary:
+            access = secrets.token_hex(12)
+            secret = secrets.token_hex(24)
+            s3_port = free_port()
+            s3_log = directory / "minio.log"
+            s3 = stack.enter_context(
+                running(
+                    [str(minio_binary), "server", "--address", f"127.0.0.1:{s3_port}",
+                     "--console-address", "127.0.0.1:0", str(directory / "objects")],
+                    {**os.environ, "MINIO_ROOT_USER": access, "MINIO_ROOT_PASSWORD": secret,
+                     "MINIO_BROWSER": "off", "MINIO_UPDATE": "off"},
+                    s3_log,
+                )
             )
-        )
-        wait_for_endpoint(s3_port, "/minio/health/ready", s3, s3_log)
+            wait_for_endpoint(s3_port, "/minio/health/ready", s3, s3_log)
         minio = Minio(f"127.0.0.1:{s3_port}", access, secret, secure=False)
         minio.make_bucket(bucket)
 
@@ -260,7 +325,7 @@ def scenario(binary, minio_binary, directory, native_vault_repo=None, redis_url=
                 env["DROPPASS_REDIS_URL"] = redis_url
             env.pop("AWS_SESSION_TOKEN", None)
             log = directory / f"{name}.log"
-            child = stack.enter_context(running([str(binary)], env, log))
+            child = stack.enter_context(running(command, env, log))
             wait_for_endpoint(port, "/healthz", child, log)
             return port, child
 
@@ -305,7 +370,7 @@ def scenario(binary, minio_binary, directory, native_vault_repo=None, redis_url=
         gate.hold(key)
         crashed = pool.submit(call, writer, "/append", "POST", crash)
         assert gate.paused.wait(20), "writer never reached its head CAS"
-        assert minio.stat_object(bucket, f"{objects}/log/1").size > 0
+        assert minio.stat_object(bucket, f"{objects}/log/1") > 0
         assert call(peer, "/pull?after=0") == (200, {
             "head": 0, "through": 0, "snapshot": None, "changes": [],
         })
@@ -379,7 +444,7 @@ def scenario(binary, minio_binary, directory, native_vault_repo=None, redis_url=
 
         # Model an upload that reached storage after the first cleanup and
         # then crashed before rechecking the committed tombstone.
-        minio.put_object(bucket, erased_key, BytesIO(payload), len(payload))
+        minio.put_object(bucket, erased_key, payload)
         retried, _ = call(peer, "/compact", "POST", {"snapshot": secrets.token_hex(16)})
         assert retried in (200, 409), retried
         wait_deleted_object(minio, bucket, erased_key)
@@ -403,8 +468,8 @@ def scenario(binary, minio_binary, directory, native_vault_repo=None, redis_url=
         assert call(peer, method="DELETE") == (204, None)
         assert call(peer, "/pull?after=0") == (404, {"error": "not_found"})
         head_key = f"vaults/{vault}/head"
-        remaining = list(minio.list_objects(bucket, prefix=f"vaults/{vault}/", recursive=True))
-        assert [entry.object_name for entry in remaining] == [head_key]
+        remaining = list(minio.list_objects(bucket, prefix=f"vaults/{vault}/"))
+        assert remaining == [head_key]
 
         gate.hold(key)
         competing_registration = pool.submit(call, writer, "", "PUT", bootstrap)
@@ -435,7 +500,7 @@ def scenario(binary, minio_binary, directory, native_vault_repo=None, redis_url=
         candidate = {"predecessor": 0, "previous_operation": None,
                      **operation(0, [put(late_item, 1, "retired ciphertext")])}
         forged_candidate = json.dumps({"generation": retired, "candidate": candidate}).encode()
-        minio.put_object(bucket, conflicting, BytesIO(forged_candidate), len(forged_candidate))
+        minio.put_object(bucket, conflicting, forged_candidate)
         fresh_operation = operation(0, [put(item, 2, "new generation ciphertext")])
         assert call(peer, "/append", "POST", fresh_operation) == (503, {"error": "storage_unavailable"})
         minio.remove_object(bucket, conflicting)
@@ -459,12 +524,7 @@ def scenario(binary, minio_binary, directory, native_vault_repo=None, redis_url=
         gate.hold(f"/{bucket}/{head_key}", body_has=b'"vacant"')
         stale_cleanup = pool.submit(call, writer, "", "DELETE")
         assert gate.paused.wait(20), "old cleanup did not reach the vacant publication CAS"
-        marker = minio.get_object(bucket, head_key)
-        try:
-            marked = json.loads(marker.read())
-        finally:
-            marker.close()
-            marker.release_conn()
+        marked = json.loads(minio.get_object(bucket, head_key))
         assert call(peer, method="DELETE") == (204, None)
         assert call(peer, method="PUT", data=bootstrap) == (201, {"sequence": 0})
         recreated_again = vault_generation(minio, bucket, vault)
@@ -474,7 +534,7 @@ def scenario(binary, minio_binary, directory, native_vault_repo=None, redis_url=
         assert marked["generation"] == recreated
         marked["generation"] = recreated_again
         marker_bytes = json.dumps(marked, separators=(",", ":")).encode()
-        minio.put_object(bucket, head_key, BytesIO(marker_bytes), len(marker_bytes))
+        minio.put_object(bucket, head_key, marker_bytes)
         gate.release.set()
         outcome = stale_cleanup.result(timeout=20)
         assert outcome == (410, {"error": "vault_deleted"}), outcome
@@ -601,8 +661,7 @@ def wait_deleted_object(minio, bucket, key):
     while True:
         try:
             minio.stat_object(bucket, key)
-        except S3Error as failure:
-            assert failure.code in ("NoSuchKey", "NotFound"), failure.code
+        except FileNotFoundError:
             return
         assert time.monotonic() < deadline, "tombstone left the encrypted object in MinIO"
         time.sleep(0.05)
@@ -635,20 +694,43 @@ def streaming_blob_round_trip(port, vault, token, item, directory):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("server", type=Path)
-    parser.add_argument("minio", type=Path)
+    parser.add_argument("server", type=Path, nargs="?")
+    parser.add_argument("minio", type=Path, nargs="?")
+    parser.add_argument("--server-dir", type=Path, help="Gleam project after gleam build")
+    parser.add_argument("--s3-endpoint", help="existing http://127.0.0.1:PORT MinIO fixture")
+    parser.add_argument("--s3-access-key")
+    parser.add_argument("--s3-secret-key")
     parser.add_argument("--native-vault-repo", type=Path)
     parser.add_argument("--redis-url")
     parser.add_argument("--large-blob", action="store_true")
     parser.add_argument("--single-instance", action="store_true")
     args = parser.parse_args()
+    if bool(args.server) == bool(args.server_dir):
+        parser.error("provide a server executable or --server-dir")
+    if args.server_dir:
+        paths = sorted(args.server_dir.resolve().glob("build/dev/erlang/*/ebin"))
+        if not paths:
+            parser.error("run gleam build before using --server-dir")
+        command = ["erl", "-noshell", "-pa", *map(str, paths), "-eval", "droppass@@main:run(droppass)"]
+    else:
+        command = [str(args.server.resolve())]
+    port = None
+    if args.s3_endpoint:
+        endpoint = urlsplit(args.s3_endpoint)
+        port = endpoint.port
+        if (args.minio or endpoint.scheme != "http" or endpoint.hostname != "127.0.0.1"
+                or not port or endpoint.path not in ("", "/") or not args.s3_access_key or not args.s3_secret_key):
+            parser.error("provide a loopback MinIO HTTP endpoint with port and both S3 keys")
+    elif not args.minio:
+        parser.error("provide a MinIO executable or --s3-endpoint")
     if args.single_instance and (not args.native_vault_repo or args.redis_url or args.large_blob):
         parser.error("--single-instance needs --native-vault-repo and runs without Redis or the large blob fixture")
     with tempfile.TemporaryDirectory(prefix="droppass-s3-") as directory:
         fixture = Path(directory)
         try:
-            scenario(args.server.resolve(), args.minio.resolve(), fixture,
-                     args.native_vault_repo, args.redis_url, args.large_blob, args.single_instance)
+            scenario(command, args.minio and args.minio.resolve(), fixture,
+                     args.native_vault_repo, args.redis_url, args.large_blob, args.single_instance,
+                     port, args.s3_access_key, args.s3_secret_key)
         except Exception:
             for name in ("writer", "new-writer", "peer", "desktop"):
                 log = fixture / f"{name}.log"

@@ -109,13 +109,13 @@ test "storage worker processes touch and lock during a stalled cloud request" (w
   let listener = tcp_listen(world, "127.0.0.1", 0)
   let server = "http://127.0.0.1:" + tcp_local_port(world, listener).to_string()
   guard save_settings(world, root, DesktopSettings::{ ..desktop_defaults(), sync_server: server }) is Ok(_) else { panic("settings") }
-  let result = with_local_app(world, root, fn(worker : ui::Worker[AppCommand, AppEvent]) -> Unit {
+  let result = with_test_app(world, root, fn(worker : ui::Worker[AppCommand, AppEvent], notify : Channel[Unit]) -> Unit {
     let _ = worker.send(.ConnectVault("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "password"))
     let peer = tcp_accept(world, listener)
     let _ = tcp_read(world, peer, SYNC_STREAM_READ_BYTES)
     let _ = worker.send(.Touch)
     let _ = worker.send(.Lock)
-    wait_for_sync_event(world, worker, "lock while HTTP blocked", fn(event) { event is .VaultReady(false, false) })
+    wait_for_sync_event(notify, worker, "lock while HTTP blocked", fn(event) { event is .VaultReady(false, false) })
     tcp_close(world, peer)
   })
   tcp_close(world, listener)

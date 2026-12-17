@@ -39,8 +39,16 @@ Expose the service behind HTTPS with WebSocket Upgrade forwarded. The native cli
 The test creates an isolated MinIO data directory and starts two native servers. It gates real conditional writes to reproduce an interrupted data upload, head CAS conflicts, and concurrent append and snapshot publication. It also verifies tombstone enforcement for offline metadata and blob writes.
 
 ```sh
-python3 -m pip install minio==7.2.15
 python3 test/s3_sync.py build/native/droppass-server /path/to/minio
+```
+
+The harness uses only the Python standard library. To reuse a local MinIO instance and compiled BEAM modules, run the following from `server/`. Use a disposable Redis instance because the disconnect test kills its Pub/Sub connections.
+
+```sh
+gleam build
+python3 test/s3_sync.py --server-dir . --s3-endpoint http://127.0.0.1:9000 \
+  --s3-access-key "$MINIO_ROOT_USER" --s3-secret-key "$MINIO_ROOT_PASSWORD" \
+  --redis-url redis://127.0.0.1:6379
 ```
 
 Add `--native-vault-repo /path/to/droppass --redis-url redis://127.0.0.1:6379` with an isolated Redis instance to run the bidirectional sync check using two desktop workers, two service instances and distinct SQLite directories. Set `PIONC` to the repository's pinned compiler. The check waits for both subscriptions, decrypts the peer’s field from SQLite, and tests catching up after one device locks and reconnects. Add `--large-blob` to exercise a streamed object larger than the buffered metadata adapter can read.

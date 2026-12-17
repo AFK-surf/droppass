@@ -3,11 +3,10 @@ import "base64"
 import "droppass_core" as core
 import "droppass_local_ipc" as ipc
 import "json"
-import "ui"
 
 fn serve_remote_requests(
   world : World, root : String, requests : Channel[(ActiveSync, String)], state : Mutex[Session],
-  answers : Mutex[vault_service::ApprovalInbox[DecisionMailbox]], events : ui::WorkerCtx[AppCommand, AppEvent],
+  answers : Mutex[vault_service::ApprovalInbox[DecisionMailbox]], events : AppEvents,
 ) -> Unit {
   scope(world, fn(tasks : Scope) -> Unit {
     while requests.recv() is Some((target, id)) {
@@ -51,7 +50,7 @@ fn read_remote_signing_seed(world : World, dir : String, vault : UnlockedVault) 
 
 fn handle_remote_request(
   world : World, root : String, target : ActiveSync, id : String, state : Mutex[Session],
-  answers : Mutex[vault_service::ApprovalInbox[DecisionMailbox]], events : ui::WorkerCtx[AppCommand, AppEvent],
+  answers : Mutex[vault_service::ApprovalInbox[DecisionMailbox]], events : AppEvents,
 ) -> Result[Unit, String] {
   if !valid_approval_id(id) { return Err("Invalid remote approval ID") }
   let path = "/approvals/" + id
@@ -155,7 +154,7 @@ fn remember_remote_request(world : World, dir : String, id : String, expiry : UI
 
 fn wait_for_remote_decision(
   world : World, root : String, state : Mutex[Session], pending : Mutex[vault_service::ApprovalInbox[DecisionMailbox]],
-  approval : Approval, expiry : UInt64, events : ui::WorkerCtx[AppCommand, AppEvent],
+  approval : Approval, expiry : UInt64, events : AppEvents,
 ) -> Result[ImmBytes, String] {
   if !remote_request_live(expiry) { return Err("Remote approval expired") }
   let (reader, writer) = ipc::signal_pipe(world)?

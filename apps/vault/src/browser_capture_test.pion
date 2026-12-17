@@ -9,21 +9,21 @@ test "native Farview capture persists isolated state as a vault blob" (world : W
     debug_assert(path != "", "capture integration uses a private fixture directory")
     let root = match ipc::ensure_private_dir(world, path) { Ok(value) => value; Err(message) => panic(message) }
     let password = "isolated capture fixture passphrase"
-    match with_local_app(world, root, fn(worker : ui::Worker[AppCommand, AppEvent]) -> Unit {
+    match with_test_app(world, root, fn(worker : ui::Worker[AppCommand, AppEvent], notify : Channel[Unit]) -> Unit {
       let _ = worker.send(.Create("Capture fixture", password))
-      wait_for_sync_event(world, worker, "Fixture vault opened", fn(event) { event is .VaultOpened(_, _, _, _, _) })
+      wait_for_sync_event(notify, worker, "Fixture vault opened", fn(event) { event is .VaultOpened(_, _, _, _, _) })
       let _ = worker.send(.CaptureBrowser("website-cookie", address))
-      wait_for_sync_event(world, worker, "Browser capture completed", fn(event) { event is .CaptureStatus("saved", "") })
+      wait_for_sync_event(notify, worker, "Browser capture completed", fn(event) { event is .CaptureStatus("saved", "") })
       let (dir, vault) = match reopen_fixture_vault(world, root, password) { Ok(value) => value; Err(message) => panic(message) }
       let before = match list_items(world, dir, vault) { Ok(value) => value; Err(message) => panic(message) }
       debug_assert(before.length() == 0, "browser save awaits the Droppass confirmation")
       let _ = worker.send(.SaveCapture(""))
-      wait_for_synced_item(world, worker, "127.0.0.1")
+      wait_for_synced_item(notify, worker, "127.0.0.1")
       let _ = worker.send(.CaptureBrowser("website-cookie", address))
-      wait_for_sync_event(world, worker, "Second Browser is opening", fn(event) { event is .CaptureStatus("opening", "") })
+      wait_for_sync_event(notify, worker, "Second Browser is opening", fn(event) { event is .CaptureStatus("opening", "") })
       let _ = worker.send(.DiscardCapture)
       let _ = worker.send(.Lock)
-      wait_for_sync_event(world, worker, "Vault locked during capture", fn(event) { event is .VaultReady(true, false) })
+      wait_for_sync_event(notify, worker, "Vault locked during capture", fn(event) { event is .VaultReady(true, false) })
     }) {
       Ok(_) => ()
       Err(message) => panic(message)

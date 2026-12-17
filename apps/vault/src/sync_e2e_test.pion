@@ -5,11 +5,20 @@ import "fs"
 import "droppass_local_ipc" as ipc
 import "ui"
 
+fn with_test_app(
+  world : World, dir : String, run : (ui::Worker[AppCommand, AppEvent], Channel[Unit]) -> Unit,
+) -> Result[Unit, String] {
+  let notify : Channel[Unit] = Channel::new()
+  with_local_app(world, dir, fn(worker) { run(worker, notify) }, notify=Some(notify))
+}
+
 fn wait_for_sync_event(
-  world : World, worker : ui::Worker[AppCommand, AppEvent], description : String, finished : (AppEvent) -> Bool,
+  notify : Channel[Unit], worker : ui::Worker[AppCommand, AppEvent], description : String, finished : (AppEvent) -> Bool,
 ) -> Unit {
   let deadline = clock_monotonic_us() + 20000000L
   while clock_monotonic_us() < deadline {
+    // Never consume a wake after checking the queue it belongs to.
+    while notify.try_recv() is Ok(Some(_)) {}
     let mut received = false
     let _ = worker.drain(fn(event : AppEvent) -> Unit {
       match event {
@@ -18,13 +27,15 @@ fn wait_for_sync_event(
       }
     })
     if received { return }
-    sleep_ms(world, 10)
+    let remaining = (deadline - clock_monotonic_us()) / 1000L
+    if remaining <= 0L { break }
+    let _ = notify.recv_timeout(remaining)
   }
   panic("Timed out: " + description)
 }
 
-fn wait_for_synced_item(world : World, worker : ui::Worker[AppCommand, AppEvent], name : String) -> Unit {
-  wait_for_sync_event(world, worker, name, fn(event : AppEvent) -> Bool {
+fn wait_for_synced_item(notify : Channel[Unit], worker : ui::Worker[AppCommand, AppEvent], name : String) -> Unit {
+  wait_for_sync_event(notify, worker, name, fn(event : AppEvent) -> Bool {
     let entries = match event {
       .Items(items) | .VaultOpened(_, _, items, _, _) => items
       _ => return false
@@ -40,9 +51,9 @@ fn sync_fixture_item(name : String, value : String) -> ItemDraft {
   ] }
 }
 
-fn wait_for_published_item(world : World, worker : ui::Worker[AppCommand, AppEvent], name : String) -> String {
+fn wait_for_published_item(notify : Channel[Unit], worker : ui::Worker[AppCommand, AppEvent], name : String) -> String {
   let mut id = ""
-  wait_for_sync_event(world, worker, name + " uploaded", fn(event : AppEvent) -> Bool {
+  wait_for_sync_event(notify, worker, name + " uploaded", fn(event : AppEvent) -> Bool {
     match event {
       .Items(items) => { for item in items { if item.name == name { id = item.id } } }
       .SyncStatus("SYNCED", _) => return id != ""
@@ -80,33 +91,33 @@ fn run_native_sync_test(
   let _ = save_settings(world, a_dir, DesktopSettings::{ ..settings, sync_server: server })?
   let _ = save_settings(world, b_dir, DesktopSettings::{ ..settings, sync_server: peer })?
   let password = "isolated sync integration passphrase"
-  with_local_app(world, a_dir, fn(a : ui::Worker[AppCommand, AppEvent]) -> Unit {
+  with_test_app(world, a_dir, fn(a : ui::Worker[AppCommand, AppEvent], wake_a : Channel[Unit]) -> Unit {
     let _ = a.send(.CreateSynced(password))
-    wait_for_sync_event(world, a, "First device subscribed", fn(event) { event is .SyncStatus("SYNCED", _) })
+    wait_for_sync_event(wake_a, a, "First device subscribed", fn(event) { event is .SyncStatus("SYNCED", _) })
     let catalog = match load_catalog(world, a_dir) { Ok(catalog) => catalog; Err(error) => panic(error) }
-    match with_local_app(world, b_dir, fn(b : ui::Worker[AppCommand, AppEvent]) -> Unit {
+    match with_test_app(world, b_dir, fn(b : ui::Worker[AppCommand, AppEvent], wake_b : Channel[Unit]) -> Unit {
       let _ = b.send(.ConnectVault(catalog.active, password))
-      wait_for_sync_event(world, b, "Second device subscribed", fn(event) { event is .SyncStatus("SYNCED", _) })
+      wait_for_sync_event(wake_b, b, "Second device subscribed", fn(event) { event is .SyncStatus("SYNCED", _) })
       let _ = a.send(.Save(sync_fixture_item("Saved by device A", "A synthetic password")))
-      wait_for_synced_item(world, b, "Saved by device A")
+      wait_for_synced_item(wake_b, b, "Saved by device A")
       let _ = b.send(.Save(sync_fixture_item("Saved by device B", "B synthetic password")))
-      wait_for_synced_item(world, a, "Saved by device B")
+      wait_for_synced_item(wake_a, a, "Saved by device B")
       if attachment is Some((path, _)) {
         let _ = a.send(.Save(ItemDraft::{ auth_method: None, name: "Large attached fixture", url: "", tags: [], fields: [
           FieldDraft::{ key: "file", kind: "file", label: "fixture.bin", value: .FilePath(path) },
         ] }))
-        wait_for_synced_item(world, b, "Large attached fixture")
+        wait_for_synced_item(wake_b, b, "Large attached fixture")
       }
       let _ = b.send(.Lock)
-      wait_for_sync_event(world, b, "Lock second device", fn(event) { event is .VaultReady(true, false) })
+      wait_for_sync_event(wake_b, b, "Lock second device", fn(event) { event is .VaultReady(true, false) })
       let _ = a.send(.Save(sync_fixture_item("Deleted while peer was locked", "Discarded synthetic password")))
-      let deleted = wait_for_published_item(world, a, "Deleted while peer was locked")
+      let deleted = wait_for_published_item(wake_a, a, "Deleted while peer was locked")
       let _ = a.send(.ModifyItem(deleted, .Trash(true)))
       let _ = a.send(.ModifyItem(deleted, .Delete))
       let _ = a.send(.Save(sync_fixture_item("Saved while peer was locked", "Offline synthetic password")))
-      wait_for_sync_event(world, a, "First device published offline change", fn(event) { event is .SyncStatus("SYNCED", _) })
+      wait_for_sync_event(wake_a, a, "First device published offline change", fn(event) { event is .SyncStatus("SYNCED", _) })
       let _ = b.send(.Unlock(password))
-      wait_for_synced_item(world, b, "Saved while peer was locked")
+      wait_for_synced_item(wake_b, b, "Saved while peer was locked")
     }) {
       Ok(_) => (),
       Err(error) => panic(error),
@@ -154,19 +165,19 @@ fn verify_remote_vault_removal(world : World, root : String, server : String, pe
   let _ = save_settings(world, a_dir, DesktopSettings::{ ..settings, sync_server: server })?
   let _ = save_settings(world, b_dir, DesktopSettings::{ ..settings, sync_server: peer })?
   let password = "Synthetic remote vault deletion fixture"
-  with_local_app(world, a_dir, fn(a : ui::Worker[AppCommand, AppEvent]) {
+  with_test_app(world, a_dir, fn(a : ui::Worker[AppCommand, AppEvent], wake_a : Channel[Unit]) {
     let _ = a.send(.CreateSynced(password))
     let mut id = ""
-    wait_for_sync_event(world, a, "Create cloud vault to delete", fn(event) {
+    wait_for_sync_event(wake_a, a, "Create cloud vault to delete", fn(event) {
       if event is .VaultOpened(active, _, _, _, _) { id = active; true } else { false }
     })
-    let result = with_local_app(world, b_dir, fn(b : ui::Worker[AppCommand, AppEvent]) {
+    let result = with_test_app(world, b_dir, fn(b : ui::Worker[AppCommand, AppEvent], wake_b : Channel[Unit]) {
       let _ = b.send(.ConnectVault(id, password))
-      wait_for_sync_event(world, b, "Connect second device", fn(event) { event is .SyncStatus("SYNCED", _) })
+      wait_for_sync_event(wake_b, b, "Connect second device", fn(event) { event is .SyncStatus("SYNCED", _) })
       let _ = a.send(.DeleteRemoteVault(id))
-      wait_for_sync_event(world, a, "Remove the initiating device's vault", fn(event) { event is .VaultReady(false, false) })
+      wait_for_sync_event(wake_a, a, "Remove the initiating device's vault", fn(event) { event is .VaultReady(false, false) })
       let _ = b.send(.SyncNow)
-      wait_for_sync_event(world, b, "Show deleted vault status on the second device", fn(event) {
+      wait_for_sync_event(wake_b, b, "Show deleted vault status on the second device", fn(event) {
         event is .SyncStatus("OFFLINE", "Cloud vault not found") || event is .SyncStatus("OFFLINE", "The cloud vault was deleted")
       })
     })
@@ -191,12 +202,12 @@ test "remote CLI approval returns a vault-authenticated secret and reuses the lo
   let cli = match ipc::ensure_private_dir(world, root + "/cli") { Ok(path) => path; Err(error) => panic(error) }
   let settings = DesktopSettings::{ ..desktop_defaults(), sync_server: server }
   match save_settings(world, desktop, settings) { Ok(_) => (); Err(error) => panic(error) }
-  let result = with_local_app(world, desktop, fn(worker : ui::Worker[AppCommand, AppEvent]) -> Unit {
+  let result = with_test_app(world, desktop, fn(worker : ui::Worker[AppCommand, AppEvent], notify : Channel[Unit]) -> Unit {
     let _ = worker.send(.CreateSynced("isolated remote fixture"))
-    wait_for_sync_event(world, worker, "Remote fixture subscribed", fn(event) { event is .SyncStatus("SYNCED", _) })
+    wait_for_sync_event(notify, worker, "Remote fixture subscribed", fn(event) { event is .SyncStatus("SYNCED", _) })
     let vault = match load_catalog(world, desktop) { Ok(catalog) => catalog.active; Err(error) => panic(error) }
     let _ = worker.send(.Save(sync_fixture_item("Remote fixture item", "remote-fixture-only")))
-    let item = wait_for_published_item(world, worker, "Remote fixture item")
+    let item = wait_for_published_item(notify, worker, "Remote fixture item")
     let connect = cli_start(world, binary, cli, ["connect", vault, "--backend", server,
       "--agent-name", "Remote Fixture CLI", "--agent-description", "Exercises remote approval"])
     let (connected, _, connect_error) = cli_result(world, connect, "remote connect")
@@ -204,7 +215,7 @@ test "remote CLI approval returns a vault-authenticated secret and reuses the lo
     let remote = cli_start(world, binary, cli, ["get", "--id", item, "--fields", "password", "--json"])
     let expected_device = approval_device(match os::hostname(world) { Ok(name) => name; Err(_) => "Remote device" })
     let mut request_id = ""
-    wait_for_sync_event(world, worker, "Remote CLI approval window requested", fn(event) {
+    wait_for_sync_event(notify, worker, "Remote CLI approval window requested", fn(event) {
       if event is .Prompt(prompt) {
         debug_assert(prompt.agent == "Remote Fixture CLI" && prompt.remote && prompt.caller_pid == -1 && prompt.device_name == expected_device, "remote From identity")
         request_id = prompt.request_id

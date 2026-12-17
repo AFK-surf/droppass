@@ -90,7 +90,9 @@ test "hardening lock wakes local approval and finishes prompt" (world : World) {
   let state = Mutex::new(Session::{ answers, catalog: VaultCatalog::{ active: "", vaults: [] },
     settings: desktop_defaults(), runtime: service::VaultSession::new(), access: [], capture: None,
     capture_generation: 0L, capture_cancel: -1, pending_import: None })
-  let (worker, events) : (ui::Worker[AppCommand, AppEvent], ui::WorkerCtx[AppCommand, AppEvent]) = ui::Worker::pair()
+  let (worker, raw) : (ui::Worker[AppCommand, AppEvent], ui::WorkerCtx[AppCommand, AppEvent]) = ui::Worker::pair()
+  let notify : Channel[Unit] = Channel::new()
+  let events = AppEvents::{ ctx: raw, notify: Some(notify) }
   let prompt = Prompt::{ request_id: "pending", agent: "test", agent_fingerprint: "", device_name: "",
     remote: false, caller_pid: -1, caller_executable: "", description: "", reason: "", field_names: "",
     requested: "", selection: .Fixed, options: [] }
@@ -102,11 +104,11 @@ test "hardening lock wakes local approval and finishes prompt" (world : World) {
       let _ = ipc::send_message(world, server, "result", [.Text("error"), .Text(message)])
       ipc::close_peer(world, server)
     })
-    wait_for_sync_event(world, worker, "prompt", fn(event) { event is .Prompt(_) })
+    wait_for_sync_event(notify, worker, "prompt", fn(event) { event is .Prompt(_) })
     state.with_lock(fn(session : Session) -> Unit {
       debug_assert(apply_command(world, root, session, .Lock, fn(event) { events.emit(event) }) is Ok(_), "lock")
     })
-    wait_for_sync_event(world, worker, "finished", fn(event) { event is .Finished("pending") })
+    wait_for_sync_event(notify, worker, "finished", fn(event) { event is .Finished("pending") })
     guard ipc::receive_message(world, client) is Ok(("result", data)) else { panic("no error") }
     debug_assert(data[1] is .Text("Authorization denied"), "cancelled")
   })

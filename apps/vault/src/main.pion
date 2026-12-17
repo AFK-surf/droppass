@@ -23,8 +23,23 @@ fn finish_operation(pending : Mutex[PendingOperation]) -> Unit {
   pending.with_lock(fn(op : PendingOperation) -> Unit { op.active = false })
 }
 
+struct AppEvents {
+  ctx : ui::WorkerCtx[AppCommand, AppEvent]
+  notify : Option[Channel[Unit]]
+}
+
+fn AppEvents::wake(self : AppEvents) -> Unit {
+  if self.notify is Some(channel) { let _ = channel.send(()) }
+}
+
+fn AppEvents::emit(self : AppEvents, event : AppEvent) -> Unit {
+  self.ctx.emit(event)
+  self.wake()
+}
+
 fn with_local_app(
   world : World, dir : String, run : (ui::Worker[AppCommand, AppEvent]) -> Unit,
+  notify~ : Option[Channel[Unit]] = None,
 ) -> Result[Unit, String] {
   let catalog = load_catalog(world, dir)?
   let settings = load_settings(world, dir)?
@@ -39,10 +54,13 @@ fn with_local_app(
   let sync_changed : Channel[Unit] = Channel::new()
   let sync_stream : Mutex[ActiveSyncStream] = Mutex::new(ActiveSyncStream::{ waker: None })
   let remote_requests : Channel[(ActiveSync, String)] = Channel::new()
-  let (worker, ctx) : (ui::Worker[AppCommand, AppEvent], ui::WorkerCtx[AppCommand, AppEvent]) = ui::Worker::pair()
+  let (worker, raw) : (ui::Worker[AppCommand, AppEvent], ui::WorkerCtx[AppCommand, AppEvent]) = ui::Worker::pair()
+  let ctx = AppEvents::{ ctx: raw, notify }
   scope(world, fn(tasks : Scope) -> Unit {
     spawn(tasks, fn() -> Unit {
-      ctx.run_loop(fn(command : AppCommand, emit : (AppEvent) -> Unit) -> Unit {
+      raw.run_loop(fn(command : AppCommand, publish_command : (AppEvent) -> Unit) -> Unit {
+        // Preserve the command's Invar cause before waking a waiting test host.
+        let emit = fn(event : AppEvent) -> Unit { publish_command(event); ctx.wake() }
         match command {
           .UnlockTouchId | .ConnectVault(_, _) | .CreateSynced(_) | .EnableSync | .DeleteRemoteVault(_) => {
             if !admit_operation(vault_pending) { emit(.Error("A vault operation is already in progress")); return }
