@@ -9,7 +9,19 @@ fn signal_sync_change(world : World, changed : Channel[Unit], active : Mutex[Act
   wake_sync_stream(world, active)
 }
 
-struct ProviderPending { mut active : Bool }
+struct PendingOperation { mut active : Bool }
+
+fn admit_operation(pending : Mutex[PendingOperation]) -> Bool {
+  pending.with_lock(fn(op : PendingOperation) -> Bool {
+    if op.active { return false }
+    op.active = true
+    true
+  })
+}
+
+fn finish_operation(pending : Mutex[PendingOperation]) -> Unit {
+  pending.with_lock(fn(op : PendingOperation) -> Unit { op.active = false })
+}
 
 fn with_local_app(
   world : World, dir : String, run : (ui::Worker[AppCommand, AppEvent]) -> Unit,
@@ -19,7 +31,9 @@ fn with_local_app(
   let listener = ipc::listen_local(world, dir)?
   let answers : Mutex[vault_service::ApprovalInbox[DecisionMailbox]] = Mutex::new(vault_service::ApprovalInbox::new())
   let state = Mutex::new(Session::{ answers, catalog, settings, runtime: vault_service::VaultSession::new(), access: [], capture: None, capture_generation: 0L, capture_cancel: -1, pending_import: None })
-  let provider_pending = Mutex::new(ProviderPending::{ active: false })
+  let vault_pending = Mutex::new(PendingOperation::{ active: false })
+  let downloading = Mutex::new(PendingOperation::{ active: false })
+  let provider_pending = Mutex::new(PendingOperation::{ active: false })
   let update_stop : Channel[Unit] = Channel::new()
   let lock_changed : Channel[Unit] = Channel::new()
   let sync_changed : Channel[Unit] = Channel::new()
@@ -30,17 +44,28 @@ fn with_local_app(
     spawn(tasks, fn() -> Unit {
       ctx.run_loop(fn(command : AppCommand, emit : (AppEvent) -> Unit) -> Unit {
         match command {
-          .UnlockTouchId => match prompt_touch_id(world, dir, state, emit) {
-            Ok(_) => { let _ = lock_changed.send(()); signal_sync_change(world, sync_changed, sync_stream) }
-            Err(error) => emit(.Error(error))
-          }
-          .ConnectVault(id, password) => match connect_cloud_vault(world, dir, state, id, password, emit) {
-            Ok(_) => { let _ = lock_changed.send(()); signal_sync_change(world, sync_changed, sync_stream) }
-            Err(error) => emit(.Error(error))
-          }
-          .CreateSynced(password) => match create_synced_vault(world, dir, state, password, emit) {
-            Ok(_) => { let _ = lock_changed.send(()); signal_sync_change(world, sync_changed, sync_stream) }
-            Err(error) => emit(.Error(error))
+          .UnlockTouchId | .ConnectVault(_, _) | .CreateSynced(_) | .EnableSync | .DeleteRemoteVault(_) => {
+            if !admit_operation(vault_pending) { emit(.Error("A vault operation is already in progress")); return }
+            let epoch = state.with_lock(fn(session : Session) { session.runtime.generation })
+            spawn(tasks, fn() -> Unit {
+              let publish = fn(event : AppEvent) -> Unit { ctx.emit(event) }
+              let result = match command {
+                .UnlockTouchId => prompt_touch_id(world, dir, state, epoch, publish)
+                .ConnectVault(id, password) => connect_cloud_vault(world, dir, state, epoch, id, password, publish)
+                .CreateSynced(password) => create_synced_vault(world, dir, state, epoch, password, publish)
+                .EnableSync => enable_active_sync(world, dir, state, epoch, publish)
+                .DeleteRemoteVault(confirmation) => delete_remote_active(world, dir, state, epoch, confirmation, publish)
+                _ => Err("Unexpected vault operation")
+              }
+              finish_operation(vault_pending)
+              match result {
+                Ok(_) => {
+                  let _ = lock_changed.send(())
+                  signal_sync_change(world, sync_changed, sync_stream)
+                }
+                Err(error) => ctx.emit(.Error(error))
+              }
+            })
           }
           .InspectDraft(request, method, token) => {
             if provider_probe_endpoint(method) is Some(endpoint) {
@@ -69,7 +94,7 @@ fn with_local_app(
             }
           }
           .CaptureBrowser(id, address) => {
-            let admitted = provider_pending.with_lock(fn(busy : ProviderPending) -> Bool { let admitted = !busy.active; busy.active = true; admitted })
+            let admitted = admit_operation(provider_pending)
             if admitted {
               let request = state.with_lock(fn(session : Session) -> Result[(Int64, Int64, Int), String] {
                 if session.runtime.current.is_none() { return Err("Unlock the vault first") }
@@ -83,7 +108,7 @@ fn with_local_app(
                 spawn(tasks, fn() -> Unit {
                   let result = capture_provider_draft(world, dir, id, address, listener.stop_reader, cancel)
                   ipc::close_peer(world, cancel)
-                  provider_pending.with_lock(fn(busy : ProviderPending) -> Unit { busy.active = false })
+                  finish_operation(provider_pending)
                   state.with_lock(fn(session : Session) -> Unit {
                     if session.runtime.generation == epoch && session.capture_generation == generation {
                       ipc::close_peer(world, session.capture_cancel)
@@ -97,7 +122,7 @@ fn with_local_app(
                   })
                 })
               } else {
-                provider_pending.with_lock(fn(busy : ProviderPending) -> Unit { busy.active = false })
+                finish_operation(provider_pending)
                 if request is Err(error) { emit(.CaptureStatus("error", error)) }
               }
             } else { emit(.CaptureStatus("error", "A provider connection is already open")) }
@@ -109,7 +134,7 @@ fn with_local_app(
               Some((session.runtime.generation, session.capture_generation))
             })
             if epoch is Some((expected, connection)) {
-              let admitted = provider_pending.with_lock(fn(busy : ProviderPending) -> Bool { let admitted = !busy.active; busy.active = true; admitted })
+              let admitted = admit_operation(provider_pending)
               if admitted {
                 emit(.CodexStatus("opening", "Waiting for Codex sign-in to complete..."))
                 spawn(tasks, fn() -> Unit {
@@ -127,7 +152,7 @@ fn with_local_app(
                       }
                     })
                   })
-                  provider_pending.with_lock(fn(busy : ProviderPending) -> Unit { busy.active = false })
+                  finish_operation(provider_pending)
                   match published {
                     Some(Ok(_)) => {
                       ctx.emit(.CodexStatus("saved", ""))
@@ -140,22 +165,17 @@ fn with_local_app(
               } else { emit(.CodexStatus("error", "A provider connection is already open")) }
             } else { emit(.CodexStatus("error", "Unlock the vault first")) }
           }
-          .DownloadUpdate(update) => spawn(tasks, fn() -> Unit {
-            let result = match stage_desktop_update(world, dir, update, update_stop) {
-              Ok(path) => Ok((path, reveal_desktop_update(world, dir, path).is_ok()))
-              Err(message) => Err(message)
-            }
-            ctx.emit(.UpdateDownloaded(result))
-          }),
+          .DownloadUpdate(update) => if admit_operation(downloading) {
+            spawn(tasks, fn() -> Unit {
+              let result = match stage_desktop_update(world, dir, update, update_stop) {
+                Ok(path) => Ok((path, reveal_desktop_update(world, dir, path).is_ok()))
+                Err(message) => Err(message)
+              }
+              finish_operation(downloading)
+              ctx.emit(.UpdateDownloaded(result))
+            })
+          }
           .SyncNow => { emit(.SyncStatus("SYNCING", "")); signal_sync_change(world, sync_changed, sync_stream) }
-          .EnableSync => match enable_active_sync(world, dir, state) {
-            Ok(_) => { emit(.SyncStatus("SYNCING", "")); signal_sync_change(world, sync_changed, sync_stream) }
-            Err(error) => emit(.Error(error))
-          }
-          .DeleteRemoteVault(confirmation) => match delete_remote_active(world, dir, state, confirmation, emit) {
-            Ok(_) => { let _ = lock_changed.send(()); signal_sync_change(world, sync_changed, sync_stream) }
-            Err(error) => emit(.Error(error)),
-          }
           .Decide(decision) => {
             if !send_decision(world, answers, decision) { emit(.Error("Could not send the approval answer")) }
           }
@@ -212,6 +232,7 @@ fn with_local_app(
     wake_sync_stream(world, sync_stream)
     ipc::stop_local(world, listener)
   })
+  flush_db()
   ipc::close_listener(world, listener)
   Ok(())
 }

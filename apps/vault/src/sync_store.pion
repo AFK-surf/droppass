@@ -184,8 +184,59 @@ fn sync_first_pending(world : World, dir : String) -> Result[Option[(String, vau
   })
 }
 
-fn sync_ack(world : World, dir : String, key : String) -> Result[Unit, String] {
-  with_db(world, dir, fn(db : Ptr) -> Result[Unit, String] { remove_record(db, "sync_outbox", key) })
+// Only enumerate keys for payloads. Never materialize an attachment to collect it.
+fn gc_unreferenced_local_blobs(db : Ptr, vault : UnlockedVault) -> Result[Unit, String] {
+  let live : Map[String, Bool] = Map::new()
+  for row in all_records(db, "entries")? {
+    for id in vault_service::item_blob_ids(decode_entry(vault, row.0, row.1)?) { live.set(id, true) }
+  }
+  for row in all_records(db, "sync_outbox")? {
+    for mutation in sync_decode_outbox(row.1)?.mutations {
+      if mutation is .Link(_, id, _, _) { live.set(id, true) }
+    }
+  }
+  let dead : Array[(String, String)] = []
+  let sql = "SELECT collection,id FROM records WHERE collection='blobs' OR collection GLOB 'sync_blobs:*' UNION ALL SELECT 'streamed',id FROM streamed_blobs"
+  statement(db, sql, fn(st : Ptr) -> Result[Unit, String] {
+    while true {
+      match c_sql_step(st) {
+        0 => return Ok(())
+        1 => {
+          let id = record_value(st, 1).to_string()
+          if live.get(id).is_none() { dead.push((record_value(st, 0).to_string(), id)) }
+        }
+        _ => return Err(db_error(db))
+      }
+    }
+    Ok(())
+  })?
+  for row in dead {
+    if row.0.starts_with("sync_blobs:") { remove_record(db, row.0, row.1)? }
+    else { remove_encrypted_blob(db, row.1)? }
+  }
+  Ok(())
+}
+
+fn sync_ack(world : World, dir : String, vault : UnlockedVault, key : String) -> Result[Unit, String] {
+  with_db(world, dir, fn(db : Ptr) -> Result[Unit, String] {
+    transaction(db, fn() -> Result[Unit, String] {
+      guard read_record(db, "sync_outbox", key)? is Some(raw) else { return Ok(()) }
+      remove_record(db, "sync_outbox", key)?
+      // The common case (including bulk import) only needs one item lookup.
+      let operation = sync_decode_outbox(raw)?
+      guard vault_service::outbox_item(operation) is Some(item) else { return Ok(()) }
+      let current = match read_record(db, "entries", item)? {
+        Some(bytes) => vault_service::item_blob_ids(decode_entry(vault, item, bytes)?)
+        None => []
+      }
+      for mutation in operation.mutations {
+        if mutation is .Link(_, id, _, _) && !current.contains(id) {
+          return gc_unreferenced_local_blobs(db, vault)
+        }
+      }
+      Ok(())
+    })
+  })
 }
 
 fn sync_wins(
@@ -258,6 +309,7 @@ fn sync_apply_page(
           }
         }
       }
+      if page.snapshot.is_some() || !page.changes.is_empty() { gc_unreferenced_local_blobs(db, vault)? }
       set_sync_number(db, "cursor", page.through)
     })
   })

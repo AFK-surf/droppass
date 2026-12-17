@@ -1,3 +1,4 @@
+import "droppass_vault_service" as vault_service
 import "kit"
 import "collections"
 import "headless"
@@ -100,7 +101,7 @@ fn gate_shell_width(w : Double) -> Double {
 
 #render_thread
 fn vault_choices(
-  parent : view::View, worker : ui::Worker[AppCommand, AppEvent], vaults : signals::Signal[ImmArray[(String, String)]],
+  parent : view::View, worker : ui::Worker[AppCommand, AppEvent], vaults : signals::Signal[ImmArray[(String, String, Bool)]],
   active : () -> String, idle_minutes : () -> Int, compact : () -> Bool, gate~ : Bool = true,
 ) -> Unit {
   <ui::Col in={parent} gap={8.0} ref_view={fn(list : view::View) -> Unit {
@@ -109,8 +110,8 @@ fn vault_choices(
       if gate { Some(if compact() { width } else { (width - 16.0) * 0.55 }) } else { None }
     }))
     if gate { <DesktopText in={list} text="AVAILABLE VAULTS" size={16.0} weight={600} tracking={0.08} color=>{ ui::tree_theme().muted } /> }
-    list.each(fn() { vaults.get().to_array() }, fn(row : (String, String)) { row.0 },
-      fn(cell : view::View, row : signals::Signal[(String, String)]) -> Unit {
+    list.each(fn() { vaults.get().to_array() }, fn(row : (String, String, Bool)) { row.0 },
+      fn(cell : view::View, row : signals::Signal[(String, String, Bool)]) -> Unit {
         let id = row.untracked().0
         let _ = headless::button(cell, fn() { row.get().1 }, fn(_) { let _ = worker.send(.SwitchVault(id)) },
           fn(card : view::View, _ : headless::Button) -> Unit {
@@ -138,7 +139,7 @@ fn vault_choices(
                   let minutes = idle_minutes()
                   if minutes == 0 { "Auto-lock · Never" } else { "Auto-lock · " + minutes.to_string() + " min" }
                 } size={12.0} color=>{ ui::tree_theme().muted } />
-              <DesktopText in={meta} text="Local only" size={12.0} color=>{ ui::tree_theme().muted } />
+              <DesktopText in={meta} text=>{ if row.get().2 { "Cloud sync" } else { "Local only" } } size={12.0} color=>{ ui::tree_theme().muted } />
             }} />
           }, disabled=fn() { active() == id })
         <ui::Col in={cell} ref_view={fn(copy : view::View) -> Unit {
@@ -197,7 +198,7 @@ fn gate_submit(parent : view::View, action : String, submit : () -> Unit, disabl
 fn vault_gate(
   parent : view::View, existing : Bool, worker : ui::Worker[AppCommand, AppEvent],
   manage : () -> Unit, touch_id : () -> Bool,
-  vaults : signals::Signal[ImmArray[(String, String)]], active : () -> String, idle_minutes : () -> Int,
+  vaults : signals::Signal[ImmArray[(String, String, Bool)]], active : () -> String, idle_minutes : () -> Int,
   error : signals::Signal[String], browser~ : Bool = false,
 ) -> Unit {
   let mode = signals::signal(if existing { "unlock" } else { "create" })
@@ -389,7 +390,7 @@ fn item_subtitle(item : ItemSummary) -> String {
     }
     if desktop_auth_method(item.auth_method) is Some(method) {
       for field in item.fields {
-        if field.kind == "website_auth" { return safe_website_preview(field.preview) }
+        if field.kind == "website_auth" { return vault_service::safe_website_preview(field.preview) }
         if field.value is Some(value) && value != "" { return value }
       }
       for field in item.fields { if field.preview != "" { return field.preview } }
@@ -500,7 +501,7 @@ fn detail_field_value(
   reveal : signals::Signal[Option[(FieldReadDestination, String, String, String)]],
 ) -> Unit {
   let value = fn() -> (String, Bool) {
-    if field.kind == "website_auth" { return (safe_website_preview(field.preview), false) }
+    if field.kind == "website_auth" { return (vault_service::safe_website_preview(field.preview), false) }
     match field.value {
       Some(displayed) => (if field.kind == "date" { detail_date_display(displayed, runtime) } else { displayed }, false)
       None => {
@@ -741,7 +742,7 @@ fn item_detail(
         <ui::Col ref_view={fn(section : view::View) -> Unit {
           let _ = section.margin(view::Live::Is((0.0, 0.0, 0.0, 4.0)))
           <DesktopText in={section} text="authorization records" size={11.0} weight={500} color=>{ legacy_text_tertiary() } />
-          section.switch_by(fn() { records.get() }, fn(list : view::View, agents : ImmArray[AgentSummary]) -> Unit {
+          section.pick(fn() { records.get() }, fn(list : view::View, agents : ImmArray[AgentSummary]) -> Unit {
             let matches : Array[GrantSummary] = []
             for agent in agents {
               for grant in agent.grants {
@@ -791,7 +792,7 @@ fn item_detail(
           })
         }} />
         <ui::Col ref_view={fn(timeline : view::View) -> Unit {
-          timeline.switch_by(fn() {
+          timeline.pick(fn() {
             let (id, rows) = activity.get()
             if id == item.id { rows } else { [] }
           }, fn(list : view::View, rows : ImmArray[ActivityEvent]) -> Unit {
@@ -1029,6 +1030,8 @@ fn vault_content(
   let editing = signals::signal(initial_method != "")
   let inline_draft = signals::signal(false)
   let search = ui::Field::new()
+  let filtered = signals::memo(fn() { (items.get(), filter.get(), search.text()) },
+    fn(input : (ImmArray[ItemSummary], ItemFilter, String)) { filter_items(input.0, input.1, input.2) })
   let browsing = signals::signal(false)
   let compact_selected = signals::signal("")
   let compact = fn() -> Bool { parent.window_w() <= COMPACT_WIDTH }
@@ -1087,7 +1090,7 @@ fn vault_content(
             <ui::Row gap={8.0} align={.Middle}>
               <DesktopText text=>{ if filter.get() == .Trash { "Trash" } else { "Items" } } size={16.0} weight={600} />
               <ui::Col pad={4.0} radius={4.0} bg_by={legacy_soft}>
-                <DesktopText text=>{ item_count_label(filter_items(items.get(), filter.get(), search.text()).length()) }
+                <DesktopText text=>{ item_count_label(filtered.get().length()) }
                   size={10.0} weight={500} color=>{ ui::tree_theme().muted } />
               </ui::Col>
             </ui::Row>
@@ -1113,12 +1116,12 @@ fn vault_content(
         }} />
       </ui::Col>
       <DesktopText size={11.0} color=>{ legacy_text_tertiary() } text=>{
-        let count = filter_items(items.get(), filter.get(), search.text()).length()
+        let count = filtered.get().length()
         let total = item_count_label(count)
         if compact() { collection_name(filter.get()) + " · " + total }
         else { field_label_upper(total) }
       } />
-      <ui::Show when=>{ filter_items(items.get(), filter.get(), search.text()).is_empty() }>
+      <ui::Show when=>{ filtered.get().is_empty() }>
         <ui::Col pad_y={24.0} pad_x={16.0} radius={8.0} center bg_by={legacy_soft}
           ref_view={fn(empty : view::View) -> Unit {
             let _ = empty.edge_dashed(view::Live::Is(true))
@@ -1130,7 +1133,7 @@ fn vault_content(
       <ui::Scroll children={fn(v : view::View) -> Unit {
         <ui::Col in={v} height_by=>{ Some(if compact() { 1.0 } else { 0.0 }) } bg_by=>{ ui::tree_theme().border } />
         v.each(
-          fn() { filter_items(items.get(), filter.get(), search.text()) },
+          fn() { filtered.get() },
           fn(item : ItemSummary) { item.id },
           fn(row : view::View, item : signals::Signal[ItemSummary]) -> Unit {
             let value = item.untracked()
@@ -1319,7 +1322,7 @@ pub fn build_view(root : view::View, worker : ui::Worker[AppCommand, AppEvent], 
   }
   let close_settings = fn() -> Unit { settings_open.set(false) }
   let active_vault = signals::signal("")
-  let vaults : signals::Signal[ImmArray[(String, String)]] = signals::signal([])
+  let vaults : signals::Signal[ImmArray[(String, String, Bool)]] = signals::signal([])
   let vault_id = fn() -> String { active_vault.get() }
   let vault_name = fn() -> String {
     let id = active_vault.get()
@@ -1424,7 +1427,9 @@ pub fn build_view(root : view::View, worker : ui::Worker[AppCommand, AppEvent], 
           error.set("")
         }
         .TouchIdAvailable(available) => touch_id.set(available)
-        .Agents(values) => agents.set(values)
+        // Worker replies replace a complete set of rows in one step. Mark
+        // these loads as answers so Invar settles their dependent layout.
+        .Agents(values) => view::answering(fn() { agents.set(values) })
         .SettingsLoaded(value) => {
           appearance.set(value.appearance)
           settings.set(value)
@@ -1448,7 +1453,7 @@ pub fn build_view(root : view::View, worker : ui::Worker[AppCommand, AppEvent], 
         .DraftInspection(id, result) => if draft_inspection.counter.untracked() == id { draft_inspection.result.set(Some((id, result))) },
         .ProviderInspection(id, result) => if active_item.untracked() == id { inspection.set((id, Some(result))) },
         .ActivityLoaded(id, rows) => if active_item.untracked() == id {
-          activity.set((id, rows))
+          view::answering(fn() { activity.set((id, rows)) })
         },
         .ActivityChanged(id) => if active_item.untracked() == id { let _ = worker.send(.LoadActivity(id)) },
         .Items(values) => {

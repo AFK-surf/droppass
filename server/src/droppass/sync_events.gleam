@@ -198,6 +198,11 @@ pub fn websocket(
             Error(_) -> mist.stop()
           }
         }
+        Subscribed, mist.Text("ping") ->
+          case mist.send_text_frame(conn, "{\"pong\":true}") {
+            Ok(_) -> mist.continue(state)
+            Error(_) -> mist.stop()
+          }
         Subscribed, _ -> mist.continue(state)
       }
     },

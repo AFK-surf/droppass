@@ -1,5 +1,7 @@
+import "fs"
 extern "C" fn c_sql_open(path : Ptr) -> Ptr = "droppass_sqlite_open"
-extern "C" fn c_sql_close(db : Ptr) -> Int = "sqlite3_close"
+extern "C" fn release_db(db : Ptr) -> Unit = "droppass_sqlite_release"
+extern "C" fn flush_db() -> Unit = "droppass_sqlite_flush"
 extern "C" fn c_sql_prepare(db : Ptr, sql : Ptr) -> Ptr = "droppass_sqlite_prepare"
 extern "C" fn c_sql_finalize(st : Ptr) -> Int = "sqlite3_finalize"
 extern "C" fn c_sql_text(st : Ptr, index : Int, data : Ptr, size : Int) -> Int = "droppass_sqlite_text"
@@ -10,8 +12,8 @@ extern "C" fn c_sql_size(st : Ptr, col : Int) -> Int = "sqlite3_column_bytes"
 extern "C" fn c_sql_error(db : Ptr) -> Ptr = "sqlite3_errmsg"
 
 fn open_db(world : World, dir : String) -> Result[Ptr, String] {
-  let _ = world
-  let path = dir + "/vault.sqlite3"
+  let root = match fs::canonicalize(world, dir) { Ok(root) => root; Err(error) => return Err(error.message) }
+  let path = root + "/vault.sqlite3"
   let db = c_sql_open(str_data_ptr(path))
   if ptr_is_null(db) { Err("Could not open the vault database") } else { Ok(db) }
 }
@@ -35,7 +37,7 @@ fn control(db : Ptr, sql : String) -> Result[Unit, String] {
 fn with_db[T](world : World, dir : String, run : (Ptr) -> Result[T, String]) -> Result[T, String] {
   let db = open_db(world, dir)?
   let result = run(db)
-  let _ = c_sql_close(db)
+  release_db(db)
   result
 }
 

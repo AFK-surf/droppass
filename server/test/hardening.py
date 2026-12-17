@@ -235,6 +235,8 @@ def events():
     with connect() as ws:
         ws.send(token)
         check("head", json.loads(ws.recv()), {"head": 0})
+        ws.send("ping")
+        check("pong", json.loads(ws.recv()), {"pong": True})
         check("clock +35", call("PUT", root + approval + "/request", pending(155))[0], 400)
         check("clock +15, key still free", call("PUT", root + approval + "/request", pending(135))[0], 201)
         check("approval", json.loads(ws.recv()), {"approval": approval_id})

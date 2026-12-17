@@ -4,15 +4,52 @@
 #include <time.h>
 
 #include <sqlite3.h>
+#include <string.h>
+
+// One bounded idle slot. A checkout owns its handle exclusively until
+// release, so concurrent callers never interleave statements in a transaction.
+static sqlite3 *idle_db;
+
+static sqlite3 *exchange_idle(sqlite3 *next) {
+    sqlite3_mutex *lock = sqlite3_mutex_alloc(SQLITE_MUTEX_STATIC_APP1);
+    sqlite3_mutex_enter(lock);
+    sqlite3 *previous = idle_db;
+    idle_db = next;
+    sqlite3_mutex_leave(lock);
+    return previous;
+}
+
+void droppass_sqlite_flush(void) {
+    sqlite3_close(exchange_idle(NULL));
+}
+
+void droppass_sqlite_release(sqlite3 *db) {
+    if (!sqlite3_get_autocommit(db)) {
+        sqlite3_close(db);
+        return;
+    }
+    sqlite3_close(exchange_idle(db));
+}
 
 sqlite3 *droppass_sqlite_open(const char *path) {
-    sqlite3 *db = NULL;
+    sqlite3 *db = exchange_idle(NULL);
+    if (db) {
+        int moved = 0;
+        if (!strcmp(sqlite3_db_filename(db, "main"), path) &&
+            sqlite3_file_control(db, "main", SQLITE_FCNTL_HAS_MOVED, &moved) == SQLITE_OK && !moved)
+            return db;
+        sqlite3_close(db);
+    }
     int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOFOLLOW;
     if (sqlite3_open_v2(path, &db, flags, NULL) != SQLITE_OK) {
         sqlite3_close(db);
         return NULL;
     }
+    sqlite3_busy_timeout(db, 5000);
+    // Some filesystems cannot support WAL. Keep their default journal.
+    sqlite3_exec(db, "PRAGMA journal_mode=WAL", NULL, NULL, NULL);
     const char *schema =
+        "PRAGMA synchronous=NORMAL;"
         "CREATE TABLE IF NOT EXISTS records("
         "collection TEXT NOT NULL, id TEXT NOT NULL, value BLOB NOT NULL,"
         "PRIMARY KEY(collection,id)) WITHOUT ROWID;"

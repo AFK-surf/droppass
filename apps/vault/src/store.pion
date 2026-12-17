@@ -132,6 +132,25 @@ fn save_item(
   world : World, dir : String, vault : UnlockedVault, draft : ItemDraft, current : Option[core::SecretEntry],
   import_source~ : Option[String] = None, initial_favorite~ : Bool = false,
 ) -> Result[core::SecretEntry, String] {
+  let prepared = prepare_item(world, vault, draft, current, import_source, initial_favorite)?
+  with_db(world, dir, fn(db : Ptr) -> Result[core::SecretEntry, String] {
+    transaction(db, fn() -> Result[core::SecretEntry, String] {
+      store_prepared_item(world, db, vault, prepared)
+    })
+  })
+}
+
+struct PreparedItem {
+  entry : core::SecretEntry
+  metadata : Bytes
+  blobs : Array[(String, Bytes)]
+  replacing : Bool
+}
+
+fn prepare_item(
+  world : World, vault : UnlockedVault, draft : ItemDraft, current : Option[core::SecretEntry],
+  import_source : Option[String], initial_favorite : Bool,
+) -> Result[PreparedItem, String] {
   let name = draft.name.trim()
   if name == "" { return Err("Enter an item name") }
   let id = match current { Some(entry) => entry.id; None => random_id(world)? }
@@ -141,14 +160,12 @@ fn save_item(
   if current is Some(existing) {
     for field in existing.fields { used.set(field.key, true) }
   }
-  let mut retained : Array[String] = []
   for field in draft.fields {
     if field.value is .Keep {
       if current is Some(existing) {
         for previous in existing.fields {
           if previous.key == field.key {
             fields.push(core::Field::{ ..previous, label: field.label })
-            if previous.value is .BlobReference(old) { retained.push(old) }
           }
         }
       }
@@ -179,7 +196,7 @@ fn save_item(
         .BlobReference(blob_id)
       } else { .Inline(data.to_string()) }
       let preview = if field.kind == "file" { vault_service::imported_file_name(field.label, import_source) }
-        else if field.kind == "website_auth" { website_auth_summary(data.to_string()) }
+        else if field.kind == "website_auth" { vault_service::website_auth_summary(data.to_string()) }
         else if sensitive_field(field.kind) { core::password_preview(data.to_string()) } else { "" }
       fields.push(core::Field::{ wire_tail: None, key, label: field.label, kind: field.kind, value, preview })
     }
@@ -194,26 +211,20 @@ fn save_item(
   vault_service::finish_item_fields(before, fields, origin)
   let entry = vault_service::timestamp_item_change(core::SecretEntry::{ ..before, name, auth_method: draft.auth_method, url: draft.url.trim(), tags: draft.tags, fields }, now)
   let metadata = seal(world, vault, .Metadata, id, "", encode(core::entry_value(entry))?)?
-  let metadata_bytes = encode(core::envelope_value(metadata))?
-  with_db(world, dir, fn(db : Ptr) -> Result[core::SecretEntry, String] {
-    transaction(db, fn() -> Result[core::SecretEntry, String] {
-      if current.is_some() { replace_record(db, "entries", id, metadata_bytes)? }
-      else { insert_record(db, "entries", id, metadata_bytes)? }
-      for blob in blobs { insert_record(db, "blobs", blob.0, blob.1)? }
-      if sync_association(db)?.is_none() {
-        for field in before.fields {
-          if field.value is .BlobReference(blob) {
-            if !retained.contains(blob) { remove_encrypted_blob(db, blob)? }
-          }
-        }
-      }
-      append_activity(world, db, vault, id, ActivityEvent::{
-        time: now, action: vault_service::item_save_activity(current.is_some()), fields: "",
-      })?
-      sync_queue_item(world, db, id, metadata_bytes, blobs)?
-      Ok(entry)
-    })
-  })
+  Ok(PreparedItem::{ entry, metadata: encode(core::envelope_value(metadata))?, blobs, replacing: current.is_some() })
+}
+
+fn store_prepared_item(world : World, db : Ptr, vault : UnlockedVault, item : PreparedItem) -> Result[core::SecretEntry, String] {
+  let id = item.entry.id
+  if item.replacing { replace_record(db, "entries", id, item.metadata)? }
+  else { insert_record(db, "entries", id, item.metadata)? }
+  for blob in item.blobs { insert_record(db, "blobs", blob.0, blob.1)? }
+  append_activity(world, db, vault, id, ActivityEvent::{
+    time: item.entry.updated_at, action: vault_service::item_save_activity(item.replacing), fields: "",
+  })?
+  sync_queue_item(world, db, id, item.metadata, item.blobs)?
+  if item.replacing { gc_unreferenced_local_blobs(db, vault)? }
+  Ok(item.entry)
 }
 
 fn open_envelope(vault : UnlockedVault, kind : core::RecordKind, item : String, field : String, bytes : Bytes) -> Result[Bytes, String] {
@@ -255,16 +266,28 @@ fn load_activity(world : World, dir : String, vault : UnlockedVault, item : Stri
   })
 }
 
+fn decode_entry(vault : UnlockedVault, id : String, bytes : Bytes) -> Result[core::SecretEntry, String] {
+  let value = decode(open_envelope(vault, .Metadata, id, "", bytes)?)?
+  match core::entry_from_value(value) {
+    Ok(entry) if entry.id == id => Ok(entry)
+    _ => Err("Invalid secret entry")
+  }
+}
+
+fn get_item(world : World, dir : String, vault : UnlockedVault, id : String) -> Result[Option[core::SecretEntry], String] {
+  with_db(world, dir, fn(db : Ptr) -> Result[Option[core::SecretEntry], String] {
+    match read_record(db, "entries", id)? {
+      Some(bytes) => Ok(Some(decode_entry(vault, id, bytes)?))
+      None => Ok(None)
+    }
+  })
+}
+
 fn list_items(world : World, dir : String, vault : UnlockedVault) -> Result[Array[core::SecretEntry], String] {
   with_db(world, dir, fn(db : Ptr) -> Result[Array[core::SecretEntry], String] {
-    let mut entries : Array[core::SecretEntry] = []
+    let entries : Array[core::SecretEntry] = []
     for record in all_records(db, "entries")? {
-      let (id, bytes) = record
-      let value = decode(open_envelope(vault, .Metadata, id, "", bytes)?)?
-      match core::entry_from_value(value) {
-        Ok(entry) => entries.push(entry)
-        Err(_) => return Err("Invalid secret entry")
-      }
+      entries.push(decode_entry(vault, record.0, record.1)?)
     }
     Ok(entries)
   })

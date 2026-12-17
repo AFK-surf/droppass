@@ -1,0 +1,127 @@
+import "droppass_core" as core
+import "droppass_vault_service" as service
+import "fs"
+import "ui"
+
+fn storage_scalar(db : Ptr, sql : String) -> Result[String, String] {
+  statement(db, sql, fn(row : Ptr) -> Result[String, String] {
+    if c_sql_step(row) != 1 { return Err(db_error(db)) }
+    Ok(record_value(row, 0).to_string())
+  })
+}
+
+fn storage_counts(world : World, root : String) -> Result[String, String] {
+  with_db(world, root, fn(db : Ptr) -> Result[String, String] {
+    storage_scalar(db, "SELECT (SELECT count(*) FROM records WHERE collection='blobs') || '/' || (SELECT count(*) FROM streamed_blobs) || '/' || (SELECT count(*) FROM records WHERE collection GLOB 'sync_blobs:*')")
+  })
+}
+
+fn storage_fixture(world : World, root : String) -> Result[Unit, String] {
+  guard core::import_vault_keys(Bytes::new(core::VAULT_KEY_BUNDLE_BYTES)) is Ok(keys) else { panic("keys") }
+  let vault = UnlockedVault::{ id: random_id(world)?, keys }
+  with_db(world, root, fn(db : Ptr) -> Result[Unit, String] {
+    let mode = storage_scalar(db, "PRAGMA journal_mode")?
+    let timeout = storage_scalar(db, "PRAGMA busy_timeout")?
+    io_println(world, "journal=" + mode + " busy_timeout=" + timeout)
+    debug_assert(mode == "wal" && timeout == "5000", "connection settings")
+    control(db, "CREATE TEMP TABLE reused (i INTEGER)")?
+    insert_record(db, "sync", "server", "https://example.com".to_bytes())
+  })?
+  with_db(world, root + "/.", fn(db : Ptr) { control(db, "DROP TABLE reused") })?
+  let draft = ItemDraft::{ name: "fixture", url: "", tags: [], auth_method: None, fields: [
+    FieldDraft::{ key: "password", kind: "password", label: "Password", value: .Text("password") },
+    FieldDraft::{ key: "file", kind: "file", label: "file", value: .Text("bytes") },
+  ] }
+  let first = save_item(world, root, vault, draft, None)?
+  debug_assert(service::require_active_item(core::SecretEntry::{ ..first, trashed: true }) == Err("Item is in Trash"), "trash")
+  with_db(world, root, fn(db : Ptr) -> Result[Unit, String] {
+    control(db, "INSERT INTO streamed_blobs SELECT id,value FROM records WHERE collection='blobs'")?
+    control(db, "DELETE FROM records WHERE collection='blobs'")
+  })?
+  let second = save_item(world, root, vault, draft, Some(first))?
+  let last = save_item(world, root, vault, draft, Some(second))?
+  let before = storage_counts(world, root)?
+  debug_assert(before == "4/2/6", "preserve unacknowledged blobs")
+  debug_assert(read_field(world, root, vault, first, "file") is Ok(_), "streamed blob remains readable")
+  while sync_first_pending(world, root)? is Some((key, _)) { sync_ack(world, root, vault, key)? }
+  let after = storage_counts(world, root)?
+  debug_assert(after == "2/0/2", "collect replaced blobs on ack")
+  debug_assert(read_field(world, root, vault, last, "password") is Ok(_), "live field survives")
+  let snapshot = service::SyncSnapshot::{ through: 1L, changes: [], tombstones: [] }
+  let page = service::SyncPull::{ head: 1L, through: 1L, snapshot: Some(snapshot), changes: [] }
+  sync_apply_page(world, root, vault, 0L, page, PreparedSyncBlobs::{ downloaded: [], deleted: [] })?
+  let reset = storage_counts(world, root)?
+  debug_assert(reset == "0/0/0", "collect snapshot orphans")
+  io_println(world, "blobs/streamed/digests pending=" + before + " ack=" + after + " snapshot=" + reset)
+  let live = save_item(world, root, vault, draft, None)?
+  with_db(world, root, fn(db : Ptr) -> Result[Unit, String] {
+    insert_record(db, "entries", "unrelated", "invalid".to_bytes())
+  })?
+  debug_assert(list_items(world, root, vault) is Err(_), "full scan encounters corrupt sibling")
+  debug_assert(get_item(world, root, vault, live.id)? is Some(_), "indexed read ignores corrupt sibling")
+  Ok(())
+}
+
+test "storage WAL, indexed reads, outbox and snapshot garbage collection" (world : World) {
+  guard fs::create_temp_dir(world, "", "dp-*") is Ok(root) else { panic("temp") }
+  guard fs::canonicalize(world, root) is Ok(root) else { panic("path") }
+  let result = storage_fixture(world, root)
+  flush_db()
+  let _ = fs::remove_all(world, root)
+  if result is Err(error) { panic(error) }
+}
+
+test "storage cleans failed and gone downloads" (world : World) {
+  guard fs::create_temp_dir(world, "", "dp-*") is Ok(root) else { panic("temp") }
+  let listener = tcp_listen(world, "127.0.0.1", 0)
+  let base = "http://127.0.0.1:" + tcp_local_port(world, listener).to_string()
+  let client = SyncClient::{ base, vault: "vault", bearer: "test" }
+  scope(world, fn(tasks : Scope) -> Unit {
+    spawn(tasks, fn() -> Unit {
+      let peer = tcp_accept(world, listener)
+      let _ = tcp_read(world, peer, SYNC_STREAM_READ_BYTES)
+      let _ = tcp_write(world, peer, "HTTP/1.1 410 Gone\r\nContent-Length: 4\r\n\r\ngone")
+      tcp_close(world, peer)
+    })
+    debug_assert(stage_sync_blob(world, root, client, "item", "id", "digest") is Ok(None), "gone")
+  })
+  tcp_close(world, listener)
+  debug_assert(stage_sync_blob(world, root, client, "item", "id", "digest") is Err(_), "connection refused")
+  guard fs::read_dir(world, root) is Ok(files) else { panic("directory") }
+  debug_assert(files.is_empty(), "no sync-stage files")
+  let _ = fs::remove_all(world, root)
+}
+
+test "storage worker processes touch and lock during a stalled cloud request" (world : World) {
+  guard fs::create_temp_dir(world, "", "dp-*") is Ok(root) else { panic("temp") }
+  let listener = tcp_listen(world, "127.0.0.1", 0)
+  let server = "http://127.0.0.1:" + tcp_local_port(world, listener).to_string()
+  guard save_settings(world, root, DesktopSettings::{ ..desktop_defaults(), sync_server: server }) is Ok(_) else { panic("settings") }
+  let result = with_local_app(world, root, fn(worker : ui::Worker[AppCommand, AppEvent]) -> Unit {
+    let _ = worker.send(.ConnectVault("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "password"))
+    let peer = tcp_accept(world, listener)
+    let _ = tcp_read(world, peer, SYNC_STREAM_READ_BYTES)
+    let _ = worker.send(.Touch)
+    let _ = worker.send(.Lock)
+    wait_for_sync_event(world, worker, "lock while HTTP blocked", fn(event) { event is .VaultReady(false, false) })
+    tcp_close(world, peer)
+  })
+  tcp_close(world, listener)
+  let _ = fs::remove_all(world, root)
+  if result is Err(error) { panic(error) }
+}
+
+test "storage concurrent download admission resets after completion" (world : World) {
+  let downloading = Mutex::new(PendingOperation::{ active: false })
+  let admitted : Channel[Bool] = Channel::new()
+  scope(world, fn(tasks : Scope) -> Unit {
+    for _ in 0..<2 {
+      spawn(tasks, fn() -> Unit { let _ = admitted.send(admit_operation(downloading)) })
+    }
+    let first = admitted.recv()
+    let second = admitted.recv()
+    debug_assert(first != second, "exactly one download admitted")
+  })
+  finish_operation(downloading)
+  debug_assert(admit_operation(downloading), "retry after completion")
+}

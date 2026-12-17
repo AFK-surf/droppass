@@ -1,4 +1,4 @@
-import { attachVault, decodeBase64, encodeBase64, fetchBlob, queueItem, randomHex, requestVault, watchVault, syncVault } from "./vault-sync.mjs";
+import { monitorPorts, attachVault, decodeBase64, encodeBase64, fetchBlob, queueItem, randomHex, requestVault, watchVault, syncVault } from "./vault-sync.mjs";
 import { createPionRuntime } from "./pion_wasm_rt_web.min.mjs";
 import { claimEncryptedRecord, commitEncryptedRecords, listEncryptedKeys, listEncryptedRecords, openEncryptedStore, readEncryptedRecord } from "./encrypted-store.mjs";
 
@@ -11,7 +11,13 @@ let notificationSocket = null;
 let notificationTimer;
 let idleTimer = null;
 const approvalTimers = new Map();
-const ports = new Set();
+const owners = new WeakMap();
+const ports = monitorPorts(port => {
+  const owner = owners.get(port);
+  owners.delete(port);
+  queueHostEffect(() => useService("vault_one_password_import", { kind: "discard", owner }));
+});
+setInterval(ports.tick, 30000);
 const now = () => Math.floor(Date.now() / 1000);
 const database = openEncryptedStore();
 const runtime = createPionRuntime();
@@ -84,7 +90,9 @@ async function status(db) {
   const selected = session?.id === catalog.active ? session : null;
   return {
     id: catalog.active || null, unlocked: Boolean(selected), cloud: Boolean(selected?.cloud),
-    syncError: selected?.syncError ?? "", vaults: catalog.catalog.vaults, settings: catalog.settings,
+    syncError: selected?.syncError ?? "", vaults: await Promise.all(catalog.catalog.vaults.map(async vault => ({
+      ...vault, synced: Boolean(await readEncryptedRecord(db, [vault.id, "cloud"])),
+    }))), settings: catalog.settings,
   };
 }
 
@@ -194,7 +202,7 @@ async function commitItem(db, session, id, result) {
     key: [session.id, "blobs", id, blob.id], value: decodeBase64(blob.ciphertext),
   });
   if (result.activity) changes.push(await activityMutation(id, result.activity));
-  await queueItem(db, session, id, changes, useService);
+  await queueItem(db, session, id, changes, useService, result.references);
   await commitEncryptedRecords(db, changes);
 }
 
@@ -321,7 +329,7 @@ async function replaceSession(cloud = null) {
 
 function publish(message, except) {
   for (const port of ports) {
-    if (port !== except) port.postMessage(message);
+    if (port !== except) ports.send(port, message);
   }
 }
 
@@ -618,21 +626,14 @@ let pending = Promise.resolve();
 let nextPort = 0;
 self.onconnect = ({ ports: [port] }) => {
   const owner = ++nextPort;
+  owners.set(port, owner);
   ports.add(port);
-  const disconnect = () => {
-    if (!ports.delete(port)) return;
-    port.close();
-    queueHostEffect(() => useService("vault_one_password_import", { kind: "discard", owner }));
-  };
-  port.addEventListener("close", disconnect);
   port.onmessage = ({ data }) => {
-    if (data.disconnect) {
-      disconnect();
-      return;
-    }
+    if (data.pong) return ports.pong(port);
+    if (data.disconnect) return ports.disconnect(port);
     pending = pending.then(async () => {
       try {
-        const result = await navigator.locks.request("droppass:storage", () => handle({ ...data, owner }, event => port.postMessage(event)));
+        const result = await navigator.locks.request("droppass:storage", () => handle({ ...data, owner }, event => ports.send(port, event)));
         await notificationEffect({ kind: "refresh" });
         if (ports.size > 1 && data.kind !== "load" && (Object.hasOwn(result, "unlocked") || Array.isArray(result.items))) {
           const db = await database;
@@ -641,16 +642,16 @@ self.onconnect = ({ ports: [port] }) => {
           const { id, unlocked, cloud, syncError, vaults, settings } = state;
           publishState({ id, unlocked, cloud, syncError, vaults, settings, items, authorizations: state.authorizations }, port);
         }
-        port.postMessage({ request: data.request, result });
+        ports.send(port, { request: data.request, result });
         if (data.kind === "load") {
-          for (const event of await approvalInbox("prompts")) port.postMessage(event);
+          for (const event of await approvalInbox("prompts")) ports.send(port, event);
         }
       } catch (error) {
         wasmExports?.discard_staged_vault();
         if (data.kind === "import-preview" || data.kind === "import-apply") {
-          port.postMessage({ request: data.request, result: { import_status: { kind: "error", message: error.message } } });
+          ports.send(port, { request: data.request, result: { import_status: { kind: "error", message: error.message } } });
         } else {
-          port.postMessage({ request: data.request, error: error.message });
+          ports.send(port, { request: data.request, error: error.message });
         }
       }
     });

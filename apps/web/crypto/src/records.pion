@@ -102,7 +102,9 @@ fn build_entry(id : String, keys : core::VaultKeys, item : String, current : Opt
       let sealed = seal_bytes(id, keys, .Blob, item, blob, nonce, bytes)?
       blobs.push(.JObj([json::field("id", .JStr(blob)), json::field("ciphertext", .JStr(sealed))]))
       fields.push(core::Field::{ wire_tail: None, key, kind, label, value: .BlobReference(blob),
-        preview: if kind == "file" { service::imported_file_name(label, import_source) } else { core::password_preview(value) } })
+        preview: if kind == "file" { service::imported_file_name(label, import_source) }
+          else if kind == "website_auth" { service::website_auth_summary(value) }
+          else { core::password_preview(value) } })
     } else { fields.push(core::Field::{ wire_tail: None, key, kind, label, value: .Inline(value), preview: "" }) }
   }
   let tags : Array[String] = []
@@ -167,6 +169,10 @@ fn record_command(id : String, keys : core::VaultKeys, request : json::JsonValue
     if current is Some(entry) { return Ok(json::stringify(item_json(entry)).to_bytes()) }
     return Err("Item not found")
   }
+  if operation == "references" {
+    guard current is Some(entry) else { return Err("Item not found") }
+    return Ok(json::stringify(blob_references(entry)).to_bytes())
+  }
   if operation == "validate-delete" {
     guard current is Some(entry) else { return Err("Item not found") }
     service::require_trashed_item(entry)?
@@ -174,7 +180,7 @@ fn record_command(id : String, keys : core::VaultKeys, request : json::JsonValue
   }
   if ["read", "read-plan", "export", "export-plan"].contains(operation) {
     guard current is Some(entry) else { return Err("Item not found") }
-    if entry.trashed { return Err("Item is in Trash") }
+    service::require_active_item(entry)?
     let field = service::item_field(entry, text(request, "field"))?
     if operation.starts_with("export") && field.kind != "file" { return Err("The field is not an attachment") }
     match field.value {
@@ -208,6 +214,7 @@ fn record_command(id : String, keys : core::VaultKeys, request : json::JsonValue
   }
   let ciphertext = seal_bytes(id, keys, .Metadata, item, "", binary(text(request, "nonce"))?, plain)?
   Ok(json::stringify(.JObj([
+    json::field("references", blob_references(entry)),
     json::field("ciphertext", .JStr(ciphertext)), json::field("blobs", .JArr(blobs)),
     json::field("activity", match operation {
       "save" => .JStr(service::item_save_activity(current.is_some()))
@@ -222,4 +229,10 @@ pub extern "C" fn change_record(input : Ptr, size : Int) -> Ptr = "change_record
   free_input(input, size)
   let request = match json::parse(body) { Ok(value) => value; Err(_) => return response(Err("Invalid vault request")) }
   response(with_active_vault(fn(id : String, keys : core::VaultKeys) { record_command(id, keys, request) }))
+}
+
+fn blob_references(entry : core::SecretEntry) -> json::JsonValue {
+  let ids : Array[json::JsonValue] = []
+  for id in service::item_blob_ids(entry) { ids.push(.JStr(id)) }
+  .JArr(ids)
 }

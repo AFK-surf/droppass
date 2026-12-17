@@ -118,9 +118,9 @@ fn apply_reply(reply : json::JsonValue, emit : (vault::AppEvent) -> Unit) -> Uni
   }
   let id = json::as_str(json::obj_get(result, "id").unwrap_or(.JNull)).unwrap_or("")
   let unlocked = json::as_bool(json::obj_get(result, "unlocked").unwrap_or(.JNull)).unwrap_or(false)
-  let vaults : Array[(String, String)] = []
+  let vaults : Array[(String, String, Bool)] = []
   for entry in json::as_arr(property(result, "vaults")).unwrap_or([]) {
-    vaults.push((text(entry, "id"), text(entry, "name")))
+    vaults.push((text(entry, "id"), text(entry, "name"), json::as_bool(property(entry, "synced")).unwrap_or(false)))
   }
   emit(.Vaults(id, vaults.to_imm()))
   if property(result, "settings") is .JObj(_) {
