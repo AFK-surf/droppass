@@ -1,0 +1,321 @@
+"""Loopback Mist regression suite. Run from server with Python websockets >= 12."""
+import argparse
+import base64
+from contextlib import contextmanager
+import hashlib
+import http.client
+import json
+import os
+import secrets
+import socket
+import subprocess
+import tempfile
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlsplit
+
+from websockets.exceptions import ConnectionClosed
+from websockets.sync.client import connect
+
+objects = {}
+calls = []
+lock = threading.Lock()
+
+
+def tag(data):
+    return '"' + hashlib.sha256(data).hexdigest() + '"'
+
+
+class S3(BaseHTTPRequestHandler):
+    fault = None
+
+    def log_message(self, *_):
+        pass
+
+    def handle_request(self):
+        url = urlsplit(self.path)
+        key = unquote(url.path).split("/", 2)[-1]
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        with lock:
+            calls.append((self.command, self.path))
+            if self.fault == self.command:
+                return
+            value = objects.get(key)
+            if url.query:
+                prefix = parse_qs(url.query)["prefix"][0]
+                calls.append(("LIST", prefix))
+                xml = "<ListBucketResult><IsTruncated>false</IsTruncated>"
+                dirs = set()
+                for name, data in objects.items():
+                    if not name.startswith(prefix):
+                        continue
+                    suffix = name[len(prefix):]
+                    if "/" in suffix:
+                        dirs.add(prefix + suffix.split("/")[0] + "/")
+                    else:
+                        xml += f"<Contents><Key>{name}</Key><Size>{len(data)}</Size></Contents>"
+                for directory in dirs:
+                    xml += f"<CommonPrefixes><Prefix>{directory}</Prefix></CommonPrefixes>"
+                return self.reply(200, (xml + "</ListBucketResult>").encode())
+            if self.command == "DELETE":
+                objects.pop(key, None)
+                return self.reply(204)
+            if self.command == "PUT":
+                if "If-None-Match" in self.headers and value is not None:
+                    return self.reply(412)
+                if "If-Match" in self.headers and (
+                    value is None or self.headers["If-Match"] != tag(value)
+                ):
+                    return self.reply(412)
+                objects[key] = body
+                return self.reply(200, etag=tag(body))
+            if value is None:
+                return self.reply(404)
+            self.reply(200, value, tag(value))
+
+    do_GET = do_PUT = do_HEAD = do_DELETE = handle_request
+
+    def reply(self, status, data=b"", etag=None):
+        self.send_response(status)
+        if etag:
+            self.send_header("ETag", etag)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
+
+token = base64.b64encode(secrets.token_bytes(32)).decode()
+vault = hashlib.sha256(bytes(2592)).hexdigest()[:32]
+root = "/v1/vaults/" + vault
+approval = "/approvals/" + "a" * 32
+head_key = f"vaults/{vault}/head"
+
+
+def bootstrap(kdf="1a0001000003041820", key=bytes(2592)):
+    wire = (bytes.fromhex("86037820") + vault.encode() + b"\x50" + bytes(16)
+            + bytes.fromhex("84" + kdf + "824c") + bytes(12)
+            + bytes.fromhex("5830") + bytes(48)
+            + bytes.fromhex("5920fd83590a20") + key
+            + bytes.fromhex("5904c0") + bytes(1216)
+            + bytes.fromhex("591213") + bytes(4627))
+    return {"bootstrap": base64.b64encode(wire).decode()}
+
+
+def call(method, path, data=None, headers=None):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+    try:
+        auth = {} if path.endswith("/request") else {"Authorization": "Bearer " + token}
+        if data is not None:
+            data = json.dumps(data).encode()
+        conn.request(method, path, data, {"Content-Type": "application/json", **auth, **(headers or {})})
+        response = conn.getresponse()
+        raw = response.read()
+        return response.status, raw, response.headers
+    finally:
+        conn.close()
+
+
+def check(label, actual, expected):
+    print(label, actual, flush=True)
+    assert actual == expected, (label, actual, expected)
+
+
+def pending(offset):
+    return dict(expires=int(time.time()) + offset, receipt=token, packet="opaque")
+
+
+def controls():
+    objects[head_key] = json.dumps(dict(deleted=token, generation="f"*32)).encode()
+    check("retired vault", call("PUT", root + approval + "/request", pending(120))[0], 410)
+    objects.clear()
+    for method, route, size in [("PUT", "", 16384), ("PUT", approval + "/request", 65536),
+                                ("POST", approval + "/receive", 65536), ("PUT", approval + "/response", 65536)]:
+        # No body follows. A reader waiting for the declared length will time out.
+        status, raw, _ = call(method, root + route, headers={"Content-Length": str(size + 1)})
+        check(route + " early rejection", (status, json.loads(raw)), (413, {"error": "payload_too_large"}))
+    check("chunked", call("PUT", root, headers={"Transfer-Encoding": "chunked"})[0], 413)
+    check("missing vault", call("PUT", root + approval + "/request", pending(120))[0], 404)
+    for invalid in [bootstrap("1a0010000103041820"), bootstrap("1920001821041820"),
+                    bootstrap("19200003111820"), bootstrap("19200003041821"), bootstrap(key=b"x"*2592)]:
+        check("invalid bootstrap", call("PUT", root, invalid)[0], 400)
+    S3.fault = "PUT"
+    status, raw, _ = call("PUT", root, bootstrap())
+    check("conditional transport", (status, json.loads(raw)), (504, {"error": "outcome_unknown"}))
+    S3.fault = "GET"
+    status, _, headers = call("GET", root + "/bootstrap")
+    check("unavailable", (status, headers.get("Retry-After")), (503, "1"))
+    S3.fault = None
+    status, raw, headers = call("GET", "/")
+    check("asset", (status, raw, headers.get("Cache-Control")), (200, b"asset", "no-cache"))
+    assert headers["ETag"].startswith('"') and headers["ETag"].endswith('"')
+    check("stale validator", call("GET", "/", headers={"If-None-Match": '"stale"'})[0], 200)
+    check("revalidation", call("GET", "/", headers={"If-None-Match": headers["ETag"]})[:2], (304, b""))
+
+
+def redis(*args):
+    return int(subprocess.check_output(
+        ["redis-cli", "-h", "127.0.0.1", "-p", str(redis_port), *args], timeout=3
+    ))
+
+
+def events():
+    check("register", call("PUT", root, bootstrap())[0], 201)
+    check("same bootstrap", call("PUT", root, bootstrap())[0], 200)
+    url = f"ws://127.0.0.1:{port}{root}/events"
+    with connect(url) as ws:
+        ws.send(token)
+        check("head", json.loads(ws.recv(timeout=3)), {"head": 0})
+        check("clock +35", call("PUT", root + approval + "/request", pending(155))[0], 400)
+        check("clock +15, key still free", call("PUT", root + approval + "/request", pending(135))[0], 201)
+        check("approval", json.loads(ws.recv(timeout=3)), {"approval": "a"*32})
+        generation = json.loads(objects[head_key])["generation"]
+        channel = f"droppass:sync:{vault}:{generation}"
+        if redis_port:
+            ttl = redis("TTL", f"droppass:approval:{vault}:" + "a"*32)
+            print("broker TTL", ttl)
+            assert 0 < ttl <= 120
+            check("79 byte channel", len(channel), 79)
+            check("old untyped payload", redis("PUBLISH", channel, "f"*32), 1)
+            check("head publication", redis("PUBLISH", channel, "head:7"), 1)
+            check("typed head", json.loads(ws.recv(timeout=3)), {"head": 7})
+        check("relay response", call("PUT", root + approval + "/response", {"packet": "answer"})[0], 200)
+        check("relay receive", call("POST", root + approval + "/receive", {"receipt": token})[:2],
+              (200, b'{"packet":"answer"}'))
+        check("purge", call("DELETE", root)[0], 204)
+        check("re-register", call("PUT", root, bootstrap())[0], 201)
+        try:
+            ws.recv(timeout=3)
+            raise AssertionError("retired subscriber received an event")
+        except ConnectionClosed:
+            print("retired generation disconnected")
+    if redis_port:
+        with connect(url) as ws:
+            ws.send(token)
+            check("new generation", json.loads(ws.recv(timeout=3)), {"head": 0})
+            redis("PUBLISH", channel, "head:99")
+            new = json.loads(objects[head_key])["generation"]
+            assert new != generation
+            redis("PUBLISH", f"droppass:sync:{vault}:{new}", "head:1")
+            check("isolated generation", json.loads(ws.recv(timeout=3)), {"head": 1})
+    check("purged generation", len(objects), 1)
+
+
+def compact():
+    # Seed a large checkpoint so automatic compaction stays idle during measurement.
+    h = json.loads(objects[head_key])
+    prefix = f"vaults/{vault}/objects/{h['generation']}"
+    h["snapshot"] = {"id": "b"*32, "through": 0, "bytes": 1000000}
+    objects[prefix + "/snapshot/" + "b"*32] = b'{"records":[],"through":0,"tombstones":{}}'
+    objects[head_key] = json.dumps(h).encode()
+
+    def append(i, mutation):
+        body = dict(after=i, operation=secrets.token_hex(16), mutations=[mutation])
+        check("append", call("POST", root + "/append", body)[0], 200)
+
+    def snapshot():
+        check("snapshot", call("POST", root + "/compact", {"snapshot": secrets.token_hex(16)})[0], 200)
+
+    def put(i):
+        return dict(record=dict(item=f"{i:032x}", field=None), timestamp=i, ciphertext="YQ==")
+
+    for i in range(8):
+        append(i, put(i))
+    item = "0"*32
+    blob = prefix + "/blob/" + item + "/" + "c"*64
+    objects[blob] = b"opaque"
+    S3.fault = "DELETE"
+    append(8, {"delete": item})
+    snapshot()
+    check("failed cleanup persisted", json.loads(objects[head_key])["pending_tombstone_cleanup"], [item])
+    S3.fault = None
+    snapshot()
+    check("cleanup recovered", json.loads(objects[head_key])["pending_tombstone_cleanup"], [])
+    assert blob not in objects
+    append(9, put(9))
+    calls.clear()
+    snapshot()
+    check("delta GETs", [p.rsplit("/", 1)[1] for m, p in calls if m == "GET" and "/log/" in p], ["10"])
+    check("historical tombstone LISTs", sum(m == "LIST" for m, _ in calls), 0)
+    check("live records", len(json.loads(call("GET", root + "/pull?after=0")[1])["snapshot"]["records"]), 8)
+    calls.clear()
+    large = put(10)
+    large["ciphertext"] = base64.b64encode(bytes(70000)).decode()
+    check("delete", call("DELETE", root)[0], 204)
+    check("pre-delete HEADs", sum(m == "HEAD" for m, _ in calls), 0)
+    check("8 MiB KDF", call("PUT", root, bootstrap("19200002011820"))[0], 201)
+    append(0, large)
+
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+@contextmanager
+def broker(enabled):
+    if not enabled:
+        yield None
+        return
+    chosen = free_port()
+    with tempfile.TemporaryDirectory() as tmp, subprocess.Popen(
+        ["redis-server", "--bind", "127.0.0.1", "--port", str(chosen),
+         "--save", "", "--appendonly", "no", "--dir", tmp], stdout=subprocess.DEVNULL
+    ) as proc:
+        try:
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline and proc.poll() is None:
+                try:
+                    with socket.create_connection(("127.0.0.1", chosen), timeout=3):
+                        break
+                except OSError:
+                    time.sleep(0.05)
+            else:
+                raise AssertionError("Redis startup")
+            yield chosen
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+
+
+def run():
+    global port
+    port = free_port()
+    with ThreadingHTTPServer(("127.0.0.1", 0), S3) as s3, tempfile.TemporaryDirectory() as web:
+        threading.Thread(target=s3.serve_forever, daemon=True).start()
+        Path(web, "index.html").write_bytes(b"asset")
+        env = dict(os.environ, DROPPASS_STORAGE="s3://fixture", DROPPASS_PORT=str(port),
+                   DROPPASS_BIND="127.0.0.1", DROPPASS_WEB_ROOT=web,
+                   DROPPASS_S3_ENDPOINT=f"http://127.0.0.1:{s3.server_port}",
+                   DROPPASS_S3_REGION="us-east-1", DROPPASS_S3_ACCESS_KEY_ID="fixture",
+                   DROPPASS_S3_SECRET_ACCESS_KEY="fixture", DROPPASS_REDIS_URL=f"redis://127.0.0.1:{redis_port}" if redis_port else "")
+        # Invoke gleam run's generated entry directly so we own the BEAM PID.
+        command = ["erl", "-noshell", "-pa", *map(str, Path("build/dev/erlang").glob("*/ebin")),
+                   "-eval", "droppass@@main:run(droppass)"]
+        with subprocess.Popen(command, env=env) as child:
+            try:
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline and child.poll() is None:
+                    try:
+                        if call("GET", "/healthz")[0] == 200:
+                            break
+                    except OSError:
+                        time.sleep(0.05)
+                else:
+                    raise AssertionError("Mist startup")
+                controls()
+                events()
+                compact()
+            finally:
+                if child.poll() is None:
+                    child.terminate()
+                s3.shutdown()
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--redis", action="store_true", help="start a private redis-server and check Pub/Sub")
+    with broker(parser.parse_args().redis) as redis_port:
+        run()

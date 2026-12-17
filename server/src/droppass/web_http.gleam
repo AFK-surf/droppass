@@ -1,30 +1,65 @@
+import gleam/bit_array
 import gleam/bytes_tree
+import gleam/crypto
 import gleam/dynamic.{type Dynamic}
 import gleam/http/response
+import gleam/list
 import gleam/option.{type Option, None, Some}
+import gleam/string
 import mist
 
-const content_security_policy = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; worker-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+const content_security_policy =
+  "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; worker-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
 
 pub fn serve(
   root: String,
   path: List(String),
+  if_none_match: String,
 ) -> Option(response.Response(mist.ResponseData)) {
   case asset(path) {
     None -> None
     Some(#(name, content_type)) ->
-      Some(case read_file(root <> "/" <> name) {
-        Ok(content) ->
-          response.new(200)
-          |> response.set_header("content-type", content_type)
-          |> response.set_body(mist.Bytes(bytes_tree.from_bit_array(content)))
-        Error(_) ->
-          response.new(404)
-          |> response.set_header("content-type", "text/plain; charset=utf-8")
-          |> response.set_body(mist.Bytes(bytes_tree.from_string("Not found")))
-      }
-      |> response.set_header("content-security-policy", content_security_policy)
-      |> response.set_header("x-content-type-options", "nosniff"))
+      Some(
+        case read_file(root <> "/" <> name) {
+          Ok(content) -> {
+            let hash =
+              crypto.hash(crypto.Sha256, content)
+              |> bit_array.base16_encode
+              |> string.slice(0, 32)
+            let tag = "\"" <> hash <> "\""
+            let matches =
+              string.split(if_none_match, ",")
+              |> list.any(fn(value) {
+                let token = string.trim(value)
+                token == "*" || token == tag || token == "W/" <> tag
+              })
+            case matches {
+              True ->
+                response.new(304)
+                |> response.set_body(mist.Bytes(bytes_tree.new()))
+              False ->
+                response.new(200)
+                |> response.set_header("content-type", content_type)
+                |> response.set_body(
+                  mist.Bytes(bytes_tree.from_bit_array(content)),
+                )
+            }
+            |> response.set_header("etag", tag)
+            |> response.set_header("cache-control", "no-cache")
+          }
+          Error(_) ->
+            response.new(404)
+            |> response.set_header("content-type", "text/plain; charset=utf-8")
+            |> response.set_body(
+              mist.Bytes(bytes_tree.from_string("Not found")),
+            )
+        }
+        |> response.set_header(
+          "content-security-policy",
+          content_security_policy,
+        )
+        |> response.set_header("x-content-type-options", "nosniff"),
+      )
   }
 }
 

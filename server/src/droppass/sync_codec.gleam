@@ -92,6 +92,7 @@ pub fn encode_head(head: VaultHead) -> BitArray {
     #("snapshot", nullable(state.snapshot, encode_snapshot)),
     #("replay_bytes", json.int(state.replay_bytes)),
     #("records", json.array(dict.to_list(state.records), encode_revision)),
+    #("pending_tombstone_cleanup", json.array(dict.keys(state.pending_tombstone_cleanup), json.string)),
     #(
       "tombstones",
       json.object(
@@ -132,6 +133,7 @@ fn head_decoder() -> Decoder(VaultHead) {
     "tombstones",
     decode.dict(decode.string, decode.int),
   )
+  use pending <- decode.optional_field("pending_tombstone_cleanup", [], decode.list(decode.string))
   let state =
     Head(
       sequence,
@@ -140,10 +142,12 @@ fn head_decoder() -> Decoder(VaultHead) {
       replay_bytes,
       dict.from_list(records),
       tombstones,
+      dict.from_list(list.map(pending, fn(item) { #(item, Nil) })),
     )
   let decoded = VaultHead(state, bootstrap, verifier, generation)
   case
     profile == 1
+    && list.all(pending, fn(item) { valid_generation(item) && dict.has_key(tombstones, item) })
     && valid_generation(generation)
     && sequence >= 0
     && replay_bytes >= 0

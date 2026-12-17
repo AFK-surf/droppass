@@ -9,7 +9,6 @@ import gleam/option.{type Option, Some}
 import gleam/otp/actor
 import gleam/otp/supervision
 import gleam/result
-import gleam/string
 import mist
 import open_loop/storage/port.{type Storage}
 
@@ -37,12 +36,26 @@ pub fn redis_supervised(
   })
 }
 
-pub fn publish(bus: Bus, vault: String, sequence: Int) -> Nil {
-  publish_payload(bus, channel(vault), int.to_string(sequence))
+pub fn publish(
+  bus: Bus,
+  vault: String,
+  generation: String,
+  sequence: Int,
+) -> Nil {
+  publish_payload(
+    bus,
+    channel(vault, generation),
+    "head:" <> int.to_string(sequence),
+  )
 }
 
-pub fn publish_approval(bus: Bus, vault: String, id: String) -> Nil {
-  publish_payload(bus, channel(vault), id)
+pub fn publish_approval(
+  bus: Bus,
+  vault: String,
+  generation: String,
+  id: String,
+) -> Nil {
+  publish_payload(bus, channel(vault, generation), "approval:" <> id)
 }
 
 fn publish_payload(bus: Bus, channel: String, payload: String) -> Nil {
@@ -114,8 +127,12 @@ pub fn subscribe(
   }
 }
 
-fn channel(vault: String) -> String {
-  "droppass:sync:" <> vault
+pub fn disconnect(bus: Bus, vault: String, generation: String) -> Nil {
+  publish_payload(bus, channel(vault, generation), "disconnect")
+}
+
+fn channel(vault: String, generation: String) -> String {
+  "droppass:sync:" <> vault <> ":" <> generation
 }
 
 fn frame(head: Int) -> String {
@@ -194,22 +211,37 @@ fn authenticate_and_subscribe(
   bearer: String,
   subject: process.Subject(Notification),
 ) -> Result(Int, Nil) {
-  use _ <- result.try(sync_http.authorize_event_bearer(storage, vault, bearer))
+  use head <- result.try(sync_http.authorize_event_bearer(
+    storage,
+    vault,
+    bearer,
+  ))
   use _ <- result.try(
-    subscribe(bus, channel(vault), fn(payload) {
-      case int.parse(payload), string.length(payload) {
-        _, 32 -> process.send(subject, Approval(payload))
-        Ok(-1), _ -> process.send(subject, Disconnected)
-        Ok(head), _ -> process.send(subject, Head(head))
-        Error(_), _ -> Nil
+    subscribe(bus, channel(vault, head.generation), fn(payload) {
+      case payload {
+        "disconnect" -> process.send(subject, Disconnected)
+        "approval:" <> id ->
+          case sync_http.valid_id(id) {
+            True -> process.send(subject, Approval(id))
+            False -> Nil
+          }
+        "head:" <> raw ->
+          case int.parse(raw) {
+            Ok(n) if n >= 0 -> process.send(subject, Head(n))
+            _ -> Nil
+          }
+        _ -> Nil
       }
     })
     |> result.replace_error(Nil),
   )
-  // Read after subscribing so a concurrent commit is in the head or queued.
-  sync_store.read_head(storage, vault)
-  |> result.map(fn(value) { value.0.state.sequence })
-  |> result.replace_error(Nil)
+  // A concurrent commit is queued or reflected here. Reject a replacement
+  // generation even if deletion raced subscription acknowledgement.
+  case sync_store.read_head(storage, vault) {
+    Ok(#(current, _)) if current.generation == head.generation ->
+      Ok(current.state.sequence)
+    _ -> Error(Nil)
+  }
 }
 
 @external(erlang, "droppass_bus_ffi", "subscribe")
