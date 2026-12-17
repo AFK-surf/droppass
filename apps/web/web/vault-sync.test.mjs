@@ -33,16 +33,36 @@ test("frozen clients lose imports and broadcasts but can rejoin until disconnect
   assert.deepEqual(discarded, [broken, frozen]);
   assert.deepEqual(closed, [broken]);
   assert.equal(ports.size, 0);
-  assert.equal(ports.touch(frozen), true);
+  assert.equal(ports.touch(frozen), "rejoined");
   broadcast();
   assert.deepEqual(received, ["ping", "ping", "state"]);
   ports.disconnect(frozen);
   ports.disconnect(frozen);
-  assert.equal(ports.touch(frozen), false);
-  assert.equal(ports.touch(broken), false);
+  assert.equal(ports.touch(frozen), "closed");
+  assert.equal(ports.touch(broken), "closed");
   assert.deepEqual(closed, [broken, frozen]);
   assert.deepEqual(discarded, [broken, frozen, frozen]);
   assert.equal(ports.size, 0);
+});
+
+test("a suspended client receives the missed lock exactly once on rejoin", () => {
+  const received = [];
+  const client = { postMessage(message) { received.push(message); }, close() {} };
+  let state = { unlocked: true };
+  const sendState = port => ports.send(port, { event: "state", result: state });
+  const ports = monitorPorts(() => {}, sendState);
+  assert.equal(ports.touch(client), "active");
+  ports.tick();
+  ports.tick();
+  ports.tick();
+  state = { unlocked: false };
+  for (const port of ports) sendState(port);
+  assert.deepEqual(received, [{ event: "ping" }, { event: "ping" }]);
+  assert.equal(ports.touch(client), "rejoined");
+  assert.equal(ports.touch(client), "active");
+  ports.disconnect(client);
+  assert.equal(ports.touch(client), "closed");
+  assert.deepEqual(received.slice(2), [{ event: "state", result: { unlocked: false } }]);
 });
 
 test("idle socket consumes pong, accepts normal responses and reconnects on silence", async t => {

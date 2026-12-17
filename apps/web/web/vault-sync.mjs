@@ -206,16 +206,20 @@ export function obsoleteBlobs(keys, live, pending) {
   ]);
 }
 
-export function monitorPorts(discard) {
+export function monitorPorts(discard, rejoin = () => {}) {
   const clients = new Map();
   const closed = new WeakSet();
+  const suspended = new WeakSet();
   function suspend(port) {
-    if (clients.delete(port)) discard(port);
+    if (!clients.delete(port)) return;
+    suspended.add(port);
+    discard(port);
   }
   function disconnect(port) {
     if (closed.has(port)) return;
     closed.add(port);
     suspend(port);
+    suspended.delete(port);
     port.close();
   }
   function send(port, message) {
@@ -227,9 +231,11 @@ export function monitorPorts(discard) {
   return {
     get size() { return clients.size; },
     touch(port) {
-      if (closed.has(port)) return false;
+      if (closed.has(port)) return "closed";
       clients.set(port, 0);
-      return true;
+      if (!suspended.delete(port)) return "active";
+      rejoin(port);
+      return "rejoined";
     },
     tick() {
       for (const [port, missed] of clients) {

@@ -16,6 +16,17 @@ const ports = monitorPorts(port => {
   const owner = owners.get(port);
   owners.delete(port);
   queueHostEffect(() => useService("vault_one_password_import", { kind: "discard", owner }));
+}, port => {
+  // Queue the missed state before the command that woke this client.
+  queueHostEffect(async () => {
+    const db = await database;
+    await ensureSelectedSession(db);
+    const state = await openedVaultState(db, await status(db));
+    ports.send(port, { event: "state", result: state });
+    if (state.unlocked) {
+      for (const event of await approvalInbox("prompts")) ports.send(port, event);
+    }
+  });
 });
 setInterval(ports.tick, 30000);
 const now = () => Math.floor(Date.now() / 1000);
@@ -630,7 +641,8 @@ self.onconnect = ({ ports: [port] }) => {
   ports.touch(port);
   port.onmessage = ({ data }) => {
     if (data.disconnect) return ports.disconnect(port);
-    if (!ports.touch(port)) return;
+    const presence = ports.touch(port);
+    if (presence === "closed") return;
     owners.set(port, owner);
     if (data.pong) return;
     pending = pending.then(async () => {
@@ -645,7 +657,7 @@ self.onconnect = ({ ports: [port] }) => {
           publishState({ id, unlocked, cloud, syncError, vaults, settings, items, authorizations: state.authorizations }, port);
         }
         ports.send(port, { request: data.request, result });
-        if (data.kind === "load") {
+        if (data.kind === "load" && presence !== "rejoined") {
           for (const event of await approvalInbox("prompts")) ports.send(port, event);
         }
       } catch (error) {
