@@ -6,7 +6,7 @@ import droppass/sync_codec.{
   type SnapshotData, type VaultHead, DeletedHead, LiveHead, SnapshotData, SnapshotRecord, VacantHead, VaultHead,
 }
 import droppass/sync_state.{
-  type Candidate, type Conflict, type Mutation, Candidate, Snapshot,
+  type Head, AwaitingSnapshot, ReclaimAfter, Deleting, type Candidate, type Conflict, type Mutation, Candidate, Snapshot,
 }
 import gleam/bit_array
 import gleam/crypto
@@ -19,6 +19,13 @@ import gleam/result
 import gleam/string
 import open_loop/storage/port.{type Storage, type StorageError}
 
+
+pub const blob_reclaim_grace_seconds = 300
+pub const blob_reclaim_retry_seconds = 30
+const reclaim_cas_retries = 5
+
+@external(erlang, "droppass_remote_clock", "unix_seconds")
+pub fn unix_seconds() -> Int
 
 pub type SyncError {
   Backend(StorageError)
@@ -148,9 +155,9 @@ pub fn append(
       let encoded = sync_codec.stored_candidate(candidate, generation)
       use next <- result.try(
         sync_state.append(head.state, candidate, bit_array.byte_size(encoded))
-        |> result.map_error(Conflict),
+        |> result.map_error(append_error),
       )
-      use _ <- result.try(validate_blob_links(storage, objects, mutations))
+      use _ <- result.try(validate_blob_links(storage, objects, head.state, mutations))
       let sequence = next.sequence
       let key = log_path(objects, sequence)
       case storage.put_if_none_match(key, encoded) {
@@ -159,7 +166,7 @@ pub fn append(
             publish(storage, vault, etag, VaultHead(..head, state: next))
           {
             Ok(_) -> {
-              notified(sequence, sync_state.snapshot_due(next))
+              notified(sequence, sync_state.maintenance_due(next))
               delete_committed_blobs(storage, objects, mutations)
               Ok(Appended(sequence, sequence))
             }
@@ -189,13 +196,13 @@ pub fn append(
           ))
           use helped <- result.try(
             sync_state.append(head.state, reserved, encoded_bytes)
-            |> result.map_error(Conflict),
+            |> result.map_error(append_error),
           )
           case
             publish(storage, vault, etag, VaultHead(..head, state: helped))
           {
             Ok(_) -> {
-              notified(sequence, sync_state.snapshot_due(helped))
+              notified(sequence, sync_state.maintenance_due(helped))
               delete_committed_blobs(storage, objects, reserved.mutations)
               append(
                 storage,
@@ -409,15 +416,22 @@ fn read_sized_candidate(
   }
 }
 
-fn validate_blob_links(storage: Storage, vault: String, mutations: List(Mutation)) -> Result(Nil, SyncError) {
+fn validate_blob_links(storage: Storage, vault: String, state: Head, mutations: List(Mutation)) -> Result(Nil, SyncError) {
   list.try_fold(mutations, Nil, fn(_, mutation) {
     case mutation {
-      sync_state.Put(sync_state.Blob(item, _), _, sync_state.BlobObject(digest)) ->
+      sync_state.Put(sync_state.Blob(item, _), _, sync_state.BlobObject(digest)) -> {
+        // Helpers may still publish an immutable reservation made before
+        // the checkpoint. New writers must not reserve a retiring digest.
+        use _ <- result.try(case dict.get(state.retired_blobs, sync_state.BlobRef(item, digest)) {
+          Ok(ReclaimAfter(_)) | Ok(Deleting) -> Error(MissingBlob)
+          _ -> Ok(Nil)
+        })
         case storage.stat(sync_blob_store.object_path(vault, item, digest)) {
           Ok(_) -> Ok(Nil)
           Error(port.NotFound) -> Error(MissingBlob)
           Error(error) -> Error(Backend(error))
         }
+      }
       _ -> Ok(Nil)
     }
   })
@@ -436,16 +450,47 @@ fn delete_committed_blobs(storage: Storage, vault: String, mutations: List(Mutat
   })
 }
 
-pub fn compact(storage: Storage, vault: String, generation: String, snapshot_id: String) -> Result(Int, SyncError) {
-  use #(head, etag) <- result.try(read_generation(storage, vault, generation))
-  compact_head(storage, vault, snapshot_id, head, etag, False)
+fn append_error(conflict: Conflict) -> SyncError {
+  case conflict {
+    sync_state.BlobDeleting -> MissingBlob
+    other -> Conflict(other)
+  }
 }
 
-pub fn compact_if_due(storage: Storage, vault: String, snapshot_id: String) -> Result(Int, SyncError) {
+@external(erlang, "droppass_remote_clock", "unix_seconds_ceil")
+fn unix_seconds_ceil() -> Int
+
+pub fn compact(storage: Storage, vault: String, generation: String, snapshot_id: String, grace: Int) {
+  compact_with_clock(storage, vault, generation, snapshot_id, unix_seconds(), unix_seconds_ceil, grace)
+}
+
+pub fn compact_at(storage: Storage, vault: String, generation: String, snapshot_id: String,
+  now: Int, grace: Int) {
+  compact_with_clock(storage, vault, generation, snapshot_id, now, fn() { now }, grace)
+}
+
+fn compact_with_clock(storage: Storage, vault: String, generation: String, snapshot_id: String,
+  now: Int, ceiling: fn() -> Int, grace: Int) -> Result(#(Int, Option(Int)), SyncError) {
+  use #(head, etag) <- result.try(read_generation(storage, vault, generation))
+  use delay <- result.map(compact_head(storage, vault, snapshot_id, head, etag, False, now, ceiling, grace))
+  #(head.state.sequence, delay)
+}
+
+pub fn maintain(storage: Storage, vault: String, snapshot_id: String, grace: Int) {
+  maintain_with_clock(storage, vault, snapshot_id, unix_seconds(), unix_seconds_ceil, grace)
+}
+
+pub fn maintain_at(storage: Storage, vault: String, snapshot_id: String, now: Int, grace: Int) {
+  maintain_with_clock(storage, vault, snapshot_id, now, fn() { now }, grace)
+}
+
+fn maintain_with_clock(storage: Storage, vault: String, snapshot_id: String, now: Int,
+  ceiling: fn() -> Int, grace: Int) -> Result(Option(Int), SyncError) {
   use #(head, etag) <- result.try(read_head(storage, vault))
-  case sync_state.snapshot_due(head.state) {
-    True -> compact_head(storage, vault, snapshot_id, head, etag, True)
-    False -> Ok(head.state.sequence)
+  let awaiting = sync_state.has_awaiting_snapshot_blobs(head.state)
+  case awaiting || sync_state.snapshot_due(head.state) {
+    True -> compact_head(storage, vault, snapshot_id, head, etag, !awaiting, now, ceiling, grace)
+    False -> reclaim_due_blobs_at(storage, vault, head, etag, now)
   }
 }
 
@@ -480,8 +525,8 @@ fn collect(records: List(sync_codec.SnapshotRecord), wanted: dict.Dict(sync_stat
 
 fn compact_head(
   storage: Storage, vault: String, snapshot_id: String, head: VaultHead,
-  etag: String, only_if_smaller: Bool,
-) -> Result(Int, SyncError) {
+  etag: String, only_if_smaller: Bool, now: Int, ceiling: fn() -> Int, grace: Int,
+) -> Result(Option(Int), SyncError) {
   let sequence = head.state.sequence
   let objects = object_namespace(vault, head.generation)
   use #(through, previous) <- result.try(case head.state.snapshot {
@@ -519,15 +564,29 @@ fn compact_head(
     None -> 0
   }
   case only_if_smaller && encoded_bytes >= previous_bytes + head.state.replay_bytes {
-    True -> Ok(sequence)
-    False -> publish_snapshot(storage, vault, snapshot_id, head, etag, object, encoded_bytes)
+    True -> reclaim_due_blobs_at(storage, vault, head, etag, now)
+    False -> {
+      // Earlier head formats omitted digests. Only matched snapshot winners
+      // may supply them, before deciding which references are still live.
+      let records = list.fold(entries, head.state.records, fn(records, entry) {
+        case entry.mutation {
+          sync_state.Put(key, _, sync_state.BlobObject(digest)) -> {
+            let assert Ok(rev) = dict.get(records, key)
+            dict.insert(records, key, sync_state.Revision(..rev, digest: Some(digest)))
+          }
+          _ -> records
+        }
+      })
+      let state = sync_state.Head(..head.state, records:)
+      publish_snapshot(storage, vault, snapshot_id, VaultHead(..head, state:), etag, object, encoded_bytes, now, ceiling, grace)
+    }
   }
 }
 
 fn publish_snapshot(
   storage: Storage, vault: String, snapshot_id: String, head: VaultHead,
-  etag: String, object: BitArray, encoded_bytes: Int,
-) -> Result(Int, SyncError) {
+  etag: String, object: BitArray, encoded_bytes: Int, now: Int, ceiling: fn() -> Int, grace: Int,
+) -> Result(Option(Int), SyncError) {
   let sequence = head.state.sequence
   let objects = object_namespace(vault, head.generation)
   let path = snapshot_path(objects, snapshot_id)
@@ -550,9 +609,24 @@ fn publish_snapshot(
       replay_bytes: 0,
       pending_tombstone_cleanup: pending,
     )
-  case publish(storage, vault, etag, VaultHead(..head, state:)) {
-    Ok(_) -> Ok(sequence)
+  // Round the grace start up immediately before publication. Eligibility
+  // uses floor seconds, so a second boundary cannot shorten the grace.
+  let blocked = reserved_log(storage, objects, state, now)
+  let updated = VaultHead(..head, state: advance_retired(state, now, Some(ceiling() + grace), blocked))
+  case publish(storage, vault, etag, updated) {
+    Ok(new_etag) -> {
+      use delay <- result.map(sweep_deleting_blobs(storage, vault, updated, new_etag, now))
+      case blocked {
+        True -> Some(blob_reclaim_retry_seconds)
+        False -> delay
+      }
+    }
+    Error(Backend(port.PreconditionFailed)) -> {
+      let _ = storage.delete(path)
+      Error(Backend(port.PreconditionFailed))
+    }
     Error(error) -> {
+      // An ambiguous response can hide a successful pointer publication.
       clean_retired_object(storage, vault, head.generation, path)
       Error(error)
     }
@@ -564,9 +638,8 @@ fn publish(
   vault: String,
   etag: String,
   head: VaultHead,
-) -> Result(Nil, SyncError) {
+) -> Result(String, SyncError) {
   storage.put_if_match(head_path(vault), etag, sync_codec.encode_head(head))
-  |> result.map(fn(_) { Nil })
   |> result.map_error(Backend)
 }
 
@@ -580,4 +653,99 @@ fn log_path(vault: String, sequence: Int) -> String {
 
 pub fn snapshot_path(vault: String, snapshot: String) -> String {
   "vaults/" <> vault <> "/snapshot/" <> snapshot
+}
+
+// A writer can have reserved a slot before the snapshot started grace.
+// Defer on an occupied slot or an indeterminate stat, even for manual compact.
+fn reserved_log(storage: Storage, objects: String, state: Head, now: Int) -> Bool {
+  case sync_state.next_reclaim_at(state) {
+    Some(at) if at <= now ->
+      storage.stat(log_path(objects, state.sequence + 1)) != Error(port.NotFound)
+    _ -> False
+  }
+}
+
+// A deadline is supplied only in the CAS that publishes a covering snapshot.
+fn advance_retired(state: Head, now: Int, deadline: Option(Int), blocked: Bool) -> Head {
+  let live = sync_state.live_blob_digests(state.records)
+  let retired_blobs = dict.fold(state.retired_blobs, dict.new(), fn(acc, ref, phase) {
+    case dict.has_key(live, ref) || dict.has_key(state.tombstones, ref.item) {
+      True -> acc
+      False -> {
+        let next = case phase, deadline {
+          AwaitingSnapshot(seq), Some(at) if seq <= state.sequence -> ReclaimAfter(at)
+          ReclaimAfter(at), _ if at <= now && !blocked -> Deleting
+          _, _ -> phase
+        }
+        dict.insert(acc, ref, next)
+      }
+    }
+  })
+  sync_state.Head(..state, retired_blobs:)
+}
+
+pub fn reclaim_due_blobs_at(storage: Storage, vault: String, head: VaultHead,
+  etag: String, now: Int) -> Result(Option(Int), SyncError) {
+  case sync_state.has_due_reclaim(head.state, now) {
+    False -> Ok(next_delay(head.state, now))
+    True -> {
+      let objects = object_namespace(vault, head.generation)
+      case reserved_log(storage, objects, head.state, now) {
+        True -> Ok(Some(blob_reclaim_retry_seconds))
+        False -> {
+          let updated = VaultHead(..head, state: advance_retired(head.state, now, None, False))
+          use new_etag <- result.try(publish(storage, vault, etag, updated))
+          sweep_deleting_blobs(storage, vault, updated, new_etag, now)
+        }
+      }
+    }
+  }
+}
+
+fn next_delay(state: Head, now: Int) -> Option(Int) {
+  case list.contains(dict.values(state.retired_blobs), Deleting), sync_state.next_reclaim_at(state) {
+    True, _ -> Some(blob_reclaim_retry_seconds)
+    False, Some(at) -> Some(int.max(1, at - now))
+    False, None -> None
+  }
+}
+
+fn sweep_deleting_blobs(storage: Storage, vault: String, head: VaultHead, etag: String, now: Int) {
+  let objects = object_namespace(vault, head.generation)
+  let removed = dict.filter(head.state.retired_blobs, fn(ref, phase) {
+    case phase {
+      Deleting -> case storage.delete(sync_blob_store.object_path(objects, ref.item, ref.digest)) {
+        Ok(_) | Error(port.NotFound) -> True
+        Error(_) -> False
+      }
+      _ -> False
+    }
+  })
+  clear_deleting(storage, vault, head, etag, removed, now, reclaim_cas_retries)
+}
+
+fn clear_deleting(storage: Storage, vault: String, head: VaultHead, etag: String,
+  removed: dict.Dict(sync_state.BlobRef, sync_state.RetiredBlob), now: Int, attempts: Int)
+  -> Result(Option(Int), SyncError) {
+  let retired_blobs = dict.fold(removed, head.state.retired_blobs, fn(acc, ref, _) {
+    case dict.get(acc, ref) {
+      Ok(Deleting) -> dict.delete(acc, ref)
+      _ -> acc
+    }
+  })
+  case dict.size(retired_blobs) == dict.size(head.state.retired_blobs) {
+    True -> Ok(next_delay(head.state, now))
+    False -> {
+      let state = sync_state.Head(..head.state, retired_blobs:)
+      case publish(storage, vault, etag, VaultHead(..head, state:)) {
+        Ok(_) -> Ok(next_delay(state, now))
+        Error(Backend(port.PreconditionFailed)) if attempts > 1 -> {
+          use #(latest, tag) <- result.try(read_generation(storage, vault, head.generation))
+          clear_deleting(storage, vault, latest, tag, removed, now, attempts - 1)
+        }
+        Error(Backend(_)) -> Ok(Some(blob_reclaim_retry_seconds))
+        Error(error) -> Error(error)
+      }
+    }
+  }
 }

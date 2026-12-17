@@ -2,6 +2,7 @@ import droppass/blob_http
 import droppass/remote_relay
 import droppass/sync_events
 import droppass/sync_http
+import droppass/sync_store
 import droppass/sync_compaction
 import droppass/web_http
 import envoy
@@ -33,6 +34,13 @@ fn init() -> Result(Nil, String) {
     Ok("s3://" <> spec) -> s3.from_env(spec)
     _ -> Error("DROPPASS_STORAGE must be s3://bucket[/prefix]")
   })
+  use grace <- result.try(case envoy.get("DROPPASS_BLOB_RECLAIM_GRACE_SECONDS") {
+    Error(_) -> Ok(sync_store.blob_reclaim_grace_seconds)
+    Ok(raw) -> case int.parse(raw) {
+      Ok(seconds) if seconds >= 0 -> Ok(seconds)
+      _ -> Error("invalid DROPPASS_BLOB_RECLAIM_GRACE_SECONDS")
+    }
+  })
   let bind = envoy.get("DROPPASS_BIND") |> result.unwrap("127.0.0.1")
   use port_number <- result.try(
     case envoy.get("DROPPASS_PORT") |> result.unwrap("8080") |> int.parse {
@@ -59,10 +67,10 @@ fn init() -> Result(Nil, String) {
     case request.path_segments(req) {
       ["v1", "vaults", vault, "approvals", id, action] ->
         remote_relay.handle(req, storage, vault, id, action, bus)
-      _ -> sync_http.handle(req, storage, fn(vault, generation, head, due) {
+      _ -> sync_http.handle(req, storage, grace, fn(vault, generation, head, due) {
         sync_events.publish(bus, vault, generation, head)
         case due {
-          True -> sync_compaction.request(storage, vault)
+          True -> sync_compaction.request(storage, vault, grace)
           False -> Nil
         }
       }, fn(vault, generation) { sync_events.disconnect(bus, vault, generation) })

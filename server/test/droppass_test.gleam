@@ -2,7 +2,10 @@ import droppass/json_http
 import droppass/sync_codec
 import droppass/sync_events.{Created, Duplicate, Local, RateLimited}
 import droppass/sync_http
-import droppass/sync_state
+import droppass/sync_state.{
+  type Head, AwaitingSnapshot, Blob, BlobObject, BlobRef, Candidate, Delete,
+  Deleting, Inline, Metadata, Put, ReclaimAfter,
+}
 import droppass/sync_store
 import gleam/bit_array
 import gleam/dict
@@ -12,8 +15,9 @@ import gleam/http/response
 import gleam/int
 import gleam/io
 import gleam/list
-import gleam/option.{None}
+import gleam/option.{None, Some}
 import gleam/otp/actor
+import gleam/result
 import gleam/string
 import open_loop/storage/port
 
@@ -23,6 +27,11 @@ pub fn main() {
   storage_errors()
   cleanup_codec()
   concurrent_checkpoints()
+  scheduled_checkpoints()
+  blob_lifecycle()
+  concurrent_sweep()
+  reserved_revival()
+  legacy_blob()
 }
 
 fn control_limits() {
@@ -147,4 +156,256 @@ fn pending_limit() {
   let assert Ok(Duplicate) = put("a", "1")
   let assert Ok(Created) = put("a", "17")
   io.println("pending_limit OK")
+}
+
+@external(erlang, "droppass_compaction_ffi", "schedule")
+fn schedule(vault: String, delay: Int, work: fn() -> Nil) -> Nil
+
+fn scheduled_checkpoints() {
+  let events = process.new_subject()
+  schedule("timer", 60, fn() { process.send(events, "cancelled") })
+  schedule("timer", 20, fn() { process.send(events, "first") })
+  schedule("timer", 70, fn() { process.send(events, "later") })
+  let assert Error(_) = process.receive(events, 0)
+  let assert Ok("first") = process.receive(events, 1000)
+  let assert Error(_) = process.receive(events, 80)
+  io.println("scheduled_checkpoints OK")
+}
+
+// A local mailbox holds a single in-memory object map for synchronous calls.
+// Each conditional write checks the actual ETag supplied by the store.
+fn fixture() -> port.Storage {
+  let cell = process.new_subject()
+  process.send(cell, #(0, dict.new()))
+  let read = fn(path) {
+    let assert Ok(pair) = process.receive(cell, 0)
+    process.send(cell, pair)
+    dict.get(pair.1, path) |> result.replace_error(port.NotFound)
+  }
+  port.new(
+    mode: "test",
+    list: fn(_) { Ok([]) },
+    read: read,
+    write: fn(path, condition, bytes) {
+      let current = case read(path) {
+        Ok(obj) -> port.Match(obj.etag)
+        Error(_) -> port.Absent
+      }
+      case current == condition {
+        False -> Error(port.PreconditionFailed)
+        True -> {
+          let assert Ok(#(n, objects)) = process.receive(cell, 0)
+          let tag = int.to_string(n + 1)
+          process.send(cell, #(
+            n + 1,
+            dict.insert(objects, path, port.StoredObject(bytes, tag)),
+          ))
+          Ok(tag)
+        }
+      }
+    },
+    delete: fn(path) {
+      let assert Ok(#(n, objects)) = process.receive(cell, 0)
+      process.send(cell, #(n, dict.delete(objects, path)))
+      Ok(Nil)
+    },
+    stat: fn(path) { read(path) |> result.replace(Nil) },
+    upload: fn(_, _, _, _) { panic },
+    download: fn(_) { panic },
+    test_connection: fn() { panic },
+  )
+}
+
+fn state(storage: port.Storage) {
+  let assert Ok(#(head, _)) = sync_store.read_head(storage, "v")
+  head.state
+}
+
+fn link(item: String, timestamp: Int, digest: String) {
+  Put(Blob(item, "field"), timestamp, BlobObject(digest))
+}
+
+fn setup() {
+  let storage = fixture()
+  let id = string.repeat("a", 32)
+  let old = string.repeat("b", 64)
+  let new = string.repeat("c", 64)
+  let objects = "vaults/v/objects/" <> id
+  let path = objects <> "/blob/" <> id <> "/"
+  let head = sync_codec.VaultHead(sync_state.empty(), <<>>, <<0:256>>, id)
+  let assert Ok(_) =
+    storage.put_if_none_match("vaults/v/head", sync_codec.encode_head(head))
+  let assert Ok(_) = storage.put_if_none_match(path <> old, <<1>>)
+  let assert Ok(_) = storage.put_if_none_match(path <> new, <<2>>)
+  let assert Ok(_) = append(storage, id, 0, link(id, 1, old))
+  #(storage, id, old, new, path, objects)
+}
+
+fn append(
+  storage: port.Storage,
+  id: String,
+  after: Int,
+  mutation: sync_state.Mutation,
+) {
+  sync_store.append(
+    storage,
+    "v",
+    id,
+    after,
+    int.to_string(after),
+    [mutation],
+    fn(_, _) { Nil },
+  )
+}
+
+fn apply(head: Head, mutation: sync_state.Mutation) {
+  let assert Ok(next) =
+    sync_state.append(
+      head,
+      Candidate(head.sequence, head.last_operation, "next", [mutation]),
+      1,
+    )
+  next
+}
+
+fn blob_lifecycle() {
+  let #(storage, id, old, new, path, objects) = setup()
+  let ref = BlobRef(id, old)
+  let shared =
+    apply(state(storage), Put(Blob(id, "second"), 2, BlobObject(old)))
+  let assert 0 = dict.size(apply(shared, link(id, 3, new)).retired_blobs)
+  let assert Ok(_) = append(storage, id, 1, link(id, 2, new))
+  let marked = state(storage)
+  let assert Ok(AwaitingSnapshot(2)) = dict.get(marked.retired_blobs, ref)
+  let assert False =
+    dict.has_key(apply(marked, link(id, 3, old)).retired_blobs, ref)
+  let deleted = apply(marked, Delete(id))
+  let assert 0 = dict.size(deleted.retired_blobs)
+  let assert True = dict.has_key(deleted.pending_tombstone_cleanup, id)
+
+  let reject =
+    port.Storage(..storage, put_if_match: fn(_, _, _) {
+      Error(port.PreconditionFailed)
+    })
+  let assert Error(sync_store.Backend(port.PreconditionFailed)) =
+    sync_store.compact_at(reject, "v", id, "lost", 100, 300)
+  let assert Error(port.NotFound) = storage.stat(objects <> "/snapshot/lost")
+  let assert Ok(Some(300)) = sync_store.maintain_at(storage, "v", "s", 100, 300)
+  let waiting = state(storage)
+  let assert Ok(ReclaimAfter(400)) = dict.get(waiting.retired_blobs, ref)
+  let assert Ok(Some(1)) =
+    sync_store.maintain_at(storage, "v", "unused", 399, 300)
+  let assert Error(sync_store.Backend(port.PreconditionFailed)) =
+    sync_store.maintain_at(reject, "v", "unused", 400, 300)
+  let assert Ok(_) = storage.stat(path <> old)
+  let assert True = state(storage) == waiting
+
+  let failing =
+    port.Storage(..storage, delete: fn(key) {
+      let assert True = key == path <> old
+      let assert Ok(Deleting) = dict.get(state(storage).retired_blobs, ref)
+      Error(port.ConnectionFailed("transient"))
+    })
+  let assert Ok(Some(30)) =
+    sync_store.maintain_at(failing, "v", "unused", 400, 300)
+  let assert Ok(Deleting) = dict.get(state(storage).retired_blobs, ref)
+  let assert Error(sync_store.MissingBlob) =
+    append(storage, id, 2, link(id, 4, old))
+  let assert Ok(None) = sync_store.maintain_at(storage, "v", "unused", 430, 300)
+  let assert Error(port.NotFound) = storage.stat(path <> old)
+  let assert Ok(_) = storage.stat(path <> new)
+  let assert 0 = dict.size(state(storage).retired_blobs)
+  let assert True = state(storage).snapshot == waiting.snapshot
+
+  // Losing updates also remain in the log until a covering checkpoint.
+  let assert Ok(_) = storage.put_if_none_match(path <> old, <<1>>)
+  let assert Ok(_) = append(storage, id, 2, link(id, 0, old))
+  let assert Ok(AwaitingSnapshot(3)) =
+    dict.get(state(storage).retired_blobs, ref)
+  let assert Ok(Some(300)) =
+    sync_store.maintain_at(storage, "v", "s2", 500, 300)
+  let assert Ok(None) = sync_store.maintain_at(storage, "v", "unused", 800, 300)
+  let assert Error(port.NotFound) = storage.stat(path <> old)
+  let assert Ok(_) = storage.stat(path <> new)
+  io.println("blob_lifecycle OK")
+}
+
+fn reserved_revival() {
+  let #(storage, id, old, new, path, objects) = setup()
+  let assert Ok(_) = append(storage, id, 1, link(id, 2, new))
+  let restore = link(id, 3, old)
+  let reserved =
+    Candidate(2, state(storage).last_operation, "reserved", [restore])
+  let assert Ok(_) = sync_store.compact_at(storage, "v", id, "s", 100, 300)
+  let assert Error(sync_store.MissingBlob) = append(storage, id, 2, restore)
+  let slot = objects <> "/log/3"
+  let assert Error(port.NotFound) = storage.stat(slot)
+  let assert Ok(_) =
+    storage.put_if_none_match(slot, sync_codec.stored_candidate(reserved, id))
+  let assert Ok(Some(30)) =
+    sync_store.maintain_at(storage, "v", "unused", 400, 300)
+  let assert Ok(#(2, Some(30))) =
+    sync_store.compact_at(storage, "v", id, "s2", 400, 300)
+  let assert Ok(ReclaimAfter(400)) =
+    dict.get(state(storage).retired_blobs, BlobRef(id, old))
+  let assert Ok(_) = storage.stat(path <> old)
+  let assert Ok(sync_store.Appended(4, 4)) =
+    append(storage, id, 2, Put(Metadata(id), 4, Inline(<<0>>)))
+  let assert False =
+    dict.has_key(state(storage).retired_blobs, BlobRef(id, old))
+  let assert Ok(rev) = dict.get(state(storage).records, Blob(id, "field"))
+  let assert True = rev.digest == Some(old)
+  io.println("reserved_revival OK")
+}
+
+fn legacy_blob() {
+  let #(storage, id, old, _, _, _) = setup()
+  let assert Ok(raw) = storage.read_object("vaults/v/head")
+  let assert Ok(text) = bit_array.to_string(raw.bytes)
+  let legacy =
+    text
+    |> string.replace(",\"digest\":\"" <> old <> "\"", "")
+    |> string.replace("\"retired_blobs\":[],", "")
+  let assert False =
+    string.contains(legacy, "digest")
+    || string.contains(legacy, "retired_blobs")
+  let assert Ok(_) =
+    storage.put_if_match(
+      "vaults/v/head",
+      raw.etag,
+      bit_array.from_string(legacy),
+    )
+  let assert Ok(before) = dict.get(state(storage).records, Blob(id, "field"))
+  let assert None = before.digest
+  let assert Ok(_) = sync_store.compact_at(storage, "v", id, "s", 100, 300)
+  let assert Ok(after) = dict.get(state(storage).records, Blob(id, "field"))
+  let assert True = after.digest == Some(old)
+  io.println("legacy_blob OK")
+}
+
+// Force a competing publication between the S3 DELETE and cleanup CAS.
+// The retry must keep the winning publication without repeating the DELETE.
+fn concurrent_sweep() {
+  let #(storage, id, old, new, path, _) = setup()
+  let assert Ok(_) = append(storage, id, 1, link(id, 2, new))
+  let assert Ok(Some(300)) = sync_store.maintain_at(storage, "v", "s", 100, 300)
+  let assert Ok(Some(1)) =
+    sync_store.maintain_at(storage, "v", "unused", 399, 300)
+  let assert Ok(_) = storage.stat(path <> old)
+  let racing =
+    port.Storage(..storage, delete: fn(key) {
+      let assert True = key == path <> old
+      let assert Ok(Deleting) =
+        dict.get(state(storage).retired_blobs, BlobRef(id, old))
+      let assert Ok(_) = storage.stat(key)
+      let assert Ok(_) = storage.delete(key)
+      let assert Ok(_) =
+        append(storage, id, 2, Put(Metadata(id), 3, Inline(<<0>>)))
+      Ok(Nil)
+    })
+  let assert Ok(None) = sync_store.maintain_at(racing, "v", "unused", 400, 300)
+  let assert Error(port.NotFound) = storage.stat(path <> old)
+  let assert 3 = state(storage).sequence
+  let assert 0 = dict.size(state(storage).retired_blobs)
+  io.println("concurrent_sweep OK")
 }
