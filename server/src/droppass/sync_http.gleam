@@ -2,6 +2,7 @@ import droppass/bootstrap
 import droppass/json_http.{type Response, error, reply}
 import droppass/sync_blob_store
 import droppass/sync_codec.{type VaultHead}
+import droppass/sync_compaction
 import droppass/sync_state
 import droppass/sync_store
 import gleam/bit_array
@@ -24,6 +25,7 @@ const bootstrap_max_bytes = 16_384
 pub fn handle(
   req: request.Request(mist.Connection),
   storage: Storage,
+  grace: Int,
   publish: fn(String, String, Int, Bool) -> Nil,
   disconnect: fn(String, String) -> Nil,
 ) -> Response {
@@ -60,7 +62,7 @@ pub fn handle(
     _, ["v1", "vaults", vault, action] ->
       with_vault_id(vault, fn() {
         case authorize_head(req, storage, vault) {
-          Ok(head) -> authorized(req, storage, vault, head.generation, action, publish)
+          Ok(head) -> authorized(req, storage, vault, head, grace, action, publish)
           Error(resp) -> resp
         }
       })
@@ -183,10 +185,12 @@ fn authorized(
   req: request.Request(mist.Connection),
   storage: Storage,
   vault: String,
-  generation: String,
+  head: VaultHead,
+  grace: Int,
   action: String,
   publish: fn(String, String, Int, Bool) -> Nil,
 ) -> Response {
+  let generation = head.generation
   case req.method, action {
     Post, "append" ->
       with_body(req, append_decoder(), fn(request) {
@@ -219,6 +223,10 @@ fn authorized(
         }
       })
     Get, "pull" -> {
+      case sync_state.has_due_reclaim(head.state, sync_store.unix_seconds()) {
+        True -> sync_compaction.request(storage, vault, grace)
+        False -> Nil
+      }
       let after =
         list.key_find(result.unwrap(request.get_query(req), []), "after") |> result.try(int.parse)
       case after {
@@ -250,9 +258,11 @@ fn authorized(
         case valid_id(snapshot) {
           False -> error(400, "invalid_snapshot_id")
           True ->
-            case sync_store.compact(storage, vault, generation, snapshot) {
-              Ok(through) ->
+            case sync_store.compact(storage, vault, generation, snapshot, grace) {
+              Ok(#(through, delay)) -> {
+                sync_compaction.wake_after(storage, vault, grace, delay)
                 reply(200, json.object([#("through", json.int(through))]))
+              }
               Error(error) -> sync_error(error)
             }
         }

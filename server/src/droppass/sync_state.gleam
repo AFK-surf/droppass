@@ -23,8 +23,18 @@ pub type Mutation {
   Delete(item: String)
 }
 
+pub type BlobRef {
+  BlobRef(item: String, digest: String)
+}
+
+pub type RetiredBlob {
+  AwaitingSnapshot(sequence: Int)
+  ReclaimAfter(unix_seconds: Int)
+  Deleting
+}
+
 pub type Revision {
-  Revision(timestamp: Int, operation: String, sequence: Int)
+  Revision(timestamp: Int, operation: String, sequence: Int, digest: Option(String))
 }
 
 pub type Snapshot {
@@ -40,6 +50,7 @@ pub type Head {
     records: Dict(RecordKey, Revision),
     tombstones: Dict(String, Int),
     pending_tombstone_cleanup: Dict(String, Nil),
+    retired_blobs: Dict(BlobRef, RetiredBlob),
   )
 }
 
@@ -57,10 +68,11 @@ pub type Conflict {
   Tombstoned(String)
   EmptyOperation
   DuplicateMutation
+  BlobDeleting
 }
 
 pub fn empty() -> Head {
-  Head(0, None, None, 0, dict.new(), dict.new(), dict.new())
+  Head(0, None, None, 0, dict.new(), dict.new(), dict.new(), dict.new())
 }
 
 pub fn snapshot_due(head: Head) -> Bool {
@@ -129,25 +141,51 @@ fn apply_mutations(
   deletes: Dict(String, Nil),
 ) -> Result(Head, Conflict) {
   case mutations {
-    [] -> Ok(head)
-    [Put(key, timestamp, _), ..rest] -> {
+    [] -> {
+      // Resolve shared digests against the final winners once per batch.
+      case dict.size(head.retired_blobs) {
+        0 -> Ok(head)
+        _ -> {
+          let live = live_blob_digests(head.records)
+          Ok(Head(..head, retired_blobs: dict.filter(head.retired_blobs, fn(ref, _) {
+            !dict.has_key(live, ref)
+          })))
+        }
+      }
+    }
+    [Put(key, timestamp, payload), ..rest] -> {
       let item = item_id(key)
       case dict.has_key(head.tombstones, item), dict.has_key(puts, key) {
         True, _ -> Error(Tombstoned(item))
         _, True -> Error(DuplicateMutation)
         False, False -> {
-          let revision = Revision(timestamp, operation, head.sequence)
-          let records = case dict.get(head.records, key) {
+          let digest = case payload {
+            Inline(_) -> None
+            BlobObject(value) -> Some(value)
+          }
+          use _ <- result.try(case digest {
+            Some(value) -> case dict.get(head.retired_blobs, BlobRef(item, value)) {
+              Ok(Deleting) -> Error(BlobDeleting)
+              _ -> Ok(Nil)
+            }
+            None -> Ok(Nil)
+          })
+          let revision = Revision(timestamp, operation, head.sequence, digest)
+          let #(records, loser) = case dict.get(head.records, key) {
             Ok(previous) ->
               case wins(revision, previous) {
-                True -> dict.insert(head.records, key, revision)
-                False -> head.records
+                True -> #(dict.insert(head.records, key, revision), previous.digest)
+                False -> #(head.records, digest)
               }
-            Error(_) -> dict.insert(head.records, key, revision)
+            Error(_) -> #(dict.insert(head.records, key, revision), None)
+          }
+          let retired_blobs = case loser {
+            None -> head.retired_blobs
+            Some(value) -> dict.insert(head.retired_blobs, BlobRef(item, value), AwaitingSnapshot(head.sequence))
           }
           apply_mutations(
             rest,
-            Head(..head, records:),
+            Head(..head, records:, retired_blobs:),
             operation,
             dict.insert(puts, key, Nil),
             deletes,
@@ -165,6 +203,7 @@ fn apply_mutations(
           apply_mutations(
             rest,
             Head(..head, records:, tombstones:,
+              retired_blobs: dict.filter(head.retired_blobs, fn(ref, _) { ref.item != item }),
               pending_tombstone_cleanup: dict.insert(head.pending_tombstone_cleanup, item, Nil)),
             operation,
             puts,
@@ -187,4 +226,46 @@ fn wins(candidate: Revision, current: Revision) -> Bool {
     False -> candidate.timestamp > current.timestamp
     True -> string.compare(candidate.operation, current.operation) == order.Gt
   }
+}
+
+pub fn live_blob_digests(records: Dict(RecordKey, Revision)) -> Dict(BlobRef, Nil) {
+  dict.fold(records, dict.new(), fn(live, key, revision) {
+    case key, revision.digest {
+      Blob(item, _), Some(value) -> dict.insert(live, BlobRef(item, value), Nil)
+      _, _ -> live
+    }
+  })
+}
+
+pub fn has_awaiting_snapshot_blobs(head: Head) -> Bool {
+  list.any(dict.values(head.retired_blobs), fn(state) {
+    case state {
+      AwaitingSnapshot(_) -> True
+      _ -> False
+    }
+  })
+}
+
+pub fn has_due_reclaim(head: Head, now: Int) -> Bool {
+  list.any(dict.values(head.retired_blobs), fn(state) {
+    case state {
+      Deleting -> True
+      ReclaimAfter(at) -> at <= now
+      _ -> False
+    }
+  })
+}
+
+pub fn next_reclaim_at(head: Head) -> Option(Int) {
+  dict.fold(head.retired_blobs, None, fn(next, _, state) {
+    case state, next {
+      ReclaimAfter(at), Some(t) if t <= at -> next
+      ReclaimAfter(at), _ -> Some(at)
+      _, _ -> next
+    }
+  })
+}
+
+pub fn maintenance_due(head: Head) -> Bool {
+  snapshot_due(head) || dict.size(head.retired_blobs) > 0
 }

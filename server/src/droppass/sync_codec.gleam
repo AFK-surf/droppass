@@ -1,6 +1,8 @@
 //// Shared JSON wire and durable object formats for sync protocol version 1.
 
+import droppass/sync_blob_store
 import droppass/sync_state.{
+  type BlobRef, type RetiredBlob, BlobRef, AwaitingSnapshot, ReclaimAfter, Deleting,
   type Candidate, type Head, type Mutation, type RecordKey, type Revision,
   type Snapshot, Blob, BlobObject, Candidate, Delete, Head, Inline, Metadata, Put, Revision,
   Snapshot,
@@ -92,6 +94,7 @@ pub fn encode_head(head: VaultHead) -> BitArray {
     #("snapshot", nullable(state.snapshot, encode_snapshot)),
     #("replay_bytes", json.int(state.replay_bytes)),
     #("records", json.array(dict.to_list(state.records), encode_revision)),
+    #("retired_blobs", json.array(dict.to_list(state.retired_blobs), encode_retired)),
     #("pending_tombstone_cleanup", json.array(dict.keys(state.pending_tombstone_cleanup), json.string)),
     #(
       "tombstones",
@@ -133,6 +136,7 @@ fn head_decoder() -> Decoder(VaultHead) {
     "tombstones",
     decode.dict(decode.string, decode.int),
   )
+  use retired <- decode.optional_field("retired_blobs", [], decode.list(retired_decoder()))
   use pending <- decode.optional_field("pending_tombstone_cleanup", [], decode.list(decode.string))
   let state =
     Head(
@@ -143,10 +147,16 @@ fn head_decoder() -> Decoder(VaultHead) {
       dict.from_list(records),
       tombstones,
       dict.from_list(list.map(pending, fn(item) { #(item, Nil) })),
+      dict.from_list(retired),
     )
   let decoded = VaultHead(state, bootstrap, verifier, generation)
   case
     profile == 1
+    && dict.size(state.retired_blobs) == list.length(retired)
+    && list.all(retired, fn(row) {
+      valid_generation(row.0.item) && sync_blob_store.valid_digest(row.0.digest)
+      && !dict.has_key(tombstones, row.0.item)
+    })
     && list.all(pending, fn(item) { valid_generation(item) && dict.has_key(tombstones, item) })
     && valid_generation(generation)
     && sequence >= 0
@@ -293,12 +303,17 @@ fn key_decoder() -> Decoder(RecordKey) {
 }
 
 fn encode_revision(entry: #(RecordKey, Revision)) -> Json {
-  let #(key, Revision(timestamp, operation, sequence)) = entry
+  let #(key, Revision(timestamp, operation, sequence, digest)) = entry
+  let extra = case digest {
+    None -> []
+    Some(d) -> [#("digest", json.string(d))]
+  }
   json.object([
     #("record", encode_key(key)),
     #("timestamp", json.int(timestamp)),
     #("operation", json.string(operation)),
     #("sequence", json.int(sequence)),
+    ..extra
   ])
 }
 
@@ -307,7 +322,41 @@ fn revision_decoder() -> Decoder(#(RecordKey, Revision)) {
   use timestamp <- decode.field("timestamp", decode.int)
   use operation <- decode.field("operation", decode.string)
   use sequence <- decode.field("sequence", decode.int)
-  decode.success(#(key, Revision(timestamp, operation, sequence)))
+  use digest <- decode.optional_field("digest", None, decode.optional(decode.string))
+  let row = #(key, Revision(timestamp, operation, sequence, digest))
+  case key, digest {
+    _, None -> decode.success(row)
+    Blob(_, _), Some(d) -> case sync_blob_store.valid_digest(d) {
+      True -> decode.success(row)
+      False -> decode.failure(row, "invalid digest")
+    }
+    Metadata(_), Some(_) -> decode.failure(row, "metadata cannot reference a blob")
+  }
+}
+
+fn encode_retired(row: #(BlobRef, RetiredBlob)) -> Json {
+  let #(ref, state) = row
+  let fields = case state {
+    AwaitingSnapshot(seq) -> [#("state", json.string("awaiting_snapshot")), #("sequence", json.int(seq))]
+    ReclaimAfter(at) -> [#("state", json.string("reclaim_after")), #("unix_seconds", json.int(at))]
+    Deleting -> [#("state", json.string("deleting"))]
+  }
+  json.object([#("item", json.string(ref.item)), #("digest", json.string(ref.digest)), ..fields])
+}
+
+fn retired_decoder() -> Decoder(#(BlobRef, RetiredBlob)) {
+  use item <- decode.field("item", decode.string)
+  use digest <- decode.field("digest", decode.string)
+  use state <- decode.field("state", decode.string)
+  use seq <- decode.optional_field("sequence", None, decode.optional(decode.int))
+  use at <- decode.optional_field("unix_seconds", None, decode.optional(decode.int))
+  let ref = BlobRef(item, digest)
+  case state, seq, at {
+    "awaiting_snapshot", Some(n), None if n >= 0 -> decode.success(#(ref, AwaitingSnapshot(n)))
+    "reclaim_after", None, Some(t) if t >= 0 -> decode.success(#(ref, ReclaimAfter(t)))
+    "deleting", None, None -> decode.success(#(ref, Deleting))
+    _, _, _ -> decode.failure(#(ref, Deleting), "invalid retired blob")
+  }
 }
 
 fn encode_snapshot(snapshot: Snapshot) -> Json {

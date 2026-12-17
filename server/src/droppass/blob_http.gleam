@@ -3,6 +3,7 @@
 
 import droppass/sync_blob_store
 import droppass/sync_http
+import droppass/sync_state
 import droppass/sync_store
 import gleam/bytes_tree
 import gleam/dict
@@ -56,7 +57,7 @@ fn dispatch(
             Error(_) -> error(400, "invalid_body")
             Ok(read) ->
               case storage.upload(path, length, digest, translate(read)) {
-                Ok(_) | Error(port.PreconditionFailed) -> confirm_upload(storage, vault, generation, item, path)
+                Ok(_) | Error(port.PreconditionFailed) -> confirm_upload(storage, vault, generation, item, digest, path)
                 Error(port.DigestMismatch) -> error(400, "digest_mismatch")
                 Error(port.InvalidBody) -> error(400, "invalid_body")
                 Error(_) -> error(503, "storage_unavailable")
@@ -86,12 +87,17 @@ fn translate(
   }
 }
 
-fn confirm_upload(storage: Storage, vault: String, generation: String, item: String, path: String) -> response.Response(mist.ResponseData) {
+fn confirm_upload(storage: Storage, vault: String, generation: String, item: String, digest: String, path: String) -> response.Response(mist.ResponseData) {
   case sync_store.read_head(storage, vault) {
     Ok(#(head, _)) if head.generation == generation ->
-      case dict.has_key(head.state.tombstones, item) {
-        False -> empty(204)
-        True -> {
+      case dict.has_key(head.state.tombstones, item),
+        dict.get(head.state.retired_blobs, sync_state.BlobRef(item, digest)) {
+        False, Ok(sync_state.Deleting) -> {
+          let _ = storage.delete(path)
+          error(503, "storage_unavailable")
+        }
+        False, _ -> empty(204)
+        True, _ -> {
           let _ = storage.delete(path)
           error(409, "tombstoned")
         }

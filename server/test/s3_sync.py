@@ -312,6 +312,7 @@ def scenario(command, minio_binary, directory, native_vault_repo=None, redis_url
             port = free_port()
             env = {
                 **os.environ,
+                "DROPPASS_BLOB_RECLAIM_GRACE_SECONDS": "1",
                 "DROPPASS_STORAGE": f"s3://{bucket}",
                 "DROPPASS_PORT": str(port),
                 "DROPPASS_BIND": "127.0.0.1",
@@ -553,6 +554,23 @@ def scenario(command, minio_binary, directory, native_vault_repo=None, redis_url
         data = wait_snapshot(lambda route: request(peer, automatic + route, token=token), 2)
         assert data["snapshot"]["records"][0]["sequence"] == 2
         print("S3 compacted two updates using the actual replay bytes", flush=True)
+
+        routes = []
+        for after, payload in enumerate((b"previous attachment", b"current attachment"), 2):
+            digest = sha256(payload).hexdigest()
+            route = f"/blob/{item}/{digest}"
+            routes.append(route)
+            assert request(peer, automatic + route, "PUT", payload, token)[0] == 204
+            update = operation(after, [link(item, field, after, digest)])
+            assert request(peer, automatic + "/append", "POST", update, token)[0] == 200
+        wait_snapshot(lambda route: request(peer, automatic + route, token=token), 4)
+        assert request(peer, automatic + routes[0], token=token) == (200, b"previous attachment")
+        auto_id = automatic.split("/")[-1]
+        generation = vault_generation(minio, bucket, auto_id)
+        wait_deleted_object(minio, bucket, f"vaults/{auto_id}/objects/{generation}{routes[0]}")
+        assert request(peer, automatic + routes[0], token=token)[0] == 404
+        assert request(peer, automatic + routes[1], token=token) == (200, b"current attachment")
+        print("S3 retired the replaced attachment after the snapshot grace period", flush=True)
 
         attachment = {}
         if large_blob:

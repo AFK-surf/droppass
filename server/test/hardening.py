@@ -110,7 +110,7 @@ def call(method, path, data=None, headers=None):
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
     try:
         auth = {} if path.endswith("/request") else {"Authorization": "Bearer " + token}
-        if data is not None:
+        if data is not None and not isinstance(data, bytes):
             data = json.dumps(data).encode()
         conn.request(method, path, data, {"Content-Type": "application/json", **auth, **(headers or {})})
         response = conn.getresponse()
@@ -379,6 +379,58 @@ def compact():
     append(0, large)
 
 
+def reclaim():
+    item, field = secrets.token_hex(16), secrets.token_hex(16)
+    prefix = f"vaults/{vault}/objects/{json.loads(objects[head_key])['generation']}"
+    routes = []
+    for after, data in enumerate((b"old", b"new"), 1):
+        digest = hashlib.sha256(data).hexdigest()
+        route = f"/blob/{item}/{digest}"
+        routes.append(route)
+        check("upload", call("PUT", root + route, data)[0], 204)
+        mutation = dict(record=dict(item=item, field=field), timestamp=after, blob=digest)
+        body = dict(after=after, operation=secrets.token_hex(16), mutations=[mutation])
+        check("link", call("POST", root + "/append", body)[0], 200)
+    for _ in range(3):
+        status = call("POST", root + "/compact", {"snapshot": secrets.token_hex(16)})[0]
+        if status != 409:
+            break
+    check("compact replacement", status, 200)
+    check("grace", call("GET", root + routes[0])[:2], (200, b"old"))
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        with lock:
+            if prefix + routes[0] not in objects and not json.loads(objects[head_key])["retired_blobs"]:
+                break
+        time.sleep(0.02)
+    check("idle reclaim", call("GET", root + routes[0])[0], 404)
+    assert prefix + routes[0] not in objects
+    check("sweep completed", json.loads(objects[head_key])["retired_blobs"], [])
+    check("winner", call("GET", root + routes[1])[:2], (200, b"new"))
+
+    # Model a restart after the delete fence was published.
+    with lock:
+        h = json.loads(objects[head_key])
+        old = routes[0].split("/")[-1]
+        h["retired_blobs"] = [dict(item=item, digest=old, state="deleting")]
+        objects[head_key] = json.dumps(h).encode()
+    status, raw, headers = call("PUT", root + routes[0], b"old")
+    check("fenced upload", (status, json.loads(raw), headers["Retry-After"]),
+          (503, {"error": "storage_unavailable"}, "1"))
+    assert prefix + routes[0] not in objects
+    objects[prefix + routes[0]] = b"old"
+    mutation = dict(record=dict(item=item, field=field), timestamp=4, blob=old)
+    body = dict(after=3, operation=secrets.token_hex(16), mutations=[mutation])
+    status, raw, _ = call("POST", root + "/append", body)
+    check("fenced append", (status, json.loads(raw)), (409, {"error": "missing_blob"}))
+    check("pull recovery", call("GET", root + "/pull?after=3")[0], 200)
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline and json.loads(objects[head_key])["retired_blobs"]:
+        time.sleep(0.02)
+    check("recovered", json.loads(objects[head_key])["retired_blobs"], [])
+    assert prefix + routes[0] not in objects
+
+
 def free_port():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -418,7 +470,7 @@ def run():
         threading.Thread(target=s3.serve_forever, daemon=True).start()
         Path(web, "index.html").write_bytes(b"asset")
         env = dict(os.environ, DROPPASS_STORAGE="s3://fixture", DROPPASS_PORT=str(port),
-                   DROPPASS_BIND="127.0.0.1", DROPPASS_WEB_ROOT=web,
+                   DROPPASS_BLOB_RECLAIM_GRACE_SECONDS="1", DROPPASS_BIND="127.0.0.1", DROPPASS_WEB_ROOT=web,
                    DROPPASS_S3_ENDPOINT=f"http://127.0.0.1:{s3.server_port}",
                    DROPPASS_S3_REGION="us-east-1", DROPPASS_S3_ACCESS_KEY_ID="fixture",
                    DROPPASS_S3_SECRET_ACCESS_KEY="fixture", DROPPASS_REDIS_URL=redis_url or "")
@@ -440,6 +492,7 @@ def run():
                 events()
                 approval_limit()
                 compact()
+                reclaim()
             finally:
                 if child.poll() is None:
                     child.terminate()

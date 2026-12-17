@@ -57,7 +57,7 @@ The local slice introduces no item-count quota or field-size preference. CBOR de
 | Name | Value | Location | Purpose |
 | --- | --- | --- | --- |
 | Service API and access | `/v1/vaults`, 32-byte bearer, canonical CBOR profile 3 | [sync_http.gleam](server/src/droppass/sync_http.gleam), [sync_wire.pion](apps/vault/src/sync_wire.pion) | Versions the sync API. Bootstrap must match the exact wire shape, path vault ID, the signing key SHA-256 prefix (16 bytes, lowercase hex), bounded Argon2id parameters, salt, nonce and authentication tag lengths. HKDF derives the bearer from the sync key and the vault ID. |
-| Automatic snapshot threshold | Compared using persisted encoded bytes. No segment-count threshold. | [sync_state.gleam](server/src/droppass/sync_state.gleam), [sync_store.gleam](server/src/droppass/sync_store.gleam) | Replaces the proposed 128-segment limit. The compactor wakes when the log bytes since the last checkpoint exceed that checkpoint’s size. It publishes only if a new snapshot reduces the bytes a new client must replay. |
+| Automatic snapshot threshold | Compared using persisted encoded bytes. No segment-count threshold. | [sync_state.gleam](server/src/droppass/sync_state.gleam), [sync_store.gleam](server/src/droppass/sync_store.gleam) | Replaces the proposed 128-segment limit. The compactor wakes when the log bytes since the last checkpoint exceed that checkpoint’s size. It publishes if the checkpoint reduces replay bytes or covers a pending blob retirement. |
 | Removed Wisp request cap | 8,000,000 bytes | [Wisp 2.2.2 connection defaults](https://github.com/gleam-wisp/wisp/blob/v2.2.2/src/wisp/internal.gleam) | Only append and compact accept JSON without a size cap. Registration accepts up to 16 KiB and approval request, response and receive each accept up to 64 KiB. The JSON API still decodes in memory. |
 | JSON request working buffer | 16 KiB | [json_http.gleam](server/src/droppass/json_http.gleam) | One maximum TLS record per read, consistent with the blob stream buffer. Independent of accepted document size. |
 | Individual log segment and blob object | No application file-size quota | [sync_http.gleam](server/src/droppass/sync_http.gleam), [blob_http.gleam](server/src/droppass/blob_http.gleam) | Removes the proposed 16 MiB segment limit. The journal holds encrypted metadata and digest references. Blob bytes stream separately and use the storage provider’s object contract. |
@@ -215,10 +215,13 @@ register. Repeated uses of the same setting in one file share a row.
 | `server/src/droppass/remote_relay.gleam` | `retry-after 1` | Allow a retry after one second since a reply can free capacity immediately. |
 | `server/src/droppass/remote_relay.gleam` | `approval_max_bytes 65_536` | Allow signed and encrypted approvals with JSON framing. |
 | `server/src/droppass/remote_relay.gleam` | `clock_skew_seconds 30` | Tolerate fast clients without extending the broker TTL. |
+| `server/src/droppass/sync_store.gleam` | `blob_reclaim_grace_seconds 300` | Allow readers of a previous head five minutes to fetch superseded blobs. Override with nonnegative `DROPPASS_BLOB_RECLAIM_GRACE_SECONDS` (1 second in integration tests). |
+| `server/src/droppass/sync_store.gleam` | `blob_reclaim_retry_seconds 30` | Back off on failed storage operations and reserved log slots. |
+| `server/src/droppass/sync_store.gleam` | `reclaim_cas_retries 5` | Bound conditional head writes to clear successful deletes during concurrent appends. |
 | `server/src/droppass_compaction_ffi.erl` | `MAX_CONCURRENT 4` | Bound background S3 work across vaults with one worker per active vault. |
 | `server/src/droppass/web_http.gleam` | `SHA-256 prefix 32 hex digits` | Strong validator for the exact static representation. |
 | `server/test/hardening.py` | `timeout 3` | Local HTTP and WebSocket test guard in seconds. |
-| `server/test/hardening.py` | `deadline 3` | Isolated Redis startup deadline in seconds. |
+| `server/test/hardening.py` | `deadline 3` | Isolated Redis startup and idle blob recovery deadlines in seconds. |
 | `server/test/hardening.py` | `deadline 10` | Local Mist startup deadline in seconds. |
 | `server/test/droppass_test.gleam` | `receive 20, 1000, 2000` | Millisecond guards for duplicate work, worker startup and worker release. |
 | `server/src/droppass/json_http.gleam` | `read_chunk_bytes 16_384` | One maximum TLS record per JSON input read. |
