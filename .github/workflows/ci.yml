@@ -16,12 +16,23 @@ env:
   PION_REV: 0fdfa5699427b3e9aaa39ac91f7d421e529d51b0
 
 jobs:
-  check:
+  ci:
     runs-on: ubuntu-24.04
     timeout-minutes: 3
+    services:
+      redis:
+        image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 5
     steps:
       - name: Record start
-        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+        run: |
+          echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         id: pion
@@ -51,8 +62,17 @@ jobs:
             ~/.cache/pion/git
           key: pion-cas-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-${{ hashFiles('pion.lock', '**/pion.toml', '**/*.pion', '**/*.c') }}
           restore-keys: pion-cas-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-
-      - name: Check constants register
-        run: python3 scripts/check-constants.py
+      - name: Check constants register and configure Pion
+        run: |
+          python3 scripts/check-constants.py
+          {
+            echo "PION_CACHE_DIR=$RUNNER_TEMP/droppass-pion-cas"
+            echo "PION_GIT_CACHE_DIR=$HOME/.cache/pion/git"
+            echo "PION_SRC=$PWD/.pion"
+            echo "PION_QBE=$PWD/.pion/out/qbe"
+            echo "PION_RT_LIB=$PWD/.pion/out/libpionrt.a"
+            echo "PIONC=$PWD/.pion/out/pionc2"
+          } >> "$GITHUB_ENV"
       - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1
         with:
           otp-version: '29.1.2'
@@ -60,115 +80,57 @@ jobs:
           rebar3-version: '3.27.0'
       - name: Test Gleam server
         working-directory: server
-        run: gleam test
+        run: gleam test && gleam build
       - name: Install native vault test dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libgtk-4-dev libepoxy-dev libsqlite3-dev
       - name: Validate core, native apps and browser entries
-        env:
-          PION_CACHE_DIR: ${{ runner.temp }}/droppass-pion-cas
         run: |
-          export PION_SRC="$PWD/.pion"
-          export PION_QBE="$PWD/.pion/out/qbe"
-          export PION_RT_LIB="$PWD/.pion/out/libpionrt.a"
-          .pion/out/pionc2 test packages/core
-          .pion/out/pionc2 test packages/vault_service
-          export PIONC="$PWD/.pion/out/pionc2"
-          "$PIONC" test apps/vault --filter storage
-          "$PIONC" test apps/vault --filter Codex
-          "$PIONC" test apps/vault --filter 'relative dates round'
+          "$PIONC" test packages/core
+          "$PIONC" test packages/vault_service
           python3 scripts/provider-validation-fixture.py
-          .pion/out/pionc2 check --target wasm32 packages/core
-          .pion/out/pionc2 test packages/local_ipc
-          .pion/out/pionc2 test apps/cli
-          .pion/out/pionc2 check apps/vault/shots
-          .pion/out/pionc2 check --target wasm32 apps/web
-          .pion/out/pionc2 test apps/web/crypto
-          .pion/out/pionc2 check --target wasm32 apps/web/crypto
-          .pion/out/pionc2 check --target wasm32 apps/web/shots
-          .pion/out/pionc2 check --target wasm32 website
-          .pion/out/pionc2 check scripts/release/signer
-          .pion/out/pionc2 check scripts/release/verifier
-          node --test apps/web/web/*.test.mjs
-          for module in apps/web/web/*.mjs scripts/web-*.mjs; do node --check "$module"; done
-      - name: Save Pion CAS (main pushes only)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: |
-            ${{ runner.temp }}/droppass-pion-cas
-            ~/.cache/pion/git
-          key: ${{ steps.pion-cas.outputs.cache-primary-key }}
-      - name: Report elapsed time
-        if: always()
-        run: |
-          elapsed=$(($(date +%s) - JOB_START_EPOCH))
-          echo "Elapsed: ${elapsed}s"
-          if [ "$elapsed" -gt 60 ]; then
-            echo "::warning title=CI duration > 60s::CI took ${elapsed}s"
+          "$PIONC" check --target wasm32 packages/core
+          "$PIONC" test packages/local_ipc
+          "$PIONC" test apps/cli
+          "$PIONC" check apps/vault/shots
+          "$PIONC" check --target wasm32 apps/web
+          "$PIONC" test apps/web/crypto
+          "$PIONC" check --target wasm32 apps/web/crypto
+          "$PIONC" check --target wasm32 apps/web/shots
+          "$PIONC" check --target wasm32 website
+          "$PIONC" check scripts/release/signer
+          "$PIONC" check scripts/release/verifier
+          fixture="$(mktemp -d)"
+          trap 'rm -rf "$fixture"' EXIT
+          export DROPPASS_WEB_CRYPTO_WASM="$fixture/droppass_web_crypto.wasm"
+          "$PIONC" build --release --target wasm32 --wasm-plugin apps/web/crypto -o "$DROPPASS_WEB_CRYPTO_WASM"
+          invar=$(python3 - <<'PY'
+          import tomllib
+          with open("pion.lock", "rb") as lock:
+              revisions = {p["rev"] for p in tomllib.load(lock)["package"]
+                           if p.get("git") == "https://github.com/AFK-surf/invar.git"}
+          revision, = revisions
+          print(revision)
+          PY
+          )
+          export PION_WASM_RT_PATH="$PION_GIT_CACHE_DIR/checkouts/$invar/web/pion_wasm_rt_web.min.mjs"
+          # A sparse dependency checkout may omit web assets. Read the same locked tree.
+          if [ ! -s "$PION_WASM_RT_PATH" ]; then
+            export PION_WASM_RT_PATH="$fixture/pion_wasm_rt_web.min.mjs"
+            for repo in "$PION_GIT_CACHE_DIR"/repos-v2/*.git; do
+              if git -C "$repo" show "$invar:web/pion_wasm_rt_web.min.mjs" > "$PION_WASM_RT_PATH" 2>/dev/null; then break; fi
+            done
           fi
-
-  vault-tests:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    services:
-      redis:
-        image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 5s
-          --health-timeout 3s
-          --health-retries 5
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        id: pion
-        with:
-          path: |
-            .pion/out
-            .pion/std
-            .pion/runtime/pion_rt.h
-          key: pion-stdlib-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-${{ hashFiles('scripts/bootstrap-pion.sh') }}
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        if: steps.pion.outputs.cache-hit != 'true'
-        with:
-          repository: AFK-surf/pion
-          ref: ${{ env.PION_REV }}
-          path: .pion
-          persist-credentials: false
-      - name: Bootstrap Pion
-        if: steps.pion.outputs.cache-hit != 'true'
-        run: bash scripts/bootstrap-pion.sh .pion
-      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: |
-            ${{ runner.temp }}/droppass-pion-cas
-            ~/.cache/pion/git
-          key: pion-cas-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-${{ hashFiles('pion.lock', '**/pion.toml', '**/*.pion', '**/*.c') }}
-          restore-keys: pion-cas-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-
-      - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1
-        with:
-          otp-version: '29.1.2'
-          gleam-version: '1.19.2'
-          rebar3-version: '3.27.0'
-      - name: Install native vault test dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libgtk-4-dev libepoxy-dev libsqlite3-dev
-      - name: Build Gleam sync server
-        working-directory: server
-        run: gleam build
+          test -s "$PION_WASM_RT_PATH" || { echo "Missing Invar runtime: $PION_WASM_RT_PATH"; exit 1; }
+          node --test apps/web/web/*.test.mjs
+          for module in apps/web/web/*.mjs scripts/web-*.mjs scripts/acceptance/final-packaged-web-idle-reset.mjs; do node --check "$module"; done
       - name: Test Mist routes with local and Redis coordination
         working-directory: server
         run: |
           python3 test/hardening.py
           python3 test/hardening.py --redis-url redis://127.0.0.1:6379
-      - name: Run full native vault tests
-        env:
-          PION_CACHE_DIR: ${{ runner.temp }}/droppass-pion-cas
+      - name: Test S3 recovery and run full native vault tests
         run: |
           set -euo pipefail
           fixture="$(mktemp -d "${RUNNER_TEMP}/droppass-vault-e2e.XXXXXXXX")"
@@ -194,10 +156,14 @@ jobs:
             sleep 0.5
           done
           curl -fsS http://127.0.0.1:9000/minio/health/ready >/dev/null
+          python3 server/test/s3_sync.py --server-dir server \
+            --s3-endpoint http://127.0.0.1:9000 --s3-access-key droppass-ci \
+            --s3-secret-key droppass-ci-password --redis-url redis://127.0.0.1:6379
+
           curl -fsS --aws-sigv4 "aws:amz:us-east-1:s3" --user "droppass-ci:droppass-ci-password" \
             -X PUT http://127.0.0.1:9000/droppass-ci
 
-          (
+          start_server() {
             cd server
             exec env \
               DROPPASS_STORAGE="s3://droppass-ci" \
@@ -207,24 +173,12 @@ jobs:
               DROPPASS_S3_SECRET_ACCESS_KEY="droppass-ci-password" \
               DROPPASS_REDIS_URL="redis://127.0.0.1:6379" \
               DROPPASS_BIND="127.0.0.1" \
-              DROPPASS_PORT="18081" \
-              gleam run --no-print-progress > "$fixture/server1.log" 2>&1
-          ) &
+              DROPPASS_PORT="$1" \
+              erl -noshell -pa build/dev/erlang/*/ebin -eval "droppass@@main:run(droppass)"
+          }
+          start_server 18081 > "$fixture/server1.log" 2>&1 &
           srv1_pid=$!
-
-          (
-            cd server
-            exec env \
-              DROPPASS_STORAGE="s3://droppass-ci" \
-              DROPPASS_S3_ENDPOINT="http://127.0.0.1:9000" \
-              DROPPASS_S3_REGION="us-east-1" \
-              DROPPASS_S3_ACCESS_KEY_ID="droppass-ci" \
-              DROPPASS_S3_SECRET_ACCESS_KEY="droppass-ci-password" \
-              DROPPASS_REDIS_URL="redis://127.0.0.1:6379" \
-              DROPPASS_BIND="127.0.0.1" \
-              DROPPASS_PORT="18082" \
-              gleam run --no-print-progress > "$fixture/server2.log" 2>&1
-          ) &
+          start_server 18082 > "$fixture/server2.log" 2>&1 &
           srv2_pid=$!
 
           for port in 18081 18082; do
@@ -239,10 +193,6 @@ jobs:
             fi
           done
 
-          export PION_SRC="$PWD/.pion"
-          export PION_QBE="$PWD/.pion/out/qbe"
-          export PION_RT_LIB="$PWD/.pion/out/libpionrt.a"
-          export PIONC="$PWD/.pion/out/pionc2"
           export DROPPASS_DATA_DIR="$fixture/local"
           export DROPPASS_E2E_CLI="$fixture/droppass"
           export DROPPASS_SYNC_E2E_SERVER="http://127.0.0.1:18081"
@@ -253,3 +203,20 @@ jobs:
           "$PIONC" build apps/cli -o "$DROPPASS_E2E_CLI"
           "$PIONC" test apps/vault
           python3 scripts/codex-transport-fixture.py
+
+      - name: Save Pion CAS (main pushes only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ${{ runner.temp }}/droppass-pion-cas
+            ~/.cache/pion/git
+          key: ${{ steps.pion-cas.outputs.cache-primary-key }}
+      - name: Report elapsed time
+        if: always()
+        run: |
+          elapsed=$(($(date +%s) - JOB_START_EPOCH))
+          echo "Elapsed: ${elapsed}s"
+          if [ "$elapsed" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::CI took ${elapsed}s"
+          fi

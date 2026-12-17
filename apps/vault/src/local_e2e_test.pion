@@ -8,10 +8,11 @@ import "view"
 
 let E2E_BUDGET_MS : Int = 10000
 
-fn wait_visible(t : ui::Tester, text : String, after_window~ : Int = -1) -> (Int, Double, Double) {
+fn wait_visible(t : ui::Tester, notify : Channel[Unit], text : String, after_window~ : Int = -1) -> (Int, Double, Double) {
   let end = clock_monotonic_us() + E2E_BUDGET_MS.to_int64() * 1000L
   while clock_monotonic_us() < end {
-    let _ = t.frame_as_host()
+    while notify.try_recv() is Ok(Some(_)) {}
+    let drew = t.frame_as_host()
     if after_window < 0 {
       match t.find(text) {
         Some(point) => return (0, point.0, point.1)
@@ -27,12 +28,18 @@ fn wait_visible(t : ui::Tester, text : String, after_window~ : Int = -1) -> (Int
         None => ()
       }
     }
+    // A finite host deadline needs another tick of the Tester's virtual clock.
+    if !drew && t.wanted_after() == Double::from_bits(0x7ff0000000000000L) {
+      let remaining = (end - clock_monotonic_us()) / 1000L
+      if remaining <= 0L { break }
+      let _ = notify.recv_timeout(remaining)
+    }
   }
   panic("Did not render: " + text + "\n" + t.semantics_dump())
 }
 
-fn click_text(t : ui::Tester, text : String, after_window~ : Int = -1) -> Unit {
-  let (window, x, y) = wait_visible(t, text, after_window=after_window)
+fn click_text(t : ui::Tester, notify : Channel[Unit], text : String, after_window~ : Int = -1) -> Unit {
+  let (window, x, y) = wait_visible(t, notify, text, after_window=after_window)
   t.in_window(window, fn() {
     t.press_at(x, y)
     t.release(x, y)
@@ -69,25 +76,25 @@ fn cli_result(world : World, child : proc::Child, operation : String) -> (Int, S
   (status, output.stdout.to_string().trim(), output.stderr.to_string().trim())
 }
 
-fn add_fixture(t : ui::Tester, name : String, password : String) -> Unit {
-  click_text(t, "New Item")
+fn add_fixture(t : ui::Tester, notify : Channel[Unit], name : String, password : String) -> Unit {
+  click_text(t, notify, "New Item")
   t.click(.Button, label="GitHub")
-  click_text(t, "Account Login")
+  click_text(t, notify, "Account Login")
   t.click(.TextField, label="Item name")
   t.clear()
   t.type_text(name)
-  click_text(t, "Enter password")
+  click_text(t, notify, "Enter password")
   t.type_text(password)
-  click_text(t, "Save")
-  let _ = wait_visible(t, name)
+  click_text(t, notify, "Save")
+  let _ = wait_visible(t, notify, name)
 }
 
-fn verify_concurrent_requests(world : World, binary : String, dir : String, t : ui::Tester) -> Unit {
-  add_fixture(t, "Concurrent A", "fixture a")
-  add_fixture(t, "Concurrent B", "fixture b")
+fn verify_concurrent_requests(world : World, binary : String, dir : String, t : ui::Tester, notify : Channel[Unit]) -> Unit {
+  add_fixture(t, notify, "Concurrent A", "fixture a")
+  add_fixture(t, notify, "Concurrent B", "fixture b")
   let idle = match ipc::connect_local(world, dir) { Ok(fd) => fd; Err(error) => panic(error) }
   let a = cli_start(world, binary, dir, ["get", "Concurrent A", "--json"])
-  let _ = wait_visible(t, "View details for \"Concurrent A\"")
+  let _ = wait_visible(t, notify, "View details for \"Concurrent A\"")
 
   let status = cli_start(world, binary, dir, ["status"])
   let (status_code, status_output, _) = cli_result(world, status, "status while approval pending")
@@ -102,27 +109,27 @@ fn verify_concurrent_requests(world : World, binary : String, dir : String, t : 
     Ok(.Data(data)) => debug_assert(data.to_string().contains("Waiting for approval"), "B reached the pending state")
     _ => panic("B never reached the pending state"),
   }
-  click_text(t, "Allow")
+  click_text(t, notify, "Allow")
   let (a_code, a_output, a_error) = cli_result(world, a, "first concurrent approval")
   debug_assert(a_code == 0 && a_output.contains("Concurrent A"), a_error)
-  let _ = wait_visible(t, "View details for \"Concurrent B\"")
+  let _ = wait_visible(t, notify, "View details for \"Concurrent B\"")
   debug_assert(proc::child_try_wait(world, b) is Ok(None), "A's approval cannot release B")
-  click_text(t, "Deny")
+  click_text(t, notify, "Deny")
   let (b_code, b_output, b_error) = cli_result(world, b, "second concurrent approval")
   debug_assert(b_code != 0 && b_output == "" && b_error.contains("Authorization denied"), b_error)
   ipc::close_peer(world, idle)
 }
 
 fn exercise_vault(
-  world : World, binary : String, dir : String, t : ui::Tester, worker : ui::Worker[AppCommand, AppEvent],
+  world : World, binary : String, dir : String, t : ui::Tester, notify : Channel[Unit], worker : ui::Worker[AppCommand, AppEvent],
 ) -> Unit {
-  let _ = wait_visible(t, "Master password")
+  let _ = wait_visible(t, notify, "Master password")
   t.click(.TextField, label="Master password")
   t.type_text("example-vault-password")
   t.click(.Button, label="Create Vault", disabled=false)
-  add_fixture(t, "Example workspace", "fixture item value")
-  click_text(t, "Example workspace")
-  let _ = wait_visible(t, "Created")
+  add_fixture(t, notify, "Example workspace", "fixture item value")
+  click_text(t, notify, "Example workspace")
+  let _ = wait_visible(t, notify, "Created")
   debug_assert(t.find("Updated").is_none(), "A new item only records Created")
 
   let connected = cli_start(world, binary, dir, [
@@ -132,7 +139,7 @@ fn exercise_vault(
   debug_assert(connected_status == 0, connected_error)
 
   let abandoned = cli_start(world, binary, dir, ["get", "Example workspace", "--json"])
-  let (abandoned_window, _, _) = wait_visible(t, "View details for \"Example workspace\"")
+  let (abandoned_window, _, _) = wait_visible(t, notify, "View details for \"Example workspace\"")
   debug_assert(abandoned_window > 0, "Approval opened a separate window")
   match proc::child_kill_tree(world, abandoned) {
     Ok(_) => (),
@@ -146,31 +153,31 @@ fn exercise_vault(
 
   let denied = cli_start(world, binary, dir, ["get", "Example workspace", "--fields", "password", "--json"])
   // A status reply can arrive before the disconnected peer closes its prompt.
-  click_text(t, "Deny", after_window=abandoned_window)
+  click_text(t, notify, "Deny", after_window=abandoned_window)
   let (denied_status, denied_output, denied_error) = cli_result(world, denied, "denied access")
   debug_assert(denied_status != 0 && denied_output == "" && denied_error.contains("Authorization denied"), denied_error)
 
   let allowed = cli_start(world, binary, dir, ["get", "Example workspace", "--fields", "password", "--json"])
-  let _ = wait_visible(t, "View details for")
-  click_text(t, "Allow")
+  let _ = wait_visible(t, notify, "View details for")
+  click_text(t, notify, "Allow")
   // The next prompt and the activity read travel through separate queues.
-  let _ = wait_visible(t, "Fixture Agent viewed metadata")
-  let _ = wait_visible(t, "Read sensitive field")
-  click_text(t, "Allow")
+  let _ = wait_visible(t, notify, "Fixture Agent viewed metadata")
+  let _ = wait_visible(t, notify, "Read sensitive field")
+  click_text(t, notify, "Allow")
   let (allowed_status, allowed_output, allowed_error) = cli_result(world, allowed, "approved access")
   debug_assert(allowed_status == 0 && allowed_output == "{\"password\":\"fixture item value\"}", allowed_error)
 
   // The CLI has committed a grant outside the Tester. Observe the worker's
   // activity reply before issuing another read and changing the selection.
-  let _ = wait_visible(t, "Fixture Agent accessed credentials")
+  let _ = wait_visible(t, notify, "Fixture Agent accessed credentials")
   let reused = cli_start(world, binary, dir, ["get", "Example workspace", "--fields", "password", "--json"])
   let (reused_status, reused_output, reused_error) = cli_result(world, reused, "reused authorization")
   debug_assert(reused_status == 0 && reused_output == allowed_output && reused_error == "", reused_error)
 
-  verify_concurrent_requests(world, binary, dir, t)
+  verify_concurrent_requests(world, binary, dir, t, notify)
 
   let _ = worker.send(.Lock)
-  let _ = wait_visible(t, "Unlock with Password")
+  let _ = wait_visible(t, notify, "Unlock with Password")
   if c_touch_capable() == 0 {
     debug_assert(t.find("Unlock with Touch ID").is_none(), "Touch ID is hidden when biometrics are unavailable")
   }
@@ -181,53 +188,53 @@ fn exercise_vault(
   t.click(.TextField, label="Master password")
   t.type_text("example-vault-password")
   t.click(.Button, label="Unlock with Password", disabled=false)
-  let _ = wait_visible(t, "Example workspace")
+  let _ = wait_visible(t, notify, "Example workspace")
   let after_unlock = cli_start(world, binary, dir, ["get", "Example workspace", "--fields", "password", "--json"])
   let (restored_status, restored_output, restored_error) = cli_result(world, after_unlock, "restored authorization after unlock")
   debug_assert(restored_status == 0 && restored_output == allowed_output && restored_error == "", restored_error)
   t.click(.Button, label="Example workspace")
-  let _ = wait_visible(t, "Fixture Agent accessed credentials")
+  let _ = wait_visible(t, notify, "Fixture Agent accessed credentials")
 
-  click_text(t, "Settings")
+  click_text(t, notify, "Settings")
   t.click(.Button, label="Manage Vaults")
   let manager = t.get(.Dialog, label="Manage Vaults")
   t.click(.Button, label="Create New Vault", within=manager)
   t.click(.TextField, label="Master password")
   t.type_text("second-example-password")
   t.click(.Button, label="Create Vault", disabled=false, within=t.get(.Dialog, label="Manage Vaults"))
-  let _ = wait_visible(t, "New Item")
+  let _ = wait_visible(t, notify, "New Item")
   let wrong_vault = cli_start(world, binary, dir, ["get", "Example workspace", "--fields", "password", "--json"])
   let (wrong_status, wrong_output, wrong_error) = cli_result(world, wrong_vault, "request in another vault")
   debug_assert(wrong_status != 0 && wrong_output == "" && wrong_error.contains("Item not found"), wrong_error)
 
-  click_text(t, "Settings")
+  click_text(t, notify, "Settings")
   t.click(.TextField, label="Vault name")
   t.clear()
   t.type_text("Second vault")
   let _ = t.key_named("enter")
   t.click(.Button, label="Manage Vaults")
   t.click(.Button, label="My Vault", disabled=false, within=t.get(.Dialog, label="Manage Vaults"))
-  let _ = wait_visible(t, "Unlock with Password")
+  let _ = wait_visible(t, notify, "Unlock with Password")
   t.click(.TextField, label="Master password")
   t.type_text("example-vault-password")
   t.click(.Button, label="Unlock with Password", disabled=false)
-  let _ = wait_visible(t, "Example workspace")
-  click_text(t, "Agents")
-  let _ = wait_visible(t, "Fixture Agent")
-  click_text(t, "Remove Agent Access")
-  let _ = wait_visible(t, "No agent authorizations")
+  let _ = wait_visible(t, notify, "Example workspace")
+  click_text(t, notify, "Agents")
+  let _ = wait_visible(t, notify, "Fixture Agent")
+  click_text(t, notify, "Remove Agent Access")
+  let _ = wait_visible(t, notify, "No agent authorizations")
   let revoked = cli_start(world, binary, dir, ["get", "Example workspace", "--fields", "password", "--json"])
-  let _ = wait_visible(t, "View details for \"Example workspace\"")
-  click_text(t, "Deny")
+  let _ = wait_visible(t, notify, "View details for \"Example workspace\"")
+  click_text(t, notify, "Deny")
   let (revoked_status, revoked_output, revoked_error) = cli_result(world, revoked, "request after revocation")
   debug_assert(revoked_status != 0 && revoked_output == "" && revoked_error.contains("Authorization denied"), revoked_error)
 
   t.click(.Button, label="All Items")
-  click_text(t, "Example workspace")
+  click_text(t, notify, "Example workspace")
   t.click(.Button, label="Favorite")
   t.click(.Button, label="Favorites")
-  click_text(t, "Example workspace")
-  click_text(t, "Edit")
+  click_text(t, notify, "Example workspace")
+  click_text(t, notify, "Edit")
   t.click(.Button, label="Reveal Password")
   let deadline = clock_monotonic_us() + E2E_BUDGET_MS.to_int64() * 1000L
   let mut revealed = false
@@ -240,52 +247,52 @@ fn exercise_vault(
   t.click(.Button, label="Hide Password")
   t.frame(ms=16.0)
   debug_assert(t.get(.TextField, label="Enter password").value == "", "the masked editor omits the credential from accessibility")
-  click_text(t, "tag1, tag2, tag3")
+  click_text(t, notify, "tag1, tag2, tag3")
   t.type_text("Example tag")
-  click_text(t, "Save")
-  let _ = wait_visible(t, "Example tag")
+  click_text(t, notify, "Save")
+  let _ = wait_visible(t, notify, "Example tag")
   t.click(.Button, label="Example tag")
-  click_text(t, "Example workspace")
-  click_text(t, "Edit")
-  click_text(t, "Move to Trash")
-  let _ = wait_visible(t, "No items found")
+  click_text(t, notify, "Example workspace")
+  click_text(t, notify, "Edit")
+  click_text(t, notify, "Move to Trash")
+  let _ = wait_visible(t, notify, "No items found")
   let archived = cli_start(world, binary, dir, ["get", "Example workspace", "--json"])
   let (archive_status, archive_output, archive_error) = cli_result(world, archived, "request for trashed item")
   debug_assert(archive_status != 0 && archive_output == "" && archive_error.contains("Item not found"), archive_error)
   t.click(.Button, label="Trash")
-  click_text(t, "Example workspace")
+  click_text(t, notify, "Example workspace")
   t.click(.Button, label="Delete Forever")
-  let _ = wait_visible(t, "This will permanently delete this secret")
+  let _ = wait_visible(t, notify, "This will permanently delete this secret")
   t.click(.Button, label="Delete Forever")
-  let _ = wait_visible(t, "No items found")
+  let _ = wait_visible(t, notify, "No items found")
 
   t.click(.Button, label="Settings")
   t.click(.Button, label="Manage Vaults")
   t.click(.Button, label="Second vault", within=t.get(.Dialog, label="Manage Vaults"))
-  let _ = wait_visible(t, "Unlock with Password")
+  let _ = wait_visible(t, notify, "Unlock with Password")
   t.click(.TextField, label="Master password")
   t.type_text("second-example-password")
   t.click(.Button, label="Unlock with Password", disabled=false)
-  let _ = wait_visible(t, "New Item")
+  let _ = wait_visible(t, notify, "New Item")
   t.click(.Button, label="Settings")
-  let _ = wait_visible(t, "App Settings")
+  let _ = wait_visible(t, notify, "App Settings")
   t.click(.Button, label="Dark")
   let persisted = match load_catalog(world, dir) { Ok(value) => value; Err(error) => panic(error) }
   let second_id = persisted.active
   t.wheel(800.0, 580.0, 660.0)
-  let _ = wait_visible(t, "Danger Zone")
+  let _ = wait_visible(t, notify, "Danger Zone")
   t.click(.TextField, label=second_id)
   t.type_text(second_id)
   t.click(.Button, label="Remove from This Device")
-  let _ = wait_visible(t, "Unlock with Password")
+  let _ = wait_visible(t, notify, "Unlock with Password")
   t.click(.TextField, label="Master password")
   t.type_text("example-vault-password")
   t.click(.Button, label="Unlock with Password", disabled=false)
-  let _ = wait_visible(t, "Concurrent A")
+  let _ = wait_visible(t, notify, "Concurrent A")
 
   let browse = cli_start(world, binary, dir, ["list", "--limit", "1", "--json"])
-  let _ = wait_visible(t, "Browse vault items")
-  click_text(t, "Allow")
+  let _ = wait_visible(t, notify, "Browse vault items")
+  click_text(t, notify, "Allow")
   let (browse_status, browse_output, browse_error) = cli_result(world, browse, "vault metadata list")
   debug_assert(browse_status == 0 && browse_output.contains("\"total\":2") && !browse_output.contains("fixture a"), browse_error)
   let search = cli_start(world, binary, dir, ["search", "Concurrent", "B", "--json"])
@@ -306,16 +313,16 @@ fn exercise_vault(
 
 
   let add = cli_start(world, binary, dir, ["add", "--app", "github", "--secret-name", "CLI-created fixture", "--json"])
-  click_text(t, "Account Login")
+  click_text(t, notify, "Account Login")
   debug_assert(t.get(.TextField, label="Item name").value == "CLI-created fixture", "honor the requested item name")
-  click_text(t, "Enter password")
+  click_text(t, notify, "Enter password")
   t.type_text("synthetic added password")
-  click_text(t, "Save")
+  click_text(t, notify, "Save")
   let (add_status, add_output, add_error) = cli_result(world, add, "CLI add confirmed in the editor")
   debug_assert(add_status == 0 && add_output.contains("\"secret_id\":"), add_error)
-  let _ = wait_visible(t, "CLI-created fixture")
+  let _ = wait_visible(t, notify, "CLI-created fixture")
   let dismissed = cli_start(world, binary, dir, ["add", "--app", "github"])
-  let _ = wait_visible(t, "Account Login")
+  let _ = wait_visible(t, notify, "Account Login")
   t.click(.Button, label="Close")
   let (dismissed_status, _, _) = cli_result(world, dismissed, "CLI add cancelled in the editor")
   debug_assert(dismissed_status == 1, "a cancelled add returns the user-denied exit code")
@@ -329,9 +336,9 @@ fn verify_idle_lock(world : World, catalog : VaultCatalog, vault : UnlockedVault
       last_activity_us: clock_monotonic_us() - idle_us }, access: [], capture: None, capture_generation: 0L, capture_cancel: -1, pending_import: None,
   })
   let changed : Channel[Unit] = Channel::new()
-  let (worker, events) : (ui::Worker[AppCommand, AppEvent], ui::WorkerCtx[AppCommand, AppEvent]) = ui::Worker::pair()
+  let (worker, raw) : (ui::Worker[AppCommand, AppEvent], ui::WorkerCtx[AppCommand, AppEvent]) = ui::Worker::pair()
   changed.close()
-  run_auto_lock(world, state, changed, events, fn() { () })
+  run_auto_lock(world, state, changed, AppEvents::{ ctx: raw, notify: None }, fn() { () })
   state.with_lock(fn(session : Session) -> Unit {
     debug_assert(session.runtime.current.is_none() && session.runtime.generation == 1L, "Elapsed idle timeout clears keys and invalidates approvals")
   })
@@ -368,12 +375,12 @@ test "native CLI to Invar approval and SQLite vault" (world : World) {
   debug_assert(env_get(world, "DROPPASS_DATA_DIR").is_some(), "Fixture directory is missing")
   let root = match ipc::private_data_dir(world) { Ok(path) => path; Err(error) => panic(error) }
   let dir = match ipc::ensure_private_dir(world, root + "/local-e2e") { Ok(path) => path; Err(error) => panic(error) }
-  let result = with_local_app(world, dir, fn(worker : ui::Worker[AppCommand, AppEvent]) -> Unit {
+  let result = with_test_app(world, dir, fn(worker : ui::Worker[AppCommand, AppEvent], notify : Channel[Unit]) -> Unit {
     let t = ui::Tester::tree(
       fn(root : view::View) -> Unit { build_view(root, worker) },
       w=1280.0, h=900.0, windows_beside=true, theme=fn() { legacy_theme(false) },
     )
-    exercise_vault(world, binary, dir, t, worker)
+    exercise_vault(world, binary, dir, t, notify, worker)
     t.dispose()
   })
   match result {
@@ -386,9 +393,9 @@ test "creating a vault publishes one complete unlocked view" (world : World) {
   debug_assert(env_get(world, "DROPPASS_DATA_DIR").is_some(), "Use an isolated vault fixture directory")
   let root = match ipc::private_data_dir(world) { Ok(path) => path; Err(error) => panic(error) }
   let dir = match ipc::ensure_private_dir(world, root + "/create-unlocked") { Ok(path) => path; Err(error) => panic(error) }
-  let result = with_local_app(world, dir, fn(worker : ui::Worker[AppCommand, AppEvent]) -> Unit {
+  let result = with_test_app(world, dir, fn(worker : ui::Worker[AppCommand, AppEvent], notify : Channel[Unit]) -> Unit {
     let _ = worker.send(.Create("Fixture vault", "synthetic test password"))
-    wait_for_sync_event(world, worker, "Create vault", fn(event : AppEvent) -> Bool {
+    wait_for_sync_event(notify, worker, "Create vault", fn(event : AppEvent) -> Bool {
       match event {
         .VaultReady(true, false) => panic("Create published an intermediate locked view")
         .VaultOpened(id, vaults, items, agents, _) => {
@@ -409,24 +416,24 @@ test "native 1PUX import preserves attachment bytes and skips Trash duplicates" 
   let root = match ipc::private_data_dir(world) { Ok(path) => path; Err(error) => panic(error) }
   let dir = match ipc::ensure_private_dir(world, root + "/import-1pux") { Ok(path) => path; Err(error) => panic(error) }
   let password = "Synthetic import fixture password"
-  let result = with_local_app(world, dir, fn(worker : ui::Worker[AppCommand, AppEvent]) -> Unit {
+  let result = with_test_app(world, dir, fn(worker : ui::Worker[AppCommand, AppEvent], notify : Channel[Unit]) -> Unit {
     let _ = worker.send(.Create("Import fixture", password))
-    wait_for_sync_event(world, worker, "Create fixture vault", fn(event) { event is .VaultOpened(_, _, _, _, _) })
+    wait_for_sync_event(notify, worker, "Create fixture vault", fn(event) { event is .VaultOpened(_, _, _, _, _) })
     let _ = worker.send(.PreviewImport("fixture.1pux", .FilePath(path)))
-    wait_for_sync_event(world, worker, "Preview 1PUX", fn(event) { event is .ImportChanged(.Review(_, 1, 1, 1, 1, 1)) })
+    wait_for_sync_event(notify, worker, "Preview 1PUX", fn(event) { event is .ImportChanged(.Review(_, 1, 1, 1, 1, 1)) })
     let _ = worker.send(.ApplyImport)
     let mut imported = ""
-    wait_for_sync_event(world, worker, "Import 1PUX", fn(event) {
+    wait_for_sync_event(notify, worker, "Import 1PUX", fn(event) {
       if event is .ImportChanged(.Complete(1, 0, 0, id)) { imported = id; true } else { false }
     })
     let _ = worker.send(.ModifyItem(imported, .Trash(true)))
-    wait_for_sync_event(world, worker, "Move imported item to Trash", fn(event) {
+    wait_for_sync_event(notify, worker, "Move imported item to Trash", fn(event) {
       if event is .Items(items) { items.length() == 1 && items[0].trashed } else { false }
     })
     let _ = worker.send(.PreviewImport("fixture.1pux", .FilePath(path)))
-    wait_for_sync_event(world, worker, "Preview repeated import", fn(event) { event is .ImportChanged(.Review(_, 1, 1, 1, 1, 1)) })
+    wait_for_sync_event(notify, worker, "Preview repeated import", fn(event) { event is .ImportChanged(.Review(_, 1, 1, 1, 1, 1)) })
     let _ = worker.send(.ApplyImport)
-    wait_for_sync_event(world, worker, "Skip duplicate from Trash", fn(event) { event is .ImportChanged(.Complete(0, 1, 0, "")) })
+    wait_for_sync_event(notify, worker, "Skip duplicate from Trash", fn(event) { event is .ImportChanged(.Complete(0, 1, 0, "")) })
   })
   if result is Err(error) { panic(error) }
   let reopen = reopen_fixture_vault(world, dir, password)

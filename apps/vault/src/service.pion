@@ -3,7 +3,6 @@ import "droppass_vault_service" as vault_service
 import "droppass_core" as core
 import "droppass_local_ipc" as ipc
 import "fs"
-import "ui"
 import "os"
 import "proc"
 
@@ -674,7 +673,7 @@ test "hardening signed device" {
 
 fn begin_request(
   world : World, root : String, session : Session, agent : String, request : core::LocalRequest, peer : Int,
-  events : ui::WorkerCtx[AppCommand, AppEvent], remote~ : Option[(String, String)] = None,
+  events : AppEvents, remote~ : Option[(String, String)] = None,
 ) -> Result[RequestStage, String] {
   if request.operation is .Status {
     let status = if session.runtime.current is Some(_) { "Vault unlocked" }
@@ -763,7 +762,7 @@ fn begin_request(
 
 fn complete_request(
   world : World, root : String, session : Session, approval : Approval, selected : ImmArray[String],
-  events : ui::WorkerCtx[AppCommand, AppEvent],
+  events : AppEvents,
 ) -> Result[ImmBytes, String] {
   if session.runtime.generation != approval.epoch { return Err("Vault changed while approval was pending") }
   let vault = match session.runtime.current { Some(vault) => vault; None => return Err("Vault locked") }
@@ -867,7 +866,7 @@ fn send_decision(world : World, pending : Mutex[vault_service::ApprovalInbox[Dec
 
 fn wait_for_approval(
   world : World, dir : String, fd : Int, stop : Int, state : Mutex[Session], answers : DecisionMailbox, approval : Approval,
-  events : ui::WorkerCtx[AppCommand, AppEvent],
+  events : AppEvents,
 ) -> Result[ImmBytes, String] {
   if !ipc::wait_for_decision(world, fd, stop, answers.reader) {
     return Err("Local request disconnected")
@@ -882,7 +881,7 @@ fn wait_for_approval(
 
 fn request_approval(
   world : World, dir : String, fd : Int, stop : Int, state : Mutex[Session], pending : Mutex[vault_service::ApprovalInbox[DecisionMailbox]],
-  approval : Approval, events : ui::WorkerCtx[AppCommand, AppEvent],
+  approval : Approval, events : AppEvents,
 ) -> Result[ImmBytes, String] {
   let (reader, writer) = ipc::signal_pipe(world)?
   let mailbox = DecisionMailbox::{ answered: false, channel: Channel::new(), reader, writer,
@@ -915,7 +914,7 @@ fn request_approval(
 
 fn serve_peer(
   world : World, dir : String, fd : Int, stop : Int, state : Mutex[Session], answers : Mutex[vault_service::ApprovalInbox[DecisionMailbox]],
-  events : ui::WorkerCtx[AppCommand, AppEvent],
+  events : AppEvents,
 ) -> Result[Unit, String] {
   let (agent, request) = receive_request(world, fd, stop)?
   let (pending, result) = core::local_message_names(request.operation)
@@ -938,7 +937,7 @@ fn serve_peer(
 
 fn serve(
   world : World, dir : String, listener : ipc::Listener, state : Mutex[Session], answers : Mutex[vault_service::ApprovalInbox[DecisionMailbox]],
-  events : ui::WorkerCtx[AppCommand, AppEvent],
+  events : AppEvents,
 ) -> Unit {
   scope(world, fn(peers : Scope) -> Unit {
     while true {
@@ -954,7 +953,7 @@ fn serve(
 }
 
 fn run_auto_lock(
-  world : World, state : Mutex[Session], changed : Channel[Unit], events : ui::WorkerCtx[AppCommand, AppEvent], on_lock : () -> Unit,
+  world : World, state : Mutex[Session], changed : Channel[Unit], events : AppEvents, on_lock : () -> Unit,
 ) -> Unit {
   while true {
     let wait_ms = state.with_lock(fn(session : Session) -> Option[Int64] {

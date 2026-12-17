@@ -2,11 +2,11 @@
 
 | Name | Value | Definition | Necessity | Choice and source |
 | --- | --- | --- | --- | --- |
-| Pion revision | `0fdfa5699427b3e9aaa39ac91f7d421e529d51b0` | [ci.yml:12](.github/workflows/ci.yml#L12) | Reproducible frontend/compiler ABI. | Revision pinned by [Invar CI](https://github.com/AFK-surf/invar/blob/313ae6eeb2f27c25ee996382a5aec0f716debadd/.github/workflows/ci.yml). |
+| Pion revision | `0fdfa5699427b3e9aaa39ac91f7d421e529d51b0` | [ci.yml:16](.github/workflows/ci.yml#L16) | Reproducible frontend/compiler ABI. | Revision pinned by [Invar CI](https://github.com/AFK-surf/invar/blob/313ae6eeb2f27c25ee996382a5aec0f716debadd/.github/workflows/ci.yml). |
 | CI native libraries | `libgtk-4-dev`, `libepoxy-dev`, `libsqlite3-dev` | [ci.yml](.github/workflows/ci.yml) | Build the native Invar host and link the vault's SQLite adapter for windowless tests. | [Pinned Invar host manifest](https://github.com/AFK-surf/invar/blob/313ae6eeb2f27c25ee996382a5aec0f716debadd/packages/host/pion.toml) and [vault manifest](apps/vault/pion.toml). |
-| CI image | `ubuntu-24.04` | [ci.yml:16](.github/workflows/ci.yml#L16) | The bootstrap script targets Linux x86-64 and requires a C toolchain. | GitHub-hosted Linux image used by the reference Invar Linux CI. |
-| CI deadline | 3 minutes | [ci.yml:17](.github/workflows/ci.yml#L17) | Bounds resource use and enforces the delivery budget. | Pion project CI rule for all consumers. |
-| Slow CI notice | 60 seconds | [ci.yml:63](.github/workflows/ci.yml#L63) | Highlights slowdowns before CI reaches the deadline. | Pion project CI rule for all consumers. |
+| CI image | `ubuntu-24.04` | [ci.yml:20](.github/workflows/ci.yml#L20) | The bootstrap script targets Linux x86-64 and requires a C toolchain. | GitHub-hosted Linux image used by the reference Invar Linux CI. |
+| CI deadline | 3 minutes | [ci.yml:21](.github/workflows/ci.yml#L21) | Bounds resource use and enforces the delivery budget. | Pion project CI rule for all consumers. |
+| Slow CI notice | 60 seconds | [ci.yml:220](.github/workflows/ci.yml#L220) | Highlights slowdowns before CI reaches the deadline. | Pion project CI rule for all consumers. |
 | Bootstrap target and linker | `amd64_sysv` and system linker | [bootstrap-pion.sh:26](scripts/bootstrap-pion.sh#L26), [bootstrap-pion.sh:31](scripts/bootstrap-pion.sh#L31) | Emits seed code for the CI host and keeps link behavior stable. | Invar Linux bootstrap. |
 | Initial core version | `0.1.0` | [core manifest:3](packages/core/pion.toml#L3) | Required manifest identity. | Initial pre-release package version. |
 | Invar pin and crypto package pins | Invar `313ae6eeb2f27c25ee996382a5aec0f716debadd`, Argon2 `0.1.1`, crypto `0.8.1`, CBOR `0.2.0`, ML-DSA-87 `0.1.1` | [workspace manifest](pion.toml#L4), [core manifest](packages/core/pion.toml#L8), [lockfile](pion.lock) | Reproducible renderer, format and cryptography. | Invar revision pairs with the compiler pin. ML-DSA tag contains the worker-safe lookup-table fix. |
@@ -141,10 +141,9 @@ register. Repeated uses of the same setting in one file share a row.
 | `.github/workflows/ci.yml` | `actions/cache 0057852bfaa89a56745cba8c7296529d2fc39830` | Existing immutable cache action. |
 | `.github/workflows/ci.yml` | `actions/cache/restore 0057852bfaa89a56745cba8c7296529d2fc39830` | Restore the Pion CAS on every run; same immutable action as the toolchain cache. |
 | `.github/workflows/ci.yml` | `actions/cache/save 0057852bfaa89a56745cba8c7296529d2fc39830` | Save the Pion CAS from main pushes only, so pull requests never evict main's entry. |
-| `.github/workflows/ci.yml` | `timeout-minutes 10` | Bounds the separate native vault E2E job (MinIO, Redis, Gleam sync servers, full `apps/vault` test suite) without consuming the main 3-minute budget. |
 | `.github/workflows/ci.yml` | `--health-retries 5` | Docker health check retries for the CI Redis service container (`redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe`). |
-| `.github/workflows/ci.yml` | `cgr.dev/chainguard/minio sha256:3eca1c5c75b305c0e37c68409620bfce0b3535927ff0fd948992b238e9edc7c1` | Immutable Chainguard MinIO image digest for the CI `vault-tests` S3 fixture. |
-| `.github/workflows/ci.yml` | `redis:7-alpine sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe` | Immutable Redis image digest for the CI `vault-tests` pub/sub and approval relay fixture. |
+| `.github/workflows/ci.yml` | `cgr.dev/chainguard/minio sha256:3eca1c5c75b305c0e37c68409620bfce0b3535927ff0fd948992b238e9edc7c1` | Immutable Chainguard MinIO image digest for the CI S3 fixture. |
+| `.github/workflows/ci.yml` | `redis:7-alpine sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe` | Immutable Redis image digest for the CI pub/sub and approval relay fixture. |
 | `.github/workflows/ci.yml` | `erlef/setup-beam 54075bcc5e249e4758d363f27d099f55d843f124` | Install the build tools from an immutable action revision. |
 | `.github/workflows/ci.yml` | `otp-version 29.1.2` | Same OTP as the native release pipeline. |
 | `.github/workflows/ci.yml` | `gleam-version 1.19.2` | Same compiler as the native release pipeline. |
@@ -160,7 +159,6 @@ register. Repeated uses of the same setting in one file share a row.
 | `apps/vault/src/provider_validation.pion` | `limit 1000` | Existing Anthropic model-list query used for credential validation. |
 | `apps/vault/src/provider_validation_test.pion` | `limit 1000` | Matches the provider route in the local fixture. |
 | `apps/vault/src/sync_e2e_test.pion` | `deadline 20000000L` | Existing 20-second guard for an expected sync or approval event. |
-| `apps/vault/src/sync_e2e_test.pion` | `sleep_ms 10` | Existing poll interval while waiting for a fixture event. |
 | `apps/vault/src/sync_store.pion` | `LIMIT 1` | Select the next durable outbox operation in order. |
 | `apps/vault/src/sync_wire.pion` | `SYNC_HTTP_TIMEOUT_MS 15000` | Inherited desktop HTTP and handshake deadline. |
 | `apps/vault/src/sync_wire.pion` | `max_body_bytes 2147483647L` | Pion Bytes' signed indexing range in place of fetch's implicit body cap. |

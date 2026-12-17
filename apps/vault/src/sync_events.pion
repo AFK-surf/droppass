@@ -1,4 +1,3 @@
-import "ui"
 import "base64"
 import "droppass_vault_service" as vault_service
 import "dial"
@@ -163,7 +162,7 @@ fn sync_epoch(session : Session, target : ActiveSync) -> Result[UnlockedVault, S
 }
 
 fn exchange_active_sync(
-  world : World, state : Mutex[Session], target : ActiveSync, events : ui::WorkerCtx[AppCommand, AppEvent],
+  world : World, state : Mutex[Session], target : ActiveSync, events : AppEvents,
 ) -> Result[Int64, String] {
   let cursor = fn() -> Result[Int64, String] {
     state.with_lock(fn(session : Session) -> Result[Int64, String] {
@@ -283,7 +282,7 @@ fn read_sync_event(
 
 fn watch_sync_events(
   world : World, stream : SyncEventStream, decoder : ws::Decoder,
-  state : Mutex[Session], target : ActiveSync, wake : Channel[Unit], approvals : Channel[(ActiveSync, String)], events : ui::WorkerCtx[AppCommand, AppEvent],
+  state : Mutex[Session], target : ActiveSync, wake : Channel[Unit], approvals : Channel[(ActiveSync, String)], events : AppEvents,
 ) -> Result[Unit, String] {
   let mut cursor = exchange_active_sync(world, state, target, events)?
   let heartbeat = SyncHeartbeat::{ awaiting: false, deadline: clock_monotonic_us() + SYNC_WS_PING_MS.to_int64() * 1000L }
@@ -321,7 +320,7 @@ fn watch_sync_events(
 }
 
 fn run_sync_worker(
-  world : World, root : String, state : Mutex[Session], wake : Channel[Unit], active : Mutex[ActiveSyncStream], approvals : Channel[(ActiveSync, String)], events : ui::WorkerCtx[AppCommand, AppEvent],
+  world : World, root : String, state : Mutex[Session], wake : Channel[Unit], active : Mutex[ActiveSyncStream], approvals : Channel[(ActiveSync, String)], events : AppEvents,
 ) -> Unit {
   while true {
     match sync_target(world, root, state) {
@@ -351,7 +350,7 @@ fn run_sync_worker(
 
 fn follow_sync_target(
   world : World, state : Mutex[Session], target : ActiveSync, wake : Channel[Unit], active : Mutex[ActiveSyncStream], approvals : Channel[(ActiveSync, String)],
-  events : ui::WorkerCtx[AppCommand, AppEvent],
+  events : AppEvents,
 ) -> Result[Unit, String] {
   discard_abandoned_sync_downloads(world, target.dir)
   let url = fetch::parse_url(target.client.base + "/v1/vaults/" + target.client.vault + "/events")?

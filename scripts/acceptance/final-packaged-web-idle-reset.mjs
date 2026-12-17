@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises"
 import { createRequire } from "node:module"
 import { resolve } from "node:path"
 
-const { chromium } = createRequire(resolve("old/web/package.json"))("playwright")
+const { chromium } = createRequire(import.meta.url)(process.env.DROPPASS_PLAYWRIGHT_PACKAGE || "playwright")
 const files = {
   "/": ["index.html", "text/html"],
   "/boot.mjs": ["boot.mjs", "text/javascript"],
@@ -18,8 +18,43 @@ const files = {
   "/droppass_web_crypto.wasm": ["droppass_web_crypto.wasm", "application/wasm"],
   "/inter.woff2": ["inter.woff2", "font/woff2"],
 }
-const source = await readFile("new/server/src/droppass/web_http.gleam", "utf8")
-const policy = source.match(/^const content_security_policy = "([^"]+)"/m)[1]
+const source = await readFile(new URL("../../server/src/droppass/web_http.gleam", import.meta.url), "utf8")
+const policy = source.match(/^const content_security_policy =\s*"([^"]+)"/m)[1]
+// Playwright page clocks do not drive SharedWorker timers. Shadow only this
+// fixture module's clock and deliver ticks on the same FIFO port as touches.
+const clock = `
+let virtualNow = 0
+const performance = { now: () => virtualNow }
+const timers = new Map()
+function setTimeout(callback, delay) {
+  timers.set(callback, virtualNow + delay)
+  return callback
+}
+function clearTimeout(callback) { timers.delete(callback) }
+self.addEventListener("connect", ({ ports: [port] }) => {
+  port.addEventListener("message", async event => {
+    const at = event.data.fixtureTime
+    if (at === undefined) return
+    event.stopImmediatePropagation()
+    await pending
+    virtualNow = at
+    for (const [callback, due] of timers) {
+      if (due > at) continue
+      timers.delete(callback)
+      callback()
+      await pending
+    }
+    port.postMessage({ fixtureTime: at, unlocked: Boolean(currentSession()) })
+  })
+})
+`
+async function advance(page, at, unlocked) {
+  await page.evaluate(time => window.fixturePort.postMessage({ fixtureTime: time }), at)
+  await page.waitForFunction(time => window.fixtureTick?.fixtureTime === time, at)
+  if (await page.evaluate(() => window.fixtureTick.unlocked) !== unlocked) {
+    throw new Error("Unexpected shared vault state at " + at + " ms")
+  }
+}
 const server = createServer(async (request, response) => {
   const asset = files[new URL(request.url, "http://localhost").pathname]
   if (!asset) { response.writeHead(404).end(); return }
@@ -28,7 +63,7 @@ const server = createServer(async (request, response) => {
     "Content-Type": asset[1],
     "Content-Security-Policy": policy,
     "X-Content-Type-Options": "nosniff",
-  }).end(bytes)
+  }).end(asset[0] === "vault-worker.mjs" ? clock + bytes.toString() : bytes)
 })
 await new Promise(resolve => server.listen(0, "127.0.0.1", resolve))
 function control(page, name) {
@@ -79,13 +114,20 @@ try {
         constructor(...args) {
           super(...args)
           const port = this.port || this
+          if (this.port) window.fixturePort = port
           const send = port.postMessage.bind(port)
           port.postMessage = (data, ...args) => {
             if (data?.kind === "touch") window.fixtureTouches = (window.fixtureTouches ?? 0) + 1
             return send(data, ...args)
           }
           this.addEventListener("error", error => console.error("Fixture vault worker failed", error.message))
-          port.addEventListener("message", ({ data }) => {
+          port.addEventListener("message", event => {
+            const { data } = event
+            if (data.fixtureTime !== undefined) {
+              event.stopImmediatePropagation()
+              window.fixtureTick = data
+              return
+            }
             if (data.error) { window.fixtureError = data.error; console.error("Fixture vault command failed", data.error) }
             else if (data.result?.items) window.fixtureItems = data.result.items.map(({name, method}) => ({name, method}));
           })
@@ -113,22 +155,23 @@ try {
   const sibling = await context.newPage()
   await sibling.goto(page.url())
   await control(sibling, "New Item").waitFor({ state: "attached", timeout: 120000 })
-  const started = Date.now()
-  await new Promise(resolve => setTimeout(resolve, 45000))
+  await advance(sibling, 45_000, true)
   await sibling.bringToFront()
   const before = await sibling.evaluate(() => window.fixtureTouches ?? 0)
-  await activate(sibling, "Settings")
+  // A synthetic accessibility click bypasses the host's window tap signal.
+  const settings = await control(sibling, "Settings").boundingBox()
+  if (!settings) throw new Error("Settings has no pointer target")
+  await sibling.mouse.click(settings.x + settings.width / 2, settings.y + settings.height / 2)
   await control(sibling, "Default sync server URL").waitFor({ state: "attached", timeout: 15000 })
   await sibling.keyboard.press("Escape")
   await control(sibling, "Default sync server URL").waitFor({ state: "detached", timeout: 15000 })
   await sibling.waitForFunction(before => (window.fixtureTouches ?? 0) > before, before, { timeout: 15000 })
-  const activity = Date.now()
-  console.log("Real Escape key dismissed Settings and emitted touch from the second tab")
-  const locked = tab => control(tab, "Unlock with Password").waitFor({ state: "attached", timeout: 390000 })
+  await advance(sibling, 300_000, true)
+  await advance(sibling, 344_999, true)
+  await advance(sibling, 345_000, false)
+  const locked = tab => control(tab, "Unlock with Password").waitFor({ state: "attached", timeout: 15000 })
   await Promise.all([locked(page), locked(sibling)])
-  const elapsed = Math.round((Date.now() - activity) / 1000)
-  if (elapsed < 285) throw new Error("Second-tab activity did not reset the shared idle deadline: " + elapsed)
-  console.log("Both tabs locked " + elapsed + " seconds after activity in the second tab (activity " + Math.round((activity - started) / 1000) + " seconds into the idle interval)")
+  console.log("Second-tab activity at 45s kept both tabs unlocked until 345s")
 } catch (error) {
   if (browser) {
     const page = browser.contexts()[0]?.pages()[0]
