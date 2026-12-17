@@ -56,7 +56,23 @@ fn authorization_json(record : core::AuthorizationRecord) -> json::JsonValue {
   ])
 }
 
-fn authorization_effect(records : Array[core::AuthorizationRecord], ciphertext : Option[Bytes]) -> Bytes {
+fn lease_ops_json(ops : Array[vault_service::LeaseOp]) -> json::JsonValue {
+  let output : Array[json::JsonValue] = []
+  for op in ops {
+    output.push(match op {
+      .Delete(id) => .JObj([json::field("id", .JStr(id)), json::field("op", .JStr("delete"))])
+      .Patch(id, deadline) => .JObj([
+        json::field("id", .JStr(id)), json::field("op", .JStr("patch")),
+        json::field("expires", match deadline { Some(time) => .JInt(time); None => .JNull }),
+      ])
+    })
+  }
+  .JArr(output)
+}
+
+fn authorization_effect(
+  records : Array[core::AuthorizationRecord], ciphertext : Option[Bytes], leases~ : Array[vault_service::LeaseOp] = [],
+) -> Bytes {
   let output : Array[json::JsonValue] = []
   for record in records { output.push(authorization_json(record)) }
   let write : json::JsonValue = match ciphertext {
@@ -65,7 +81,52 @@ fn authorization_effect(records : Array[core::AuthorizationRecord], ciphertext :
   }
   json::stringify(.JObj([
     json::field("authorizations", .JArr(output)), json::field("ciphertext", write),
+    json::field("leases", lease_ops_json(leases)),
   ])).to_bytes()
+}
+
+fn signed_operation(signed : json::JsonValue) -> Option[core::LocalOperation] {
+  match text(signed, "operation") {
+    "metadata" => Some(.Metadata(text(signed, "item"), json::as_bool(property(signed, "by_id")).unwrap_or(false)))
+    "blob" => Some(.Blob(text(signed, "item"), approval_fields(signed)))
+    _ => None,
+  }
+}
+
+// Records a lease ID on the grant that authorized a remote read, if that
+// grant may carry one. The host publishes the server half before committing
+// the returned records.
+fn lease_grant(
+  id : String, keys : core::VaultKeys, request : json::JsonValue, records : Array[core::AuthorizationRecord],
+) -> Result[Bytes, String] {
+  let none = json::stringify(.JObj([json::field("lease", .JNull)])).to_bytes()
+  let now = json::as_int(property(request, "now")).unwrap_or(-1L)
+  if now < 0L { return Err("Invalid authorization timestamp") }
+  let lease = text(request, "lease")
+  if !core::valid_lease_id(lease) { return Err("Invalid lease ID") }
+  guard signed_operation(property(request, "signed")) is Some(operation) else { return Ok(none) }
+  let agent = text(request, "agent")
+  let item = text(request, "item")
+  let item_name = text(request, "item_name")
+  let fields = approval_fields(request)
+  guard vault_service::approval_grant_index(records, agent, vault_service::approval_grant_scope(item, fields)) is Some(index) else {
+    return Ok(none)
+  }
+  let record = records[index]
+  let entry = core::SecretEntry::{ wire_tail: None, id: item, name: item_name, auth_method: None, fields: [], url: "",
+    tags: [], favorite: false, trashed: false, created_at: 0L, updated_at: 0L }
+  guard vault_service::lease_scope_for_grant(record, entry, operation, now) is Some(access_scope) else { return Ok(none) }
+  let (updated, ops, attached) = vault_service::attach_lease(records, record.id, agent, access_scope,
+    record.grant.expires_at, lease, item_name)
+  if !attached { return Ok(none) }
+  Ok(json::stringify(.JObj([
+    json::field("lease", .JObj([
+      json::field("id", .JStr(lease)),
+      json::field("expires", match record.grant.expires_at { Some(time) => .JInt(time); None => .JNull }),
+    ])),
+    json::field("ciphertext", .JStr(write_authorizations(id, keys, request, updated)?.to_string())),
+    json::field("leases", lease_ops_json(ops)),
+  ])).to_bytes())
 }
 
 fn authorization_command(
@@ -73,6 +134,20 @@ fn authorization_command(
 ) -> Result[Bytes, String] {
   let records = read_authorizations(id, keys, text(request, "ciphertext"))?
   if operation == "grant-list" { return Ok(authorization_effect(records, None)) }
+  if operation == "grant-lease" { return lease_grant(id, keys, request, records) }
+  if operation == "grant-forget-items" {
+    let mut kept = records
+    let ops : Array[vault_service::LeaseOp] = []
+    for target in list(request, "targets") {
+      if target is .JStr(item) {
+        let (updated, forgotten) = vault_service::forget_item_leases(kept, item)
+        kept = updated
+        for op in forgotten { ops.push(op) }
+      }
+    }
+    if ops.is_empty() { return Ok(authorization_effect(kept, None)) }
+    return Ok(authorization_effect(kept, Some(write_authorizations(id, keys, request, kept)?), leases=ops))
+  }
   let target = text(request, "target")
   let change : Option[vault_service::GrantChange] = match operation {
     "grant-revoke-agent" => Some(.RevokeAgent(target))
@@ -89,8 +164,10 @@ fn authorization_command(
     _ => None,
   }
   if change is Some(edit) {
-    let updated = vault_service::edit_grants(records, edit)
-    return Ok(authorization_effect(updated, Some(write_authorizations(id, keys, request, updated)?)))
+    let now = json::as_int(property(request, "now")).unwrap_or(-1L)
+    if now < 0L { return Err("Could not read the system clock") }
+    let (updated, leases) = vault_service::reconcile_leases(records, vault_service::edit_grants(records, edit), now)
+    return Ok(authorization_effect(updated, Some(write_authorizations(id, keys, request, updated)?), leases=leases))
   }
   let agent = text(request, "agent")
   let item = text(request, "item")
@@ -99,15 +176,23 @@ fn authorization_command(
   if now < 0L { return Err("Invalid authorization timestamp") }
   let reusable = vault_service::reusable_grant(records, agent, item, fields, now)
   let minutes = browser_approval_minutes()
+  // Every grant change also yields the lease deletions and deadline changes
+  // it causes, for the host to commit with the grants.
+  let original : Array[core::AuthorizationRecord] = []
+  for record in records { original.push(record) }
+  let commit = fn(updated : Array[core::AuthorizationRecord]) -> Result[Bytes, String] {
+    let (kept, leases) = vault_service::reconcile_leases(original, updated, now)
+    Ok(authorization_effect(kept, Some(write_authorizations(id, keys, request, kept)?), leases=leases))
+  }
   if operation == "grant-browse-renew" {
     let access = vault_service::browse_access(records, agent, now)
     if access is .Ask { return Err("The metadata authorization expired") }
-    return write_authorizations(id, keys, request, vault_service::renew_browse_grants(records, agent, access, now, minutes))
+    return commit(vault_service::renew_browse_grants(records, agent, access, now, minutes))
   }
   if operation == "grant-renew" {
     if reusable is Some(index) {
       records[index] = vault_service::renew_approval(records[index], now, minutes)
-      return write_authorizations(id, keys, request, records)
+      return commit(records)
     }
     return Err("No matching authorization to renew")
   }
@@ -119,11 +204,11 @@ fn authorization_command(
   }
   if operation == "grant-browse-save" {
     vault_service::issue_browse_grant(records, principal, text(selected[0], "grant"), now, minutes)
-    return write_authorizations(id, keys, request, records)
+    return commit(records)
   }
   for selected_item in selected {
     vault_service::set_approval_grant(records, principal, text(selected_item, "id"), text(selected_item, "name"),
       fields, text(selected_item, "grant"), now, minutes)
   }
-  write_authorizations(id, keys, request, records)
+  commit(records)
 }

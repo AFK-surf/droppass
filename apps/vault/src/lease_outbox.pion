@@ -1,0 +1,237 @@
+import "droppass_vault_service" as vault_service
+import "base64"
+import "droppass_core" as core
+import "json"
+
+// Pending deletions and deadline changes of server lease halves. Records
+// hold only lease IDs and deadlines, so they can be written while locked.
+let LEASE_OUTBOX : String = "lease_outbox"
+let LEASE_RETRY_MIN_MS : Int64 = 5000L
+let LEASE_RETRY_MAX_MS : Int64 = 300000L
+
+fn queue_lease_ops(db : Ptr, ops : Array[vault_service::LeaseOp]) -> Result[Unit, String] {
+  for op in ops {
+    replace_record(db, LEASE_OUTBOX, vault_service::lease_op_id(op), encode(vault_service::lease_op_value(op))?)?
+  }
+  Ok(())
+}
+
+fn queue_lease_deletion(world : World, dir : String, lease : String) -> Result[Unit, String] {
+  with_db(world, dir, fn(db : Ptr) -> Result[Unit, String] { queue_lease_ops(db, [.Delete(lease)]) })
+}
+
+fn lease_request(op : vault_service::LeaseOp) -> (String, Option[json::JsonValue]) {
+  match op {
+    .Delete(_) => ("DELETE", None)
+    .Patch(_, deadline) => ("PATCH", Some(.JObj([json::field("expires", match deadline {
+      Some(time) => .JInt(time)
+      None => .JNull,
+    })])))
+  }
+}
+
+// Sends queued lease changes outside the session lock. Each change is sent
+// even when an earlier one failed, and leaves the queue only once the
+// service settles it and no newer change for the same lease replaced it
+// meanwhile. Returns the first failure after trying every change.
+fn flush_lease_outbox(world : World, state : Mutex[Session], target : ActiveSync) -> Result[Unit, String] {
+  let pending = state.with_lock(fn(session : Session) -> Result[Array[(String, Bytes)], String] {
+    let _ = sync_epoch(session, target)?
+    with_db(world, target.dir, fn(db : Ptr) { all_records(db, LEASE_OUTBOX) })
+  })?
+  let mut first : Option[String] = None
+  for row in pending {
+    let (id, raw) = row
+    let delivered = match decode(raw) {
+      Ok(value) => match vault_service::lease_op_from_value(id, value) {
+        Ok(op) => {
+          let (method, body) = lease_request(op)
+          match sync_request(world, target.client, method, "/leases/" + id, body) {
+            Ok(_) => true
+            Err(failure) if vault_service::lease_change_settled(failure.status, failure.code) => true
+            Err(failure) => {
+              if first.is_none() { first = Some(failure.message) }
+              false
+            }
+          }
+        }
+        Err(_) => true,
+      }
+      Err(_) => true,
+    }
+    if delivered {
+      let removed = state.with_lock(fn(session : Session) -> Result[Unit, String] {
+        with_db(world, target.dir, fn(db : Ptr) -> Result[Unit, String] {
+          match read_record(db, LEASE_OUTBOX, id)? {
+            Some(current) if current == raw => remove_record(db, LEASE_OUTBOX, id)
+            _ => Ok(()),
+          }
+        })
+      })
+      if removed is Err(error) && first.is_none() { first = Some(error) }
+    }
+  }
+  match first { Some(error) => Err(error); None => Ok(()) }
+}
+
+// Retries undelivered lease changes with bounded exponential backoff while
+// the sync connection stays open, so an erasure is never left waiting for
+// an unrelated change.
+struct LeaseRetry {
+  mut due_us : Option[Int64]
+  mut delay_ms : Int64
+}
+
+fn LeaseRetry::new() -> LeaseRetry { LeaseRetry::{ due_us: None, delay_ms: LEASE_RETRY_MIN_MS } }
+
+// How long the sync stream may wait before a due retry, capped at `limit_ms`.
+fn LeaseRetry::wait_ms(self : LeaseRetry, now_us : Int64, limit_ms : Int) -> Int {
+  match self.due_us {
+    Some(due) if due <= now_us => 0
+    Some(due) => {
+      let left = ((due - now_us + 999L) / 1000L).to_int()
+      if left < limit_ms { left } else { limit_ms }
+    }
+    None => limit_ms,
+  }
+}
+
+fn LeaseRetry::record(self : LeaseRetry, flushed : Result[Unit, String]) -> Unit {
+  match flushed {
+    Ok(_) => { self.due_us = None; self.delay_ms = LEASE_RETRY_MIN_MS }
+    Err(_) => {
+      self.due_us = Some(clock_monotonic_us() + self.delay_ms * 1000L)
+      self.delay_ms = if self.delay_ms * 2L > LEASE_RETRY_MAX_MS { LEASE_RETRY_MAX_MS } else { self.delay_ms * 2L }
+    }
+  }
+}
+
+fn retry_lease_outbox(world : World, state : Mutex[Session], target : ActiveSync, retry : LeaseRetry) -> Unit {
+  guard retry.due_us is Some(due) && clock_monotonic_us() >= due else { return }
+  retry.record(flush_lease_outbox(world, state, target))
+}
+
+// Sends queued lease changes unless a failed attempt is still backing off.
+// The sync worker calls this before each connection attempt, so plain HTTPS
+// erasures never depend on the event stream connecting.
+fn send_lease_outbox(world : World, state : Mutex[Session], target : ActiveSync, retry : LeaseRetry) -> Unit {
+  if retry.due_us is Some(due) && clock_monotonic_us() < due { return }
+  retry.record(flush_lease_outbox(world, state, target))
+}
+
+// `item_record` is the encrypted item metadata the approval read. Any later
+// edit, Trash or deletion re-seals or removes it.
+struct LeaseCandidate {
+  record : String
+  agent : String
+  access_scope : core::LeaseScope
+  expires_at : Option[Int64]
+  item_name : String
+  item_record : ImmBytes
+}
+
+fn lease_candidate(
+  world : World, dir : String, record : core::AuthorizationRecord, item : core::SecretEntry,
+  operation : core::LocalOperation, now : Int64,
+) -> Result[Option[LeaseCandidate], String] {
+  guard vault_service::lease_scope_for_grant(record, item, operation, now) is Some(access_scope) else { return Ok(None) }
+  guard stored_item_record(world, dir, item.id)? is Some(item_record) else { return Ok(None) }
+  Ok(Some(LeaseCandidate::{
+    record: record.id, agent: record.grant.agent, access_scope, expires_at: record.grant.expires_at, item_name: item.name,
+    item_record,
+  }))
+}
+
+// Whether the item still has the exact encrypted metadata the approval read.
+// An edit or Trash re-seals it and a deletion removes it.
+fn lease_still_current(world : World, dir : String, candidate : LeaseCandidate) -> Result[Bool, String] {
+  let current = stored_item_record(world, dir, core::lease_scope_item(candidate.access_scope))?
+  Ok(current is Some(bytes) && bytes == candidate.item_record)
+}
+
+fn stored_item_record(world : World, dir : String, item : String) -> Result[Option[ImmBytes], String] {
+  with_db(world, dir, fn(db : Ptr) -> Result[Option[ImmBytes], String] {
+    match read_record(db, "entries", item)? { Some(bytes) => Ok(Some(bytes.to_imm())); None => Ok(None) }
+  })
+}
+
+// Issues a two-of-two lease for an approved remote read. The server half
+// is published first. The CLI only receives a bundle whose lease is recorded
+// on the authorizing grant. Every failure path queues deletion of a half
+// that may already be published.
+fn issue_remote_lease(
+  world : World, state : Mutex[Session], target : ActiveSync, candidate : LeaseCandidate, payload : ImmBytes,
+) -> Option[Bytes] {
+  guard random_bytes(world, core::LEASE_SECRET_RANDOM_BYTES) is Ok(random) else { return None }
+  guard random_id(world) is Ok(lease_id) else { core::zero_bytes(random); return None }
+  let key_end = core::LEASE_KEY_BYTES * 2
+  let token_end = key_end + core::LEASE_TOKEN_BYTES
+  let k_cli = random.slice(0, core::LEASE_KEY_BYTES)
+  let k_srv = random.slice(core::LEASE_KEY_BYTES, key_end)
+  let claim = random.slice(key_end, token_end)
+  let nonce = random.slice(token_end, token_end + core::RECORD_NONCE_BYTES)
+  core::zero_bytes(random)
+  let plain = payload.to_bytes()
+  let bundle = core::seal_lease(target.client.vault, lease_id, candidate.agent, candidate.access_scope,
+    candidate.expires_at, k_cli, k_srv, claim, nonce, plain)
+  core::zero_bytes(plain)
+  core::zero_bytes(k_cli)
+  let verifier = core::lease_verifier(claim)
+  core::zero_bytes(claim)
+  let (bundle, verifier) = match (bundle, verifier) {
+    (Ok(bundle), Ok(verifier)) => (bundle, verifier)
+    (Ok(bundle), _) => { core::zero_lease_bundle(bundle); core::zero_bytes(k_srv); return None }
+    _ => { core::zero_bytes(k_srv); return None },
+  }
+  // The reply carries the result twice with a lease. A result too large for
+  // the relay then gets the plain reply, and no half is published.
+  let bundle_bytes = match core::encode_lease_bundle(bundle) {
+    Ok(bytes) => { let size = bytes.length(); core::zero_bytes(bytes); size }
+    Err(_) => { core::zero_lease_bundle(bundle); core::zero_bytes(k_srv); return None },
+  }
+  if !core::remote_reply_fits(lease_reply_bytes(payload.length(), bundle_bytes)) {
+    core::zero_lease_bundle(bundle)
+    core::zero_bytes(k_srv)
+    return None
+  }
+  let body : json::JsonValue = .JObj([
+    json::field("verifier", .JStr(base64::encode(verifier))), json::field("share", .JStr(base64::encode(k_srv))),
+    json::field("expires", match candidate.expires_at { Some(time) => .JInt(time); None => .JNull }),
+  ])
+  core::zero_bytes(k_srv)
+  match sync_request(world, target.client, "PUT", "/leases/" + lease_id, Some(body)) {
+    Ok(_) => ()
+    Err(failure) => {
+      // An unknown outcome may have stored the half. An old service without
+      // lease routes answers 404 and stored nothing.
+      if failure.status != 404 && failure.status != 400 { let _ = queue_lease_deletion(world, target.dir, lease_id) }
+      core::zero_lease_bundle(bundle)
+      return None
+    }
+  }
+  let recorded = state.with_lock(fn(session : Session) -> Result[Bool, String] {
+    let vault = sync_epoch(session, target)?
+    // The item may have changed while the half was published. The bundle
+    // would then hold content the vault no longer has: erase it instead.
+    if !lease_still_current(world, target.dir, candidate)? {
+      queue_lease_deletion(world, target.dir, lease_id)?
+      return Ok(false)
+    }
+    let (updated, ops, attached) = vault_service::attach_lease(session.access, candidate.record, candidate.agent,
+      candidate.access_scope, candidate.expires_at, lease_id, candidate.item_name)
+    save_grants(world, target.dir, vault, updated, leases=ops)?
+    session.access = updated
+    Ok(attached)
+  })
+  let wire = match recorded {
+    Ok(true) => match core::encode_lease_bundle(bundle) { Ok(bytes) => Some(bytes); Err(_) => None }
+    Ok(false) => None
+    Err(_) => { let _ = queue_lease_deletion(world, target.dir, lease_id); None }
+  }
+  core::zero_lease_bundle(bundle)
+  wire
+}
+
+// The encoded size of ["ok", result, bundle], at most: an array header, the
+// "ok" text and a byte string header of up to 5 bytes.
+fn lease_reply_bytes(result_bytes : Int, bundle_bytes : Int) -> Int { 1 + 3 + result_bytes + 5 + bundle_bytes }

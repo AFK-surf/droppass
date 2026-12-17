@@ -1,0 +1,206 @@
+import "cbor"
+import "droppass_core" as core
+
+// A pending change to a server-held lease half. Hosts persist these before
+// the grant change that causes them and retry until the service confirms.
+#derive(Eq)
+pub enum LeaseOp {
+  Delete(String)
+  Patch(String, Option[Int64])
+}
+
+pub fn lease_op_id(op : LeaseOp) -> String {
+  match op { .Delete(id) => id; .Patch(id, _) => id }
+}
+
+pub fn lease_op_value(op : LeaseOp) -> cbor::CborValue {
+  match op {
+    .Delete(_) => .Array([.Text("delete")])
+    .Patch(_, Some(deadline)) => .Array([.Text("patch"), .Unsigned(deadline as UInt64)])
+    .Patch(_, None) => .Array([.Text("patch"), .Null])
+  }
+}
+
+pub fn lease_op_from_value(id : String, value : cbor::CborValue) -> Result[LeaseOp, String] {
+  if !core::valid_lease_id(id) { return Err("Invalid lease ID") }
+  match value {
+    .Array(parts) if parts.length() == 1 && parts[0] is .Text("delete") => Ok(.Delete(id))
+    .Array(parts) if parts.length() == 2 && parts[0] is .Text("patch") => match parts[1] {
+      .Null => Ok(.Patch(id, None))
+      .Unsigned(deadline) if (deadline as Int64) >= 0L => Ok(.Patch(id, Some(deadline as Int64)))
+      _ => Err("Invalid lease change"),
+    }
+    _ => Err("Invalid lease change"),
+  }
+}
+
+// Leases whose grant disappeared become deletions. A changed deadline
+// becomes a patch, or a deletion when it has already passed. Returns the
+// records with lease IDs cleared for deleted leases.
+pub fn reconcile_leases(
+  before : Array[core::AuthorizationRecord], after : Array[core::AuthorizationRecord], now : Int64,
+) -> (Array[core::AuthorizationRecord], Array[LeaseOp]) {
+  let live : Map[String, Option[Int64]] = Map::new()
+  let kept : Array[core::AuthorizationRecord] = []
+  let ops : Array[LeaseOp] = []
+  for record in after {
+    match record.lease_id {
+      Some(lease) if core::lease_expired(record.grant.expires_at, now) => {
+        ops.push(.Delete(lease))
+        kept.push(core::AuthorizationRecord::{ ..record, lease_id: None })
+      }
+      Some(lease) => {
+        live.set(lease, record.grant.expires_at)
+        kept.push(record)
+      }
+      None => kept.push(record),
+    }
+  }
+  for record in before {
+    guard record.lease_id is Some(lease) else { continue }
+    match live.get(lease) {
+      None => if !ops.contains(.Delete(lease)) { ops.push(.Delete(lease)) }
+      Some(deadline) => if deadline != record.grant.expires_at { ops.push(.Patch(lease, deadline)) }
+    }
+  }
+  (kept, ops)
+}
+
+// An item edit, Trash or deletion ends every lease that answers for it,
+// since the CLI would otherwise read the previous content offline.
+pub fn forget_item_leases(
+  records : Array[core::AuthorizationRecord], item : String,
+) -> (Array[core::AuthorizationRecord], Array[LeaseOp]) {
+  let kept : Array[core::AuthorizationRecord] = []
+  let ops : Array[LeaseOp] = []
+  for record in records {
+    let target = match record.grant.grant_scope { .Metadata(id) => id; .Blob(id, _) => id; .MetadataList => "" }
+    match record.lease_id {
+      Some(lease) if target == item => {
+        ops.push(.Delete(lease))
+        kept.push(core::AuthorizationRecord::{ ..record, lease_id: None })
+      }
+      _ => kept.push(record),
+    }
+  }
+  (kept, ops)
+}
+
+// Whether the service settled a lease change for good: it succeeded, or the
+// service itself reports the half or its vault gone. Any other answer,
+// including a 404 or 410 without one of these codes, leaves it queued.
+pub fn lease_change_settled(status : Int, code : String) -> Bool {
+  if status >= 200 && status < 300 { return true }
+  match status {
+    404 => code == "lease_unavailable" || code == "vault_not_found"
+    410 => code == "lease_expired" || code == "lease_unavailable" || code == "vault_deleted"
+    _ => false,
+  }
+}
+
+// The lease a remote approval may issue for the record that authorized it.
+// Only an exact, still reusable item grant whose item answers the signed
+// request qualifies. One-time and vault-wide approvals never do. The agent
+// key, not the approval transport, identifies the grant's holder.
+pub fn lease_scope_for_grant(
+  record : core::AuthorizationRecord, item : core::SecretEntry, operation : core::LocalOperation, now : Int64,
+) -> Option[core::LeaseScope] {
+  if core::lease_expired(record.grant.expires_at, now) { return None }
+  let access_scope : core::LeaseScope = match record.grant.grant_scope {
+    .Metadata(id) if id == item.id => .Metadata(item.id, item.name)
+    .Blob(id, fields) if id == item.id && !fields.is_empty() => .Blob(item.id, core::canonical_fields(fields.to_array()).to_imm())
+    _ => return None,
+  }
+  if core::lease_scope_covers(access_scope, operation) { Some(access_scope) } else { None }
+}
+
+pub fn grant_lease_scope(record : core::AuthorizationRecord, item_name : String) -> Option[core::LeaseScope] {
+  match record.grant.grant_scope {
+    .Metadata(id) => Some(.Metadata(id, item_name))
+    .Blob(id, fields) if !fields.is_empty() => Some(.Blob(id, core::canonical_fields(fields.to_array()).to_imm()))
+    _ => None,
+  }
+}
+
+// Records a published lease on its grant. The grant must still be the one
+// that authorized it, with the same deadline. Otherwise the new lease is
+// returned for deletion. The previous lease on that grant is also deleted.
+pub fn attach_lease(
+  records : Array[core::AuthorizationRecord], record_id : String, agent : String, access_scope : core::LeaseScope,
+  expires_at : Option[Int64], lease_id : String, item_name : String,
+) -> (Array[core::AuthorizationRecord], Array[LeaseOp], Bool) {
+  let updated : Array[core::AuthorizationRecord] = []
+  let ops : Array[LeaseOp] = []
+  let mut attached = false
+  for record in records {
+    let current = record.id == record_id && record.grant.agent == agent && record.grant.expires_at == expires_at &&
+      grant_lease_scope(record, item_name) is Some(stored) && core::same_lease_scope(stored, access_scope)
+    if current && !attached {
+      if record.lease_id is Some(previous) && previous != lease_id { ops.push(.Delete(previous)) }
+      updated.push(core::AuthorizationRecord::{ ..record, lease_id: Some(lease_id) })
+      attached = true
+    } else {
+      updated.push(record)
+    }
+  }
+  if !attached { ops.push(.Delete(lease_id)) }
+  (updated, ops, attached)
+}
+
+fn lease_fixture(id : String, access_scope : core::GrantScope, expires : Option[Int64], lease : Option[String]) -> core::AuthorizationRecord {
+  core::AuthorizationRecord::{
+    wire_tail: None, id, item_name: "Example", reason: "", caller: "", name: "Agent", description: "", device: "Cloud relay",
+    remote: true, lease_id: lease,
+    grant: core::Grant::{ wire_tail: None, agent: "agent", grant_scope: access_scope, expires_at: expires, last_used_at: 1L },
+  }
+}
+
+test "lease reconciliation follows grant revocation, expiry and item changes" {
+  let a = "0123456789abcdef0123456789abcdef"
+  let b = "fedcba9876543210fedcba9876543210"
+  let meta = lease_fixture("meta", .Metadata("item"), Some(100L), Some(a))
+  let blob = lease_fixture("blob", .Blob("item", ["password"]), None, Some(b))
+  let records = [meta, blob]
+  let (_, revoked) = reconcile_leases(records, edit_grants(records, .RevokeGrant("meta")), 50L)
+  debug_assert(revoked == [LeaseOp::Delete(a)], "revocation deletes")
+  let (_, agent) = reconcile_leases(records, edit_grants(records, .RevokeAgent("agent")), 50L)
+  debug_assert(agent.length() == 2, "agent revocation deletes every lease")
+  let (_, extended) = reconcile_leases(records, edit_grants(records, .SetExpiry("blob", Some(900L))), 50L)
+  debug_assert(extended == [LeaseOp::Patch(b, Some(900L))], "deadline change patches")
+  let (kept, expired) = reconcile_leases(records, edit_grants(records, .SetExpiry("meta", Some(50L))), 50L)
+  debug_assert(expired == [LeaseOp::Delete(a)] && kept[0].lease_id.is_none(), "expired deadline deletes")
+  let (cleared, forgotten) = forget_item_leases(records, "item")
+  debug_assert(forgotten.length() == 2 && cleared[0].lease_id.is_none() && cleared[1].lease_id.is_none(), "item change deletes")
+  let (_, unrelated) = forget_item_leases(records, "other")
+  debug_assert(unrelated.is_empty(), "other items keep leases")
+  guard lease_op_from_value(a, lease_op_value(.Patch(a, None))) is Ok(.Patch(_, None)) else { panic("op codec") }
+  debug_assert(lease_op_from_value("bad", lease_op_value(.Delete("bad"))) is Err(_), "invalid outbox ID")
+}
+
+test "only the service's own answers settle a lease change" {
+  debug_assert(lease_change_settled(204, "") && lease_change_settled(200, ""), "success")
+  debug_assert(lease_change_settled(410, "lease_expired") && lease_change_settled(404, "vault_not_found"), "gone")
+  debug_assert(!lease_change_settled(404, "") && !lease_change_settled(404, "not_found") && !lease_change_settled(410, ""), "proxy")
+  debug_assert(!lease_change_settled(503, "storage_unavailable") && !lease_change_settled(409, "lease_changed"), "retry")
+}
+
+test "only exact reusable remote item grants issue leases" {
+  let item = core::SecretEntry::{ wire_tail: None, id: "item", name: "Example", auth_method: None, fields: [],
+    url: "", tags: [], favorite: false, trashed: false, created_at: 1L, updated_at: 1L }
+  let meta = lease_fixture("meta", .Metadata("item"), Some(100L), None)
+  debug_assert(lease_scope_for_grant(meta, item, .Metadata("Example", false), 50L) is Some(.Metadata("item", "Example")), "metadata")
+  debug_assert(lease_scope_for_grant(meta, item, .Metadata("Example", false), 100L).is_none(), "one-time or expired")
+  debug_assert(lease_scope_for_grant(core::AuthorizationRecord::{ ..meta, remote: false }, item, .Metadata("item", true), 50L) is Some(_), "same agent key")
+  debug_assert(lease_scope_for_grant(lease_fixture("list", .MetadataList, None, None), item, .Metadata("item", true), 50L).is_none(), "vault-wide")
+  debug_assert(lease_scope_for_grant(meta, core::SecretEntry::{ ..item, id: "other" }, .Metadata("other", true), 50L).is_none(), "alternate")
+  let blob = lease_fixture("blob", .Blob("item", ["password", "token"]), None, None)
+  debug_assert(lease_scope_for_grant(blob, item, .Blob("item", ["token", "password"]), 50L) is Some(_), "blob")
+  debug_assert(lease_scope_for_grant(blob, item, .Blob("item", ["password"]), 50L).is_none(), "blob fields")
+  let access_scope : core::LeaseScope = .Metadata("item", "Example")
+  let old = "0123456789abcdef0123456789abcdef"
+  let new = "fedcba9876543210fedcba9876543210"
+  let (updated, ops, ok) = attach_lease([core::AuthorizationRecord::{ ..meta, lease_id: Some(old) }], "meta", "agent", access_scope, Some(100L), new, "Example")
+  debug_assert(ok && updated[0].lease_id == Some(new) && ops == [LeaseOp::Delete(old)], "replace")
+  let (_, stale, attached) = attach_lease([meta], "meta", "agent", access_scope, Some(200L), new, "Example")
+  debug_assert(!attached && stale == [LeaseOp::Delete(new)], "changed grant")
+}

@@ -241,6 +241,15 @@ def events():
         check("clock +35", call("PUT", root + approval + "/request", pending(155))[0], 400)
         check("clock +15, key still free", call("PUT", root + approval + "/request", pending(135))[0], 201)
         check("approval", json.loads(ws.recv()), {"approval": approval_id})
+        fetched = json.loads(call("GET", root + approval + "/request", headers={"Authorization": "Bearer " + token})[1])
+        check("relay lease hint defaults off", fetched["lease"], False)
+        hinted = "/approvals/" + secrets.token_hex(16)
+        check("relay lease hint", call("PUT", root + hinted + "/request", dict(pending(60), lease=True))[0], 201)
+        check("relay lease hint kept", json.loads(call("GET", root + hinted + "/request",
+              headers={"Authorization": "Bearer " + token})[1])["lease"], True)
+        json.loads(ws.recv())
+        # Free the hinted request's slot under the per-vault pending cap.
+        assert call("DELETE", root + hinted + "/request", headers={"Authorization": "Bearer " + token})[0] < 300
         generation = json.loads(objects[head_key])["generation"]
         channel = f"droppass:sync:{vault}:{generation}"
         if redis_url:
@@ -431,6 +440,65 @@ def reclaim():
     assert prefix + routes[0] not in objects
 
 
+def leases():
+    generation = json.loads(objects[head_key])["generation"]
+    claim_token = secrets.token_bytes(32)
+    share = secrets.token_bytes(32)
+    verifier = base64.b64encode(hashlib.sha256(claim_token).digest()).decode()
+    encoded_share = base64.b64encode(share).decode()
+    lease_id = secrets.token_hex(16)
+    route = root + "/leases/" + lease_id
+    key = f"vaults/{vault}/objects/{generation}/lease/{lease_id}"
+
+    def body(expires, **extra):
+        return dict(verifier=verifier, share=encoded_share, expires=expires, **extra)
+
+    def claim(token=claim_token):
+        status, raw, _ = call("POST", route + "/claim", {"claim_token": base64.b64encode(token).decode()},
+                              headers={"Authorization": "Bearer invalid"})
+        return status, json.loads(raw) if raw else None
+
+    check("lease invalid ID", call("PUT", root + "/leases/xyz", body(None))[0], 400)
+    check("lease bearer", call("PUT", route, body(None), headers={"Authorization": "Bearer " + base64.b64encode(bytes(32)).decode()})[0], 401)
+    check("lease short half", call("PUT", route, dict(body(None), share=base64.b64encode(bytes(31)).decode()))[0], 400)
+    check("lease past deadline", call("PUT", route, body(int(time.time()) - 1))[0], 400)
+    check("lease body limit", call("PUT", route, headers={"Content-Length": "1025"})[0], 413)
+    deadline = int(time.time()) + 60
+    check("lease create", call("PUT", route, body(deadline))[0], 201)
+    check("lease stored fields", sorted(json.loads(objects[key])), ["expires", "share", "v", "verifier"])
+    assert base64.b64encode(claim_token).decode() not in objects[key].decode()
+    check("lease no overwrite", call("PUT", route, body(None))[0], 409)
+    check("lease claim", claim(), (200, {"share": encoded_share, "expires": deadline}))
+    check("lease wrong token", claim(secrets.token_bytes(32))[0], 410)
+    check("lease short token", call("POST", route + "/claim", {"claim_token": "AAAA"})[0], 400)
+    check("lease kept after wrong token", key in objects, True)
+    check("lease extend", call("PATCH", route, {"expires": deadline + 600})[0], 200)
+    check("lease extended claim", claim()[1]["expires"], deadline + 600)
+    check("lease no deadline", call("PATCH", route, {"expires": None})[0], 200)
+    check("lease unbounded claim", claim()[1]["expires"], None)
+    check("lease shorten to past", call("PATCH", route, {"expires": int(time.time()) - 1})[0], 204)
+    check("lease erased by shortening", key in objects, False)
+    check("lease claim after erase", claim(), (410, {"error": "lease_unavailable"}))
+    check("lease patch missing", call("PATCH", route, {"expires": None})[0], 404)
+    check("lease recreate", call("PUT", route, body(None))[0], 201)
+    check("lease delete", call("DELETE", route)[0], 204)
+    check("lease erased by delete", key in objects, False)
+    check("lease delete idempotent", call("DELETE", route)[0], 204)
+    # A deadline that passed while no owner was online is enforced and erased on claim.
+    objects[key] = json.dumps(dict(v=1, verifier=verifier, share=encoded_share, expires=int(time.time()) - 5)).encode()
+    check("lease lazy expiry", claim(), (410, {"error": "lease_expired"}))
+    check("lease erased on expiry", key in objects, False)
+    # An expired half is never revived by a later extension.
+    objects[key] = json.dumps(dict(v=1, verifier=verifier, share=encoded_share, expires=int(time.time()) - 5)).encode()
+    check("lease patch cannot revive", call("PATCH", route, {"expires": None})[:2], (410, b'{"error":"lease_expired"}'))
+    check("lease erased by expired patch", key in objects, False)
+    check("lease before vault deletion", call("PUT", route, body(None))[0], 201)
+    check("vault deletion", call("DELETE", root)[0], 204)
+    check("vault deletion erased lease", [k for k in objects if "/lease/" in k], [])
+    check("lease after vault deletion", claim(), (404, {"error": "vault_not_found"}))
+    check("lease patch after vault deletion", json.loads(call("PATCH", route, {"expires": None})[1]), {"error": "vault_not_found"})
+
+
 def free_port():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -493,6 +561,7 @@ def run():
                 approval_limit()
                 compact()
                 reclaim()
+                leases()
             finally:
                 if child.poll() is None:
                     child.terminate()

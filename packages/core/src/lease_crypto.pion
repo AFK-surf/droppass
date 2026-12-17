@@ -1,0 +1,423 @@
+import "cbor"
+import "crypto"
+
+// Two-of-two remote leases. The approving vault splits a fresh data key into
+// a client half carried to the CLI inside the signed and encrypted approval
+// and a server half stored with a claim verifier. Erasing the server half
+// makes the CLI's encrypted copy permanently unreadable.
+pub let LEASE_KEY_BYTES : Int = 32
+pub let LEASE_TOKEN_BYTES : Int = 32
+pub let LEASE_ID_HEX_CHARS : Int = 32
+pub let LEASE_SECRET_RANDOM_BYTES : Int = LEASE_KEY_BYTES * 2 + LEASE_TOKEN_BYTES + RECORD_NONCE_BYTES
+let LEASE_KEY_LABEL : String = "droppass/lease-key/v1"
+let LEASE_PAYLOAD_LABEL : String = "droppass/lease-payload/v1"
+let LEASE_BUNDLE_LABEL : String = "droppass/lease-bundle/v1"
+let CLI_LEASE_WRAP_LABEL : String = "droppass/cli-lease-wrap/v1"
+let CLI_LEASE_FILE_LABEL : String = "droppass/cli-lease/v1"
+
+// The exact read a lease answers. Metadata keeps the item's name so a CLI
+// lookup by name can match it without asking the vault.
+pub enum LeaseScope {
+  Metadata(String, String)
+  Blob(String, ImmArray[String])
+}
+
+pub struct RemoteLeaseBundle {
+  pub lease_id : String
+  pub vault_id : String
+  pub agent : String
+  pub access_scope : LeaseScope
+  pub expires_at : Option[Int64]
+  pub k_cli : Bytes
+  pub claim_token : Bytes
+  pub nonce : Bytes
+  pub ciphertext : Bytes
+}
+
+// The CLI's at-rest copy. The scope, client half and claim token are
+// wrapped under a key derived from the agent identity seed, so the file
+// names no item or field. `expires_at` is the deadline at issue, kept only
+// to rebuild the payload's associated data; the service decides validity.
+pub struct CliLease {
+  pub lease_id : String
+  pub vault_id : String
+  pub agent : String
+  pub expires_at : Option[Int64]
+  pub nonce : Bytes
+  pub ciphertext : Bytes
+  pub wrap_nonce : Bytes
+  pub wrapped : Bytes
+}
+
+pub struct CliLeaseSecrets {
+  pub access_scope : LeaseScope
+  pub k_cli : Bytes
+  pub claim_token : Bytes
+}
+
+pub fn zero_cli_lease_secrets(secrets : CliLeaseSecrets) -> Unit {
+  zero_bytes(secrets.k_cli)
+  zero_bytes(secrets.claim_token)
+}
+
+pub fn canonical_fields(fields : Array[String]) -> Array[String] {
+  let sorted : Array[String] = []
+  for field in fields { sorted.push(field) }
+  sorted.sort()
+  let unique : Array[String] = []
+  for field in sorted {
+    if unique.length() == 0 || unique[unique.length() - 1] != field { unique.push(field) }
+  }
+  unique
+}
+
+pub fn valid_lease_id(id : String) -> Bool {
+  if id.length() != LEASE_ID_HEX_CHARS { return false }
+  for i in 0 ..< id.length() {
+    if !"0123456789abcdef".contains(id.slice(i, i + 1)) { return false }
+  }
+  true
+}
+
+pub fn lease_scope_value(access_scope : LeaseScope) -> cbor::CborValue {
+  match access_scope {
+    .Metadata(item, name) => .Array([.Text("metadata"), .Text(item), .Text(name)])
+    .Blob(item, fields) => {
+      let keys : Array[cbor::CborValue] = []
+      for field in fields { keys.push(.Text(field)) }
+      .Array([.Text("blob"), .Text(item), .Array(keys)])
+    }
+  }
+}
+
+pub fn lease_scope_from_value(value : cbor::CborValue) -> Result[LeaseScope, LocalWireError] {
+  let parts = wire_array(value)?
+  if parts.length() != 3 { return Err(.InvalidMessage) }
+  match wire_text(parts[0])? {
+    "metadata" => Ok(.Metadata(wire_text(parts[1])?, wire_text(parts[2])?))
+    "blob" => {
+      let fields : Array[String] = []
+      for field in wire_array(parts[2])? { fields.push(wire_text(field)?) }
+      if fields.is_empty() || canonical_fields(fields) != fields { return Err(.InvalidMessage) }
+      Ok(.Blob(wire_text(parts[1])?, fields.to_imm()))
+    }
+    _ => Err(.InvalidMessage)
+  }
+}
+
+pub fn lease_scope_item(access_scope : LeaseScope) -> String {
+  match access_scope { .Metadata(item, _) => item; .Blob(item, _) => item }
+}
+
+pub fn same_lease_scope(left : LeaseScope, right : LeaseScope) -> Bool {
+  match (left, right) {
+    (.Metadata(a, x), .Metadata(b, y)) => a == b && x == y
+    (.Blob(a, x), .Blob(b, y)) => a == b && x == y
+    _ => false
+  }
+}
+
+// Whether a lease answers this request exactly. Field order and repetition
+// in a request do not change its meaning.
+pub fn lease_scope_covers(access_scope : LeaseScope, operation : LocalOperation) -> Bool {
+  match (access_scope, operation) {
+    (.Metadata(item, name), .Metadata(filter, by_id)) => if by_id { filter == item } else { filter == name }
+    (.Blob(item, fields), .Blob(filter, requested)) => {
+      filter == item && !requested.is_empty() && canonical_fields(requested).to_imm() == fields
+    }
+    _ => false
+  }
+}
+
+fn expiry_value(expires_at : Option[Int64]) -> Result[cbor::CborValue, LocalWireError] {
+  match expires_at {
+    Some(time) if time >= 0L => Ok(.Unsigned(time as UInt64))
+    Some(_) => Err(.InvalidMessage)
+    None => Ok(.Null)
+  }
+}
+
+fn expiry_from_value(value : cbor::CborValue) -> Result[Option[Int64], LocalWireError] {
+  match value {
+    .Null => Ok(None)
+    .Unsigned(time) => {
+      let parsed = time as Int64
+      if parsed < 0L { Err(.InvalidMessage) } else { Ok(Some(parsed)) }
+    }
+    _ => Err(.InvalidMessage)
+  }
+}
+
+pub fn lease_verifier(claim_token : Bytes) -> Result[Bytes, LocalWireError] {
+  if claim_token.length() != LEASE_TOKEN_BYTES { return Err(.InvalidMessage) }
+  Ok(crypto::sha256(claim_token))
+}
+
+pub fn lease_expired(expires_at : Option[Int64], now : Int64) -> Bool {
+  match expires_at { Some(deadline) => now >= deadline; None => false }
+}
+
+fn lease_data_key(
+  k_cli : Bytes, k_srv : Bytes, vault : String, lease_id : String, agent : String,
+) -> Result[Bytes, LocalWireError] {
+  if k_cli.length() != LEASE_KEY_BYTES || k_srv.length() != LEASE_KEY_BYTES || !valid_lease_id(lease_id) {
+    return Err(.InvalidMessage)
+  }
+  let info = local_wire_encode(.Array([.Text(LEASE_KEY_LABEL), .Text(vault), .Text(lease_id), .Text(agent)]))?
+  let ikm = k_cli.concat(k_srv)
+  let derived = crypto::hkdf_sha256(lease_id.to_bytes(), ikm, info, LEASE_KEY_BYTES)
+  zero_bytes(ikm)
+  match derived {
+    Ok(key) => Ok(key)
+    Err(_) => Err(.InvalidMessage)
+  }
+}
+
+fn lease_payload_aad(
+  vault : String, lease_id : String, agent : String, access_scope : LeaseScope, expires_at : Option[Int64],
+) -> Result[Bytes, LocalWireError] {
+  let scope_bytes = local_wire_encode(lease_scope_value(access_scope))?
+  local_wire_encode(.Array([
+    .Text(LEASE_PAYLOAD_LABEL), .Text(vault), .Text(lease_id), .Text(agent), .Bytes(scope_bytes), expiry_value(expires_at)?,
+  ]))
+}
+
+// Seals an approved CLI result for a lease. The caller zeroes the server half
+// after publishing it and the random inputs after this call.
+pub fn seal_lease(
+  vault : String, lease_id : String, agent : String, access_scope : LeaseScope, expires_at : Option[Int64],
+  k_cli : Bytes, k_srv : Bytes, claim_token : Bytes, nonce : Bytes, payload : Bytes,
+) -> Result[RemoteLeaseBundle, LocalWireError] {
+  if nonce.length() != RECORD_NONCE_BYTES || claim_token.length() != LEASE_TOKEN_BYTES { return Err(.InvalidMessage) }
+  let aad = lease_payload_aad(vault, lease_id, agent, access_scope, expires_at)?
+  let key = lease_data_key(k_cli, k_srv, vault, lease_id, agent)?
+  let sealed = crypto::aes256_gcm_seal(key, nonce, aad, payload)
+  zero_bytes(key)
+  match sealed {
+    Ok(ciphertext) => Ok(RemoteLeaseBundle::{
+      lease_id, vault_id: vault, agent, access_scope, expires_at,
+      k_cli: k_cli.slice(0, LEASE_KEY_BYTES), claim_token: claim_token.slice(0, LEASE_TOKEN_BYTES),
+      nonce: nonce.slice(0, RECORD_NONCE_BYTES), ciphertext,
+    })
+    Err(_) => Err(.InvalidMessage)
+  }
+}
+
+pub fn open_lease_payload(
+  vault : String, lease_id : String, agent : String, access_scope : LeaseScope, expires_at : Option[Int64],
+  k_cli : Bytes, k_srv : Bytes, nonce : Bytes, ciphertext : Bytes,
+) -> Result[Bytes, LocalWireError] {
+  if nonce.length() != RECORD_NONCE_BYTES { return Err(.InvalidMessage) }
+  let aad = lease_payload_aad(vault, lease_id, agent, access_scope, expires_at)?
+  let key = lease_data_key(k_cli, k_srv, vault, lease_id, agent)?
+  let opened = crypto::aes256_gcm_open(key, nonce, aad, ciphertext)
+  zero_bytes(key)
+  match opened {
+    Ok(payload) => Ok(payload)
+    Err(_) => Err(.InvalidSignature)
+  }
+}
+
+pub fn zero_lease_bundle(bundle : RemoteLeaseBundle) -> Unit {
+  zero_bytes(bundle.k_cli)
+  zero_bytes(bundle.claim_token)
+}
+
+pub fn encode_lease_bundle(bundle : RemoteLeaseBundle) -> Result[Bytes, LocalWireError] {
+  if !valid_lease_id(bundle.lease_id) || bundle.k_cli.length() != LEASE_KEY_BYTES ||
+     bundle.claim_token.length() != LEASE_TOKEN_BYTES || bundle.nonce.length() != RECORD_NONCE_BYTES {
+    return Err(.InvalidMessage)
+  }
+  local_wire_encode(.Array([
+    .Text(LEASE_BUNDLE_LABEL), .Text(bundle.lease_id), .Text(bundle.vault_id), .Text(bundle.agent),
+    lease_scope_value(bundle.access_scope), expiry_value(bundle.expires_at)?, .Bytes(bundle.k_cli),
+    .Bytes(bundle.claim_token), .Bytes(bundle.nonce), .Bytes(bundle.ciphertext),
+  ]))
+}
+
+pub fn decode_lease_bundle(bytes : Bytes) -> Result[RemoteLeaseBundle, LocalWireError] {
+  let parts = wire_array(local_wire_decode(bytes)?)?
+  if parts.length() != 10 || wire_text(parts[0])? != LEASE_BUNDLE_LABEL { return Err(.InvalidMessage) }
+  let bundle = RemoteLeaseBundle::{
+    lease_id: wire_text(parts[1])?, vault_id: wire_text(parts[2])?, agent: wire_text(parts[3])?,
+    access_scope: lease_scope_from_value(parts[4])?, expires_at: expiry_from_value(parts[5])?,
+    k_cli: wire_bytes(parts[6])?, claim_token: wire_bytes(parts[7])?, nonce: wire_bytes(parts[8])?,
+    ciphertext: wire_bytes(parts[9])?,
+  }
+  if !valid_lease_id(bundle.lease_id) || bundle.k_cli.length() != LEASE_KEY_BYTES ||
+     bundle.claim_token.length() != LEASE_TOKEN_BYTES || bundle.nonce.length() != RECORD_NONCE_BYTES {
+    zero_lease_bundle(bundle)
+    return Err(.InvalidMessage)
+  }
+  Ok(bundle)
+}
+
+fn cli_wrap_key(identity_seed : Bytes, vault : String, lease_id : String) -> Result[Bytes, LocalWireError] {
+  if identity_seed.length() != AGENT_SEED_BYTES || !valid_lease_id(lease_id) { return Err(.InvalidMessage) }
+  let info = local_wire_encode(.Array([.Text(CLI_LEASE_WRAP_LABEL), .Text(vault), .Text(lease_id)]))?
+  match crypto::hkdf_sha256(lease_id.to_bytes(), identity_seed, info, LEASE_KEY_BYTES) {
+    Ok(key) => Ok(key)
+    Err(_) => Err(.InvalidMessage)
+  }
+}
+
+fn cli_lease_header(lease : CliLease) -> Result[Array[cbor::CborValue], LocalWireError] {
+  Ok([
+    .Text(CLI_LEASE_FILE_LABEL), .Text(lease.lease_id), .Text(lease.vault_id), .Text(lease.agent),
+    expiry_value(lease.expires_at)?,
+  ])
+}
+
+fn cli_wrap_aad(lease : CliLease) -> Result[Bytes, LocalWireError] {
+  local_wire_encode(.Array(cli_lease_header(lease)?))
+}
+
+// Wraps the scope, client half and claim token for disk. Stealing the
+// lease directory without the agent identity yields none of them.
+pub fn wrap_cli_lease(bundle : RemoteLeaseBundle, identity_seed : Bytes, wrap_nonce : Bytes) -> Result[CliLease, LocalWireError] {
+  if wrap_nonce.length() != RECORD_NONCE_BYTES { return Err(.InvalidMessage) }
+  let unwrapped = CliLease::{
+    lease_id: bundle.lease_id, vault_id: bundle.vault_id, agent: bundle.agent,
+    expires_at: bundle.expires_at, nonce: bundle.nonce, ciphertext: bundle.ciphertext,
+    wrap_nonce, wrapped: Bytes::new(0),
+  }
+  let aad = cli_wrap_aad(unwrapped)?
+  let key = cli_wrap_key(identity_seed, bundle.vault_id, bundle.lease_id)?
+  let secrets = match local_wire_encode(.Array([
+    lease_scope_value(bundle.access_scope), .Bytes(bundle.k_cli), .Bytes(bundle.claim_token),
+  ])) {
+    Ok(bytes) => bytes
+    Err(error) => { zero_bytes(key); return Err(error) }
+  }
+  let sealed = crypto::aes256_gcm_seal(key, wrap_nonce, aad, secrets)
+  zero_bytes(secrets)
+  zero_bytes(key)
+  match sealed {
+    Ok(wrapped) => Ok(CliLease::{ ..unwrapped, wrapped })
+    Err(_) => Err(.InvalidMessage)
+  }
+}
+
+pub fn unwrap_cli_lease(lease : CliLease, identity_seed : Bytes) -> Result[CliLeaseSecrets, LocalWireError] {
+  let aad = cli_wrap_aad(lease)?
+  let key = cli_wrap_key(identity_seed, lease.vault_id, lease.lease_id)?
+  let opened = crypto::aes256_gcm_open(key, lease.wrap_nonce, aad, lease.wrapped)
+  zero_bytes(key)
+  let plain = match opened {
+    Ok(bytes) => bytes
+    Err(_) => return Err(.InvalidSignature)
+  }
+  let decoded = local_wire_decode(plain)
+  zero_bytes(plain)
+  let parts = match decoded {
+    Ok(.Array(parts)) if parts.length() == 3 => parts
+    _ => return Err(.InvalidMessage),
+  }
+  let (k_cli, claim_token) = match (parts[1], parts[2]) {
+    (.Bytes(k_cli), .Bytes(claim_token)) => (k_cli, claim_token)
+    _ => return Err(.InvalidMessage),
+  }
+  let access_scope = match lease_scope_from_value(parts[0]) {
+    Ok(access_scope) if k_cli.length() == LEASE_KEY_BYTES && claim_token.length() == LEASE_TOKEN_BYTES => access_scope
+    _ => { zero_bytes(k_cli); zero_bytes(claim_token); return Err(.InvalidMessage) },
+  }
+  Ok(CliLeaseSecrets::{ access_scope, k_cli, claim_token })
+}
+
+pub fn encode_cli_lease(lease : CliLease) -> Result[Bytes, LocalWireError] {
+  let parts = cli_lease_header(lease)?
+  parts.push(.Bytes(lease.nonce))
+  parts.push(.Bytes(lease.ciphertext))
+  parts.push(.Bytes(lease.wrap_nonce))
+  parts.push(.Bytes(lease.wrapped))
+  local_wire_encode(.Array(parts))
+}
+
+pub fn decode_cli_lease(bytes : Bytes) -> Result[CliLease, LocalWireError] {
+  let parts = wire_array(local_wire_decode(bytes)?)?
+  if parts.length() != 9 || wire_text(parts[0])? != CLI_LEASE_FILE_LABEL { return Err(.InvalidMessage) }
+  let lease = CliLease::{
+    lease_id: wire_text(parts[1])?, vault_id: wire_text(parts[2])?, agent: wire_text(parts[3])?,
+    expires_at: expiry_from_value(parts[4])?,
+    nonce: wire_bytes(parts[5])?, ciphertext: wire_bytes(parts[6])?,
+    wrap_nonce: wire_bytes(parts[7])?, wrapped: wire_bytes(parts[8])?,
+  }
+  if !valid_lease_id(lease.lease_id) || lease.nonce.length() != RECORD_NONCE_BYTES ||
+     lease.wrap_nonce.length() != RECORD_NONCE_BYTES {
+    return Err(.InvalidMessage)
+  }
+  Ok(lease)
+}
+
+pub fn open_cli_lease(lease : CliLease, secrets : CliLeaseSecrets, k_srv : Bytes) -> Result[Bytes, LocalWireError] {
+  open_lease_payload(lease.vault_id, lease.lease_id, lease.agent, secrets.access_scope, lease.expires_at,
+    secrets.k_cli, k_srv, lease.nonce, lease.ciphertext)
+}
+
+fn lease_fixture_bytes(size : Int, fill : Int) -> Bytes {
+  let bytes = Bytes::new(size)
+  for i in 0 ..< size { bytes[i] = ((fill + i) % 251) as Byte }
+  bytes
+}
+
+test "two-of-two leases open only with both halves and their exact context" {
+  let lease_id = "0123456789abcdef0123456789abcdef"
+  let vault = "fedcba9876543210fedcba9876543210"
+  let agent = "fixture-agent"
+  let access_scope : LeaseScope = .Blob("item", ["password", "token"])
+  let expires : Option[Int64] = Some(600L)
+  let k_cli = lease_fixture_bytes(LEASE_KEY_BYTES, 1)
+  let k_srv = lease_fixture_bytes(LEASE_KEY_BYTES, 2)
+  let claim = lease_fixture_bytes(LEASE_TOKEN_BYTES, 3)
+  let nonce = lease_fixture_bytes(RECORD_NONCE_BYTES, 4)
+  let payload = "fixture payload".to_bytes()
+  guard seal_lease(vault, lease_id, agent, access_scope, expires, k_cli, k_srv, claim, nonce, payload) is Ok(bundle) else {
+    panic("seal")
+  }
+  guard encode_lease_bundle(bundle) is Ok(wire) && decode_lease_bundle(wire) is Ok(decoded) else { panic("bundle codec") }
+  let open = fn(v : String, l : String, a : String, s : LeaseScope, e : Option[Int64], c : Bytes, k : Bytes) -> Bool {
+    open_lease_payload(v, l, a, s, e, c, k, decoded.nonce, decoded.ciphertext) is Ok(plain) && plain == payload
+  }
+  debug_assert(open(vault, lease_id, agent, access_scope, expires, decoded.k_cli, k_srv), "valid round trip")
+  debug_assert(!open(vault, lease_id, agent, access_scope, expires, decoded.k_cli, lease_fixture_bytes(LEASE_KEY_BYTES, 9)), "wrong server half")
+  debug_assert(!open(vault, lease_id, agent, access_scope, expires, lease_fixture_bytes(LEASE_KEY_BYTES, 9), k_srv), "wrong client half")
+  debug_assert(!open("00000000000000000000000000000000", lease_id, agent, access_scope, expires, decoded.k_cli, k_srv), "vault")
+  debug_assert(!open(vault, "00000000000000000000000000000000", agent, access_scope, expires, decoded.k_cli, k_srv), "lease ID")
+  debug_assert(!open(vault, lease_id, "other-agent", access_scope, expires, decoded.k_cli, k_srv), "agent")
+  debug_assert(!open(vault, lease_id, agent, .Blob("item", ["password"]), expires, decoded.k_cli, k_srv), "access_scope")
+  debug_assert(!open(vault, lease_id, agent, .Metadata("item", "Example"), expires, decoded.k_cli, k_srv), "access_scope kind")
+  debug_assert(!open(vault, lease_id, agent, access_scope, Some(601L), decoded.k_cli, k_srv), "later expiry")
+  debug_assert(!open(vault, lease_id, agent, access_scope, None, decoded.k_cli, k_srv), "no expiry")
+  debug_assert(lease_scope_covers(access_scope, .Blob("item", ["token", "password", "token"])), "canonical fields")
+  debug_assert(!lease_scope_covers(access_scope, .Blob("item", ["password"])) && !lease_scope_covers(access_scope, .Blob("other", ["password", "token"])), "exact blob")
+  debug_assert(lease_scope_covers(.Metadata("item", "Example"), .Metadata("Example", false)) &&
+    lease_scope_covers(.Metadata("item", "Example"), .Metadata("item", true)) &&
+    !lease_scope_covers(.Metadata("item", "Example"), .Metadata("item", false)) &&
+    !lease_scope_covers(.Metadata("item", "Example"), .Blob("item", ["password"])), "metadata lookup")
+  guard lease_verifier(claim) is Ok(verifier) else { panic("verifier") }
+  debug_assert(verifier.length() == 32 && lease_verifier(Bytes::new(31)) is Err(_), "claim verifier")
+  debug_assert(decode_lease_bundle(Bytes::new(0)) is Err(_), "empty bundle")
+  let unsorted = local_wire_encode(.Array([.Text("blob"), .Text("item"), .Array([.Text("token"), .Text("password")])]))
+  debug_assert(unsorted is Ok(bytes) && local_wire_decode(bytes) is Ok(value) && lease_scope_from_value(value) is Err(_), "canonical access_scope only")
+
+  let seed = lease_fixture_bytes(AGENT_SEED_BYTES, 5)
+  let wrap_nonce = lease_fixture_bytes(RECORD_NONCE_BYTES, 6)
+  guard wrap_cli_lease(decoded, seed, wrap_nonce) is Ok(stored) else { panic("wrap") }
+  guard encode_cli_lease(stored) is Ok(file) && decode_cli_lease(file) is Ok(loaded) else { panic("file codec") }
+  guard unwrap_cli_lease(loaded, seed) is Ok(secrets) else { panic("unwrap") }
+  debug_assert(secrets.k_cli == k_cli && secrets.claim_token == claim && same_lease_scope(secrets.access_scope, access_scope),
+    "wrapped secrets round trip")
+  debug_assert(open_cli_lease(loaded, secrets, k_srv) is Ok(plain) && plain == payload, "stored lease opens")
+  debug_assert(unwrap_cli_lease(loaded, lease_fixture_bytes(AGENT_SEED_BYTES, 7)) is Err(_), "wrong identity seed")
+  debug_assert(unwrap_cli_lease(CliLease::{ ..loaded, expires_at: None }, seed) is Err(_), "file header is authenticated")
+  debug_assert(unwrap_cli_lease(CliLease::{ ..loaded, lease_id: "00000000000000000000000000000000" }, seed) is Err(_), "file lease ID is authenticated")
+  debug_assert(open_cli_lease(loaded, CliLeaseSecrets::{ ..secrets, access_scope: .Blob("item", ["password"]) }, k_srv) is Err(_),
+    "payload scope is authenticated")
+  debug_assert(open_cli_lease(loaded, secrets, lease_fixture_bytes(LEASE_KEY_BYTES, 8)) is Err(_), "erased server half")
+  let text = file.to_string()
+  debug_assert(!text.contains("password") && !text.contains("token") && !text.contains("item") && !text.contains("fixture payload"),
+    "the file names no item, field or value")
+  zero_cli_lease_secrets(secrets)
+  zero_lease_bundle(decoded)
+  zero_lease_bundle(bundle)
+}

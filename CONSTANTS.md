@@ -99,6 +99,20 @@ The local slice introduces no item-count quota or field-size preference. CBOR de
 | Approval lifetime | 120 seconds, inherited from the legacy remote approval timeout. Allow 30 seconds of positive clock skew while capping storage at 120 seconds. Request expiry is signed and AEAD-bound. Redis and the single-instance OTP bus preserve the original TTL across pending, answered and consumed transitions. |
 | Collection token | 32 random bytes, separate from agent and vault identity. It prevents unintended collection from an honest relay and grants no decrypting capability. |
 
+### Two-of-two leases
+
+| Name | Choice and source |
+| --- | --- |
+| Domain separation | `droppass/lease-key/v1` (HKDF-SHA256 data key from `k_cli \|\| k_srv`, salted with the lease ID), `droppass/lease-payload/v1` (AES-256-GCM associated data binding vault, lease, agent fingerprint, scope and the deadline at issue), `droppass/lease-bundle/v1`, `droppass/cli-lease-wrap/v1` (CLI wrapping key from `identity.seed`, sealing the scope, `k_cli` and claim token) and `droppass/cli-lease/v1` (stored file header: lease, vault, agent and deadline at issue only). Fresh labels keep lease keys apart from every record, sync and approval context. |
+| Lease random input | 108 host CSPRNG bytes per lease: 32-byte `k_cli`, 32-byte `k_srv`, 32-byte claim token and 12-byte nonce. AES-256 keys and the 256-bit token match the existing key and collection token widths. |
+| Claim verifier | 32-byte SHA-256 of the claim token, derived and not random. Storage holds only the verifier; the service sees the token only while checking a claim. |
+| Lease ID | 16 random bytes as 32 lowercase hex characters, matching record and request identifiers. |
+| Server lease object | `objects/<generation>/lease/<lease ID>` holding `{"v":1,"verifier","share","expires"}`. Placing it under the generation lets vault deletion erase every lease with the rest of the vault. |
+| Lease request body | 1024 bytes. Two Base64 32-byte values, a deadline and JSON framing fit in under 200 bytes. |
+| CLI lease files | `<data dir>/leases/<lease ID>.cbor`, directory mode 0700 and atomically written file mode 0600, beside `agent.cbor` with the same private-path checks. Item ID, name and fields stay inside the wrapped part. |
+| Relay budget for a lease reply | `REMOTE_APPROVAL_MAX_BYTES` 65,536 bytes, the relay's `approval_max_bytes`. A sealed reply adds 8,383 bytes at most (1,120-byte hybrid share, 12-byte nonce, 16-byte tag, 2,592-byte ML-DSA-87 key, 4,627-byte signature, CBOR headers) and Base64 with `{"packet":""}`. A lease that would not fit is not issued. |
+| Lease change retry | 5 seconds doubling to 5 minutes, on desktop and web, while a queued deletion or deadline change fails. Short enough that an erasure follows a brief outage, bounded so an unreachable service is not polled. |
+
 The result subscription uses a 32-character base64url prefix of the SHA-256 hash of the vault-scoped approval key. This fits the same RESP channel envelope as vault sync; it is a wake-up identifier, and collection still checks the separate receipt and expiring approval state.
 
 ### Codex OAuth
@@ -214,6 +228,13 @@ register. Repeated uses of the same setting in one file share a row.
 | `server/src/droppass/remote_relay.gleam` | `max_pending_approvals 16` | Bound anonymous pending requests to 1 MiB of input per vault at 64 KiB each. This limits concurrency per vault, not request rate. Reply, expiry or an authenticated vault holder discarding an invalid packet via `DELETE .../request` frees a slot. |
 | `server/src/droppass/remote_relay.gleam` | `retry-after 1` | Allow a retry after one second since a reply can free capacity immediately. |
 | `server/src/droppass/remote_relay.gleam` | `approval_max_bytes 65_536` | Allow signed and encrypted approvals with JSON framing. |
+| `server/src/droppass/lease_http.gleam` | `lease_max_bytes 1024` | Two Base64 32-byte lease values, a deadline and JSON framing. |
+| `packages/core/src/remote_wire.pion` | `REMOTE_APPROVAL_MAX_BYTES 65536` | The relay's approval body limit, checked before issuing a lease. |
+| `apps/web/web/vault-sync.mjs` | `REMOTE_APPROVAL_MAX_BYTES 65_536` | The relay's approval body limit, checked before sending a lease reply. |
+| `apps/vault/src/lease_outbox.pion` | `LEASE_RETRY_MIN_MS 5000L` | First retry of a failed lease change. |
+| `apps/vault/src/lease_outbox.pion` | `LEASE_RETRY_MAX_MS 300000L` | Longest wait between lease change retries. |
+| `apps/web/web/vault-worker.mjs` | `LEASE_RETRY_MIN_MS 5_000` | First retry of a failed lease change. |
+| `apps/web/web/vault-worker.mjs` | `LEASE_RETRY_MAX_MS 300_000` | Longest wait between lease change retries. |
 | `server/src/droppass/remote_relay.gleam` | `clock_skew_seconds 30` | Tolerate fast clients without extending the broker TTL. |
 | `server/src/droppass/sync_store.gleam` | `blob_reclaim_grace_seconds 300` | Allow readers of a previous head five minutes to fetch superseded blobs. Override with nonnegative `DROPPASS_BLOB_RECLAIM_GRACE_SECONDS` (1 second in integration tests). |
 | `server/src/droppass/sync_store.gleam` | `blob_reclaim_retry_seconds 30` | Back off on failed storage operations and reserved log slots. |

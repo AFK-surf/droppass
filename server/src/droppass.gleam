@@ -1,4 +1,5 @@
 import droppass/blob_http
+import droppass/lease_http
 import droppass/remote_relay
 import droppass/sync_events
 import droppass/sync_http
@@ -67,6 +68,10 @@ fn init() -> Result(Nil, String) {
     case request.path_segments(req) {
       ["v1", "vaults", vault, "approvals", id, action] ->
         remote_relay.handle(req, storage, vault, id, action, bus)
+      ["v1", "vaults", vault, "leases", lease] ->
+        lease_http.handle(req, storage, vault, lease, None)
+      ["v1", "vaults", vault, "leases", lease, action] ->
+        lease_http.handle(req, storage, vault, lease, Some(action))
       _ -> sync_http.handle(req, storage, grace, fn(vault, generation, head, due) {
         sync_events.publish(bus, vault, generation, head)
         case due {

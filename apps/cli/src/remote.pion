@@ -142,7 +142,13 @@ fn remote_random(world : World, size : Int) -> Result[Bytes, CliError] {
   }
 }
 
-fn exchange_remote(world : World, target : RemoteTarget, identity : AgentIdentity, request : core::LocalRequest) -> Result[cbor::CborValue, CliError] {
+fn exchange_remote(world : World, dir : String, target : RemoteTarget, identity : AgentIdentity, request : core::LocalRequest) -> Result[cbor::CborValue, CliError] {
+  let agent = match core::generate_agent_identity(identity.seed) {
+    Ok((public_key, private_key)) => { core::zero_bytes(private_key); core::agent_fingerprint(public_key) }
+    Err(_) => return Err(cli_error("Invalid CLI agent key")),
+  }
+  // A live lease answers without the approving client being online.
+  if answer_from_lease(world, dir, target, identity.seed, agent, request)? is Some(value) { return Ok(value) }
   let vault_share = remote_vault_share(world, target)?
   let now = remote_unix_time(ptr_null())
   if now < 0L { return Err(cli_error("Could not read the system clock")) }
@@ -164,15 +170,22 @@ fn exchange_remote(world : World, target : RemoteTarget, identity : AgentIdentit
     Err(_) => { core::zero_bytes(private_key); return Err(cli_error("Could not generate a remote recipient key")) },
   }
   let device_name = match os::hostname(world) { Ok(name) => name; Err(_) => "Remote device" }
-  let result = exchange_remote_once(world, target, request, recipient, vault_share, id, expiry, device_name, public_key, private_key)
+  let leasing = RemoteLeasing::{ dir, seed: identity.seed, agent }
+  let result = exchange_remote_once(world, target, request, recipient, vault_share, id, expiry, device_name, public_key, private_key, leasing)
   core::zero_bytes(private_key)
   recipient.zeroize()
   result
 }
 
+struct RemoteLeasing {
+  dir : String
+  seed : Bytes
+  agent : String
+}
+
 fn exchange_remote_once(
   world : World, target : RemoteTarget, request : core::LocalRequest, recipient : mlkem768::X25519MlKem768ClientKey, vault_share : Bytes,
-  id : String, expiry : Int64, device_name : String, public_key : Bytes, private_key : Bytes,
+  id : String, expiry : Int64, device_name : String, public_key : Bytes, private_key : Bytes, leasing : RemoteLeasing,
 ) -> Result[cbor::CborValue, CliError] {
   let transcript = match core::encode_remote_transcript(core::RemoteTranscript::{
     vault_id: target.vault, request_id: id, expires_at: expiry as UInt64, device_name, recipient_share: recipient.share, request,
@@ -202,9 +215,10 @@ fn exchange_remote_once(
   }
   let receipt = base64::encode(remote_random(world, 32)?)
   let endpoint = target.backend + "/v1/vaults/" + target.vault + "/approvals/" + id
+  let leasable = request.operation is .Metadata(_, _) || request.operation is .Blob(_, _)
   let body = json::stringify(.JObj([
     json::field("expires", .JInt(expiry)), json::field("receipt", .JStr(receipt)),
-    json::field("packet", .JStr(base64::encode(encrypted))),
+    json::field("packet", .JStr(base64::encode(encrypted))), json::field("lease", .JBool(leasable)),
   ]))
   submit_remote_request(expiry, fn() { remote_unix_time(ptr_null()) },
     fn(ms) { sleep_ms(world, ms) },
@@ -227,10 +241,21 @@ fn exchange_remote_once(
     Ok(value) => value
     Err(_) => return Err(cli_error("Remote approval did not authenticate as the requested vault")),
   }
-  match core::local_wire_decode(plain) {
+  let decoded = core::local_wire_decode(plain)
+  core::zero_bytes(plain)
+  match decoded {
     Ok(.Array(parts)) if parts.length() == 2 => match (parts[0], parts[1]) {
       (.Text("ok"), value) => return Ok(value)
       (.Text("error"), .Text(error)) => return Err(peer_error(error))
+      _ => return Err(cli_error("Invalid remote approval response")),
+    }
+    // A reusable approval also carries a two-of-two lease for this read.
+    Ok(.Array(parts)) if parts.length() == 3 && leasable => match (parts[0], parts[1], parts[2]) {
+      (.Text("ok"), value, .Bytes(bundle)) => {
+        store_lease(world, leasing.dir, target, leasing.seed, leasing.agent, request, bundle)
+        core::zero_bytes(bundle)
+        return Ok(value)
+      }
       _ => return Err(cli_error("Invalid remote approval response")),
     }
     _ => return Err(cli_error("Invalid remote approval response")),

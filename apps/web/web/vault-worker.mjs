@@ -1,4 +1,4 @@
-import { openApproval, monitorPorts, attachVault, decodeBase64, encodeBase64, fetchBlob, queueItem, randomHex, requestVault, watchVault, syncVault } from "./vault-sync.mjs";
+import { openApproval, monitorPorts, attachVault, decodeBase64, encodeBase64, fetchBlob, flushLeaseOutbox as flushLeaseChanges, queueItem, sealLeaseReply, randomHex, requestVault, watchVault, syncVault } from "./vault-sync.mjs";
 import { createPionRuntime } from "./pion_wasm_rt_web.min.mjs";
 import { claimEncryptedRecord, commitEncryptedRecords, listEncryptedKeys, listEncryptedRecords, openEncryptedStore, readEncryptedRecord } from "./encrypted-store.mjs";
 
@@ -30,6 +30,8 @@ const ports = monitorPorts(port => {
 });
 setInterval(ports.tick, 30000);
 const now = () => Math.floor(Date.now() / 1000);
+const LEASE_RETRY_MIN_MS = 5_000;
+const LEASE_RETRY_MAX_MS = 300_000;
 const database = openEncryptedStore();
 const runtime = createPionRuntime();
 const cryptoModule = WebAssembly.instantiateStreaming(fetch("./droppass_web_crypto.wasm"), runtime.imports)
@@ -191,6 +193,104 @@ async function listActivity(db, id) {
   return { activity: { id, rows } };
 }
 
+// Pending deletions and deadline changes of server lease halves. They are
+// committed with the grant change that causes them and leave the queue only
+// once the service confirms, so an offline revocation is never lost.
+const leaseOutboxKey = (vault, lease) => [vault, "lease-outbox", lease];
+
+function leaseOutboxWrites(vault, ops = []) {
+  return ops.map(op => ({ key: leaseOutboxKey(vault, op.id), value: utf8.encode(JSON.stringify(op)) }));
+}
+
+// Sends queued lease changes. Failures stay queued and are retried with
+// bounded backoff, so an erasure never waits for an unrelated change.
+const leaseRetry = { timer: null, delay: LEASE_RETRY_MIN_MS };
+
+async function flushLeaseOutbox(db) {
+  const transport = sessionEffect("transport");
+  if (!transport) return;
+  clearTimeout(leaseRetry.timer);
+  leaseRetry.timer = null;
+  try {
+    await flushLeaseChanges(db, transport);
+    leaseRetry.delay = LEASE_RETRY_MIN_MS;
+  } catch {
+    leaseRetry.timer = setTimeout(() => queueHostEffect(async () => flushLeaseOutbox(await database)), leaseRetry.delay);
+    leaseRetry.delay = Math.min(leaseRetry.delay * 2, LEASE_RETRY_MAX_MS);
+  }
+}
+
+// Ends the leases that answer for items whose content changed. Returns the
+// writes to commit together with that change.
+async function forgetItemLeases(db, items) {
+  const targets = [...items];
+  if (!targets.length) return [];
+  const session = currentSession();
+  const key = [session.id, "grants"];
+  const bytes = await readEncryptedRecord(db, key);
+  if (!bytes) return [];
+  const { ciphertext, leases } = JSON.parse(text.decode(await cryptoRecord({
+    operation: "grant-forget-items", targets, now: now(), ciphertext: encodeBase64(bytes), nonce: nonce(),
+  })));
+  if (!ciphertext) return [];
+  return [{ key, value: decodeBase64(ciphertext) }, ...leaseOutboxWrites(session.id, leases)];
+}
+
+// Prepares a two-of-two lease for a reusable remote read: records its ID
+// on the grant and draws its secrets. Returns null when no lease applies.
+async function prepareLease(grantWrite, approval, proof, grant) {
+  const lease = randomHex(16);
+  const signed = approval.signed;
+  const item = grant.selected.find(entry => entry.id === proof.item_id);
+  const result = JSON.parse(text.decode(await cryptoRecord({
+    operation: "grant-lease", lease, signed, now: now(), nonce: nonce(),
+    ciphertext: encodeBase64(grantWrite.value), agent: signed.fingerprint, item: proof.item_id,
+    item_name: item ? item.name : "", fields: signed.fields,
+  })));
+  if (!result.lease) return null;
+  return {
+    id: lease, expires: result.lease.expires ?? null, grants: decodeBase64(result.ciphertext), ops: result.leases,
+    random: crypto.getRandomValues(new Uint8Array(32 * 3 + 12)),
+  };
+}
+
+// Publishes a prepared lease's server half. Returns whether the CLI may
+// receive the lease; on any doubt the half's erasure is queued instead.
+async function publishLease(db, lease, proof) {
+  const session = currentSession();
+  const share = lease.random.slice(32, 64);
+  const token = lease.random.slice(64, 96);
+  const erase = () => commitEncryptedRecords(db, leaseOutboxWrites(session.id, [{ id: lease.id, op: "delete" }]));
+  try {
+    const verifier = new Uint8Array(await crypto.subtle.digest("SHA-256", token));
+    try {
+      await requestVault(session.id, "/leases/" + lease.id, {
+        method: "PUT", bearer: session.bearer,
+        body: { verifier: encodeBase64(verifier), share: encodeBase64(share), expires: lease.expires },
+      });
+    } catch (error) {
+      // An older or unreachable service only withholds the lease. Unless the
+      // service refused it outright, erase a half it may have stored.
+      if (!(error.status >= 400 && error.status < 500)) await erase();
+      return false;
+    }
+    // The item must still hold the content this approval read.
+    const stored = await readEncryptedRecord(db, [session.id, "items", proof.item_id]);
+    if (!stored || encodeBase64(stored) !== proof.item_ciphertext) {
+      await erase();
+      return false;
+    }
+    return true;
+  } catch (error) {
+    await erase();
+    await flushLeaseOutbox(db);
+    throw error;
+  } finally {
+    share.fill(0);
+    token.fill(0);
+  }
+}
+
 async function updateItem(db, command) {
   const session = currentSession();
   const id = command.id || randomHex(16);
@@ -204,17 +304,20 @@ async function updateItem(db, command) {
     operation: command.kind, id, ciphertext, draft, value: command.value,
     nonce: nonce(), now: Math.floor(Date.now() / 1000),
   })));
-  await commitItem(db, session, id, result);
+  // Favorites and restores leave content unchanged; every other edit ends
+  // the item's leases so an offline CLI cannot keep reading old values.
+  const unchanged = command.kind === "favorite" || (command.kind === "trash" && !command.value);
+  await commitItem(db, session, id, result, command.id && !unchanged ? await forgetItemLeases(db, [id]) : []);
 }
 
-async function commitItem(db, session, id, result) {
+async function commitItem(db, session, id, result, extra = []) {
   const changes = [{ key: [session.id, "items", id], value: decodeBase64(result.ciphertext) }];
   for (const blob of result.blobs) changes.push({
     key: [session.id, "blobs", id, blob.id], value: decodeBase64(blob.ciphertext),
   });
   if (result.activity) changes.push(await activityMutation(id, result.activity));
   await queueItem(db, session, id, changes, useService, result.references);
-  await commitEncryptedRecords(db, changes);
+  await commitEncryptedRecords(db, [...changes, ...extra]);
 }
 
 async function runImport(db, owner, onProgress) {
@@ -281,7 +384,7 @@ async function deleteItem(db, id) {
     ...[...blobs, ...activity].map(([key]) => ({ key, value: null })),
   ];
   await queueItem(db, session, id, changes, useService);
-  await commitEncryptedRecords(db, changes);
+  await commitEncryptedRecords(db, [...changes, ...await forgetItemLeases(db, [id])]);
 }
 
 async function useService(operation, request) {
@@ -301,7 +404,17 @@ async function synchronize(db) {
   if (!transport) return;
   publish({ event: "sync-status", status: "SYNCING" });
   try {
-    await syncVault(db, transport, useService);
+    // Lease erasures queued while offline go out first; a failure keeps
+    // them queued without blocking item synchronization.
+    await flushLeaseOutbox(db);
+    // Content changed elsewhere ends its leases with the page that changed it.
+    try {
+      await syncVault(db, transport, useService, items => forgetItemLeases(db, items));
+    } finally {
+      // Erasures queued by committed pages go out even when a later page
+      // failed, before reporting SYNCED.
+      await flushLeaseOutbox(db);
+    }
     sessionEffect("sync_result", { error: "" });
     publish({ event: "sync-status", status: "SYNCED" });
   } catch (error) {
@@ -396,23 +509,27 @@ async function notificationEffect(event) {
 async function manageAuthorizations(db, { kind, id, minutes }) {
   const key = [currentSession().id, "grants"];
   const bytes = await readEncryptedRecord(db, key);
-  const { authorizations, ciphertext } = await useService("change_record", {
+  const { authorizations, ciphertext, leases = [] } = await useService("change_record", {
     operation: kind, target: id, minutes, now: now(),
     ciphertext: bytes ? encodeBase64(bytes) : "", nonce: nonce(),
   });
-  if (ciphertext) await commitEncryptedRecords(db, [{ key, value: decodeBase64(ciphertext) }]);
+  if (ciphertext) {
+    await commitEncryptedRecords(db, [{ key, value: decodeBase64(ciphertext) }, ...leaseOutboxWrites(key[0], leases)]);
+  }
+  if (leases.length) await flushLeaseOutbox(db);
   return { authorizations };
 }
 
 async function approvalGrant(db, effect) {
   const key = [currentSession().id, "grants"];
   const current = await readEncryptedRecord(db, key);
-  const result = await cryptoRecord({
+  const { ciphertext, leases = [] } = JSON.parse(text.decode(await cryptoRecord({
     ...effect, ciphertext: current ? encodeBase64(current) : "",
     now: now(), nonce: nonce(),
     selected: effect.selected.map(item => ({ ...item, grant: randomHex(16) })),
-  });
-  return { key, value: decodeBase64(text.decode(result)) };
+  })));
+  // A renewal can move the deadline of a lease on the renewed grant.
+  return { key, value: decodeBase64(ciphertext), leases: leaseOutboxWrites(key[0], leases) };
 }
 
 async function approvalInbox(kind, fields = {}) {
@@ -432,7 +549,10 @@ async function receiveApproval(db, id) {
   const incoming = await requestVault(vaultId, "/approvals/" + id + "/request", { bearer });
   const bootstrap = await readEncryptedRecord(db, [vaultId, "bootstrap"]);
   if (!bootstrap) return;
-  const wire = { request_id: id, expires: incoming.expires, packet: incoming.packet, bootstrap: encodeBase64(bootstrap) };
+  const wire = {
+    request_id: id, expires: incoming.expires, packet: incoming.packet, bootstrap: encodeBase64(bootstrap),
+    accepts_lease: incoming.lease === true,
+  };
   const opened = await openApproval(vaultId, bearer, id, () =>
     invokeCrypto("open_approval", utf8.encode(JSON.stringify({ ...wire, now: now() }))));
   const signed = JSON.parse(text.decode(opened));
@@ -473,26 +593,54 @@ async function answerApproval(db, command, reuse = false) {
     entries: rows.map(([key, value]) => ({ id: key[2], ciphertext: encodeBase64(value) })),
   })))));
   const { grant, audit, blobs = [], ...proof } = decision;
-  const args = {
-    ...wire, ...proof, now: now(), random: encodeBase64(crypto.getRandomValues(new Uint8Array(64 + 12))),
-    blob_ciphertexts: {},
-  };
+  const args = { ...wire, ...proof, now: now(), blob_ciphertexts: {} };
   for (const blob of blobs) {
     const ciphertext = await fetchBlob(db, session, proof.item_id, blob, verifyBlob);
     if (!ciphertext) throw new Error("Field ciphertext not found");
     args.blob_ciphertexts[blob] = encodeBase64(ciphertext);
   }
-  const sealed = await invokeCrypto("answer_approval", utf8.encode(JSON.stringify(args)));
-  if (grant) {
-    const grantWrite = await approvalGrant(db, grant);
-    const writes = [grantWrite];
-    if (audit) writes.push(await activityMutation(audit.item, audit.action, audit.fields));
-    await commitEncryptedRecords(db, writes);
-    publishState(await manageAuthorizations(db, { kind: "grant-list" }));
+  const grantWrite = grant ? await approvalGrant(db, grant) : null;
+  const outbox = grantWrite ? [...grantWrite.leases] : [];
+  // Only a CLI that announced lease support receives the three-element reply.
+  const lease = grantWrite && wire.accepts_lease && session.bearer
+    ? await prepareLease(grantWrite, approval, proof, grant) : null;
+  const sealing = {};
+  // A lease published but not yet recorded with its grant.
+  let unrecorded = null;
+  try {
+    const { sealed, leased } = await sealLeaseReply(args,
+      lease && { id: lease.id, expires: lease.expires, random: encodeBase64(lease.random) }, {
+        invoke: request => invokeCrypto("answer_approval", utf8.encode(JSON.stringify(request))),
+        // The reply carries the result twice with a lease. A result too large
+        // for the relay gets the plain reply, and no half is published.
+        publish: () => publishLease(db, lease, proof),
+        state: sealing,
+      });
+    lease?.random.fill(0);
+    if (leased) {
+      unrecorded = lease.id;
+      grantWrite.value = lease.grants;
+      outbox.push(...leaseOutboxWrites(session.id, lease.ops));
+    }
+    if (grantWrite) {
+      const writes = [{ key: grantWrite.key, value: grantWrite.value }, ...outbox];
+      if (audit) writes.push(await activityMutation(audit.item, audit.action, audit.fields));
+      await commitEncryptedRecords(db, writes);
+      unrecorded = null;
+      publishState(await manageAuthorizations(db, { kind: "grant-list" }));
+    }
+    await requestVault(session.id, "/approvals/" + command.id + "/response", {
+      method: "PUT", bearer: session.bearer, body: { packet: encodeBase64(sealed) },
+    });
+  } catch (error) {
+    // A half whose grant was never saved could not be erased later.
+    if (unrecorded) await commitEncryptedRecords(db, leaseOutboxWrites(session.id, [{ id: unrecorded, op: "delete" }]));
+    throw error;
+  } finally {
+    lease?.random.fill(0);
+    // Every queued lease change goes out now or enters the retry backoff.
+    if (outbox.length || sealing.erasing || unrecorded) await flushLeaseOutbox(db);
   }
-  await requestVault(session.id, "/approvals/" + command.id + "/response", {
-    method: "PUT", bearer: session.bearer, body: { packet: encodeBase64(sealed) },
-  });
 }
 
 async function openedVaultState(db, state) {

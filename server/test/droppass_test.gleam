@@ -1,4 +1,5 @@
 import droppass/json_http
+import droppass/lease_http
 import droppass/sync_codec
 import droppass/sync_events.{Created, Duplicate, Local, RateLimited}
 import droppass/sync_http
@@ -8,6 +9,7 @@ import droppass/sync_state.{
 }
 import droppass/sync_store
 import gleam/bit_array
+import gleam/crypto
 import gleam/dict
 import gleam/erlang/process
 import gleam/http/request
@@ -32,6 +34,7 @@ pub fn main() {
   concurrent_sweep()
   reserved_revival()
   legacy_blob()
+  lease_halves()
 }
 
 fn control_limits() {
@@ -408,4 +411,42 @@ fn concurrent_sweep() {
   let assert 3 = state(storage).sequence
   let assert 0 = dict.size(state(storage).retired_blobs)
   io.println("concurrent_sweep OK")
+}
+
+fn lease_halves() {
+  let token = crypto.strong_random_bytes(32)
+  let share = crypto.strong_random_bytes(32)
+  let lease =
+    lease_http.Lease(crypto.hash(crypto.Sha256, token), share, Some(100))
+  let assert Ok(stored) =
+    lease_http.decode_lease(lease_http.encode_lease(lease))
+  let assert True = stored == lease
+  let assert Ok(text) = bit_array.to_string(lease_http.encode_lease(lease))
+  // Only the half, the verifier and the deadline are persisted.
+  let assert False = string.contains(text, bit_array.base64_encode(token, True))
+  let assert lease_http.Granted(granted, Some(100)) =
+    lease_http.claim(stored, token, 99)
+  let assert True = granted == share
+  let assert lease_http.Expired = lease_http.claim(stored, token, 100)
+  let assert lease_http.Unavailable =
+    lease_http.claim(stored, crypto.strong_random_bytes(32), 99)
+  let open = lease_http.Lease(..lease, expires: None)
+  let assert lease_http.Granted(_, None) =
+    lease_http.claim(open, token, 1_000_000)
+  let assert Error(_) = lease_http.decode_lease(<<"{\"v\":2}":utf8>>)
+  let assert Error(_) =
+    lease_http.decode_lease(
+      bit_array.from_string(string.replace(
+        text,
+        bit_array.base64_encode(share, True),
+        "AAAA",
+      )),
+    )
+  let assert True =
+    lease_http.lease_path(string.repeat("a", 32), "g", string.repeat("b", 32))
+    == "vaults/"
+    <> string.repeat("a", 32)
+    <> "/objects/g/lease/"
+    <> string.repeat("b", 32)
+  io.println("lease_halves OK")
 }

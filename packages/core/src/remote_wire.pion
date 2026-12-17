@@ -227,6 +227,17 @@ test "remote response and request are bound to the signed transcript" {
   }
   debug_assert(open_remote_response(recipient, vault_id, changed, signature, envelope) is Err(_), "different request ID fails AEAD")
   debug_assert(open_remote_response(recipient, "wrong vault", transcript, signature, envelope) is Err(_), "wrong vault rejects response")
+  // The relay budget bounds the real sealed size, near both sides of the limit.
+  for size in [7, 40000, 47000, 70000] {
+    guard seal_remote_response(request, transcript, signature, signing_seed, Bytes::new(size),
+      Bytes::new(32), Bytes::new(32), Bytes::new(RECORD_NONCE_BYTES)) is Ok(sealed) &&
+      encode_remote_envelope(sealed) is Ok(encoded) else { panic("seal sized reply") }
+    debug_assert(encoded.length() <= size + REMOTE_ENVELOPE_OVERHEAD && encoded.length() + 16 > size + REMOTE_ENVELOPE_OVERHEAD,
+      "envelope overhead is tight")
+    debug_assert(remote_reply_fits(size) == (remote_reply_body_bytes(encoded.length()) <= REMOTE_APPROVAL_MAX_BYTES) ||
+      remote_reply_fits(size) == false, "the budget never admits an oversized body")
+  }
+  debug_assert(remote_reply_fits(40000) && !remote_reply_fits(47000), "the limit falls between 40 and 47 KB of reply")
   recipient.zeroize()
 }
 
@@ -244,6 +255,25 @@ pub fn decode_remote_packet(bytes : Bytes) -> Result[RemotePacket, LocalWireErro
   let parts = wire_array(local_wire_decode(bytes)?)?
   if parts.length() != 3 { return Err(.InvalidMessage) }
   Ok(RemotePacket::{ transcript: wire_bytes(parts[0])?, signature: wire_bytes(parts[1])?, agent_key: wire_bytes(parts[2])? })
+}
+
+// The relay accepts approval bodies up to this size.
+pub let REMOTE_APPROVAL_MAX_BYTES : Int = 65536
+// Envelope bytes beyond the reply plaintext: the 1120-byte hybrid share,
+// 12-byte nonce, 16-byte GCM tag, 2592-byte ML-DSA-87 key, 4627-byte
+// signature and at most 16 bytes of CBOR headers.
+let REMOTE_ENVELOPE_OVERHEAD : Int = 8383
+// The JSON around the Base64 envelope: {"packet":""}.
+let REMOTE_REPLY_JSON_BYTES : Int = 13
+
+// The relay body size for a sealed reply envelope of this many bytes.
+pub fn remote_reply_body_bytes(envelope_bytes : Int) -> Int {
+  (envelope_bytes + 2) / 3 * 4 + REMOTE_REPLY_JSON_BYTES
+}
+
+// Whether a reply plaintext of this size still fits the relay once sealed.
+pub fn remote_reply_fits(plain_bytes : Int) -> Bool {
+  remote_reply_body_bytes(plain_bytes + REMOTE_ENVELOPE_OVERHEAD) <= REMOTE_APPROVAL_MAX_BYTES
 }
 
 pub fn encode_remote_envelope(envelope : RemoteEnvelope) -> Result[Bytes, LocalWireError] {

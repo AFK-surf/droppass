@@ -1,4 +1,6 @@
 import "droppass_core" as core
+import "base64"
+import "json"
 import "crypto"
 import "os"
 import "fs"
@@ -277,4 +279,294 @@ test "non-default Argon2 bootstrap registers and unlocks from the sync service" 
     Ok(_) => ()
     Err(error) => panic(error)
   }
+}
+
+fn cli_leases(world : World, cli : String) -> Array[core::CliLease] {
+  let leases : Array[core::CliLease] = []
+  let entries = match fs::read_dir(world, cli + "/leases") {
+    Ok(entries) => entries
+    Err(_) => return leases,
+  }
+  for entry in entries {
+    if !entry.name.ends_with(".cbor") { continue }
+    guard ipc::is_private_file(world, cli + "/leases/" + entry.name) else { panic("Lease files must be private") }
+    match fs::read_file(world, cli + "/leases/" + entry.name) {
+      Ok(bytes) => match core::decode_cli_lease(bytes) {
+        Ok(lease) => leases.push(lease)
+        Err(_) => panic("Invalid stored lease"),
+      }
+      Err(error) => panic(error.message),
+    }
+  }
+  leases
+}
+
+fn cli_seed(world : World, cli : String) -> Bytes {
+  guard fs::read_file(world, cli + "/agent.cbor") is Ok(bytes) && core::local_wire_decode(bytes) is Ok(.Array(parts)) &&
+    parts.length() == 3 && parts[2] is .Bytes(seed) else { panic("Invalid CLI identity fixture") }
+  seed
+}
+
+// The scope is sealed in the file; only the agent identity reveals it.
+fn leased(world : World, cli : String, seed : Bytes, blob : Bool) -> core::CliLease {
+  for lease in cli_leases(world, cli) {
+    guard core::unwrap_cli_lease(lease, seed) is Ok(secrets) else { panic("Could not unwrap the stored lease") }
+    let found = (secrets.access_scope is .Blob(_, _)) == blob
+    core::zero_cli_lease_secrets(secrets)
+    if found { return lease }
+  }
+  panic("Missing " + (if blob { "field" } else { "metadata" }) + " lease")
+}
+
+// Claims a lease half directly, as a CLI would.
+fn claim_lease(world : World, server : String, lease : core::CliLease, seed : Bytes) -> (Int, Option[Bytes]) {
+  guard core::unwrap_cli_lease(lease, seed) is Ok(secrets) else { panic("Could not unwrap the stored lease") }
+  let client = SyncClient::{ base: server, vault: lease.vault_id, bearer: "" }
+  let body : json::JsonValue = .JObj([json::field("claim_token", .JStr(base64::encode(secrets.claim_token)))])
+  core::zero_cli_lease_secrets(secrets)
+  match sync_request(world, client, "POST", "/leases/" + lease.lease_id + "/claim", Some(body)) {
+    Ok(reply) => match json::obj_get(reply, "share") {
+      Some(.JStr(share)) => match base64::decode(share) { Ok(bytes) => (200, Some(bytes)); Err(_) => panic("share") }
+      _ => panic("Invalid lease claim reply"),
+    }
+    Err(failure) => (failure.status, None),
+  }
+}
+
+fn lease_claim_status(world : World, server : String, lease : core::CliLease, seed : Bytes) -> Int {
+  let (status, share) = claim_lease(world, server, lease, seed)
+  if share is Some(bytes) { core::zero_bytes(bytes) }
+  status
+}
+
+fn lease_file(cli : String, lease : core::CliLease) -> String { cli + "/leases/" + lease.lease_id + ".cbor" }
+
+// Replaces a stored lease with one carrying the same result under a new ID
+// whose sealed issue deadline has already passed, while the service holds
+// a later one, as after the vault extended the grant. Returns the new lease.
+fn reissue_with_past_deadline(
+  world : World, client : SyncClient, cli : String, seed : Bytes, real : core::CliLease,
+) -> core::CliLease {
+  guard core::unwrap_cli_lease(real, seed) is Ok(secrets) else { panic("unwrap") }
+  let (status, share) = claim_lease(world, client.base, real, seed)
+  guard status == 200 && share is Some(k_srv_real) && core::open_cli_lease(real, secrets, k_srv_real) is Ok(payload) else {
+    panic("Could not open the stored lease")
+  }
+  let now = unix_seconds()
+  guard random_bytes(world, core::LEASE_SECRET_RANDOM_BYTES) is Ok(random) && random_id(world) is Ok(id) &&
+    random_bytes(world, core::RECORD_NONCE_BYTES) is Ok(wrap_nonce) else { panic("random") }
+  let k_cli = random.slice(0, 32)
+  let k_srv = random.slice(32, 64)
+  let claim = random.slice(64, 96)
+  let nonce = random.slice(96, 108)
+  guard core::seal_lease(real.vault_id, id, real.agent, secrets.access_scope, Some(now - 60L), k_cli, k_srv, claim, nonce, payload)
+    is Ok(bundle) && core::lease_verifier(claim) is Ok(verifier) else { panic("seal") }
+  let body : json::JsonValue = .JObj([
+    json::field("verifier", .JStr(base64::encode(verifier))), json::field("share", .JStr(base64::encode(k_srv))),
+    json::field("expires", .JInt(now + 600L)),
+  ])
+  if sync_request(world, client, "PUT", "/leases/" + id, Some(body)) is Err(failure) { panic(failure.message) }
+  guard core::wrap_cli_lease(bundle, seed, wrap_nonce) is Ok(stored) && core::encode_cli_lease(stored) is Ok(bytes) else { panic("wrap") }
+  if fs::write_atomic(world, lease_file(cli, stored), bytes) is Err(error) { panic(error.message) }
+  if fs::set_permissions(world, lease_file(cli, stored), 0x180) is Err(error) { panic(error.message) }
+  if fs::remove_file(world, lease_file(cli, real)) is Err(error) { panic(error.message) }
+  core::zero_cli_lease_secrets(secrets)
+  core::zero_lease_bundle(bundle)
+  stored
+}
+
+fn pause_ms(ms : Int64) -> Unit {
+  let idle : Channel[Unit] = Channel::new()
+  let _ = idle.recv_timeout(ms)
+}
+
+fn wait_for_lease_erasure(
+  world : World, server : String, notify : Channel[Unit], worker : ui::Worker[AppCommand, AppEvent],
+  lease : core::CliLease, seed : Bytes, description : String,
+) -> Unit {
+  // The sync exchange that follows a grant change sends the queued erasure
+  // before it reports SYNCED.
+  for _ in 0 ..< 5 {
+    if lease_claim_status(world, server, lease, seed) == 410 { return }
+    wait_for_sync_event(notify, worker, description, fn(event) { event is .SyncStatus("SYNCED", _) })
+  }
+  debug_assert(lease_claim_status(world, server, lease, seed) == 410, description)
+}
+
+fn grant_id(worker : ui::Worker[AppCommand, AppEvent], notify : Channel[Unit], blob : Bool) -> String {
+  let mut id = ""
+  let _ = worker.send(.LoadAgents)
+  wait_for_sync_event(notify, worker, "Load agent grants", fn(event) {
+    if event is .Agents(agents) {
+      for agent in agents {
+        for grant in agent.grants {
+          if (grant.fields != "") == blob && grant.item_id != "" { id = grant.id }
+        }
+      }
+      return id != ""
+    }
+    false
+  })
+  id
+}
+
+fn approve_prompts(worker : ui::Worker[AppCommand, AppEvent], notify : Channel[Unit], item : String, count : Int, label : String) -> Unit {
+  for step in 0 ..< count {
+    let mut request = ""
+    wait_for_sync_event(notify, worker, label + " approval " + step.to_string(), fn(event) {
+      if event is .Prompt(prompt) { request = prompt.request_id; return true }
+      false
+    })
+    let _ = worker.send(.Decide(.Allow(request, [item].to_imm())))
+  }
+}
+
+test "remote leases answer a cold CLI while the vault is locked and end with the grant" (world : World) {
+  guard env_get(world, "DROPPASS_SYNC_E2E_SERVER") is Some(server) else { return }
+  guard env_get(world, "DROPPASS_REMOTE_E2E_DIR") is Some(root) else { return }
+  guard env_get(world, "DROPPASS_E2E_CLI") is Some(binary) else { panic("Missing native CLI fixture") }
+  let peer_server = env_get(world, "DROPPASS_SYNC_E2E_PEER").unwrap_or(server)
+  guard ipc::ensure_private_dir(world, root) is Ok(root) else { panic("Could not create the lease fixture") }
+  guard ipc::ensure_private_dir(world, root + "/lease-desktop") is Ok(desktop) &&
+    ipc::ensure_private_dir(world, root + "/lease-peer") is Ok(peer) &&
+    ipc::ensure_private_dir(world, root + "/lease-cli") is Ok(cli) else { panic("Could not create the lease fixture") }
+  if save_settings(world, desktop, DesktopSettings::{ ..desktop_defaults(), sync_server: server }) is Err(error) { panic(error) }
+  if save_settings(world, peer, DesktopSettings::{ ..desktop_defaults(), sync_server: peer_server }) is Err(error) { panic(error) }
+  let password = "isolated lease fixture"
+  let name = "Lease fixture item"
+  let result = with_test_app(world, desktop, fn(worker : ui::Worker[AppCommand, AppEvent], notify : Channel[Unit]) -> Unit {
+    let _ = worker.send(.CreateSynced(password))
+    wait_for_sync_event(notify, worker, "Lease fixture subscribed", fn(event) { event is .SyncStatus("SYNCED", _) })
+    guard load_catalog(world, desktop) is Ok(catalog) else { panic("catalog") }
+    guard reopen_fixture_vault(world, desktop, password) is Ok((_, opened)) && sync_client(server, opened) is Ok(client) else {
+      panic("Could not open the fixture vault's sync client")
+    }
+    let _ = worker.send(.Save(sync_fixture_item(name, "lease-fixture-secret")))
+    let item = wait_for_published_item(notify, worker, name)
+    let (connected, _, connect_error) = cli_result(world, cli_start(world, binary, cli, ["connect", catalog.active, "--backend", server,
+      "--agent-name", "Lease Fixture CLI", "--agent-description", "Exercises two-of-two leases"]), "remote connect")
+    debug_assert(connected == 0, connect_error)
+    let get = ["get", name, "--fields", "password", "--json"]
+
+    // The first read asks for metadata and then the field. Both approvals are reusable.
+    let first = cli_start(world, binary, cli, get)
+    approve_prompts(worker, notify, item, 2, "first read")
+    let (code, approved, error) = cli_result(world, first, "approved remote read")
+    debug_assert(code == 0 && approved.contains("lease-fixture-secret"), error)
+    debug_assert(cli_leases(world, cli).length() == 2, "one lease per approved read")
+    let seed = cli_seed(world, cli)
+    let field = leased(world, cli, seed, true)
+    let metadata = leased(world, cli, seed, false)
+    debug_assert(core::unwrap_cli_lease(field, Bytes::new(core::AGENT_SEED_BYTES)) is Err(_), "a lease needs the agent identity")
+    // Without the agent identity a lease file names no item or field and holds no value.
+    for lease in [field, metadata] {
+      guard fs::read_file(world, lease_file(cli, lease)) is Ok(raw) else { panic("lease file") }
+      let text = raw.to_string()
+      debug_assert(!text.contains("lease-fixture-secret") && !text.contains(name) && !text.contains("password") &&
+        !text.contains(item), "a lease file leaks no item metadata")
+    }
+
+    // With the vault locked nothing can approve. A new CLI process still reads from its leases.
+    let _ = worker.send(.Lock)
+    wait_for_sync_event(notify, worker, "Lock the approving vault", fn(event) { event is .VaultReady(true, false) })
+    let (cold, offline, cold_error) = cli_result(world, cli_start(world, binary, cli, get), "cold CLI read from leases")
+    debug_assert(cold == 0 && offline == approved && !cold_error.contains("Waiting"), cold_error)
+
+    // The service, not the deadline sealed at issue, decides validity: a
+    // lease whose issue deadline passed still answers once extended.
+    let extended = reissue_with_past_deadline(world, client, cli, seed, metadata)
+    let (late, late_out, late_error) = cli_result(world, cli_start(world, binary, cli, get), "read past the issue deadline")
+    debug_assert(late == 0 && late_out == approved, late_error)
+
+    // At the service's deadline a claim erases the half and the CLI drops its copy.
+    let _ = worker.send(.Unlock(password))
+    wait_for_sync_event(notify, worker, "Unlock the approving vault", fn(event) { event is .VaultOpened(_, _, _, _, _) })
+    let soon = unix_seconds() + 1L
+    if sync_request(world, client, "PATCH", "/leases/" + extended.lease_id, Some(.JObj([json::field("expires", .JInt(soon))])))
+      is Err(failure) { panic(failure.message) }
+    while unix_seconds() <= soon { pause_ms(200L) }
+    // The fallback approval reuses the still valid grant without a prompt.
+    let (expired_code, expired_out, expired_error) = cli_result(world, cli_start(world, binary, cli, ["get", name, "--json"]),
+      "read after the service deadline")
+    debug_assert(expired_code == 0 && expired_out.contains(name), expired_error)
+    debug_assert(fs::read_file(world, lease_file(cli, extended)) is Err(_), "the CLI removed its expired lease")
+    debug_assert(lease_claim_status(world, server, extended, seed) == 410, "the expired half was erased")
+
+    // Revoking the field grant erases its server half. The CLI then falls back to approval.
+    let _ = worker.send(.RevokeGrant(grant_id(worker, notify, true)))
+    wait_for_lease_erasure(world, server, notify, worker, field, seed, "Revocation erased the field lease")
+    let revoked = cli_start(world, binary, cli, get)
+    let mut denied = ""
+    wait_for_sync_event(notify, worker, "Revoked lease falls back to approval", fn(event) {
+      if event is .Prompt(prompt) { denied = prompt.request_id; return true }
+      false
+    })
+    let _ = worker.send(.Decide(.Deny(denied)))
+    let (revoked_code, revoked_out, _) = cli_result(world, revoked, "read after revocation")
+    debug_assert(revoked_code == 1 && !revoked_out.contains("lease-fixture-secret"), "revoked lease returned plaintext")
+    debug_assert(fs::read_file(world, lease_file(cli, field)) is Err(_), "the CLI removed its revoked lease")
+
+    // The metadata read above reused its grant and issued a new lease.
+    // Expiring the metadata grant now erases that half as well.
+    let reused = leased(world, cli, seed, false)
+    let _ = worker.send(.ExpireGrant(grant_id(worker, notify, false), None))
+    wait_for_lease_erasure(world, server, notify, worker, reused, seed, "Expiry erased the metadata lease")
+
+    // Fresh leases end when the item changes here.
+    let renewed = cli_start(world, binary, cli, get)
+    approve_prompts(worker, notify, item, 2, "read after expiry")
+    let (renewed_code, _, renewed_error) = cli_result(world, renewed, "approved read after expiry")
+    debug_assert(renewed_code == 0, renewed_error)
+    let fresh = cli_leases(world, cli)
+    debug_assert(fresh.length() == 2, "renewed leases")
+    let _ = worker.send(.ModifyItem(item, .Edit(sync_fixture_item(name, "lease-fixture-rotated"))))
+    for lease in fresh { wait_for_lease_erasure(world, server, notify, worker, lease, seed, "Item edit erased its leases") }
+
+    // And when another device edits it while this one is locked, even when
+    // the service compacted the log so this device only receives a snapshot.
+    // The edit kept the grants, so this read reuses them and issues new leases.
+    let (again_code, again_out, again_error) = cli_result(world, cli_start(world, binary, cli, get), "read before a remote edit")
+    debug_assert(again_code == 0 && again_out.contains("lease-fixture-rotated"), again_error)
+    let remote = cli_leases(world, cli)
+    debug_assert(remote.length() == 2, "leases before the remote edit")
+    let _ = worker.send(.Lock)
+    wait_for_sync_event(notify, worker, "Lock before the remote edit", fn(event) { event is .VaultReady(true, false) })
+    let edited = with_test_app(world, peer, fn(other : ui::Worker[AppCommand, AppEvent], wake : Channel[Unit]) -> Unit {
+      let _ = other.send(.ConnectVault(catalog.active, password))
+      wait_for_sync_event(wake, other, "Peer device subscribed", fn(event) { event is .SyncStatus("SYNCED", _) })
+      let _ = other.send(.ModifyItem(item, .Edit(sync_fixture_item(name, "lease-fixture-remote"))))
+      let mut saved = false
+      wait_for_sync_event(wake, other, "Peer edit published", fn(event) {
+        if event is .Items(_) { saved = true }
+        saved && event is .SyncStatus("SYNCED", _)
+      })
+    })
+    if edited is Err(error) { panic(error) }
+    guard random_id(world) is Ok(snapshot) else { panic("snapshot ID") }
+    if sync_request(world, client, "POST", "/compact", Some(.JObj([json::field("snapshot", .JStr(snapshot))]))) is Err(failure) {
+      panic(failure.message)
+    }
+    let _ = worker.send(.Unlock(password))
+    wait_for_sync_event(notify, worker, "Unlock after the remote edit", fn(event) { event is .VaultOpened(_, _, _, _, _) })
+    wait_for_sync_event(notify, worker, "First sync after the remote edit", fn(event) { event is .SyncStatus("SYNCED", _) })
+    // That first exchange already erased both halves.
+    for lease in remote { debug_assert(lease_claim_status(world, server, lease, seed) == 410, "a remote edit erased its leases") }
+
+    // A field too large to carry twice within the relay limit is still read,
+    // with the plain reply and no lease for that field.
+    let large_name = "Large lease fixture"
+    let filler = Bytes::new(32768)
+    for i in 0 ..< filler.length() { filler[i] = (97 + i % 26) as Byte }
+    let large = filler.to_string()
+    let _ = worker.send(.Save(sync_fixture_item(large_name, large)))
+    let large_item = wait_for_published_item(notify, worker, large_name)
+    let before = cli_leases(world, cli).length()
+    let big = cli_start(world, binary, cli, ["get", large_name, "--fields", "password", "--json"])
+    approve_prompts(worker, notify, large_item, 2, "large field read")
+    let (big_code, big_out, big_error) = cli_result(world, big, "large field remote read")
+    debug_assert(big_code == 0 && big_out.contains(large), big_error)
+    debug_assert(cli_leases(world, cli).length() == before + 1, "only the small metadata read carries a lease")
+    core::zero_bytes(seed)
+  })
+  if result is Err(error) { panic(error) }
 }
