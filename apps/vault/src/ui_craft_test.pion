@@ -292,3 +292,39 @@ test "approval options show which items are chosen and Allow sends exactly those
   }
   t.dispose()
 }
+
+test "an item trashed or deleted while Settings is open is reconciled before the list returns" {
+  for deleted in [false, true] {
+    let item = synthetic_items(1)[0]
+    let emitter : Array[(AppEvent) -> Unit] = []
+    let worker : ui::Worker[AppCommand, AppEvent] = ui::Worker::inline(fn(command, emit) {
+      if command is .Load {
+        emitter.push(emit)
+        emit(.VaultOpened("8c44b96A", [("8c44b96A", "My Vault", false)], [item], [], "LOCAL ONLY"))
+      }
+    })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_view(root, worker) }, w=1280.0, h=900.0,
+      theme=fn() { legacy_theme(false) })
+    settle(t)
+    t.click(.Button, label=item.name)
+    settle(t)
+    emitter[0](.ItemField(.Detail, item.id, "password", "fixture-hidden-value"))
+    settle(t)
+    debug_assert(t.find("fixture-hidden-value").is_some(), "the value is revealed")
+    t.click(.Button, label="Settings")
+    settle(t)
+    debug_assert(t.query(.Button, label="Edit").is_none(), "the item list and detail are let go while Settings shows")
+    emitter[0](.Items(if deleted { [] } else { [ItemSummary::{ ..item, trashed: true }] }))
+    settle(t)
+    t.key(ui::key_escape)
+    settle(t)
+    debug_assert(t.find("App Settings").is_none(), "back on the vault")
+    debug_assert(t.find("fixture-hidden-value").is_none(), "no revealed value survives, deleted=" + deleted.to_string())
+    if deleted {
+      debug_assert(t.find("Select an item to view details").is_some(), "the deleted item is let go")
+    } else {
+      debug_assert(t.query(.Button, label="Restore").is_some(), "the trashed item shows as trashed")
+    }
+    t.dispose()
+  }
+}
