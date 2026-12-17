@@ -7,6 +7,7 @@ import http.client
 import json
 import os
 import secrets
+import select
 import socket
 import struct
 import subprocess
@@ -302,8 +303,34 @@ def approval_limit():
         check("release slot", call("PUT", f"{root}/approvals/{ids[0]}/response", {"packet": "answer"})[0], 200)
         if redis_url:
             check("released before collection", redis("ZCARD", scope), 15)
+        auth = {"Authorization": "Bearer " + token}
+        answered = f"{root}/approvals/{ids[0]}"
+        check("preserve reply", call("DELETE", answered + "/request", headers=auth)[0], 410)
+        check("collect preserved reply", call("POST", answered + "/receive", {"receipt": token})[:2],
+              (200, b'{"packet":"answer"}'))
         check("retry", request(16)[0], 201)
         check("retry notification", json.loads(ws.recv()), {"approval": ids[16]})
+
+        discard = f"{root}/approvals/{ids[1]}"
+        check("anonymous discard", call("DELETE", discard + "/request")[0], 401)
+        wrong = {"Authorization": "Bearer " + base64.b64encode(secrets.token_bytes(32)).decode()}
+        check("wrong bearer", call("DELETE", discard + "/request", headers=wrong)[0], 401)
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+        try:
+            conn.request("POST", discard + "/receive", json.dumps({"receipt": token}),
+                         {"Content-Type": "application/json"})
+            assert not select.select([conn.sock], [], [], 0.1)[0], "receive should be waiting"
+            check("discard pending", call("DELETE", discard + "/request", headers=auth)[:2], (200, b"null"))
+            check("wake receiver", conn.getresponse().status, 410)
+        finally:
+            conn.close()
+        if redis_url:
+            check("discard released slot", redis("ZCARD", scope), 15)
+        check("discard replay", request(1)[0], 409)
+        check("already consumed", call("DELETE", discard + "/request", headers=auth)[0], 410)
+        ids.append(secrets.token_hex(16))
+        check("after discard", request(17)[0], 201)
+        check("after discard notification", json.loads(ws.recv()), {"approval": ids[17]})
 
 
 def compact():

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { decodeBase64, encodeBase64, monitorPorts, obsoleteBlobs, watchVault } from "./vault-sync.mjs";
+import { decodeBase64, encodeBase64, monitorPorts, openApproval, obsoleteBlobs, watchVault } from "./vault-sync.mjs";
 
 test("large uneven byte arrays round trip across chunk boundaries", () => {
   const bytes = Uint8Array.from({ length: 1048579 }, (_, i) => i);
@@ -93,4 +93,24 @@ test("idle socket consumes pong, accepts normal responses and reconnects on sile
   assert.equal(timer, null);
   assert.deepEqual(received, ['{"head":1}']);
   assert.deepEqual(sent, ["token", "ping", "ping", "ping", "closed"]);
+});
+
+test("only invalid approval packets trigger authenticated best-effort discard", async t => {
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (path, options) => {
+    calls.push([path, options.method, options.headers.Authorization]);
+    throw new Error("offline");
+  });
+  const vault = "a".repeat(32), id = "b".repeat(32);
+  const open = fn => openApproval(vault, "fixture", id, fn);
+  assert.equal(await open(async () => "verified"), "verified");
+  for (const message of ["Invalid vault signing record", "Invalid vault verifier",
+    "Incorrect master password or damaged vault", "Vault is locked", "WASM failure"]) {
+    const error = new Error(message);
+    await assert.rejects(open(async () => { throw error; }), e => e === error);
+  }
+  assert.equal(calls.length, 0);
+  const forged = new Error("Could not authenticate the encrypted remote request");
+  await assert.rejects(open(async () => { throw forged; }), e => e === forged);
+  assert.deepEqual(calls, [[`/v1/vaults/${vault}/approvals/${id}/request`, "DELETE", "Bearer fixture"]]);
 });

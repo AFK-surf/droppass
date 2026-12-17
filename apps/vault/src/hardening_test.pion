@@ -3,6 +3,7 @@ import "droppass_local_ipc" as ipc
 import "droppass_vault_service" as service
 import "fetch"
 import "fs"
+import "json"
 import "net"
 import "os"
 import "ui"
@@ -135,5 +136,45 @@ test "hardening private exclusive attachment export" (world : World) {
     debug_assert(fs::remove_file(world, path) is Ok(_) && fs::symlink(world, root + "/missing", path) is Ok(_), "link")
     debug_assert(export_attachment(world, root, vault, entry, "file", root) is Err(_), "reject dangling link")
   }
+  let _ = fs::remove_all(world, root)
+}
+
+test "hardening discard only unauthentic remote packets from the current unlocked vault" (world : World) {
+  guard fs::create_temp_dir(world, "", "dp-*") is Ok(root) else { panic("temp") }
+  guard fs::canonicalize(world, root) is Ok(root) else { panic("canonical temp path") }
+  let (id, seed) = match vault_signing_identity(world) { Ok(pair) => pair; Err(error) => panic(error) }
+  let vault = match create_vault(world, root, id, seed, "fixture") { Ok(value) => value; Err(error) => panic(error) }
+  let answers : Mutex[service::ApprovalInbox[DecisionMailbox]] = Mutex::new(service::ApprovalInbox::new())
+  let runtime : service::VaultSession[UnlockedVault] = service::VaultSession::new()
+  let state = Mutex::new(Session::{ answers, catalog: VaultCatalog::{ active: "", vaults: [] },
+    settings: desktop_defaults(), runtime, access: [], capture: None,
+    capture_generation: 0L, capture_cancel: -1, pending_import: None })
+  let (worker, raw) : (ui::Worker[AppCommand, AppEvent], ui::WorkerCtx[AppCommand, AppEvent]) = ui::Worker::pair()
+  let events = AppEvents::{ ctx: raw, notify: None }
+  let client = SyncClient::{ base: "", vault: id, bearer: "fixture" }
+  let request = "0123456789abcdef0123456789abcdef"
+  let deletes : Array[String] = []
+  let run = fn(epoch : Int64, dir : String) -> Result[Unit, String] {
+    let target = ActiveSync::{ epoch, dir, client }
+    handle_remote_request(world, root, target, request, state, answers, events, fn(_, source, method, path, _) {
+      debug_assert(source.bearer == "fixture" && path == "/approvals/" + request + "/request", "authenticated route")
+      if method == "DELETE" {
+        deletes.push(path)
+        return Err("offline")
+      }
+      debug_assert(method == "GET", "no reply to forged ciphertext")
+      Ok(.JObj([json::field("expires", .JInt(unix_seconds() + 120L)), json::field("packet", .JStr("AAAA"))]))
+    })
+  }
+  debug_assert(run(0L, root) is Err("Vault is locked") && deletes.length() == 0, "locked")
+  let epoch = state.with_lock(fn(session : Session) -> Int64 {
+    session.runtime.install(vault, clock_monotonic_us())
+    session.runtime.generation
+  })
+  debug_assert(run(0L, root) is Err(_) && deletes.length() == 0, "stale generation")
+  debug_assert(run(epoch, root + "/missing") is Err(_) && deletes.length() == 0, "missing signing record")
+  debug_assert(run(epoch, root) is Err("Could not authenticate the encrypted remote request") &&
+    deletes.length() == 1, "discard invalid packet even if cleanup fails")
+  worker.close()
   let _ = fs::remove_all(world, root)
 }

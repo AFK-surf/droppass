@@ -97,9 +97,13 @@ read_value(Key) ->
 replace_value(Key, Previous, Next, Channel, {Scope, Id}) ->
     Script = <<"if redis.call('GET',KEYS[1]) ~= ARGV[1] then return 0 end "
                "redis.call('SET',KEYS[1],ARGV[2],'KEEPTTL') "
-               "if KEYS[2] ~= '' and ARGV[4] ~= '' then redis.call('ZREM',KEYS[2],ARGV[4]) end "
+               "if KEYS[2] then redis.call('ZREM',KEYS[2],ARGV[4]) end "
                "if ARGV[3] ~= '' then redis.call('PUBLISH',ARGV[3],'ready') end return 1">>,
-    case command([<<"EVAL">>, Script, <<"2">>, Key, Scope, Previous, Next, Channel, Id]) of
+    Args = case {Scope, Id} of
+        {<<>>, <<>>} -> [<<"1">>, Key, Previous, Next, Channel];
+        _ -> [<<"2">>, Key, Scope, Previous, Next, Channel, Id]
+    end,
+    case command([<<"EVAL">>, Script | Args]) of
         {ok, {number, 1}} -> {ok, true};
         {ok, {number, 0}} -> {ok, false};
         Error -> Error

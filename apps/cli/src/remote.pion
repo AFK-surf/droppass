@@ -10,6 +10,7 @@ import "rand"
 
 extern "C" fn remote_unix_time(ignored : Ptr) -> Int64 = "time"
 
+let REMOTE_QUEUE_RETRIES : Int = 3
 let REMOTE_CONNECT_MS : Int = 15000
 
 struct RemoteTarget {
@@ -205,8 +206,9 @@ fn exchange_remote_once(
     json::field("expires", .JInt(expiry)), json::field("receipt", .JStr(receipt)),
     json::field("packet", .JStr(base64::encode(encrypted))),
   ]))
-  let (status, _) = relay_http(world, "PUT", endpoint + "/request", body)?
-  if status != 201 { return Err(cli_error("Remote approval request was rejected")) }
+  submit_remote_request(expiry, fn() { remote_unix_time(ptr_null()) },
+    fn(ms) { sleep_ms(world, ms) },
+    fn(budget) { relay_http(world, "PUT", endpoint + "/request", body, total_ms=budget) })?
   let _ = os::stderr_write_str(world, "Waiting for remote approval…\n")
   let collect = json::stringify(.JObj([json::field("receipt", .JStr(receipt))]))
   let (status, raw) = collect_remote_reply(world, endpoint, collect, expiry)?
@@ -232,6 +234,45 @@ fn exchange_remote_once(
       _ => return Err(cli_error("Invalid remote approval response")),
     }
     _ => return Err(cli_error("Invalid remote approval response")),
+  }
+}
+
+fn submit_remote_request(
+  expiry : Int64, now : () -> Int64, pause : (Int) -> Unit, send : (Int) -> Result[(Int, String), CliError],
+) -> Result[Unit, CliError] {
+  for attempt in 0 ..< (REMOTE_QUEUE_RETRIES + 1) {
+    let start = now()
+    if start < 0L { return Err(cli_error("Could not read the system clock")) }
+    if start >= expiry { break }
+    let (status, _) = send(((expiry - start) * 1000L).to_int())?
+    if status == 201 { return Ok(()) }
+    if status != 429 { return Err(cli_error("Remote approval request was rejected")) }
+    if attempt == REMOTE_QUEUE_RETRIES { break }
+    let current = now()
+    if current < 0L { return Err(cli_error("Could not read the system clock")) }
+    if (expiry - current) * 1000L <= core::VAULT_RECONNECT_MS { break }
+    pause(core::VAULT_RECONNECT_MS.to_int())
+  }
+  Err(cli_error("Remote approval queue is busy; try again shortly", code=3))
+}
+
+test "remote queue retries only 429 within the signed deadline" {
+  let delays : Array[Int] = []
+  let wait = fn(ms : Int) -> Unit { delays.push(ms) }
+  let now = fn() -> Int64 { 1L }
+  let result = submit_remote_request(121L, now, wait, fn(_) {
+    Ok((if delays.length() == 0 { 429 } else { 201 }, ""))
+  })
+  debug_assert(result is Ok(_) && delays.length() == 1 && delays[0] == 1000, "retry after one second")
+  let full = submit_remote_request(121L, now, wait, fn(_) { Ok((429, "")) })
+  guard full is Err(error) else { panic("full queue accepted") }
+  debug_assert(error.exit_code == 3 && error.message == "Remote approval queue is busy; try again shortly" &&
+    delays.length() == 4, "bounded retries")
+  guard submit_remote_request(2L, now, wait, fn(_) { Ok((429, "")) }) is Err(expired) else { panic("deadline") }
+  debug_assert(expired.exit_code == 3 && delays.length() == 4, "no retry past expiry")
+  for status in [400, 409] {
+    guard submit_remote_request(121L, now, wait, fn(_) { Ok((status, "")) }) is Err(rejected) else { panic("rejection") }
+    debug_assert(rejected.exit_code == 4 && delays.length() == 4, "permanent error")
   }
 }
 

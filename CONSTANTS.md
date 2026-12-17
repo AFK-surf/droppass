@@ -153,6 +153,7 @@ register. Repeated uses of the same setting in one file share a row.
 | `.github/workflows/ci.yml` | `rebar3-version 3.27.0` | Compile Mist's Erlang hpack dependency with the same rebar3 version as the native build environment. |
 | `pion.toml` | `rev 313ae6eeb2f27c25ee996382a5aec0f716debadd` | Shared Invar revision paired with the Pion pin. |
 | `apps/vault/pion.toml` | `rev 7d169228bc3a43dc801a65655f70e9ccd96411ec` | Existing date/time formatting package revision. |
+| `apps/cli/src/remote.pion` | `REMOTE_QUEUE_RETRIES 3` | Allow three one-second retries for a vault holder to discard invalid requests within the signed deadline. |
 | `apps/cli/src/remote.pion` | `REMOTE_CONNECT_MS 15000` | Reuses the desktop sync HTTP connection budget. |
 | `apps/cli/src/main.pion` | `DEFAULT_SEARCH_LIMIT 5` | Preserves the legacy CLI search page size in `cli/cmd/search.go`. |
 | `apps/vault/src/browser_capture.pion` | `http_header_limit 10240` | Farview startup envelope described above. |
@@ -210,7 +211,7 @@ register. Repeated uses of the same setting in one file share a row.
 | `server/src/droppass/sync_http.gleam` | `bootstrap_max_bytes 16_384` | Fixed profile 3 bootstrap plus Base64 and JSON framing. |
 | `server/src/droppass/blob_http.gleam` | `retry-after 1` | Match the sync API retry advice for temporary storage failures. |
 | `server/src/droppass/sync_http.gleam` | `retry-after 1` | Give transient storage failures one second before retry. |
-| `server/src/droppass/remote_relay.gleam` | `max_pending_approvals 16` | Bound anonymous pending requests to 1 MiB of input per vault at 64 KiB each. A response or expiry frees a slot. |
+| `server/src/droppass/remote_relay.gleam` | `max_pending_approvals 16` | Bound anonymous pending requests to 1 MiB of input per vault at 64 KiB each. This limits concurrency per vault, not request rate. Reply, expiry or an authenticated vault holder discarding an invalid packet via `DELETE .../request` frees a slot. |
 | `server/src/droppass/remote_relay.gleam` | `retry-after 1` | Allow a retry after one second since a reply can free capacity immediately. |
 | `server/src/droppass/remote_relay.gleam` | `approval_max_bytes 65_536` | Allow signed and encrypted approvals with JSON framing. |
 | `server/src/droppass/remote_relay.gleam` | `clock_skew_seconds 30` | Tolerate fast clients without extending the broker TTL. |

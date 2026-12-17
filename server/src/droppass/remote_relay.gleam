@@ -6,7 +6,7 @@ import gleam/bit_array
 import gleam/crypto
 import gleam/dynamic/decode.{type Decoder}
 import gleam/erlang/process
-import gleam/http.{Get, Post, Put}
+import gleam/http.{Delete, Get, Post, Put}
 import gleam/http/request
 import gleam/http/response
 import gleam/int
@@ -76,6 +76,11 @@ pub fn handle(
         }
         Post, "receive" -> with_json(req, fn() { Ok(Nil) },
           decode.at(["receipt"], decode.string), fn(receipt) { collect(bus, key, receipt, channel) })
+        Delete, "request" ->
+          case sync_http.authorize(req, storage, vault) {
+            Error(rejection) -> rejection
+            Ok(_) -> discard_pending(bus, key, channel, slot(vault, id))
+          }
         Get, "request" ->
           case sync_http.authorize(req, storage, vault) {
             Error(rejection) -> rejection
@@ -124,6 +129,17 @@ fn valid_receipt(value: String) -> Bool {
   case bit_array.base64_decode(value) {
     Ok(bytes) -> bit_array.byte_size(bytes) == 32
     Error(_) -> False
+  }
+}
+
+// Discard by exact pending value even at the signed expiry boundary.
+// A concurrent answer or collection must win over a stale discard.
+fn discard_pending(bus: Bus, key: String, channel: String, release: #(String, String)) -> Response {
+  case sync_events.read_value(bus, key) {
+    Ok(Some("pending:" <> raw)) ->
+      transition(bus, key, "pending:" <> raw, "consumed", channel, release, json.null())
+    Ok(_) -> error(410, "request_unavailable")
+    Error(_) -> error(503, "relay_unavailable")
   }
 }
 

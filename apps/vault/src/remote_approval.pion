@@ -11,7 +11,7 @@ fn serve_remote_requests(
   scope(world, fn(tasks : Scope) -> Unit {
     while requests.recv() is Some((target, id)) {
       spawn(tasks, fn() -> Unit {
-        let _ = handle_remote_request(world, root, target, id, state, answers, events)
+        let _ = handle_remote_request(world, root, target, id, state, answers, events, remote_round_trip)
       })
     }
   })
@@ -48,40 +48,57 @@ fn read_remote_signing_seed(world : World, dir : String, vault : UnlockedVault) 
   open_signing_seed(vault, bootstrap[4])
 }
 
-fn handle_remote_request(
-  world : World, root : String, target : ActiveSync, id : String, state : Mutex[Session],
-  answers : Mutex[vault_service::ApprovalInbox[DecisionMailbox]], events : AppEvents,
-) -> Result[Unit, String] {
-  if !valid_approval_id(id) { return Err("Invalid remote approval ID") }
-  let path = "/approvals/" + id
-  let incoming = remote_round_trip(world, target.client, "GET", path + "/request", None)?
+fn authenticate_remote_request(
+  vault : String, id : String, incoming : json::JsonValue, seed : Bytes,
+) -> Result[(core::RemotePacket, core::RemoteTranscript), String] {
   let expires = match vault_service::sync_key(incoming, "expires") {
     .JInt(seconds) if seconds > 0L => seconds as UInt64
     _ => return Err("Invalid remote request expiry"),
   }
   if !remote_request_live(expires) { return Err("Remote approval expired") }
   let encrypted = remote_request_ciphertext(incoming)?
-  let packet = state.with_lock(fn(session : Session) -> Result[core::RemotePacket, String] {
-    if session.runtime.generation != target.epoch { return Err("Remote approval is no longer current") }
-    let vault = match session.runtime.current { Some(vault) => vault; None => return Err("Vault is locked") }
-    let seed = read_remote_signing_seed(world, target.dir, vault)?
-    let opened = core::open_remote_packet(vault.id, id, expires, seed, encrypted)
-    core::zero_bytes(seed)
-    let plain = match opened {
-      Ok(bytes) => bytes
-      Err(_) => return Err("Could not authenticate the encrypted remote request"),
-    }
-    match core::decode_remote_packet(plain) {
-      Ok(packet) => Ok(packet)
-      Err(_) => Err("Invalid signed remote request"),
-    }
-  })?
+  let plain = match core::open_remote_packet(vault, id, expires, seed, encrypted) {
+    Ok(bytes) => bytes
+    Err(_) => return Err("Could not authenticate the encrypted remote request"),
+  }
+  let packet = match core::decode_remote_packet(plain) {
+    Ok(packet) => packet
+    Err(_) => return Err("Invalid signed remote request"),
+  }
   let signed = match core::verify_remote_transcript(packet.transcript, packet.signature, packet.agent_key) {
     Ok(signed) => signed
     Err(_) => return Err("Invalid signed remote approval"),
   }
-  if signed.vault_id != target.client.vault || signed.request_id != id || signed.expires_at != expires || !remote_request_live(signed.expires_at) {
+  if signed.vault_id != vault || signed.request_id != id || signed.expires_at != expires || !remote_request_live(signed.expires_at) {
     return Err("Remote approval has expired or targets a different vault")
+  }
+  Ok((packet, signed))
+}
+
+fn handle_remote_request(
+  world : World, root : String, target : ActiveSync, id : String, state : Mutex[Session],
+  answers : Mutex[vault_service::ApprovalInbox[DecisionMailbox]], events : AppEvents,
+  relay : (World, SyncClient, String, String, Option[json::JsonValue]) -> Result[json::JsonValue, String],
+) -> Result[Unit, String] {
+  if !valid_approval_id(id) { return Err("Invalid remote approval ID") }
+  let path = "/approvals/" + id
+  let incoming = relay(world, target.client, "GET", path + "/request", None)?
+  // Local failures cannot establish that another device should drop this request.
+  let checked = state.with_lock(fn(session : Session) -> Result[Result[(core::RemotePacket, core::RemoteTranscript), String], String] {
+    if session.runtime.generation != target.epoch { return Err("Remote approval is no longer current") }
+    let vault = match session.runtime.current { Some(vault) => vault; None => return Err("Vault is locked") }
+    if vault.id != target.client.vault { return Err("Remote approval is no longer current") }
+    let seed = read_remote_signing_seed(world, target.dir, vault)?
+    let result = authenticate_remote_request(vault.id, id, incoming, seed)
+    core::zero_bytes(seed)
+    Ok(result)
+  })?
+  let (packet, signed) = match checked {
+    Ok(pair) => pair
+    Err(error) => {
+      let _ = relay(world, target.client, "DELETE", path + "/request", None)
+      return Err(error)
+    }
   }
   let agent = core::agent_fingerprint(packet.agent_key)
   let initial = state.with_lock(fn(session : Session) -> Result[Result[RequestStage, String], String] {
@@ -128,7 +145,7 @@ fn handle_remote_request(
   })
   core::zero_bytes(plain)
   let encoded = encoded?
-  let _ = remote_round_trip(world, target.client, "PUT", path + "/response",
+  let _ = relay(world, target.client, "PUT", path + "/response",
     Some(.JObj([json::field("packet", .JStr(base64::encode(encoded)))])))?
   Ok(())
 }
