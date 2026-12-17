@@ -120,7 +120,15 @@ fn manage_vaults(
     let _ = worker.send(.ConnectVault(id, value))
   }
   let compact = fn() -> Bool { touch_layout(parent) }
-  desktop_modal(parent, "vault management", close, compact, fn(overlay : view::View) -> Unit {
+  // Closing by any way (×, the backdrop, Escape) forgets what was typed first: the panel stays drawn a moment as it
+  // leaves, and is never opened again holding a master password or a half-filled sub-page.
+  let dismiss = fn() -> Unit {
+    password.set("")
+    remote_id.set("")
+    panel.set("list")
+    close()
+  }
+  desktop_modal(parent, "vault management", dismiss, compact, fn(overlay : view::View) -> Unit {
     <ui::Col in={overlay} gap={SPACE_4} bg_by={tone_elevated}
       ref_view={fn(shell : view::View) -> Unit {
         let _ = shell.width(view::Live::By(fn() {
@@ -137,7 +145,7 @@ fn manage_vaults(
         <ui::Col grow={1.0} min_width={0.0}>
           <DesktopText text="Manage Vaults" size={TYPE_TITLE} weight={600} wrap />
         </ui::Col>
-        <ui::Col ref_view={fn(action : view::View) -> Unit { icon_action(action, "Close", "X", 16.0, close) }} />
+        <ui::Col ref_view={fn(action : view::View) -> Unit { icon_action(action, "Close", "X", 16.0, dismiss) }} />
       </ui::Row>
       <ui::Col gap={SPACE_2} ref_view={fn(v : view::View) -> Unit {
         v.switch_by(fn() { panel.get() }, fn(section : view::View, tab : String) -> Unit {

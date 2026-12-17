@@ -8,13 +8,23 @@ import "view"
 #render_thread
 fn approval_item_card(
   parent : view::View, item : PromptItem, requested : Bool, selected : () -> Bool, toggle : () -> Unit,
+  round~ : Bool = false,
 ) -> Unit {
-  let _ = headless::button(parent, fn() { item.name }, fn(_) { toggle() },
-    fn(card : view::View, state : headless::Button) -> Unit {
+  // A checkbox to assistive technology (checked as chosen) and to the eye: the chosen card carries an ink check mark
+  // on its name's line and a stronger edge, so the choice never rests on a fill alone.
+  let _ = headless::toggle(parent, .Checkbox, fn() { item.name }, selected, fn(_) { toggle() },
+    fn(card : view::View, state : headless::Toggle) -> Unit {
       let _ = card
         .min_height(view::Live::Is(Some(TOUCH_TARGET)))
         .padding(view::Live::Is((SPACE_3, SPACE_2, SPACE_3, SPACE_2)))
-      choice_surface(card, state, selected)
+        .corners(view::Live::Is(Some((RADIUS_CONTROL, RADIUS_CONTROL, RADIUS_CONTROL, RADIUS_CONTROL))))
+        .ground(view::Live::By(fn() {
+          if state.on() { tone_selected() } else if state.pressed() { tone_pressed() } else if state.hovered() { tone_soft() } else { tone_clear() }
+        }))
+        .edge(view::Live::By(fn() {
+          (1.0, if state.focus_shown() { tone_focus_ring() } else if state.on() { tone_muted() } else { tone_hairline() })
+        }))
+      control_feel(card, fn() { false })
       <ui::Row in={card} gap={SPACE_3} align={.Middle}>
         <ui::Col width={32.0} height={32.0} center radius={RADIUS_CONTROL}
           ref_view={fn(icon : view::View) -> Unit {
@@ -31,13 +41,26 @@ fn approval_item_card(
             <ui::Col grow={1.0} min_width={0.0}>
               <DesktopText text={item.name} size={TYPE_BODY} weight={500} lines={1} />
             </ui::Col>
-            if requested {
-              <StatusBadge text="Requested" wash_by={tone_warning_wash} ink_by={tone_warning} />
-            }
+            <ui::Col width={20.0} height={20.0} center radius={if round { 10.0 } else { RADIUS_SMALL }}
+              ref_view={fn(mark : view::View) -> Unit {
+                let _ = mark.shrink(view::Live::Is(0.0))
+                  .ground(view::Live::By(fn() { if state.on() { tone_primary_fill() } else { tone_clear() } }))
+                  .edge(view::Live::By(fn() { if state.on() { (0.0, tone_clear()) } else { (1.5, tone_muted()) } }))
+                <ui::Show in={mark} when=>{ state.on() } children={fn(check : view::View) -> Unit {
+                  desktop_icon(check, "Check", 14.0, tone_on_ink)
+                }} />
+              }} />
           </ui::Row>
-          <ui::Show when=>{ item.caption != "" }>
+          if item.caption != "" {
             <MetaLine text_by=>{ item.caption } tabular />
-          </ui::Show>
+          }
+          // (on a line of its own: beside a long caption it would be cut short)
+          if requested {
+            <ui::Row ref_view={fn(line : view::View) -> Unit {
+              let _ = line.padding(view::Live::Is((0.0, 2.0, 0.0, 0.0)))
+              <StatusBadge in={line} text="Requested" wash_by={tone_warning_wash} ink_by={tone_warning} />
+            }} />
+          }
         </ui::Col>
       </ui::Row>
     })
@@ -102,7 +125,7 @@ fn approval_dialog(parent : view::View, prompt : Prompt, answer : (Decision) -> 
                   let id = option.id
                   approval_item_card(v, option, id == prompt.requested, fn() { selected.get().contains(id) }, fn() {
                     selected.set(core::change_selection(selected.untracked(), id, prompt.selection))
-                  })
+                  }, round=!(prompt.selection is .Multiple))
                 }
               }
             }} />

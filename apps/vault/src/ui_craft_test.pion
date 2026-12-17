@@ -1,3 +1,4 @@
+import "droppass_core"
 import "signals"
 import "ui"
 import "view"
@@ -154,5 +155,140 @@ test "an overlay a person opens comes in and stops asking for frames once it res
   settle(t)
   debug_assert(t.query(.Dialog, label="Collections & tools").is_none(), "the sheet has left")
   t.assert_idle()
+  t.dispose()
+}
+
+fn github_token_item(trashed : Bool) -> ItemSummary {
+  ItemSummary::{ auth_method: Some("github-pat"), id: "token-item", name: "Fixture token", url: "https://github.com", tags: [],
+    favorite: false, trashed, created_at: 0L, updated_at: 0L,
+    fields: [DisplayField::{ key: "token", label: "Token", kind: "token", preview: "fixt...cret", value: None }] }
+}
+
+fn recording_worker(sent : Array[AppCommand]) -> ui::Worker[AppCommand, AppEvent] {
+  ui::Worker::inline(fn(command : AppCommand, _) { sent.push(command) })
+}
+
+fn signal_page(
+  worker : ui::Worker[AppCommand, AppEvent], items : signals::Signal[ImmArray[ItemSummary]], active : signals::Signal[String],
+  reveal : signals::Signal[Option[(FieldReadDestination, String, String, String)]],
+) -> (view::View) -> Unit {
+  fn(root : view::View) -> Unit {
+    lend_touch_layout(root)
+    let _ = root.ground(view::Live::By(tone_canvas))
+    vault_content(root, worker, items, signals::signal([]), signals::signal(("", [])),
+      signals::signal(("", None)), draft_inspection_view(), provider_connection_view(), reveal,
+      fn() { "My Vault" }, fn() { "8c44b96A" }, signals::signal(ItemFilter::All), active,
+      fn() {}, fn() {}, fn() {}, fn() {}, fn() { ("LOCAL ONLY", "") })
+  }
+}
+
+fn inspected(sent : Array[AppCommand]) -> Bool {
+  for command in sent { if command is .InspectProvider(_) { return true } }
+  false
+}
+
+test "a trashed item is never sent to its provider for inspection" {
+  for trashed in [false, true] {
+    let sent : Array[AppCommand] = []
+    let item = github_token_item(trashed)
+    let t = ui::Tester::tree(signal_page(recording_worker(sent), signals::signal([item].to_imm()), signals::signal(item.id),
+      signals::signal(None)), w=1280.0, h=900.0, theme=fn() { legacy_theme(false) })
+    settle(t)
+    debug_assert(inspected(sent) == !trashed, "inspection is asked only of a live item, trashed=" + trashed.to_string())
+    t.dispose()
+  }
+  let entry = droppass_core::SecretEntry::{ wire_tail: None, id: "token-item", name: "Fixture token", auth_method: Some("github-pat"),
+    fields: [], url: "https://github.com", tags: [], favorite: false, trashed: false, created_at: 0L, updated_at: 0L }
+  debug_assert(provider_probe_target(entry) is Some(_), "a live item's token is checked")
+  debug_assert(provider_probe_target(droppass_core::SecretEntry::{ ..entry, trashed: true }) is None,
+    "the worker refuses to read a trashed item's token for a check")
+}
+
+test "an open item deleted elsewhere returns the compact layout to the list" {
+  let items = synthetic_items(2)
+  let rows : signals::Signal[ImmArray[ItemSummary]] = signals::signal(items)
+  let active = signals::signal("")
+  let t = ui::Tester::tree(signal_page(ui::Worker::inline(fn(_, _) {}), rows, active, signals::signal(None)),
+    w=390.0, h=844.0, theme=fn() { legacy_theme(false) })
+  settle(t)
+  t.click(.Button, label="Synthetic item 0")
+  settle(t)
+  debug_assert(t.query(.Button, label="Back to list").is_some(), "the detail is open")
+  rows.set([items[1]])
+  settle(t)
+  debug_assert(active.untracked() == "", "the open item is let go")
+  debug_assert(t.query(.Button, label="Back to list").is_none(), "no detail is left without its item")
+  debug_assert(t.query(.Button, label="Synthetic item 1").is_some(), "the list is shown again")
+  t.dispose()
+}
+
+test "a revealed value is dropped as its item moves to the Trash" {
+  let item = synthetic_items(1)[0]
+  let rows : signals::Signal[ImmArray[ItemSummary]] = signals::signal([item])
+  let reveal : signals::Signal[Option[(FieldReadDestination, String, String, String)]] = signals::signal(None)
+  let t = ui::Tester::tree(signal_page(ui::Worker::inline(fn(_, _) {}), rows, signals::signal(item.id), reveal),
+    w=1280.0, h=900.0, theme=fn() { legacy_theme(false) })
+  settle(t)
+  reveal.set(Some((.Detail, item.id, "password", "fixture-revealed-value")))
+  settle(t)
+  debug_assert(t.find("fixture-revealed-value").is_some(), "the revealed value is shown")
+  rows.set([ItemSummary::{ ..item, trashed: true }])
+  settle(t)
+  debug_assert(reveal.untracked().is_none(), "the revealed value is forgotten")
+  debug_assert(t.find("fixture-revealed-value").is_none(), "and no longer drawn")
+  t.dispose()
+}
+
+test "a field value arriving after its item moved to the Trash is not shown" {
+  for trashed in [false, true] {
+    let item = ItemSummary::{ ..synthetic_items(1)[0], trashed }
+    let emitter : Array[(AppEvent) -> Unit] = []
+    let worker : ui::Worker[AppCommand, AppEvent] = ui::Worker::inline(fn(command, emit) {
+      if command is .Load {
+        emitter.push(emit)
+        emit(.VaultOpened("8c44b96A", [("8c44b96A", "My Vault", false)], [item], [], "LOCAL ONLY"))
+      }
+    })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_view(root, worker) }, w=1280.0, h=900.0,
+      theme=fn() { legacy_theme(false) })
+    settle(t)
+    if trashed { t.click(.Button, label="Trash") }
+    settle(t)
+    t.click(.Button, label=item.name)
+    settle(t)
+    emitter[0](.ItemField(.Detail, item.id, "password", "fixture-late-value"))
+    settle(t)
+    debug_assert(t.find("fixture-late-value").is_some() == !trashed, "a value is shown only for a live item, trashed=" + trashed.to_string())
+    t.dispose()
+  }
+}
+
+test "approval options show which items are chosen and Allow sends exactly those" {
+  let decided : Array[Decision] = []
+  let prompt = Prompt::{
+    request_id: "example-request", agent: "Droppass CLI", agent_fingerprint: "example-agent", device_name: "Example Mac",
+    remote: false, caller_pid: 12345, caller_executable: "/usr/local/bin/go", description: "Needs vault items.",
+    reason: "Choose which items to share", field_names: "", requested: "example-item", selection: .Multiple,
+    options: [
+      PromptItem::{ id: "example-item", name: "lin@example.com", icon: "SquareTerminal", caption: "" },
+      PromptItem::{ id: "alternate", name: "alt@example.com", icon: "SquareTerminal", caption: "" },
+    ],
+  }
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { approval_dialog(root, prompt, fn(d) { decided.push(d) }) },
+    w=440.0, h=760.0, theme=fn() { legacy_theme(false) })
+  settle(t)
+  debug_assert(t.get(.Checkbox, label="lin@example.com").check == Some(view::Check::On), "the requested item starts chosen")
+  debug_assert(t.get(.Checkbox, label="alt@example.com").check == Some(view::Check::Off), "the other starts unchosen")
+  t.click(.Checkbox, label="alt@example.com")
+  t.click(.Checkbox, label="lin@example.com")
+  settle(t)
+  debug_assert(t.get(.Checkbox, label="lin@example.com").check == Some(view::Check::Off), "unchosen now")
+  debug_assert(t.get(.Checkbox, label="alt@example.com").check == Some(view::Check::On), "chosen now")
+  t.click(.Button, label="Allow")
+  debug_assert(decided.length() == 1, "one decision")
+  match decided[0] {
+    .Allow(id, items) => debug_assert(id == "example-request" && items.length() == 1 && items[0] == "alternate", "Allow sends the chosen set")
+    _ => panic("Allow was expected")
+  }
   t.dispose()
 }

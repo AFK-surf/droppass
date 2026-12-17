@@ -313,6 +313,14 @@ fn vault_gate(
 
 fn min_d(a : Double, b : Double) -> Double { if a < b { a } else { b } }
 
+// Whether `id` names an item of `items` that is not in the Trash.
+fn item_is_live(items : ImmArray[ItemSummary], id : String) -> Bool {
+  match find_item(items, id) {
+    Some(item) => !item.trashed
+    None => false
+  }
+}
+
 fn find_item(items : ImmArray[ItemSummary], id : String) -> Option[ItemSummary] {
   for item in items { if item.id == id { return Some(item) } }
   None
@@ -576,7 +584,8 @@ fn item_detail(
     Some(method) => (method.service, method.name)
     None => if item.url == "" { ("Custom", "Custom Secret") } else { (service.name, "Account Login") }
   }
-  let inspect = runtime.privileged_http && match desktop_auth_method(item.auth_method) {
+  // (an item in the Trash is never sent to its provider: the vault no longer reads its credentials)
+  let inspect = !item.trashed && runtime.privileged_http && match desktop_auth_method(item.auth_method) {
     Some(method) => provider_probe_endpoint(method.id).is_some()
     None => false
   }
@@ -1056,6 +1065,25 @@ fn vault_content(
     keys
   })
   let new_item = fn() -> Unit { clear(); editing.set(true) }
+  // The open item as the vault now holds it: gone (deleted on another device) leaves the detail for the list; moved
+  // to the Trash it stops being edited and drops any revealed value, which the vault would no longer read.
+  parent.reacts(fn() -> Int {
+    let id = active.get()
+    if id == "" { return 0 }
+    match find_item(items.get(), id) {
+      None => 1
+      Some(item) if item.trashed => 2
+      Some(_) => 3
+    }
+  }, at_start=false, fn(state : Int) {
+    if state == 1 {
+      clear()
+      compact_selected.set("")
+    } else if state == 2 {
+      editing.set(false)
+      reveal.set(None)
+    }
+  })
   <ui::Row in={parent} fill>
     <ui::Show when=>{ !compact() }>
     <ui::Col ref_view={fn(sidebar : view::View) -> Unit {
@@ -1457,7 +1485,8 @@ pub fn build_view(root : view::View, worker : ui::Worker[AppCommand, AppEvent], 
           active_vault.set(active_id)
           vaults.set(values)
         }
-        .ItemField(destination, id, field, value) => if active_item.untracked() == id {
+        // (a value that arrives once its item is gone or in the Trash is dropped, never shown)
+        .ItemField(destination, id, field, value) => if active_item.untracked() == id && item_is_live(items.untracked(), id) {
           reveal.set(Some((destination, id, field, value)))
         },
         .CopyItemField(value) => ui::clipboard_set_then(value, fn(_) {})
