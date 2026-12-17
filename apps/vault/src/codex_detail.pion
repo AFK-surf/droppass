@@ -31,7 +31,7 @@ fn codex_combined_date(timestamp : Int64, runtime : VaultViewRuntime) -> String 
   let relative = remaining_reset_label(timestamp, runtime.now_seconds())
   if relative == "" { return "" }
   let absolute = runtime.absolute_date(timestamp, false)
-  if absolute == "" { relative } else { relative + " · " + absolute }
+  if absolute == "" { relative } else { relative + " (" + absolute + ")" }
 }
 
 fn codex_detail_window(item : ItemSummary, key : String, fallback : String, runtime : VaultViewRuntime) -> (String, String, String) {
@@ -47,13 +47,12 @@ fn codex_detail_window(item : ItemSummary, key : String, fallback : String, runt
 
 #render_thread
 fn codex_usage_cell(parent : view::View, row : (String, String, String)) -> Unit {
-  <ui::Col in={parent} grow={1.0} min_width={0.0} gap={2.0} radius={6.0} ref_view={fn(cell : view::View) -> Unit {
-    let _ = cell.basis(view::Live::Is(Some(0.0))).padding(view::Live::Is((8.0, 6.0, 8.0, 6.0)))
-    settings_subtle_border(cell)
+  <ui::Col in={parent} grow={1.0} min_width={0.0} gap={2.0} radius={RADIUS_CONTROL} bg_by={tone_well} ref_view={fn(cell : view::View) -> Unit {
+    let _ = cell.basis(view::Live::Is(Some(0.0))).padding(view::Live::Is((SPACE_3, SPACE_2, SPACE_3, SPACE_2)))
   }}>
-    <DesktopText text={field_label_upper(row.0)} size={10.0} weight={600} tracking={0.08} color=>{ legacy_text_tertiary() } />
-    if row.1 != "" { <DesktopText text={row.1} size={12.0} line_height={1.45} /> }
-    if row.2 != "" { <DesktopText text={row.2} size={11.0} line_height={1.45} color=>{ ui::tree_theme().muted } /> }
+    <DesktopText text={row.0} size={TYPE_CAPTION} weight={500} color=>{ tone_muted() } />
+    if row.1 != "" { <DesktopText text={row.1} size={TYPE_CALLOUT} weight={600} tabular line_height={1.45} /> }
+    if row.2 != "" { <DesktopText text={row.2} size={TYPE_CAPTION} tabular line_height={1.45} color=>{ tone_muted() } wrap /> }
   </ui::Col>
 }
 
@@ -68,25 +67,22 @@ fn codex_detail_usage(parent : view::View, item : ItemSummary, runtime : VaultVi
   for row in [("Credits", balance, ""), primary, secondary] {
     if row.1 != "" || row.2 != "" { cells.push(row) }
   }
-  <ui::Col in={parent} gap={10.0} pad={10.0} radius={6.0} ref_view={fn(card : view::View) -> Unit {
-    settings_subtle_border(card)
-    let _ = card.margin(view::Live::Is((0.0, 10.0, 0.0, 0.0)))
-  }}>
-    <ui::Row align={.Middle} gap={8.0}>
-      <DesktopText text="usage" size={11.0} color=>{ legacy_text_tertiary() } />
+  <ui::Col in={parent} gap={SPACE_2}>
+    <ui::Row align={.Middle} gap={SPACE_2}>
+      <SectionLabel text="Usage" />
       <ui::Spacer />
       if last > 0L {
-        <DesktopText text={field_label_upper("Synced " + codex_combined_date(last, runtime))} size={10.0} weight={600} tracking={0.08} color=>{ legacy_text_tertiary() } />
+        <DesktopText text={"Synced " + codex_combined_date(last, runtime)} size={TYPE_CAPTION} tabular color=>{ tone_text_tertiary() } />
       }
     </ui::Row>
     <ui::Col ref_view={fn(grid : view::View) -> Unit {
       grid.switch_by(fn() { grid.window_w() <= 720.0 }, fn(list : view::View, narrow : Bool) -> Unit {
-        let _ = list.gap(view::Live::Is(8.0))
+        let _ = list.gap(view::Live::Is(SPACE_2))
         if narrow {
           for cell in cells { codex_usage_cell(list, cell) }
         } else {
           for i in 0..<(cells.length() + 1) / 2 {
-            <ui::Row in={list} gap={8.0} ref_view={fn(row : view::View) -> Unit {
+            <ui::Row in={list} gap={SPACE_2} ref_view={fn(row : view::View) -> Unit {
               codex_usage_cell(row, cells[i * 2])
               if i * 2 + 1 < cells.length() { codex_usage_cell(row, cells[i * 2 + 1]) }
               else { <ui::Spacer in={row} /> }

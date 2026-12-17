@@ -226,12 +226,12 @@ fn provider_setup_view(
   }
   let service = desktop_service_named(method.service)
   let connect_label = if method.id == "google-calendar-oauth-client" { "Save & Authorize Later" } else { "Connect" }
-  <ui::Col in={parent} gap={12.0}>
+  <ui::Col in={parent} gap={SPACE_3}>
     <ui::Col ref_view={fn(header : view::View) -> Unit {
       connection_header(header, service, "Connect " + method.service, back)
     }} />
     if github {
-      <ui::Col gap={8.0} ref_view={fn(choices : view::View) -> Unit {
+      <ui::Col gap={SPACE_2} ref_view={fn(choices : view::View) -> Unit {
         for choice in [false, true] {
           let title = if choice { "Personal Access Token (Classic)" } else { "Fine-grained Token" }
           let detail = if choice { "Classic scope-based PAT with simpler setup and broader access." }
@@ -239,25 +239,16 @@ fn provider_setup_view(
           let _ = headless::button(choices, fn() { title }, fn(_) { classic.set(choice) },
             fn(button : view::View, state : headless::Button) -> Unit {
               let _ = button.min_width(view::Live::Is(Some(0.0)))
-                .padding(view::Live::Is((10.0, 10.0, 10.0, 10.0))).radius(view::Live::Is(6.0))
-                .gap(view::Live::Is(2.0))
-                .ground(view::Live::By(fn() {
-                  if classic.get() == choice { ui::rgba(94, 106, 210, 20) }
-                  else if state.hovered() { legacy_soft() } else { 0L }
-                }))
-                .edge(view::Live::By(fn() {
-                  let color = if classic.get() == choice {
-                    desktop_neutral(ui::rgba(89, 100, 198, 108), ui::rgba(103, 114, 213, 108))
-                  } else if state.hovered() { ui::tree_theme().border } else { legacy_border_subtle() }
-                  (1.0, color)
-                }))
-              <DesktopText in={button} text={title} size={13.0} weight={600} wrap />
-              <DesktopText in={button} text={detail} size={12.0} color=>{ ui::tree_theme().muted } wrap />
+                .padding(view::Live::Is((SPACE_3, SPACE_3, SPACE_3, SPACE_3)))
+                .gap(view::Live::Is(SPACE_1))
+              choice_surface(button, state, fn() { classic.get() == choice })
+              <DesktopText in={button} text={title} size={TYPE_BODY} weight={600} wrap />
+              <DesktopText in={button} text={detail} size={TYPE_CAPTION} color=>{ tone_muted() } wrap />
             })
         }
       }} />
     }
-    <ui::Col gap={8.0} ref_view={fn(list : view::View) -> Unit {
+    <ui::Col gap={SPACE_2} ref_view={fn(list : view::View) -> Unit {
       list.switch_by(fn() { classic.get() }, fn(rows : view::View, use_classic : Bool) -> Unit {
         let steps = if github { github_setup_steps(use_classic) } else { config.steps }
         connection_steps(rows, steps)
@@ -277,19 +268,19 @@ fn provider_setup_view(
         })
       })
     }} />
-    <ui::Col gap={5.0} ref_view={fn(row : view::View) -> Unit {
-      <DesktopText in={row} text="Name" size={12.0} weight={600} color=>{ ui::tree_theme().muted } />
+    <ui::Col gap={SPACE_1} ref_view={fn(row : view::View) -> Unit {
+      <DesktopText in={row} text="Name" size={TYPE_CAPTION} weight={600} color=>{ tone_muted() } />
       settings_input(row, name, config.name_placeholder, fn(_) {})
     }} />
     if config.identifier is Some((key, placeholder)) {
-      <ui::Col gap={5.0} ref_view={fn(row : view::View) -> Unit {
-        <DesktopText in={row} text={auth_method_field_label(key, method=method.id)} size={12.0} weight={600} color=>{ ui::tree_theme().muted } />
+      <ui::Col gap={SPACE_1} ref_view={fn(row : view::View) -> Unit {
+        <DesktopText in={row} text={auth_method_field_label(key, method=method.id)} size={TYPE_CAPTION} weight={600} color=>{ tone_muted() } />
         settings_input(row, identifier, placeholder, fn(_) {})
       }} />
     }
-    <ui::Col gap={5.0} ref_view={fn(row : view::View) -> Unit {
-      <DesktopText in={row} text={if github { "Personal Access Token" } else { auth_method_field_label(method.token_field_key, method=method.id) }} size={12.0} weight={600} color=>{ ui::tree_theme().muted } />
-      legacy_input_frame(row, token, config.placeholder, fn(_) { connect() }, 28.0, 8.0, true)
+    <ui::Col gap={SPACE_1} ref_view={fn(row : view::View) -> Unit {
+      <DesktopText in={row} text={if github { "Personal Access Token" } else { auth_method_field_label(method.token_field_key, method=method.id) }} size={TYPE_CAPTION} weight={600} color=>{ tone_muted() } />
+      desktop_input_frame(row, token, config.placeholder, fn(_) { connect() }, 28.0, 8.0, true)
       if can_validate { let _ = row.at_moment(row.cause_at(), fn() { token.focus() }, later=true) }
     }} />
     <ui::Show when=>{ request.get() != 0 }>
@@ -299,7 +290,7 @@ fn provider_setup_view(
           Some(Err(error)) => error
           None => "Validating..."
         }
-      } size={12.0} color=>{ ui::tree_theme().muted } wrap />
+      } size={TYPE_CAPTION} color=>{ tone_muted() } wrap />
     </ui::Show>
     <ui::Col ref_view={fn(actions : view::View) -> Unit {
       connection_actions(actions, connect_label, connect, back, fn() { !can_connect() })

@@ -16,23 +16,28 @@ fn import_one_password_view(
     })
   }
   parent.switch_by(fn() { status.get() }, fn(section : view::View, current : ImportStatus) -> Unit {
-    let _ = section.gap(view::Live::Is(12.0))
+    let _ = section.gap(view::Live::Is(SPACE_3))
     match current {
       .Choose | .Failed(_) => {
-        <DesktopText in={section} text="Choose a 1Password export (.1pux) to preview the items and attachments." size={13.0} wrap />
+        <DesktopText in={section} text="Choose a 1Password export (.1pux) to preview the items and attachments." size={TYPE_BODY} wrap />
         if current is .Failed(message) {
-          <DesktopText in={section} text={message} size={13.0} color=>{ ui::tree_theme().danger } wrap />
+          <DesktopText in={section} text={message} size={TYPE_BODY} color=>{ tone_danger() } wrap />
         }
-        <ui::Row in={section} gap={8.0} ref_view={fn(actions : view::View) -> Unit {
+        <ui::Row in={section} gap={SPACE_2} ref_view={fn(actions : view::View) -> Unit {
           detail_toolbar_action(actions, "Cancel", close)
           detail_toolbar_action(actions, "Choose 1PUX file", choose, primary=true)
         }} />
       }
       .Review(name, accounts, vaults, items, archived, attachments) => {
-        <DesktopText in={section} text={name} size={14.0} weight={600} wrap />
-        <DesktopText in={section} text={accounts.to_string() + " accounts · " + vaults.to_string() + " vaults · " + items.to_string() + " items"} size={13.0} wrap />
-        <DesktopText in={section} text={archived.to_string() + " archived items skipped · " + attachments.to_string() + " items with attachments"} size={13.0} wrap />
-        <ui::Row in={section} gap={8.0} ref_view={fn(actions : view::View) -> Unit {
+        <DesktopText in={section} text={name} size={TYPE_CALLOUT} weight={600} wrap />
+        <ui::Col in={section} gap={SPACE_1} pad={SPACE_3} radius={RADIUS_CONTROL} bg_by={tone_well} ref_view={fn(facts : view::View) -> Unit {
+          import_fact(facts, "Accounts", accounts)
+          import_fact(facts, "Vaults", vaults)
+          import_fact(facts, "Items", items)
+          import_fact(facts, "Archived items skipped", archived)
+          import_fact(facts, "Items with attachments", attachments)
+        }} />
+        <ui::Row in={section} gap={SPACE_2} ref_view={fn(actions : view::View) -> Unit {
           detail_toolbar_action(actions, "Cancel", close)
           detail_toolbar_action(actions, "Import", fn() {
             status.set(.Progress(0, items))
@@ -41,11 +46,15 @@ fn import_one_password_view(
         }} />
       }
       .Progress(done, total) => {
-        <DesktopText in={section} text={"Importing " + done.to_string() + " of " + total.to_string() + " items…"} size={13.0} />
+        <DesktopText in={section} text={"Importing " + done.to_string() + " of " + total.to_string() + " items…"} size={TYPE_BODY} />
       }
       .Complete(created, skipped, failed, first) => {
-        <DesktopText in={section} text="Import complete" size={14.0} weight={600} />
-        <DesktopText in={section} text={created.to_string() + " imported · " + skipped.to_string() + " duplicates skipped · " + failed.to_string() + " failed"} size={13.0} wrap />
+        <DesktopText in={section} text="Import complete" size={TYPE_CALLOUT} weight={600} />
+        <ui::Col in={section} gap={SPACE_1} pad={SPACE_3} radius={RADIUS_CONTROL} bg_by={tone_well} ref_view={fn(facts : view::View) -> Unit {
+          import_fact(facts, "Imported", created)
+          import_fact(facts, "Duplicates skipped", skipped)
+          import_fact(facts, "Failed", failed)
+        }} />
         let _ = desktop_button(section, "Done", fn() {
           close()
           on_done(first)
@@ -53,4 +62,14 @@ fn import_one_password_view(
       }
     }
   })
+}
+
+// One count of the import's preview or result: its label, and the number at the end of the line.
+#render_thread
+fn import_fact(parent : view::View, label : String, count : Int) -> Unit {
+  <ui::Row in={parent} gap={SPACE_3} align={.Middle}>
+    <DesktopText text={label} size={TYPE_BODY} color=>{ tone_muted() } />
+    <ui::Spacer />
+    <DesktopText text={count.to_string()} size={TYPE_BODY} weight={500} tabular />
+  </ui::Row>
 }

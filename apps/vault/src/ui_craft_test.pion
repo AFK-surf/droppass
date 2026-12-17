@@ -1,0 +1,158 @@
+import "signals"
+import "ui"
+import "view"
+
+// Craft and structure gates for the shared vault views: the windowed item list, the trashed item's detail, controls
+// shown only under the pointer, and the ui::Tester craft audits on the main pages in both layouts and themes.
+
+fn synthetic_items(count : Int) -> ImmArray[ItemSummary] {
+  let rows : Array[ItemSummary] = []
+  for i in 0..<count {
+    let id = "synthetic-" + i.to_string()
+    rows.push(ItemSummary::{ auth_method: None, id, name: "Synthetic item " + i.to_string(), url: "", tags: [],
+      favorite: false, trashed: false, created_at: 0L, updated_at: 0L,
+      fields: [DisplayField::{ key: "password", label: "Password", kind: "password", preview: "••••••••", value: None }] })
+  }
+  rows.to_imm()
+}
+
+fn list_page(items : ImmArray[ItemSummary], active : String) -> (view::View) -> Unit {
+  fn(root : view::View) -> Unit {
+    let worker : ui::Worker[AppCommand, AppEvent] = ui::Worker::inline(fn(_, _) {})
+    let _ = root.ground(view::Live::By(tone_canvas))
+    vault_content(root, worker, signals::signal(items), signals::signal([]), signals::signal(("", [])),
+      signals::signal(("", None)), draft_inspection_view(), provider_connection_view(), signals::signal(None),
+      fn() { "My Vault" }, fn() { "8c44b96A" }, signals::signal(ItemFilter::All), signals::signal(active),
+      fn() {}, fn() {}, fn() {}, fn() {}, fn() { ("LOCAL ONLY", "") })
+  }
+}
+
+fn item_rows(t : ui::Tester) -> Int {
+  let mut count = 0
+  for node in t.all(.Button) {
+    if node.label.starts_with("Synthetic item ") { count += 1 }
+  }
+  count
+}
+
+fn settle(t : ui::Tester) -> Unit {
+  for _ in 0..<40 { t.frame(ms=16.0) }
+}
+
+test "item list mounts only the rows in sight for 500 items and reuses them as it scrolls" {
+  let t = ui::Tester::tree(list_page(synthetic_items(500), ""), w=1280.0, h=900.0, theme=fn() { legacy_theme(false) })
+  settle(t)
+  let shown = item_rows(t)
+  debug_assert(shown > 0 && shown < 40, "a 900 pt window mounts a window of rows, not 500: " + shown.to_string())
+  debug_assert(t.query(.Button, label="Synthetic item 0").is_some(), "the first row is in sight")
+  debug_assert(t.query(.Button, label="Synthetic item 300").is_none(), "a row far below is not made")
+  for _ in 0..<40 {
+    t.wheel(390.0, 500.0, 400.0)
+    t.frame(ms=16.0)
+  }
+  settle(t)
+  let scrolled = item_rows(t)
+  debug_assert(scrolled > 0 && scrolled < 40, "scrolled, the list still holds a window of rows: " + scrolled.to_string())
+  debug_assert(t.query(.Button, label="Synthetic item 0").is_none(), "the first row left with the scroll")
+  let mut far = false
+  for node in t.all(.Button) {
+    if node.label.starts_with("Synthetic item ") && node.label.slice(15, node.label.length()).to_int().unwrap_or(0) >= 100 { far = true }
+  }
+  debug_assert(far, "reused rows show the items scrolled to")
+  debug_assert(t.scroll_faults().length() == 0, "the windowed list scrolls cleanly")
+  t.dispose()
+}
+
+test "a trashed item's detail offers Restore and Delete Forever and no field actions" {
+  let trashed = ItemSummary::{ ..synthetic_items(1)[0], trashed: true }
+  let t = ui::Tester::tree(list_page([trashed], trashed.id), w=1280.0, h=900.0, theme=fn() { legacy_theme(false) })
+  settle(t)
+  debug_assert(t.query(.Button, label="Restore").is_some(), "Restore is offered")
+  debug_assert(t.query(.Button, label="Delete Forever").is_some(), "Delete Forever is offered")
+  for label in ["Copy Password", "Reveal or hide Password", "Save File", "Edit", "Favorite"] {
+    debug_assert(t.query(.Button, label=label).is_none(), "the vault refuses this on a trashed item: " + label)
+  }
+  t.dispose()
+}
+
+test "field actions shown under the pointer take no press while hidden" {
+  let items = synthetic_items(1)
+  let t = ui::Tester::tree(list_page(items, items[0].id), w=1280.0, h=900.0, theme=fn() { legacy_theme(false) },
+    pointing=ui::Pointing::Mouse)
+  settle(t)
+  t.move_to(5.0, 5.0)
+  settle(t)
+  let (x, y, w, h) = t.get(.Button, label="Copy Password").rect
+  let (cx, cy) = (x + w / 2.0, y + h / 2.0)
+  debug_assert(t.press_lands_at(cx, cy) == "", "a hidden Copy takes no press where it would be")
+  debug_assert(t.unseen_press_faults().length() == 0, t.unseen_press_faults().join("\n"))
+  // Under the pointer the actions show and take presses.
+  t.move_to(cx - 200.0, cy)
+  settle(t)
+  debug_assert(t.press_lands_at(cx, cy) == "pressed", "a shown Copy takes its press")
+  t.dispose()
+  // With a finger there is no hover: the actions are always shown and pressable.
+  let touch = ui::Tester::tree(list_page(items, items[0].id), w=1280.0, h=900.0, theme=fn() { legacy_theme(false) },
+    pointing=ui::Pointing::Finger)
+  settle(touch)
+  let (fx, fy, fw, fh) = touch.get(.Button, label="Copy Password").rect
+  debug_assert(touch.press_lands_at(fx + fw / 2.0, fy + fh / 2.0) == "pressed", "touch keeps the actions in reach")
+  debug_assert(touch.unseen_press_faults().length() == 0, "touch actions are seen")
+  touch.dispose()
+}
+
+fn audit_page(world : World, page : String, compact : Bool, dark : Bool, script : (ui::Tester) -> Unit) -> Unit {
+  io_println(world, "audit " + page + (if compact { " compact" } else { " wide" }) + (if dark { " dark" } else { " light" }))
+  let (w, h) = if compact { (390.0, 844.0) } else { (1280.0, 900.0) }
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { reference_view(root, page, compact) }, w=w, h=h, dark=dark,
+    theme=fn() { legacy_theme(dark) })
+  settle(t)
+  script(t)
+  settle(t)
+  let label = page + (if compact { " compact" } else { " wide" }) + (if dark { " dark" } else { " light" })
+  t.assert_ui_craft(label=label)
+  let scroll = t.scroll_faults()
+  debug_assert(scroll.length() == 0, label + ": " + scroll.join("\n"))
+  // At rest nothing asks for another frame.
+  t.assert_idle()
+  t.dispose()
+}
+
+test "main pages pass the UI craft audit in both layouts and themes and rest without frames" (world : World) {
+  let none = fn(_ : ui::Tester) -> Unit {}
+  for dark in [false, true] {
+    for compact in [false, true] {
+      audit_page(world, "items", compact, dark, none)
+      audit_page(world, "item-detail", compact, dark, fn(t) { t.click(.Button, label="Example workspace") })
+      audit_page(world, "settings", compact, dark, none)
+      audit_page(world, "vault-manager", compact, dark, none)
+      audit_page(world, "authorization-choice", compact, dark, none)
+      audit_page(world, "locked-vault", compact, dark, none)
+      audit_page(world, "trash-detail", compact, dark, fn(t) {
+        if compact { t.click(.Button, label="Collections") }
+        t.click(.Button, label="Trash")
+        t.click(.Button, label="Example workspace")
+      })
+      audit_page(world, "service-picker", compact, dark, fn(t) { t.click(.Button, label="New Item") })
+    }
+    audit_page(world, "collections", true, dark, fn(t) { t.click(.Button, label="Collections") })
+  }
+}
+
+test "an overlay a person opens comes in and stops asking for frames once it rests" {
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { reference_view(root, "interaction", true) }, w=390.0, h=844.0,
+    theme=fn() { legacy_theme(false) })
+  settle(t)
+  t.assert_idle()
+  t.click(.Button, label="Collections")
+  t.frame(ms=16.0)
+  debug_assert(t.idle_said().is_some(), "the sheet is on its way in")
+  settle(t)
+  debug_assert(t.query(.Dialog, label="Collections & tools").is_some(), "the sheet is open")
+  t.assert_idle()
+  t.click(.Button, label="Dismiss collections")
+  settle(t)
+  debug_assert(t.query(.Dialog, label="Collections & tools").is_none(), "the sheet has left")
+  t.assert_idle()
+  t.dispose()
+}
