@@ -101,9 +101,12 @@ static int authenticated_peer(int fd) {
 #endif
 }
 
-static int configure_socket(int fd) {
+static int set_nonblock(int fd) {
     int flags = fcntl(fd, F_GETFL);
-    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) return -1;
+    return flags < 0 ? -1 : fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+}
+
+static int configure_socket(int fd) {
     if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) return -1;
 #ifdef SO_NOSIGPIPE
     int enabled = 1;
@@ -124,7 +127,7 @@ int droppass_unix_listen(const char *path, int len) {
     }
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return -1;
-    if (configure_socket(fd) != 0 ||
+    if (configure_socket(fd) != 0 || set_nonblock(fd) != 0 ||
         bind(fd, (const struct sockaddr *)&address, sizeof(address)) != 0) {
         return close_failure(fd);
     }
@@ -142,7 +145,7 @@ int droppass_unix_connect(const char *path, int len) {
     if (fd < 0) return -1;
     if (configure_socket(fd) != 0 ||
         connect(fd, (const struct sockaddr *)&address, sizeof(address)) != 0 ||
-        !authenticated_peer(fd)) {
+        !authenticated_peer(fd) || set_nonblock(fd) != 0) {
         return close_failure(fd);
     }
     return fd;
@@ -160,7 +163,10 @@ int droppass_unix_accept(int listener, int stop) {
     while (wait_readable(listener, stop)) {
         int fd = accept(listener, NULL, NULL);
         if (fd >= 0) {
-            if (configure_socket(fd) != 0 || !authenticated_peer(fd)) return close_failure(fd);
+            if (configure_socket(fd) != 0 || !authenticated_peer(fd) || set_nonblock(fd) != 0) {
+                close(fd);
+                continue;
+            }
             return fd;
         }
         if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) break;
