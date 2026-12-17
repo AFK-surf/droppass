@@ -65,15 +65,23 @@ fn publish_payload(bus: Bus, channel: String, payload: String) -> Nil {
   }
 }
 
-pub fn put_once(
+pub type Registration {
+  Created
+  Duplicate
+  RateLimited
+}
+
+pub fn put_once_capped(
   bus: Bus,
+  slot: #(String, String),
   key: String,
   value: String,
   ttl: Int,
-) -> Result(Bool, String) {
+  limit: Int,
+) -> Result(Registration, String) {
   case bus {
-    Local -> local_put_once(key, value, ttl)
-    Redis -> redis_put_once(key, value, ttl)
+    Local -> local_put_once_capped(slot, key, value, ttl, limit)
+    Redis -> redis_put_once_capped(slot, key, value, ttl, limit)
   }
 }
 
@@ -90,10 +98,11 @@ pub fn replace_value(
   previous: String,
   next: String,
   channel: String,
+  release: #(String, String),
 ) -> Result(Bool, String) {
   case bus {
-    Local -> local_replace_value(key, previous, next, channel)
-    Redis -> redis_replace_value(key, previous, next, channel)
+    Local -> local_replace_value(key, previous, next, channel, release)
+    Redis -> redis_replace_value(key, previous, next, channel, release)
   }
 }
 
@@ -280,8 +289,14 @@ fn subscribe_redis(
   handler: fn(String) -> Nil,
 ) -> Result(Nil, String)
 
-@external(erlang, "droppass_bus_ffi", "put_once")
-fn local_put_once(key: String, value: String, ttl: Int) -> Result(Bool, String)
+@external(erlang, "droppass_bus_ffi", "put_once_capped")
+fn local_put_once_capped(
+  slot: #(String, String),
+  key: String,
+  value: String,
+  ttl: Int,
+  limit: Int,
+) -> Result(Registration, String)
 
 @external(erlang, "droppass_bus_ffi", "read_value")
 fn local_read_value(key: String) -> Result(Option(String), String)
@@ -292,13 +307,20 @@ fn local_replace_value(
   previous: String,
   next: String,
   channel: String,
+  release: #(String, String),
 ) -> Result(Bool, String)
 
 @external(erlang, "droppass_bus_ffi", "unsubscribe")
 fn unsubscribe_local(channel: String) -> Nil
 
-@external(erlang, "open_loop_redis_ffi", "put_once")
-fn redis_put_once(key: String, value: String, ttl: Int) -> Result(Bool, String)
+@external(erlang, "open_loop_redis_ffi", "put_once_capped")
+fn redis_put_once_capped(
+  slot: #(String, String),
+  key: String,
+  value: String,
+  ttl: Int,
+  limit: Int,
+) -> Result(Registration, String)
 
 @external(erlang, "open_loop_redis_ffi", "read_value")
 fn redis_read_value(key: String) -> Result(Option(String), String)
@@ -309,6 +331,7 @@ fn redis_replace_value(
   previous: String,
   next: String,
   channel: String,
+  release: #(String, String),
 ) -> Result(Bool, String)
 
 @external(erlang, "open_loop_redis_ffi", "unsubscribe")

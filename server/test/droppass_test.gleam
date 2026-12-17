@@ -1,5 +1,6 @@
 import droppass/json_http
 import droppass/sync_codec
+import droppass/sync_events.{Created, Duplicate, Local, RateLimited}
 import droppass/sync_http
 import droppass/sync_state
 import droppass/sync_store
@@ -8,6 +9,7 @@ import gleam/dict
 import gleam/erlang/process
 import gleam/http/request
 import gleam/http/response
+import gleam/int
 import gleam/io
 import gleam/list
 import gleam/option.{None}
@@ -16,6 +18,7 @@ import gleam/string
 import open_loop/storage/port
 
 pub fn main() {
+  pending_limit()
   control_limits()
   storage_errors()
   cleanup_codec()
@@ -110,4 +113,38 @@ fn concurrent_checkpoints() {
   })
   let assert Error(_) = process.receive(started, 20)
   io.println("concurrent_checkpoints OK")
+}
+
+fn pending_limit() {
+  let assert Ok(_) = sync_events.start_local()
+  let put = fn(scope, id) {
+    sync_events.put_once_capped(
+      Local,
+      #(scope, id),
+      scope <> id,
+      "pending:x",
+      120,
+      16,
+    )
+  }
+  int.range(1, 17, Nil, fn(_, i) {
+    let assert Ok(Created) = put("a", int.to_string(i))
+    Nil
+  })
+  let assert Ok(Duplicate) = put("a", "1")
+  let assert Ok(RateLimited) = put("a", "17")
+  let assert Ok(None) = sync_events.read_value(Local, "a17")
+  let assert Ok(Created) = put("b", "17")
+  let respond = fn(previous) {
+    sync_events.replace_value(Local, "a1", previous, "reply:y", "ready", #(
+      "a",
+      "1",
+    ))
+  }
+  let assert Ok(False) = respond("pending:wrong")
+  let assert Ok(RateLimited) = put("a", "17")
+  let assert Ok(True) = respond("pending:x")
+  let assert Ok(Duplicate) = put("a", "1")
+  let assert Ok(Created) = put("a", "17")
+  io.println("pending_limit OK")
 }

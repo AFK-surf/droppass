@@ -7,6 +7,7 @@ import http.client
 import json
 import os
 import secrets
+import select
 import socket
 import struct
 import subprocess
@@ -95,8 +96,8 @@ approval = "/approvals/" + approval_id
 head_key = f"vaults/{vault}/head"
 
 
-def bootstrap(kdf="1a0001000003041820", key=public_key):
-    wire = (bytes.fromhex("86037820") + vault.encode() + b"\x50" + bytes(16)
+def bootstrap(kdf="1a0001000003041820", key=public_key, vault_id=vault):
+    wire = (bytes.fromhex("86037820") + vault_id.encode() + b"\x50" + bytes(16)
             + bytes.fromhex("84" + kdf + "824c") + bytes(12)
             + bytes.fromhex("5830") + bytes(48)
             + bytes.fromhex("5920fd83590a20") + key
@@ -271,6 +272,67 @@ def events():
     check("purged generation", len(objects), 1)
 
 
+def approval_limit():
+    ids = [secrets.token_hex(16) for _ in range(17)]
+
+    def request(i, base=root):
+        return call("PUT", f"{base}/approvals/{ids[i]}/request", pending(30 if i == 15 else 120))
+
+    with connect() as ws:
+        ws.send(token)
+        check("approval subscription", json.loads(ws.recv()), {"head": 0})
+        for i in range(16):
+            check("pending", request(i)[0], 201)
+            check("notification", json.loads(ws.recv()), {"approval": ids[i]})
+        if redis_url:
+            scope = f"droppass:approval_pending:{vault}"
+            check("pending count", redis("ZCARD", scope), 16)
+            assert redis("PTTL", scope) >= redis("PTTL", f"droppass:approval:{vault}:{ids[0]}") > 0
+        status, raw, _ = request(0)
+        check("duplicate at capacity", (status, json.loads(raw)), (409, {"error": "request_already_exists"}))
+        status, raw, headers = request(16)
+        check("pending limit", (status, json.loads(raw), headers.get("Retry-After")),
+              (429, {"error": "rate_limited"}, "1"))
+        other_key = secrets.token_bytes(2592)
+        other = hashlib.sha256(other_key).hexdigest()[:32]
+        base = "/v1/vaults/" + other
+        check("register other vault", call("PUT", base, bootstrap(key=other_key, vault_id=other))[0], 201)
+        check("independent capacity", request(16, base)[0], 201)
+        ws.send("ping")
+        check("no rejected notification", json.loads(ws.recv()), {"pong": True})
+        check("release slot", call("PUT", f"{root}/approvals/{ids[0]}/response", {"packet": "answer"})[0], 200)
+        if redis_url:
+            check("released before collection", redis("ZCARD", scope), 15)
+        auth = {"Authorization": "Bearer " + token}
+        answered = f"{root}/approvals/{ids[0]}"
+        check("preserve reply", call("DELETE", answered + "/request", headers=auth)[0], 410)
+        check("collect preserved reply", call("POST", answered + "/receive", {"receipt": token})[:2],
+              (200, b'{"packet":"answer"}'))
+        check("retry", request(16)[0], 201)
+        check("retry notification", json.loads(ws.recv()), {"approval": ids[16]})
+
+        discard = f"{root}/approvals/{ids[1]}"
+        check("anonymous discard", call("DELETE", discard + "/request")[0], 401)
+        wrong = {"Authorization": "Bearer " + base64.b64encode(secrets.token_bytes(32)).decode()}
+        check("wrong bearer", call("DELETE", discard + "/request", headers=wrong)[0], 401)
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+        try:
+            conn.request("POST", discard + "/receive", json.dumps({"receipt": token}),
+                         {"Content-Type": "application/json"})
+            assert not select.select([conn.sock], [], [], 0.1)[0], "receive should be waiting"
+            check("discard pending", call("DELETE", discard + "/request", headers=auth)[:2], (200, b"null"))
+            check("wake receiver", conn.getresponse().status, 410)
+        finally:
+            conn.close()
+        if redis_url:
+            check("discard released slot", redis("ZCARD", scope), 15)
+        check("discard replay", request(1)[0], 409)
+        check("already consumed", call("DELETE", discard + "/request", headers=auth)[0], 410)
+        ids.append(secrets.token_hex(16))
+        check("after discard", request(17)[0], 201)
+        check("after discard notification", json.loads(ws.recv()), {"approval": ids[17]})
+
+
 def compact():
     # Seed a large checkpoint so automatic compaction stays idle during measurement.
     h = json.loads(objects[head_key])
@@ -376,6 +438,7 @@ def run():
                     raise AssertionError("Mist startup")
                 controls()
                 events()
+                approval_limit()
                 compact()
             finally:
                 if child.poll() is None:

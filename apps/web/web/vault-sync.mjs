@@ -50,6 +50,28 @@ export async function requestVault(id, action = "", { bearer, body, method = "GE
   return binary ? new Uint8Array(await response.arrayBuffer()) : response.json();
 }
 
+// Only packet validation errors from open_approval justify a destructive
+// action. A locked vault, damaged local signing record or WASM failure does not.
+const invalidApproval = new Set([
+  "Remote approval expired",
+  "Malformed vault record", // packet base64 (bootstrap is encoded locally)
+  "Could not authenticate the encrypted remote request",
+  "Invalid signed remote request",
+  "Invalid signed remote approval",
+  "The signed request targets a different vault or request",
+]);
+
+export async function openApproval(vaultId, bearer, id, open) {
+  try {
+    return await open();
+  } catch (error) {
+    if (invalidApproval.has(error.message)) {
+      await requestVault(vaultId, "/approvals/" + id + "/request", { bearer, method: "DELETE" }).catch(() => {});
+    }
+    throw error;
+  }
+}
+
 const blobKey = (vault, item, blob) => [vault, "blobs", item, blob];
 const digestKey = (vault, item, blob) => [vault, "digests", item, blob];
 const tombstoneKey = (vault, item) => [vault, "deleted", item];

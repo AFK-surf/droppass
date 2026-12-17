@@ -1,4 +1,4 @@
-import { monitorPorts, attachVault, decodeBase64, encodeBase64, fetchBlob, queueItem, randomHex, requestVault, watchVault, syncVault } from "./vault-sync.mjs";
+import { openApproval, monitorPorts, attachVault, decodeBase64, encodeBase64, fetchBlob, queueItem, randomHex, requestVault, watchVault, syncVault } from "./vault-sync.mjs";
 import { createPionRuntime } from "./pion_wasm_rt_web.min.mjs";
 import { claimEncryptedRecord, commitEncryptedRecords, listEncryptedKeys, listEncryptedRecords, openEncryptedStore, readEncryptedRecord } from "./encrypted-store.mjs";
 
@@ -431,8 +431,11 @@ async function receiveApproval(db, id) {
   if (!await approvalInbox("can_fetch", { id })) return;
   const incoming = await requestVault(vaultId, "/approvals/" + id + "/request", { bearer });
   const bootstrap = await readEncryptedRecord(db, [vaultId, "bootstrap"]);
+  if (!bootstrap) return;
   const wire = { request_id: id, expires: incoming.expires, packet: incoming.packet, bootstrap: encodeBase64(bootstrap) };
-  const signed = JSON.parse(text.decode(await invokeCrypto("open_approval", utf8.encode(JSON.stringify({ ...wire, now: now() })))));
+  const opened = await openApproval(vaultId, bearer, id, () =>
+    invokeCrypto("open_approval", utf8.encode(JSON.stringify({ ...wire, now: now() }))));
+  const signed = JSON.parse(text.decode(opened));
   const receiptPrefix = [vaultId, "approval-receipts"];
   const receipts = await listEncryptedRecords(db, receiptPrefix);
   const expired = await approvalInbox("expired_receipts", {
