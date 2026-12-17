@@ -8,6 +8,18 @@ import "view"
 pub fn reference_view(
   root : view::View, page : String, compact : Bool, runtime~ : VaultViewRuntime = desktop_view_runtime(),
 ) -> Unit {
+  lend_touch_layout(root)
+  // (made once the window's width is known, as the app is: build_view)
+  root.switch_by(fn() { root.window_w() > 0.0 }, fn(stage : view::View, known : Bool) -> Unit {
+    if known {
+      let _ = stage.fill()
+      reference_page(stage, page, compact, runtime)
+    }
+  })
+}
+
+#render_thread
+fn reference_page(root : view::View, page : String, compact : Bool, runtime : VaultViewRuntime) -> Unit {
   let worker : ui::Worker[AppCommand, AppEvent] = ui::Worker::inline(fn(_, _) {})
   let empty : signals::Signal[ImmArray[ItemSummary]] = signals::signal([])
   let fixture_time = runtime.now_seconds()
@@ -63,7 +75,7 @@ pub fn reference_view(
   }
   let id = "8c44b96A"
   let local_sync = fn() { ("LOCAL ONLY", "") }
-  let _ = root.ground(view::Live::By(fn() { ui::tree_theme().bg }))
+  let _ = root.ground(view::Live::By(fn() { tone_canvas() }))
   if page.starts_with("auth-detail-") || page.starts_with("auth-list-") {
     let showing_detail = page.starts_with("auth-detail-")
     let prefix = if showing_detail { "auth-detail-" } else { "auth-list-" }
@@ -108,7 +120,7 @@ pub fn reference_view(
               fn() { false }, fn(_) {}, fn() {}, fn() {}, fn() {}, fn() {}, local_sync, runtime.confirm_delete.is_some())
           }} />
         </ui::Show>
-        <ui::Col grow={1.0} min_width={0.0} bg_by=>{ ui::tree_theme().surface } ref_view={fn(pane : view::View) -> Unit {
+        <ui::Col grow={1.0} min_width={0.0} bg_by=>{ tone_surface() } ref_view={fn(pane : view::View) -> Unit {
           if page == "agents" || page == "agents-populated" {
             let grants : ImmArray[AgentSummary] = if page == "agents" { [] } else {
               [AgentSummary::{
@@ -167,8 +179,55 @@ pub fn reference_view(
         PromptItem::{ id: "alternate", name: "alt@example.com", icon: "SquareTerminal", caption: "5h 88% · Weekly 30%" },
       ],
     }, fn(_) {})
+    "interaction" => reference_interaction(root, worker, items, records, activity, inspection, draft_inspection, connections, reveal, id, runtime)
     _ => ()
   }
+}
+
+// The vault shell with the Settings page, Manage Vaults and the compact Collections sheet wired as the app wires them,
+// for recording one scripted session of the interactions they share.
+#render_thread
+fn reference_interaction(
+  root : view::View, worker : ui::Worker[AppCommand, AppEvent], items : signals::Signal[ImmArray[ItemSummary]],
+  records : signals::Signal[ImmArray[AgentSummary]], activity : signals::Signal[(String, ImmArray[ActivityEvent])],
+  inspection : signals::Signal[(String, Option[Result[ProviderDetails, String]])], draft_inspection : DraftInspectionView,
+  connections : ProviderConnectionView, reveal : signals::Signal[Option[(FieldReadDestination, String, String, String)]],
+  id : String, runtime : VaultViewRuntime,
+) -> Unit {
+  let settings_open = signals::signal(false)
+  let managing = signals::signal(false)
+  let filter = signals::signal(ItemFilter::All)
+  let active = signals::signal("")
+  let local_sync = fn() { ("LOCAL ONLY", "") }
+  let open_settings = fn() { settings_open.set(true) }
+  let open_manager = fn() { managing.set(true) }
+  <ui::Col in={root} fill ref_view={fn(shell : view::View) -> Unit {
+    shell.switch_by(fn() { settings_open.get() }, fn(node : view::View, open : Bool) -> Unit {
+      let _ = node.fill()
+      if !open {
+        vault_content(node, worker, items, records, activity, inspection, draft_inspection, connections, reveal,
+          fn() { "My Vault" }, fn() { id }, filter, active, open_manager, open_settings, fn() {}, fn() {}, local_sync, runtime=runtime)
+        return
+      }
+      <ui::Row in={node} fill>
+        <ui::Show when=>{ root.window_w() > COMPACT_WIDTH }>
+          <ui::Col ref_view={fn(sidebar : view::View) -> Unit {
+            app_sidebar(sidebar, worker, items, fn() { "My Vault" }, fn() { id }, filter, "settings", fn() { false },
+              fn(next) { filter.set(next); settings_open.set(false) }, open_manager, open_settings, fn() {}, fn() {}, local_sync,
+              runtime.confirm_delete.is_some())
+          }} />
+        </ui::Show>
+        <ui::Col grow={1.0} min_width={0.0} bg_by=>{ tone_surface() } ref_view={fn(pane : view::View) -> Unit {
+          settings_view(pane, worker, signals::signal(desktop_defaults()), id, "My Vault", 1, true, open_manager,
+            fn() { settings_open.set(false) }, local_sync)
+        }} />
+      </ui::Row>
+    })
+  }} />
+  modal_show(root, fn() { managing.get() }, fn(modal : view::View) -> Unit {
+    manage_vaults(modal, worker, signals::signal([(id, "My Vault", false)]), signals::signal(id),
+      fn() { DEFAULT_TIMEOUT_MINUTES }, fn() { managing.set(false) }, signals::signal(""))
+  })
 }
 
 fn reference_provider_info(method : String) -> ProviderDetails {

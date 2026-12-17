@@ -33,17 +33,13 @@ fn connection_width(parent : view::View) -> Double {
 #render_thread
 fn connection_link(parent : view::View, label : String, icon : String, fire : () -> Unit, disabled~ : () -> Bool = fn() { false }) -> Unit {
   let _ = headless::button(parent, fn() { label }, fn(_) { fire() }, fn(button : view::View, state : headless::Button) -> Unit {
-    let _ = button.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(.Middle))).gap(view::Live::Is(6.0))
-      .min_height(view::Live::Is(Some(28.0))).radius(view::Live::Is(6.0))
-      .padding(view::Live::Is((10.0, 0.0, 10.0, 0.0)))
-      .alpha(view::Live::By(fn() { if disabled() { 0.5 } else { 1.0 } }))
-      .ground(view::Live::By(fn() { if state.hovered() { legacy_soft() } else { 0L } }))
+    control_skin(button, state, .Secondary, disabled, inset=SPACE_3)
+    let _ = button.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(.Middle))).gap(view::Live::Is(SPACE_2))
     let _ = button.width(view::Live::By(fn() {
-      if parent.window_w() <= COMPACT_WIDTH { Some(connection_width(parent)) } else { None }
+      if touch_layout(parent) { Some(connection_width(parent)) } else { None }
     }))
-    settings_subtle_border(button)
-    desktop_icon(button, icon, 14.0, fn() { ui::tree_theme().accent })
-    <DesktopText in={button} text={label} size={13.0} weight={600} color=>{ ui::tree_theme().accent } />
+    desktop_icon(button, icon, 14.0, tone_ink)
+    <DesktopText in={button} text={label} size={TYPE_BODY} weight={500} />
   }, disabled=disabled)
 }
 
@@ -52,7 +48,7 @@ fn connection_actions(
   parent : view::View, label : String, action : () -> Unit, back : () -> Unit,
   disabled : () -> Bool, cancel_disabled~ : () -> Bool = fn() { false },
 ) -> Unit {
-  let narrow = fn() { parent.window_w() <= COMPACT_WIDTH }
+  let narrow = fn() { touch_layout(parent) }
   parent.switch_by(narrow, fn(actions : view::View, compact : Bool) -> Unit {
     let _ = actions.row(view::Live::Is(!compact)).gap(view::Live::Is(8.0)).lies_along(view::Live::Is(.End))
     let cancel = fn() { desktop_button(actions, "Cancel", back, disabled=cancel_disabled) }
@@ -77,15 +73,17 @@ fn connection_steps(parent : view::View, steps : ImmArray[(String, String)]) -> 
   }
   for i in 0..<steps.length() {
     let step = steps[i]
-    <ui::Row in={parent} gap={10.0} pad={10.0} radius={6.0} ref_view={settings_subtle_border}>
-      <ui::Col width={22.0} height={22.0} center radius={6.0} bg_by={legacy_soft}>
-        <DesktopText text={(i + 1).to_string()} size={10.0} weight={600} />
+    <ui::Row in={parent} gap={SPACE_3} pad={SPACE_3} radius={RADIUS_CARD} align={.Start} bg_by={tone_raised} ref_view={settings_subtle_border}>
+      <ui::Col width={24.0} height={24.0} center radius={RADIUS_PILL} bg_by={tone_well} ref_view={fn(badge : view::View) -> Unit {
+        let _ = badge.shrink(view::Live::Is(0.0))
+      }}>
+        <DesktopText text={(i + 1).to_string()} size={TYPE_CAPTION} weight={600} tabular />
       </ui::Col>
       <ui::Col grow={1.0} min_width={0.0} gap={2.0} ref_view={fn(copy : view::View) -> Unit {
         let _ = copy.max_width(view::Live::By(fn() { Some(width()) }))
       }}>
-        <DesktopText text={step.0} size={13.0} weight={600} wrap />
-        <DesktopText text={step.1} size={12.0} line_height={1.45} color=>{ ui::tree_theme().muted } wrap />
+        <DesktopText text={step.0} size={TYPE_BODY} weight={600} line_height={1.45} wrap />
+        <DesktopText text={step.1} size={TYPE_CAPTION} line_height={1.45} color=>{ tone_muted() } wrap />
       </ui::Col>
     </ui::Row>
   }
@@ -93,14 +91,14 @@ fn connection_steps(parent : view::View, steps : ImmArray[(String, String)]) -> 
 
 #render_thread
 fn connection_header(parent : view::View, service : DesktopService, title : String, back : () -> Unit, codex~ : Bool = false) -> Unit {
-  <ui::Row in={parent} gap={10.0} align={.Middle} ref_view={fn(header : view::View) -> Unit {
-    icon_action(header, "Back", "ChevronLeft", 16.0, back, field_control=true)
-    <ui::Col in={header} width={28.0} height={28.0} radius={6.0} center bg_by=>{ if codex { 0L } else { desktop_service_color(service, 26) } }
+  <ui::Row in={parent} gap={SPACE_3} align={.Middle} ref_view={fn(header : view::View) -> Unit {
+    icon_action(header, "Back", "ChevronLeft", 16.0, back)
+    <ui::Col in={header} width={28.0} height={28.0} radius={RADIUS_SMALL} center bg_by=>{ if codex { 0L } else { desktop_service_color(service, 26) } }
       ref_view={fn(icon : view::View) -> Unit {
         desktop_icon(icon, if codex { "SquareTerminal" } else { service.icon }, if codex { 28.0 } else { 20.0 },
-          fn() { if codex { ui::rgba(124, 124, 255, 255) } else { desktop_service_color(service, 255) } })
+          fn() { if codex { codex_brand_color(255) } else { desktop_service_color(service, 255) } })
       }} />
-    <DesktopText in={header} text={title} size={16.0} weight={600} />
+    <DesktopText in={header} text={title} size={TYPE_HEADLINE} weight={600} />
   }} />
 }
 
@@ -134,8 +132,8 @@ fn browser_setup_view(
     if website { "Connect Website Browser Login" } else { "Connect " + method.service }, back)
   <ui::Col in={parent} ref_view={fn(list : view::View) -> Unit { connection_steps(list, steps) }} />
   if website {
-    <ui::Col in={parent} gap={5.0} ref_view={fn(row : view::View) -> Unit {
-      <DesktopText in={row} text="Website URL" size={12.0} weight={600} color=>{ ui::tree_theme().muted } />
+    <ui::Col in={parent} gap={SPACE_1} ref_view={fn(row : view::View) -> Unit {
+      <DesktopText in={row} text="Website URL" size={TYPE_CAPTION} weight={600} color=>{ tone_muted() } />
       settings_input(row, url, "https://example.com/login", fn(_) { open() })
       let _ = row.at_moment(row.cause_at(), fn() { url.focus() }, later=true)
       row.reacts(fn() { url.text() }, at_start=false, fn(_) {
@@ -147,10 +145,10 @@ fn browser_setup_view(
     disabled=fn() { status.get().0 == "opening" || (website && browser_setup_address(url.text()).is_none()) })
   <ui::Show in={parent} when=>{ status.get().0 == "saved" || status.get().0 == "error" }>
     <DesktopText text=>{ if status.get().0 == "saved" { "Login state saved" } else { status.get().1 } }
-      size={12.0} color=>{ ui::tree_theme().muted } wrap />
+      size={TYPE_CAPTION} color=>{ tone_muted() } wrap />
   </ui::Show>
-  <ui::Col in={parent} gap={5.0} ref_view={fn(row : view::View) -> Unit {
-    <DesktopText in={row} text="Name" size={12.0} weight={600} color=>{ ui::tree_theme().muted } />
+  <ui::Col in={parent} gap={SPACE_1} ref_view={fn(row : view::View) -> Unit {
+    <DesktopText in={row} text="Name" size={TYPE_CAPTION} weight={600} color=>{ tone_muted() } />
     settings_input(row, name, if website { "My Website Session" } else { "My " + method.service + " Account" }, fn(_) {})
   }} />
   <ui::Col in={parent} ref_view={fn(actions : view::View) -> Unit {
@@ -175,12 +173,12 @@ fn codex_setup_view(
       ("Store OAuth credentials", "Droppass saves the OAuth access token, refresh token, ID token, and account metadata."),
     ])
   }} />
-  <ui::Col in={parent} gap={5.0} ref_view={fn(row : view::View) -> Unit {
-    <DesktopText in={row} text="Name" size={12.0} weight={600} color=>{ ui::tree_theme().muted } />
+  <ui::Col in={parent} gap={SPACE_1} ref_view={fn(row : view::View) -> Unit {
+    <DesktopText in={row} text="Name" size={TYPE_CAPTION} weight={600} color=>{ tone_muted() } />
     settings_input(row, name, "My Codex Account", fn(_) {})
   }} />
   <ui::Show in={parent} when=>{ status.get().1 != "" }>
-    <DesktopText text=>{ status.get().1 } size={12.0} color=>{ ui::tree_theme().muted } wrap />
+    <DesktopText text=>{ status.get().1 } size={TYPE_CAPTION} color=>{ tone_muted() } wrap />
   </ui::Show>
   <ui::Col in={parent} ref_view={fn(actions : view::View) -> Unit {
     let busy = fn() { status.get().0 == "opening" }

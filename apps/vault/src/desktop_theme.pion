@@ -1,50 +1,133 @@
 import "ui"
 
-// Tokens from droppass-old/web/src/styles/theme.css.
+// Design tokens for every Droppass view (desktop and the Web build share them). Views read colors only through the
+// named tones below and sizes only through the steps below; brand colors of third-party services stay in
+// desktop_services.pion.
+//
+// Palette: cool-slate neutrals cover the screen; the one strong mark is the ink used for the primary action and for
+// text. Selection is a soft neutral fill with ink text. In dark mode each surface layer is lighter than the one under
+// it (canvas, sidebar, surface, raised, well, elevated) and floating panels carry a faint light rim.
+
+// Spacing steps.
+let SPACE_1 : Double = 4.0
+let SPACE_2 : Double = 8.0
+let SPACE_3 : Double = 12.0
+let SPACE_4 : Double = 16.0
+let SPACE_5 : Double = 20.0
+let SPACE_6 : Double = 24.0
+let SPACE_8 : Double = 32.0
+
+// Concentric corner ladder: desktop 16 → 12 → 8 → 6, compact sheets 24 → 16 → 12 → 8.
+let RADIUS_PANEL : Double = 16.0
+let RADIUS_CARD : Double = 12.0
+let RADIUS_CONTROL : Double = 8.0
+let RADIUS_SMALL : Double = 6.0
+let RADIUS_SHEET : Double = 24.0
+let RADIUS_PILL : Double = 999.0
+
+// Type scale (points); weights stay at 400, 500 and 600.
+let TYPE_CAPTION : Double = 12.0
+let TYPE_BODY : Double = 13.0
+let TYPE_CALLOUT : Double = 14.0
+let TYPE_HEADLINE : Double = 16.0
+let TYPE_TITLE : Double = 18.0
+let TYPE_DISPLAY : Double = 22.0
+
+// Control heights: desktop controls, and the 44 pt touch floor for compact layouts.
+let CONTROL_HEIGHT : Double = 32.0
+let CONTROL_HEIGHT_SMALL : Double = 28.0
+let TOUCH_TARGET : Double = 44.0
+
+// Motion (milliseconds): overlays come in a little slower than they go.
+let MOTION_ENTER_MS : Double = 180.0
+let MOTION_EXIT_MS : Double = 120.0
+let MOTION_HOVER_MS : Double = 120.0
+let MOTION_SHIFT : Double = 12.0
+let MOTION_SHEET_SHIFT : Double = 48.0
+// Press sink: a control drawn 1.5% smaller while pressed, 1.5 points at most.
+let MOTION_PRESS_SINK : Double = 0.015
+let MOTION_PRESS_POINTS : Double = 1.5
+
+let DARK_CANVAS : Int64 = ui::rgba(11, 12, 14, 255)
+
 pub fn legacy_theme(dark : Bool) -> ui::Theme {
-  let accent = ui::rgba(94, 106, 210, 255)
   if dark {
     return ui::Theme::{
       ..ui::Theme::dark(),
-      bg: ui::rgba(20, 20, 22, 255),
-      surface: ui::rgba(24, 24, 27, 255),
-      fg: ui::rgba(238, 238, 240, 255),
-      muted: ui::rgba(161, 161, 170, 255),
-      border: ui::rgba(255, 255, 255, 18),
-      accent,
-      accent_bg: ui::rgba(94, 106, 210, 31),
-      sidebar: ui::rgba(14, 14, 16, 255),
+      bg: DARK_CANVAS,
+      surface: ui::rgba(21, 22, 25, 255),
+      fg: ui::rgba(236, 237, 240, 255),
+      muted: ui::rgba(156, 160, 170, 255),
+      border: ui::rgba(255, 255, 255, 22),
+      accent: ui::rgba(236, 237, 240, 255),
+      accent_bg: ui::rgba(44, 46, 52, 255),
+      sidebar: ui::rgba(16, 17, 20, 255),
+      danger: ui::rgba(232, 110, 110, 255),
     }
   }
   ui::Theme::{
     ..ui::Theme::light(),
-    bg: ui::rgba(245, 245, 247, 255),
+    bg: ui::rgba(244, 245, 247, 255),
     surface: ui::rgba(255, 255, 255, 255),
-    fg: ui::rgba(24, 24, 27, 255),
-    muted: ui::rgba(82, 82, 91, 255),
-    border: ui::rgba(0, 0, 0, 21),
-    accent,
-    accent_bg: ui::rgba(94, 106, 210, 26),
-    sidebar: ui::rgba(242, 242, 244, 255),
+    fg: ui::rgba(17, 19, 24, 255),
+    muted: ui::rgba(88, 93, 105, 255),
+    border: ui::rgba(15, 23, 42, 20),
+    accent: ui::rgba(17, 19, 24, 255),
+    accent_bg: ui::rgba(233, 235, 239, 255),
+    sidebar: ui::rgba(240, 241, 244, 255),
+    danger: ui::rgba(190, 58, 58, 255),
   }
 }
 
+fn tone_dark() -> Bool { ui::tree_theme().bg == DARK_CANVAS }
+
 fn desktop_neutral(light : Int64, dark : Int64) -> Int64 {
-  if ui::tree_theme().sidebar == ui::rgba(14, 14, 16, 255) { dark } else { light }
+  if tone_dark() { dark } else { light }
 }
 
+// Surfaces, from the window background up.
+fn tone_canvas() -> Int64 { ui::tree_theme().bg }
+fn tone_sidebar() -> Int64 { ui::tree_theme().sidebar }
+fn tone_surface() -> Int64 { ui::tree_theme().surface }
+fn tone_raised() -> Int64 { desktop_neutral(ui::rgba(249, 250, 251, 255), ui::rgba(26, 27, 31, 255)) }
+fn tone_well() -> Int64 { desktop_neutral(ui::rgba(241, 242, 245, 255), ui::rgba(33, 35, 39, 255)) }
+fn tone_elevated() -> Int64 { desktop_neutral(ui::rgba(255, 255, 255, 255), ui::rgba(38, 40, 45, 255)) }
 
-fn legacy_canvas() -> Int64 { desktop_neutral(ui::rgba(245, 245, 247, 255), ui::rgba(14, 14, 16, 255)) }
-fn legacy_primary() -> Int64 { desktop_neutral(ui::rgba(255, 255, 255, 255), ui::rgba(20, 20, 22, 255)) }
-fn legacy_secondary() -> Int64 { desktop_neutral(ui::rgba(251, 251, 253, 255), ui::rgba(24, 24, 27, 255)) }
-fn legacy_tertiary() -> Int64 { desktop_neutral(ui::rgba(240, 240, 242, 255), ui::rgba(39, 39, 42, 255)) }
-fn legacy_soft() -> Int64 { desktop_neutral(ui::rgba(0, 0, 0, 8), ui::rgba(255, 255, 255, 8)) }
-fn legacy_text_tertiary() -> Int64 { desktop_neutral(ui::rgba(161, 161, 170, 255), ui::rgba(113, 113, 122, 255)) }
-fn legacy_modal_overlay() -> Int64 {
-  desktop_neutral(ui::rgba(0, 0, 0, 51), ui::rgba(0, 0, 0, 166))
-}
-fn legacy_elevated() -> Int64 {
-  desktop_neutral(ui::rgba(255, 255, 255, 255), ui::rgba(32, 32, 35, 255))
-}
+// State fills.
+fn tone_selected() -> Int64 { ui::tree_theme().accent_bg }
+fn tone_soft() -> Int64 { desktop_neutral(ui::rgba(15, 23, 42, 10), ui::rgba(255, 255, 255, 10)) }
+fn tone_pressed() -> Int64 { desktop_neutral(ui::rgba(15, 23, 42, 18), ui::rgba(255, 255, 255, 18)) }
+fn tone_clear() -> Int64 { ui::rgba(0, 0, 0, 0) }
 
-fn legacy_border_subtle() -> Int64 { desktop_neutral(ui::rgba(0, 0, 0, 10), ui::rgba(255, 255, 255, 10)) }
+// Lines.
+fn tone_hairline() -> Int64 { ui::tree_theme().border }
+fn tone_hairline_subtle() -> Int64 { desktop_neutral(ui::rgba(15, 23, 42, 12), ui::rgba(255, 255, 255, 13)) }
+// The light rim of a floating panel in dark mode; none in light mode, where the shadow separates it.
+fn tone_rim() -> Int64 { desktop_neutral(ui::rgba(15, 23, 42, 16), ui::rgba(255, 255, 255, 26)) }
+
+// Text.
+fn tone_ink() -> Int64 { ui::tree_theme().fg }
+fn tone_muted() -> Int64 { ui::tree_theme().muted }
+fn tone_text_tertiary() -> Int64 { desktop_neutral(ui::rgba(128, 133, 144, 255), ui::rgba(118, 122, 132, 255)) }
+// Text and icons on an ink fill.
+fn tone_on_ink() -> Int64 { desktop_neutral(ui::rgba(255, 255, 255, 255), ui::rgba(17, 19, 24, 255)) }
+
+// Primary action fill.
+fn tone_primary_fill() -> Int64 { ui::tree_theme().fg }
+fn tone_primary_pressed() -> Int64 { desktop_neutral(ui::rgba(48, 52, 61, 255), ui::rgba(206, 208, 214, 255)) }
+fn tone_focus_ring() -> Int64 { desktop_neutral(ui::rgba(17, 19, 24, 46), ui::rgba(236, 237, 240, 56)) }
+
+// Semantic colors, low in saturation, with their washes.
+fn tone_danger() -> Int64 { ui::tree_theme().danger }
+fn tone_danger_wash() -> Int64 { desktop_neutral(ui::rgba(190, 58, 58, 20), ui::rgba(232, 110, 110, 28)) }
+fn tone_danger_line() -> Int64 { desktop_neutral(ui::rgba(190, 58, 58, 64), ui::rgba(232, 110, 110, 72)) }
+fn tone_success() -> Int64 { desktop_neutral(ui::rgba(30, 130, 88, 255), ui::rgba(98, 190, 146, 255)) }
+fn tone_success_wash() -> Int64 { desktop_neutral(ui::rgba(30, 130, 88, 22), ui::rgba(98, 190, 146, 30)) }
+fn tone_warning() -> Int64 { desktop_neutral(ui::rgba(166, 104, 28, 255), ui::rgba(224, 170, 96, 255)) }
+fn tone_warning_wash() -> Int64 { desktop_neutral(ui::rgba(166, 104, 28, 24), ui::rgba(224, 170, 96, 30)) }
+fn tone_neutral_wash() -> Int64 { desktop_neutral(ui::rgba(15, 23, 42, 12), ui::rgba(255, 255, 255, 14)) }
+
+// Overlays and elevation.
+fn tone_scrim() -> Int64 { desktop_neutral(ui::rgba(15, 23, 42, 56), ui::rgba(0, 0, 0, 150)) }
+fn tone_shadow() -> Int64 { desktop_neutral(ui::rgba(15, 23, 42, 28), ui::rgba(0, 0, 0, 120)) }
+fn tone_grabber() -> Int64 { desktop_neutral(ui::rgba(15, 23, 42, 46), ui::rgba(255, 255, 255, 56)) }

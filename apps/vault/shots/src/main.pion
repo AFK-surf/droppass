@@ -2,12 +2,36 @@ import "droppass_vault" as vault
 import "film"
 import "view"
 
+// How long after its script a picture is taken: longer than any overlay's entrance.
+let SETTLE_MS : Double = 400.0
+
 pub fn main(world : World) -> Int {
   let output = match env_get(world, "MBUI_LG_OUT") {
     Some(path) => path
     None => return 1
   }
   let prefix = env_get(world, "DROPPASS_SHOT_PREFIX").unwrap_or("")
+  // One scripted session at 60 fps per layout: select an item, open and close Settings and Manage Vaults (wide), and
+  // open and close the Collections sheet (compact).
+  if env_get(world, "DROPPASS_FILM").is_some() {
+    let stem = env_get(world, "DROPPASS_FILM_STEM").unwrap_or("interaction")
+    let mut filmed = true
+    for size in [("wide", 1280.0, 900.0), ("compact", 390.0, 844.0)] {
+      let (layout, w, h) = size
+      let script = if layout == "wide" {
+        "wait 500\ntap =Example workspace\nwait 800\ntap =Settings\nwait 800\ntap =Manage Vaults\nwait 1000\ntap =Close\nwait 800\ntap =All Items\nwait 800"
+      } else {
+        "wait 500\ntap =Collections\nwait 1000\ntap =Close\nwait 800\ntap =Example workspace\nwait 800\ntap =Back to list\nwait 800"
+      }
+      let saved = film::film(
+        fn(root : view::View) -> Unit { vault::reference_view(root, "interaction", layout == "compact") },
+        script=script, out=output + "/" + stem + "-" + layout + ".mp4", w=w, h=h, dark=false,
+        theme=fn() { vault::legacy_theme(false) },
+      )
+      filmed = filmed && saved
+    }
+    return if filmed { 0 } else { 1 }
+  }
   let mut complete = true
   for dark in [false, true] {
     let label = if dark { "dark" } else { "light" }
@@ -65,7 +89,8 @@ pub fn main(world : World) -> Int {
         let saved = film::picture(
           fn(root : view::View) -> Unit { vault::reference_view(root, page, layout == "compact") },
           path=output + "/" + stem + ".png", w=w, h=h, dark=dark,
-          theme=fn() { vault::legacy_theme(dark) }, script=script,
+          // (captured once what the script opened has come to rest)
+          theme=fn() { vault::legacy_theme(dark) }, script=script, at=SETTLE_MS,
         )
         complete = complete && saved
       }

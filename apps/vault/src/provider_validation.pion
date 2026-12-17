@@ -1,3 +1,4 @@
+import "droppass_core" as core
 import "droppass_vault_service" as vault_service
 import "fetch"
 import "json"
@@ -66,11 +67,26 @@ fn provider_probe_input(
     Some(value) => value
     None => return Ok(None)
   }
-  if desktop_auth_method(entry.auth_method) is Some(method) && provider_probe_endpoint(method.id) is Some(endpoint) {
-    let bytes = read_field(world, dir, vault, entry, method.token_field_key)?
-    return Ok(Some((session.runtime.generation, method.id, endpoint, bytes.to_string())))
+  match provider_probe_target(entry) {
+    Some((method, endpoint, key)) => {
+      let bytes = read_field(world, dir, vault, entry, key)?
+      Ok(Some((session.runtime.generation, method, endpoint, bytes.to_string())))
+    }
+    None => Ok(None)
   }
-  Ok(None)
+}
+
+// The method, endpoint and credential field a provider check of `entry` uses; none for an item in the Trash, whose
+// credentials the vault no longer reads, or for a method without a check.
+fn provider_probe_target(entry : core::SecretEntry) -> Option[(String, String, String)] {
+  if entry.trashed { return None }
+  match desktop_auth_method(entry.auth_method) {
+    Some(method) => match provider_probe_endpoint(method.id) {
+      Some(endpoint) => Some((method.id, endpoint, method.token_field_key))
+      None => None
+    }
+    None => None
+  }
 }
 
 #derive(Eq)

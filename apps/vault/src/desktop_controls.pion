@@ -1,24 +1,107 @@
 import "text"
 import "headless"
+import "motion"
+import "signals"
 import "ui"
 import "view"
+
+// Shared control primitives. Every button goes through control_skin, so one place decides the four tones, the
+// desktop and touch heights, the focus ring, the pressed fill and the press sink.
+
+#derive(Eq)
+enum ControlTone {
+  // High-contrast ink fill with inverse text: the one main action of a surface.
+  Primary
+  // Soft neutral wash: secondary actions.
+  Secondary
+  // No fill at rest: toolbar and icon actions.
+  Quiet
+  // Restrained red text on a clear fill, washed red under the hand: destructive actions.
+  Danger
+  // Red fill: the confirming button of a destructive dialog.
+  DangerSolid
+}
+
+// Whether the window is in the compact layout, worked out once per window and lent to everything in it: controls
+// read one boolean that changes only as the window crosses COMPACT_WIDTH, not the window's width itself.
+let touch_layout_lent : view::Lent[signals::Signal[Bool]] = view::Lent::new()
+
+#render_thread
+fn lend_touch_layout(root : view::View) -> Unit {
+  // (a width not known yet, before the window's first frame, is taken for the desktop layout: the first frame then
+  // changes nothing on a desktop window)
+  let narrow = fn() -> Bool {
+    let width = root.window_w()
+    width > 0.0 && width <= COMPACT_WIDTH
+  }
+  let compact = signals::signal(signals::untracked(narrow), same=fn(a : Bool, b : Bool) { a == b })
+  // (written only as the window crosses COMPACT_WIDTH: equal values tell no one)
+  root.reacts(narrow, at_start=false, fn(now : Bool) { compact.set(now) })
+  let _ = root.lends(touch_layout_lent, compact)
+}
+
+// Whether `node` lays out for touch (the compact layout), where every control is at least TOUCH_TARGET tall.
+fn touch_layout(node : view::View) -> Bool {
+  match node.lent(touch_layout_lent) {
+    Some(compact) => compact.get()
+    None => node.window_w() <= COMPACT_WIDTH
+  }
+}
+
+fn control_fill(tone : ControlTone, state : headless::Button, disabled : Bool) -> Int64 {
+  let pressed = !disabled && state.pressed()
+  let hovered = !disabled && state.hovered()
+  match tone {
+    .Primary => if pressed { tone_primary_pressed() } else { tone_primary_fill() }
+    .DangerSolid => tone_danger()
+    .Secondary => if pressed { tone_pressed() } else if hovered { tone_soft() } else { tone_neutral_wash() }
+    .Quiet => if pressed { tone_pressed() } else if hovered { tone_soft() } else { tone_clear() }
+    .Danger => if pressed || hovered { tone_danger_wash() } else { tone_clear() }
+  }
+}
+
+fn control_ink(tone : ControlTone) -> Int64 {
+  match tone {
+    .Primary | .DangerSolid => tone_on_ink()
+    .Danger => tone_danger()
+    .Secondary | .Quiet => tone_ink()
+  }
+}
+
+// The press sink: the node drawn a little smaller about its middle while the hand holds it and springing back as it
+// is let go (a scale only, nothing laid out again; at once with reduced motion).
+#render_thread
+fn control_feel(node : view::View, disabled : () -> Bool) -> Unit {
+  let _ = motion::press_feel(node, live=fn() { !disabled() }, sink_px=MOTION_PRESS_POINTS, sink_most=MOTION_PRESS_SINK,
+    hovers=false)
+}
+
+#render_thread
+fn control_skin(
+  button : view::View, state : headless::Button, tone : ControlTone, disabled : () -> Bool,
+  inset~ : Double = SPACE_3, height~ : Double = CONTROL_HEIGHT, radius~ : Double = RADIUS_CONTROL, fill~ : Bool = false,
+) -> Unit {
+  if fill { let _ = button.fill() }
+  let _ = button.center()
+    .min_height(view::Live::By(fn() { Some(if touch_layout(button) { TOUCH_TARGET } else { height }) }))
+    .padding(view::Live::Is((inset, 0.0, inset, 0.0)))
+    .corners(view::Live::Is(Some((radius, radius, radius, radius))))
+    .ground(view::Live::By(fn() { control_fill(tone, state, disabled()) }))
+    .edge(view::Live::By(fn() { (1.0, if state.focus_shown() { tone_focus_ring() } else { tone_clear() }) }))
+    .alpha(view::Live::By(fn() { if disabled() { 0.5 } else { 1.0 } }))
+  control_feel(button, disabled)
+}
 
 #render_thread
 fn desktop_button(
   parent : view::View, label : String, on_press : () -> Unit,
-  disabled~ : () -> Bool = fn() { false }, primary~ : Bool = false,
+  disabled~ : () -> Bool = fn() { false }, primary~ : Bool = false, tone? : ControlTone,
 ) -> view::View {
+  let tone = match tone { Some(value) => value; None => if primary { ControlTone::Primary } else { ControlTone::Secondary } }
   headless::button(parent, fn() { label }, fn(_) { on_press() },
-    fn(button : view::View, _ : headless::Button) -> Unit {
-      let _ = button.center()
-        .min_height(view::Live::Is(Some(28.0)))
-        .padding(view::Live::Is((10.0, 4.0, 10.0, 4.0)))
-        .corners(view::Live::Is(Some((6.0, 6.0, 6.0, 6.0))))
-        .ground(view::Live::By(fn() { if primary { ui::tree_theme().accent } else { ui::tree_theme().surface } }))
-        .edge(view::Live::By(fn() { (1.0, ui::tree_theme().border) }))
-        .alpha(view::Live::By(fn() { if disabled() { 0.5 } else { 1.0 } }))
-      <DesktopText in={button} text={label} size={13.0} weight={500} wrap
-        color=>{ if primary { ui::rgba(255, 255, 255, 255) } else { ui::tree_theme().fg } } />
+    fn(button : view::View, state : headless::Button) -> Unit {
+      control_skin(button, state, tone, disabled)
+      <DesktopText in={button} text={label} size={TYPE_BODY} weight={500} wrap color=>{ control_ink(tone) } />
     }, disabled=disabled)
 }
 
@@ -30,39 +113,46 @@ fn DesktopButton(
   into disabled~ : view::Live[Bool] = .Is(false),
   disabled_by? : () -> Bool,
   primary~ : Bool = false,
+  danger~ : Bool = false,
 ) -> view::View {
-  desktop_button(parent, label, on_press, primary=primary,
+  let tone = if danger && primary { ControlTone::DangerSolid } else if danger { ControlTone::Danger }
+    else if primary { ControlTone::Primary } else { ControlTone::Secondary }
+  desktop_button(parent, label, on_press, tone=tone,
     disabled=match disabled_by { Some(read) => read; None => disabled.to_getter() })
 }
 
+// An icon button, with an optional visible title. Quiet at rest; a titled one carries a soft wash.
 #render_thread
 fn icon_action(
   parent : view::View, label : String, icon : String, size : Double, press : () -> Unit,
-  title~ : String = "", filled~ : Bool = false, field_control~ : Bool = false,
+  title~ : String = "", filled~ : Bool = false, field_control~ : Bool = false, radius~ : Double = RADIUS_SMALL,
 ) -> Unit {
   let _ = headless::button(parent, fn() { label }, fn(_) { press() },
-    fn(button : view::View, _ : headless::Button) -> Unit {
-      let inset = if field_control { 4.0 } else if title == "" { 6.0 } else { 10.0 }
-      let _ = button.center().min_height(view::Live::Is(Some(if field_control { 25.0 } else { 28.0 })))
-        .padding(view::Live::Is((inset, 4.0, inset, 4.0)))
-        .corners(view::Live::Is(Some((6.0, 6.0, 6.0, 6.0))))
-        .edge(view::Live::By(fn() { (1.0, if title == "" { ui::rgba(0, 0, 0, 0) } else { ui::tree_theme().border }) }))
-      <ui::Row in={button} gap={6.0} align={.Middle} ref_view={fn(row : view::View) -> Unit {
-        desktop_icon(row, icon, size, fn() { if field_control { legacy_text_tertiary() } else { ui::tree_theme().fg } }, fill=filled)
-        if title != "" { <DesktopText in={row} text={title} size={13.0} weight={500} /> }
+    fn(button : view::View, state : headless::Button) -> Unit {
+      let tone = if title == "" { ControlTone::Quiet } else { ControlTone::Secondary }
+      let side = if field_control { CONTROL_HEIGHT_SMALL } else { CONTROL_HEIGHT }
+      control_skin(button, state, tone, fn() { false }, inset=if title == "" { 0.0 } else { SPACE_3 }, height=side,
+        radius=radius)
+      if title == "" {
+        let _ = button.min_width(view::Live::By(fn() { Some(if touch_layout(button) { TOUCH_TARGET } else { side }) }))
+      }
+      <ui::Row in={button} gap={SPACE_2} align={.Middle} ref_view={fn(row : view::View) -> Unit {
+        desktop_icon(row, icon, size, fn() { if field_control { tone_muted() } else { tone_ink() } }, fill=filled)
+        if title != "" { <DesktopText in={row} text={title} size={TYPE_BODY} weight={500} /> }
       }} />
     })
 }
 
-// Legacy CSS uses the browser's normal line box unless it specifies a ratio.
+// Text with the browser's normal 1.2 line box unless a ratio is given. `tabular` gives every digit one width.
 #render_thread
 fn DesktopText(
   parent : view::View, into text~ : view::Live[String] = .Is(""), text_by? : () -> String,
-  size~ : Double = 14.0, weight~ : Int = 400, line_height~ : Double = 1.2,
-  wrap~ : Bool = false, lines~ : Int = 0, mono~ : Bool = false, tracking~ : Double = 0.0,
+  size~ : Double = TYPE_CALLOUT, weight~ : Int = 400, line_height~ : Double = 1.2,
+  wrap~ : Bool = false, lines~ : Int = 0, mono~ : Bool = false, tracking~ : Double = 0.0, tabular~ : Bool = false,
   into color? : view::Live[Int64], color_by? : () -> Int64,
 ) -> view::View {
-  let look = view::WordsLook::of(size, weight=weight, line= -line_height, wrap=wrap || lines > 0, max_lines=lines, tracking=.Ems(tracking))
+  let look = view::WordsLook::of(size, weight=weight, line= -line_height, wrap=wrap || lines > 0, max_lines=lines,
+    tracking=.Ems(tracking), tabular=if tabular { Some(true) } else { None })
   let value = match text_by { Some(read) => view::Live::By(read)
     None => text }
   parent.box(fn(node : view::View) -> Unit {
@@ -84,21 +174,73 @@ fn DesktopText(
   })
 }
 
+// The parts of a summary that stored or provider data joins with " · ", for the view to set apart with space.
+fn meta_parts(text : String) -> Array[String] {
+  let parts : Array[String] = []
+  for part in text.split(" · ") {
+    let value = part.trim()
+    if value != "" { parts.push(value) }
+  }
+  parts
+}
+
+// One line of metadata: its parts side by side with a gap between them, never a separator glyph.
 #render_thread
-fn legacy_input_frame(
+fn MetaLine(
+  parent : view::View, text_by~ : () -> String, size~ : Double = TYPE_CAPTION, color_by~ : () -> Int64 = tone_muted,
+  tabular~ : Bool = false, wrap~ : Bool = false,
+) -> view::View {
+  <ui::Col in={parent} min_width={0.0} ref_view={fn(line : view::View) -> Unit {
+    line.switch_by(text_by, fn(slot : view::View, value : String) -> Unit {
+      let _ = slot.row(view::Live::Is(true)).gap(view::Live::Is(SPACE_2)).min_width(view::Live::Is(Some(0.0)))
+      if wrap { let _ = slot.wraps(view::Live::Is(Some(2.0))) }
+      for part in meta_parts(value) {
+        let _ = DesktopText(slot, text=part, size=size, tabular=tabular, lines=if wrap { 0 } else { 1 }, wrap=wrap, color_by=color_by)
+      }
+    })
+  }} />
+  parent
+}
+
+// A section heading inside a panel: sentence case, 12 pt, medium, muted.
+#render_thread
+fn SectionLabel(parent : view::View, text~ : String) -> view::View {
+  DesktopText(parent, text=text, size=TYPE_CAPTION, weight=500, color_by=tone_muted)
+}
+
+// A one-line status or count badge: a translucent wash, no border.
+#render_thread
+fn StatusBadge(
+  parent : view::View, into text~ : view::Live[String] = .Is(""), text_by? : () -> String,
+  wash_by~ : () -> Int64 = tone_neutral_wash, ink_by~ : () -> Int64 = tone_muted,
+) -> view::View {
+  let value = match text_by { Some(read) => view::Live::By(read); None => text }
+  // (never squeezed: what sits beside it gives way, a status is read whole)
+  <ui::Row in={parent} radius={RADIUS_PILL} pad_x={SPACE_2} min_height={20.0} shrink={0.0} align={.Middle} bg_by={wash_by}
+    ref_view={fn(badge : view::View) -> Unit {
+      let words = DesktopText(badge, text=value, size=TYPE_CAPTION, weight=500, color_by=ink_by)
+      let _ = words.shrink(view::Live::Is(0.0))
+    }} />
+  parent
+}
+
+// A text field. Desktop: a surface with a hairline that turns into a ring with focus. Touch: a filled well without a
+// resting line, at least TOUCH_TARGET tall, ringed with focus.
+#render_thread
+fn desktop_input_frame(
   parent : view::View, field : ui::Field, label : String, submit : (String) -> Unit,
   height : Double, inset : Double, secret : Bool,
 ) -> Unit {
-  <ui::Row in={parent} min_height={height} pad_x={inset} radius={6.0} align={.Middle} ref_view={fn(frame : view::View) -> Unit {
-    let _ = frame.edge(view::Live::By(fn() { (1.0, if field.focused() { ui::tree_theme().accent } else { legacy_border_subtle() }) }))
-      .ground(view::Live::By(fn() { if field.focused() { legacy_primary() } else { ui::rgba(0, 0, 0, 0) } }))
-      .shadow(view::Live::By(fn() {
-        (1.0, 0.0, if field.focused() {
-          desktop_neutral(ui::rgba(94, 106, 210, 76), ui::rgba(94, 106, 210, 102))
-        } else { ui::rgba(0, 0, 0, 0) })
+  <ui::Row in={parent} pad_x={inset} radius={RADIUS_CONTROL} align={.Middle} ref_view={fn(frame : view::View) -> Unit {
+    let touch = fn() { touch_layout(frame) }
+    let _ = frame.min_height(view::Live::By(fn() { Some(if touch() { TOUCH_TARGET } else { height }) }))
+      .edge(view::Live::By(fn() {
+        (1.0, if field.focused() { tone_muted() } else if touch() { tone_clear() } else { tone_hairline() })
       }))
+      .ground(view::Live::By(fn() { if touch() && !field.focused() { tone_neutral_wash() } else { tone_surface() } }))
+      .shadow(view::Live::By(fn() { (2.0, 0.0, if field.focused() { tone_focus_ring() } else { tone_clear() }) }))
     ui::field_menu_on(frame, field)
-    let _ = ui::field(frame, field, placeholder=label, label=label, font_size=13.0, line= -1.2,
+    let _ = ui::field(frame, field, placeholder=label, label=label, font_size=TYPE_BODY, line= -1.2,
         min_lines=1, max_lines=1, secret=secret, colors_by=desktop_field_colors, submitted=submit)
       .grow(view::Live::Is(1.0))
   }} />
@@ -110,25 +252,14 @@ fn detail_toolbar_action(
   icon~ : String = "", primary~ : Bool = false, danger~ : Bool = false,
   disabled~ : () -> Bool = fn() { false },
 ) -> Unit {
-  let color = fn() {
-    if primary { legacy_primary() }
-    else if danger { desktop_neutral(ui::rgba(201, 69, 69, 255), ui::rgba(217, 85, 85, 255)) }
-    else { ui::tree_theme().muted }
-  }
+  let tone = if primary { ControlTone::Primary } else if danger { ControlTone::Danger } else { ControlTone::Quiet }
   let _ = headless::button(parent, fn() { label }, fn(_) { press() },
     fn(button : view::View, state : headless::Button) -> Unit {
-      let _ = button.center().min_height(view::Live::Is(Some(28.0)))
-        .padding(view::Live::Is((if primary { 10.0 } else { 8.0 }, 0.0, if primary { 10.0 } else { 8.0 }, 0.0)))
-        .corners(view::Live::Is(Some((6.0, 6.0, 6.0, 6.0))))
-        .ground(view::Live::By(fn() {
-          if primary { ui::tree_theme().fg }
-          else if state.hovered() { legacy_soft() }
-          else { ui::rgba(0, 0, 0, 0) }
-        }))
-        .alpha(view::Live::By(fn() { if disabled() { 0.5 } else { 1.0 } }))
-      <ui::Row in={button} align={.Middle} gap={6.0} ref_view={fn(row : view::View) -> Unit {
-        if icon != "" { desktop_icon(row, icon, 14.0, color) }
-        <DesktopText in={row} text={label} size={13.0} weight={500} color_by={color} />
+      control_skin(button, state, tone, disabled, inset=if primary { SPACE_3 } else { SPACE_2 })
+      <ui::Row in={button} align={.Middle} gap={SPACE_2} ref_view={fn(row : view::View) -> Unit {
+        let ink = fn() { if tone == ControlTone::Quiet { tone_muted() } else { control_ink(tone) } }
+        if icon != "" { desktop_icon(row, icon, 14.0, ink) }
+        <DesktopText in={row} text={label} size={TYPE_BODY} weight={500} color_by={ink} />
       }} />
     }, disabled=disabled)
 }
