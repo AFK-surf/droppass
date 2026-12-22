@@ -60,10 +60,13 @@ cd "$source_dir"
 sh tools/deps_pion.sh
 node_lock="$root/scripts/release/node-locks/$micromamba_platform.sha256"
 node_lock_digest="$(shasum -a 256 "$node_lock" | cut -d ' ' -f 1)"
-node_pin="$NODE_WIN_VER $node_lock_digest"
+node_prefix=/nonexistent/droppass-prefix
+node_pin="$NODE_WIN_VER $node_lock_digest $node_prefix"
 if [[ ! -f deps/node/.version || "$(cat deps/node/.version)" != "$node_pin" ]]; then
     micromamba="$stage/micromamba"
-    curl -fsSL "https://github.com/mamba-org/micromamba-releases/releases/download/2.10.0-0/micromamba-$micromamba_platform" -o "$micromamba"
+    # The standalone release assets can be replaced. Use the original conda build.
+    curl -fsSL "https://conda.anaconda.org/conda-forge/$micromamba_platform/micromamba-2.10.0-0.tar.bz2" \
+        | tar -xjOf - bin/micromamba > "$micromamba"
     printf '%s  %s\n' "$micromamba_checksum" "$micromamba" | shasum -a 256 -c -
     chmod +x "$micromamba"
     export MAMBA_ROOT_PREFIX="$stage/mamba"
@@ -76,7 +79,10 @@ if [[ ! -f deps/node/.version || "$(cat deps/node/.version)" != "$node_pin" ]]; 
         printf '%s  %s\n' "$sha" "$archive" | shasum -a 256 -c -
         printf 'file://%s\n' "$archive" >> "$explicit"
     done < "$node_lock"
-    "$micromamba" create --offline -y -q -p "$stage/node" --file "$explicit"
+    # OpenSSL tolerates a missing configuration file (ENOENT). A prefix
+    # pointing at a regular file or device would produce ENOTDIR instead.
+    "$micromamba" create --offline -y -q -p "$stage/node" --file "$explicit" \
+        --relocate-prefix "$node_prefix"
     test -f "$stage/node/include/node/node.h"
     # Clear the staging copy so dependencies removed from the lock cannot ship.
     rm -rf deps/node

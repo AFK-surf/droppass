@@ -13,7 +13,7 @@ ERTS_INCLUDE="$(erl -noshell -eval 'io:format("~n~s~n", [filename:join(code:root
 rm -rf "$OUT"
 mkdir -p "$OUT/obj" "$OUT/beams"
 
-cflags=(-O2 -fPIC -D_GNU_SOURCE -DSTATIC_ERLANG_NIF -DDISABLE_EVP_DH=0 -DDISABLE_EVP_HMAC=0
+cflags=("-ffile-prefix-map=$SRC=otp" -O2 -fPIC -D_GNU_SOURCE -DSTATIC_ERLANG_NIF -DDISABLE_EVP_DH=0 -DDISABLE_EVP_HMAC=0
   -DHAVE_OPENSSL_CRYPTO_MEMCMP -Wno-deprecated-declarations -I"$ERTS_INCLUDE")
 if [ -n "${OPEN_LOOP_OPENSSL_INCLUDE:-}" ]; then cflags+=(-I"$OPEN_LOOP_OPENSSL_INCLUDE"); fi
 

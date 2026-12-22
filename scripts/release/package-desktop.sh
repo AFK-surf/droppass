@@ -38,7 +38,21 @@ test -f "$helper/THIRD_PARTY_NOTICES.md"
 mkdir -p "$dest/farview"
 python3 "$root/scripts/release/distribution.py" desktop "$version" "$dest/DROPPASS_RELEASE.json"
 cp -R "$helper/." "$dest/farview/"
-(cd "$root" && "${PIONC:-pionc}" build --release apps/vault -o "$dest/$binary")
+(
+    cd "$root"
+    if [[ "$platform" == linux-x64 ]]; then
+        # Invar's native host embeds its C header path in diagnostic strings.
+        export PION_GIT_CACHE_DIR="${PION_GIT_CACHE_DIR:-${PION_DEP_CACHE_DIR:-${PION_CACHE_DIR:-$HOME/.cache/pion}}/git}"
+        export DROPPASS_CC="${CC:-cc}"
+        cat > "$stage/cc" <<'SH'
+#!/usr/bin/env bash
+exec "$DROPPASS_CC" "-ffile-prefix-map=$PION_GIT_CACHE_DIR=deps" "$@"
+SH
+        chmod +x "$stage/cc"
+        export CC="$stage/cc"
+    fi
+    "${PIONC:-pionc}" build --release apps/vault -o "$dest/$binary"
+)
 
 case "$platform" in
     macos-arm64)
@@ -105,11 +119,15 @@ PLIST
                 "$FARVIEW_SOURCE/tools/mac_signing.sh" > "$stage/mac_signing.sh"
             bash "$stage/mac_signing.sh" notarize "$app" "$output/$archive"
         fi
-        ditto -c -k --sequesterRsrc --keepParent "$app" "$output/$mac_archive.app.zip"
+        if [[ "${DROPPASS_MAC_AD_HOC:-}" == 1 ]]; then
+            python3 "$root/scripts/release/archive.py" "$app" "$output/$mac_archive.app.zip"
+        else
+            ditto -c -k --sequesterRsrc --keepParent "$app" "$output/$mac_archive.app.zip"
+        fi
         ;;
     linux-x64)
         archive="droppass-desktop-$platform.tar.gz"
-        tar -C "$stage" -czf "$output/$archive" "$(basename "$dest")"
+        python3 "$root/scripts/release/archive.py" "$dest" "$output/$archive"
         ;;
     windows-x64)
         archive="droppass-desktop-$platform.zip"
@@ -122,8 +140,7 @@ PLIST
                 fi
             done < <(objdump -p "$object" | sed -n 's/^[[:space:]]*DLL Name: //p')
         done
-        DROPPASS_DESKTOP_DIR="$(cygpath -aw "$dest")" DROPPASS_DESKTOP_ARCHIVE="$(cygpath -aw "$output/$archive")" \
-            pwsh -NoProfile -Command 'Compress-Archive -LiteralPath $env:DROPPASS_DESKTOP_DIR -DestinationPath $env:DROPPASS_DESKTOP_ARCHIVE -Force'
+        python3 "$root/scripts/release/archive.py" "$dest" "$output/$archive"
         ;;
 esac
 

@@ -3,6 +3,7 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export ERL_COMPILER_OPTIONS=deterministic LC_ALL=C
 export BEAMC_CACHE_DIR="${BEAMC_CACHE_DIR:-$HOME/.cache/open-loop/beamc-v2026.12.10}"
 out="${DROPPASS_OUT:-$root/build/native/droppass-server}"
 mkdir -p "$(dirname "$out")" "$root/build"

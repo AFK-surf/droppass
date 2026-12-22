@@ -22,5 +22,5 @@ install -m 644 "$root/server/LICENSE-open-loop" "$package/LICENSE-open-loop"
 install -m 644 "$root/server/DEPLOY.md" "$package/DEPLOY.md"
 
 archive="droppass-server-$platform.tar.gz"
-tar -C "$stage" -czf "$output/$archive" "$(basename "$package")"
+python3 "$root/scripts/release/archive.py" "$package" "$output/$archive"
 (cd "$output" && sha256sum "$archive" > "$archive.sha256")
