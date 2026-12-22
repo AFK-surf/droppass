@@ -176,13 +176,17 @@ jobs:
           DROPPASS_RELEASE_MACOS: ${{ needs.release-platforms.outputs.macos }}
         run: |
           bash scripts/release/fetch-source.sh AFK-surf/pion "$PION_REV" build/pion
+          bash scripts/release/web-tools.sh build/web-tools &
+          tools_pid=$!
           bash scripts/release/fetch-source.sh AFK-surf/invar "$INVAR_REV" build/invar
           bash scripts/bootstrap-pion.sh build/pion
           export PION_SRC="$PWD/build/pion"
           export PIONC="$PION_SRC/out/pionc2" PION_QBE="$PION_SRC/out/qbe" PION_RT_LIB="$PION_SRC/out/libpionrt.a"
+          wait "$tools_pid"
+          export PION_WASM_OPT="$PWD/build/web-tools/wasm-opt" INVAR_ESBUILD="$PWD/build/web-tools/esbuild"
           bash scripts/release/package-server.sh build/invar/scripts/invar build/release
           python3 website/build.py --invar build/invar/scripts/invar --out build/website
-          tar -C build/website -czf build/release/droppass-website.tar.gz .
+          (cd build/website && python3 ../../scripts/release/archive.py . ../release/droppass-website.tar.gz)
           cd build/release
           sha256sum droppass-website.tar.gz > droppass-website.tar.gz.sha256
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

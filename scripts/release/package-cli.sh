@@ -19,14 +19,10 @@ mkdir -p "$stage/cli"
 name="droppass-cli-$platform"
 if [[ "$platform" == windows-x64 ]]; then
     archive="$name.zip"
-    executable_path="$(cygpath -aw "$stage/cli/$executable")"
-    archive_path="$(cygpath -aw "$output/$archive")"
-    DROPPASS_CLI_EXE="$executable_path" DROPPASS_CLI_ARCHIVE="$archive_path" \
-        pwsh -NoProfile -Command 'Compress-Archive -LiteralPath $env:DROPPASS_CLI_EXE -DestinationPath $env:DROPPASS_CLI_ARCHIVE -Force'
 else
     archive="$name.tar.gz"
-    tar -C "$stage/cli" -czf "$output/$archive" "$executable"
 fi
+python3 "$root/scripts/release/archive.py" "$stage/cli/$executable" "$output/$archive"
 (
     cd "$output"
     if command -v sha256sum >/dev/null; then

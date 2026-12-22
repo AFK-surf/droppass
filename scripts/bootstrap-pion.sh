@@ -42,3 +42,7 @@ export PION_NO_FAST_LD=1
 compiler="$source_dir/compiler/src"
 PION_CACHE_DIR="$scratch/cas_s1" "$scratch/pionc0" build -o "$scratch/pionc1" "$compiler/core" "$compiler/cli"
 PION_CACHE_DIR="$scratch/cas_s2" "$scratch/pionc1" build -o "$out/pionc2" "$compiler/core" "$compiler/cli"
+# Linux stores cache-derived object names in the local symbol table.
+if [[ "$target" == amd64_sysv ]]; then
+  strip --strip-unneeded "$out/pionc2"
+fi
