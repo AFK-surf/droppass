@@ -2,27 +2,13 @@
 
 import argparse
 import os
-import re
 import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
-
-def externalize_bootstrap(output: Path) -> None:
-    index = output / "index.html"
-    html = index.read_text()
-    pattern = r'<script\s+type="module"\s*>(.*?)</script>'
-    modules = re.findall(pattern, html, flags=re.DOTALL)
-    if len(modules) != 1:
-        raise ValueError("Invar HTML must contain one inline module bootstrap")
-    html = re.sub(pattern, '<script type="module" src="./boot.mjs"></script>', html, flags=re.DOTALL)
-    for attrs in re.findall(r"<script\b([^>]*)>", html, flags=re.IGNORECASE):
-        if not re.search(r"\bsrc\s*=", attrs, flags=re.IGNORECASE):
-            raise ValueError("The web bundle contains an inline script")
-    (output / "boot.mjs").write_text('import "./browser-host.mjs";\n' + modules[0].strip() + "\n")
-    index.write_text(html)
+from invar_boot import externalize_bootstrap
 
 
 def main() -> None:
@@ -49,7 +35,7 @@ def main() -> None:
             cwd=root,
             check=True,
         )
-        externalize_bootstrap(stage)
+        externalize_bootstrap(stage, 'import "./browser-host.mjs";\n')
         for module in ("browser-host.mjs", "vault-worker.mjs", "encrypted-store.mjs", "vault-sync.mjs"):
             shutil.copyfile(root / "apps/web/web" / module, stage / module)
         for asset in sorted(stage.rglob("*")):

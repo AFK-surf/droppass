@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Build and stage the pinned Farview app/host pair with its own compiler.
+# Build and stage the pinned Farview app/host pair with the shared compiler.
 set -euo pipefail
 source_dir="$(cd "${1:?pass the pinned Farview checkout}" && pwd)"
 toolchain="$(cd "${2:?pass the pinned Farview Pion checkout}" && pwd)"
 output="${3:?pass the helper staging directory}"
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-expected=38396b7426e28f1f82544e2375040858b3f35176
+expected=b402644993246fa723f344e247218daa34a1da4b
 test "$(git -C "$source_dir" rev-parse HEAD)" = "$expected"
 # The dependency pins belong to the exact Farview checkout, not Droppass.
 . "$source_dir/tools/deps.env"
@@ -14,13 +14,11 @@ test "$(git -C "$toolchain" rev-parse HEAD)" = "$PION_REV"
 case "$(uname -s)-$(uname -m)" in
     Darwin-arm64)
         platform=macos-arm64
-        target=arm64_apple
         micromamba_platform=osx-arm64
         micromamba_checksum=c547639f5caf742236641c362746abb4a3505774753ecd08fe341643670c4c01
         ;;
     Linux-x86_64)
         platform=linux-x64
-        target=amd64_sysv
         micromamba_platform=linux-64
         micromamba_checksum=701f39c06f8e6a670a0e186c8479b9e5c0502a2f0cda6cef65d83bdd2875e8bd
         ;;
@@ -31,23 +29,8 @@ trap 'rm -rf "$stage"' EXIT
 mkdir -p "$output"
 output="$(cd "$output" && pwd)"
 
-# Farview pins a Pion revision before build-runtime.sh was introduced.
 if [[ ! -x "$toolchain/out/pionc2" ]]; then
-    mkdir -p "$toolchain/out"
-    export CC=cc
-    sh "$toolchain/scripts/build-qbe.sh" "$toolchain/out/qbe"
-    cc -std=c11 -O2 -fPIC -fno-asynchronous-unwind-tables -c "$toolchain/runtime/pion_rt.c" -o "$stage/runtime.o"
-    cc -std=c11 -O2 -fPIC -fno-asynchronous-unwind-tables -c "$toolchain/runtime/pion_cli.c" -o "$stage/cli.o"
-    ar rcs "$toolchain/out/libpionrt.a" "$stage/runtime.o"
-    ar rcs "$stage/libpionrt_cli.a" "$stage/runtime.o" "$stage/cli.o"
-    gzip -dc "$toolchain/bootstrap/pionc-seed.ssa.gz" > "$stage/seed.ssa"
-    "$toolchain/out/qbe" -t "$target" -o "$stage/seed.s" "$stage/seed.ssa"
-    cc "$stage/seed.s" "$stage/libpionrt_cli.a" -lm -lpthread -o "$stage/pionc0"
-    export PION_QBE="$toolchain/out/qbe"
-    PION_RT_LIB="$stage/libpionrt_cli.a" PION_CACHE_DIR="$stage/cas1" "$stage/pionc0" \
-        build -o "$stage/pionc1" "$toolchain/compiler/src/core" "$toolchain/compiler/src/cli/main.pion"
-    PION_RT_LIB="$stage/libpionrt_cli.a" PION_CACHE_DIR="$stage/cas2" "$stage/pionc1" \
-        build -o "$toolchain/out/pionc2" "$toolchain/compiler/src/core" "$toolchain/compiler/src/cli/main.pion"
+    bash "$root/scripts/bootstrap-pion.sh" "$toolchain"
 fi
 export PIONC="$toolchain/out/pionc2"
 export PION_SRC="$toolchain"

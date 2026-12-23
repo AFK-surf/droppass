@@ -29,8 +29,7 @@ env:
         || inputs.release_public_key }}
   PION_REV: 3ce68b25c38f0c548c39889f92d0801c31f6e098
   INVAR_REV: 07594fe031befb7cbb5261fc9829e542f471f496
-  FARVIEW_REV: 38396b7426e28f1f82544e2375040858b3f35176
-  FARVIEW_PION_REV: f129eac69691cd6806934b4754442db4589c298b
+  FARVIEW_REV: b402644993246fa723f344e247218daa34a1da4b
 
 jobs:
   release-platforms:
@@ -77,21 +76,17 @@ jobs:
         run: |
           bash scripts/release/fetch-source.sh AFK-surf/pion "$PION_REV" build/pion
           bash scripts/release/fetch-source.sh AFK-surf/farview "$FARVIEW_REV" build/farview
-          bash scripts/release/fetch-source.sh AFK-surf/pion "$FARVIEW_PION_REV" build/farview-pion
       - name: Restore the pinned Farview helper
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         id: helper
         with:
           path: build/farview-stage
-          key: farview-release-helper-${{ runner.os }}-${{ runner.arch }}-${{ env.FARVIEW_REV }}-${{ hashFiles('scripts/release/build-farview-unix.sh', 'scripts/release/build-v8-platform-macos.sh', 'scripts/release/node-locks/*') }}
+          key: farview-release-helper-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-${{ env.FARVIEW_REV }}-${{ hashFiles('scripts/bootstrap-pion.sh', 'scripts/release/build-farview-unix.sh', 'scripts/release/build-v8-platform-macos.sh', 'scripts/release/node-locks/*') }}
       - name: Install Linux native dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libgtk-4-dev libepoxy-dev libsoup-3.0-dev libsqlite3-dev patchelf zlib1g-dev
-      - name: Build pinned Farview helper
-        if: steps.helper.outputs.cache-hit != 'true'
-        run: bash scripts/release/build-farview-unix.sh build/farview build/farview-pion build/farview-stage
       - name: Prepare Droppass compiler
         run: |
           bash scripts/bootstrap-pion.sh build/pion
@@ -104,6 +99,9 @@ jobs:
             echo "PION_RT_LIB=$PWD/build/pion/out/libpionrt.a"
             echo "DROPPASS_VERSION=$version"
           } >> "$GITHUB_ENV"
+      - name: Build pinned Farview helper
+        if: steps.helper.outputs.cache-hit != 'true'
+        run: bash scripts/release/build-farview-unix.sh build/farview build/pion build/farview-stage
       - name: Package native CLI
         run: |
           python3 scripts/release/distribution.py release-key
@@ -133,12 +131,36 @@ jobs:
           [[ "$keychain" != *$'\n'* && "$identity" != *$'\n'* ]]
           {
             echo "FARVIEW_SOURCE=$PWD/build/farview"
+            echo "DROPPASS_SIGNED_APP=$RUNNER_TEMP/Droppass.app"
+            echo "MAC_ARCHIVE=Droppass-$DROPPASS_VERSION-macos-arm64"
             printf '%s\n' "$keychain" "$identity"
           } >> "$GITHUB_ENV"
-      - name: Sign and notarize macOS desktop
+      - name: Sign and zip the macOS desktop
         if: runner.os == 'macOS' && github.event_name == 'push' && github.ref_type == 'tag'
-        timeout-minutes: 12
+        timeout-minutes: 3
         run: bash scripts/release/package-desktop.sh build/farview-stage build/release
+      - name: Notarize Droppass.app
+        if: runner.os == 'macOS' && github.event_name == 'push' && github.ref_type == 'tag'
+        timeout-minutes: 10
+        run: xcrun notarytool submit "$DROPPASS_SIGNED_APP.zip" --keychain-profile AFK-Developer-ID-Keychain --keychain "$FV_SIGN_KEYCHAIN" --wait
+      - name: Staple Droppass.app and build the signed DMG
+        if: runner.os == 'macOS' && github.event_name == 'push' && github.ref_type == 'tag'
+        timeout-minutes: 3
+        run: |
+          sed 's/-volname "Farview"/-volname "Droppass"/' "$FARVIEW_SOURCE/tools/mac_signing.sh" > "$FARVIEW_SOURCE/tools/droppass_signing.sh"
+          bash "$FARVIEW_SOURCE/tools/droppass_signing.sh" staple-and-dmg "$DROPPASS_SIGNED_APP" "build/release/$MAC_ARCHIVE.dmg"
+          bash "$FARVIEW_SOURCE/tools/mac_signing.sh" zip-app "$DROPPASS_SIGNED_APP" "build/release/$MAC_ARCHIVE.app.zip"
+      - name: Notarize the DMG
+        if: runner.os == 'macOS' && github.event_name == 'push' && github.ref_type == 'tag'
+        timeout-minutes: 10
+        run: xcrun notarytool submit "build/release/$MAC_ARCHIVE.dmg" --keychain-profile AFK-Developer-ID-Keychain --keychain "$FV_SIGN_KEYCHAIN" --wait
+      - name: Staple and verify the DMG
+        if: runner.os == 'macOS' && github.event_name == 'push' && github.ref_type == 'tag'
+        timeout-minutes: 3
+        run: |
+          cd build/release
+          bash "$FARVIEW_SOURCE/tools/mac_signing.sh" staple-dmg "$MAC_ARCHIVE.dmg"
+          shasum -a 256 "$MAC_ARCHIVE.dmg" "$MAC_ARCHIVE.app.zip" > "$MAC_ARCHIVE.dmg.sha256"
       - name: Package ad-hoc macOS desktop for acceptance
         if: runner.os == 'macOS' && github.event_name == 'workflow_dispatch' && github.ref_type != 'tag'
         env:
@@ -225,29 +247,26 @@ jobs:
         id: pion
         with:
           path: .pion/out
-          key: windows-validation-pion-vs2022-${{ runner.arch }}-${{ env.PION_REV }}
+          key: windows-validation-pion-vs2022-${{ hashFiles('scripts/bootstrap-pion-windows.sh') }}-${{ runner.arch }}-${{ env.PION_REV }}
       - name: Bootstrap Pion
         if: steps.pion.outputs.cache-hit != 'true'
         shell: msys2 {0}
-        working-directory: .pion
-        run: sh scripts/test-windows.sh --bootstrap-only
+        run: bash scripts/bootstrap-pion-windows.sh .pion
       - name: Restore the pinned Windows Farview helper
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         id: helper
         with:
           path: build/farview-stage
-          key: farview-release-helper-${{ runner.os }}-${{ runner.arch }}-${{ env.FARVIEW_REV }}-${{ hashFiles('scripts/release/*farview-windows*') }}
-      - name: Bootstrap the pinned Farview compiler
+          key: farview-release-helper-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-${{ env.FARVIEW_REV }}-${{ hashFiles('scripts/bootstrap-pion-windows.sh', 'scripts/release/*farview-windows*') }}
+      - name: Fetch pinned Farview source
         if: steps.helper.outputs.cache-hit != 'true'
         shell: msys2 {0}
         run: |
           bash scripts/release/fetch-source.sh AFK-surf/farview "$FARVIEW_REV" build/farview
-          bash scripts/release/fetch-source.sh AFK-surf/pion "$FARVIEW_PION_REV" build/farview-pion
-          bash scripts/release/bootstrap-farview-windows.sh build/farview-pion
       - name: Build pinned Farview helper
         if: steps.helper.outputs.cache-hit != 'true'
         shell: pwsh
-        run: scripts/release/build-farview-windows.ps1 -SourceDir build/farview -Toolchain build/farview-pion -Destination build/farview-stage
+        run: scripts/release/build-farview-windows.ps1 -SourceDir build/farview -Toolchain .pion -Destination build/farview-stage
       - name: Package Windows desktop and CLI
         shell: msys2 {0}
         run: |

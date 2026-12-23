@@ -3,7 +3,7 @@
 The desktop entry point opens a local vault and handles the signed Unix-socket approval flow. The initial slice supports vault creation, password unlock, lock, adding a password item, and granting or denying CLI requests. It opens approvals in a separate Invar window on a native host that supports secondary windows.
 
 ```sh
-pionc build apps/vault -o out/droppass-vault
+pionc build apps/vault/desktop -o out/droppass-vault
 pionc build apps/cli -o out/droppass
 ```
 

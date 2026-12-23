@@ -14,6 +14,10 @@ $vs = & $vswhere -latest -version '[17.0,18.0)' -requires Microsoft.VisualStudio
 if (-not $vs) { throw 'Visual Studio 2022 x64 tools are required.' }
 $vcvars = Join-Path $vs 'VC/Auxiliary/Build/vcvars64.bat'
 
+$revision = git -C $pion rev-parse HEAD
+if ((Get-Content "$source/tools/deps.env") -cnotcontains "PION_REV=$revision") {
+    throw 'The Pion checkout does not match the pinned Farview compiler.'
+}
 Push-Location $source
 try {
     $env:Path = "$llvm;$env:Path"
@@ -39,7 +43,7 @@ try {
     $env:PION_RT_LIB = ''
     $env:CPATH = Join-Path $pion 'runtime'
     $env:PION_CACHE_DIR = Join-Path $source '.pion-cas'
-    $compiler = Join-Path $pion 'out/pionc_win_s3.exe'
+    $compiler = Join-Path $pion 'out/pionc_win.exe'
     New-Item out -ItemType Directory -Force | Out-Null
     foreach ($component in 'host', 'app', 'agent') {
         & $compiler build --jobs 4 -o "out/pion-$component.exe" "pion/cmd/$component"
