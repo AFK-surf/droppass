@@ -9,7 +9,8 @@ Droppass is a local-first credential vault with explicit per-agent approval. The
 | `packages/core` | Shared Pion data model, versioned codecs, authorization scopes, vault bootstrap and wrappers around official cryptography packages. |
 | `packages/vault_service` | Shared Pion session lifecycle, approval decisions and pending inbox, notification decoding, synchronization scheduling and replay. |
 | `apps/cli` | Native Pion binary, agent key storage, CLI output and IPC or relay transport. |
-| `apps/vault` | Shared Invar views and native host, including the SQLite adapter. |
+| `apps/vault` | Shared Invar views and vault implementation, including the SQLite adapter. |
+| `apps/vault/desktop` | Install the native host here to keep its exported callbacks out of the browser Wasm module. |
 | `apps/web` | Wasm32 UI entry and Worker with browser storage and transport adapters. |
 | `server` | Gleam/OTP application compiled to a native executable with beamc. Owns the S3 transaction boundary and the WebSocket relay. |
 
@@ -129,7 +130,7 @@ The S3 signing, HTTP transport, and Redis RESP code is derived from Open Loop. W
 
 ## Farview distribution
 
-Droppass opens a separate Farview capture window for each user-initiated provider flow. Farview is built from source revision `38396b7426e28f1f82544e2375040858b3f35176` with its own Pion and Invar toolchain. Keep its private runtime libraries and license notices together under the desktop installer’s Farview directory. Resolve the helper relative to the installed application and give it a fresh, private temporary profile. Close the process and remove the profile on completion, cancellation, or failure.
+Droppass opens a separate Farview capture window for each user-initiated provider flow. Farview is built from source revision `b402644993246fa723f344e247218daa34a1da4b` with the same Pion compiler as Droppass and its own Invar checkout. Keep its private runtime libraries and license notices together under the desktop installer’s Farview directory. Resolve the helper relative to the installed application and give it a fresh, private temporary profile. Close the process and remove the profile on completion, cancellation, or failure.
 
 Droppass binds a loopback result listener before launch and writes a fresh random token to each child’s private stdin. Farview requires the token before sending page frames, and the host disables its agent and frame listeners in this mode. Droppass accepts one authenticated terminal message per launch, closes the channel, and invalidates the token. Save returns Playwright storageState. Closing the window cancels the capture and returns no state. Droppass stages the response for the active flow in memory. The user confirms Save in Droppass before the vault encrypts and stores the blob. Cancel, lock, and vault switch discard the staged result and wake the process cleanup path. Stored previews contain counts and domains only. Storage state does not travel over the sync or approval relay in plaintext.
 

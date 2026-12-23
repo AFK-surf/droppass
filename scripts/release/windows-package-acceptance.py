@@ -14,7 +14,7 @@ import tempfile
 import time
 from zipfile import ZipFile
 
-from PIL import ImageGrab, ImageOps
+from PIL import ImageChops, ImageFilter, ImageGrab, ImageOps
 
 user32 = ctypes.windll.user32
 user32.SetProcessDPIAware()
@@ -108,6 +108,15 @@ def find_text(lines, label):
     return None
 
 
+def primary_button(image, label, tesseract):
+    # Inverting the full window leaves a dark border around the light button
+    # label. Estimate the local background and isolate just the lighter ink.
+    gray = image.convert("L")
+    background = gray.filter(ImageFilter.MedianFilter(11))
+    ink = ImageOps.invert(ImageChops.subtract(gray, background))
+    return find_text(recognize(ink, tesseract), label)
+
+
 def find_control(desktop, label, tesseract, evidence, click=True):
     deadline = time.monotonic() + 35
     while time.monotonic() < deadline:
@@ -123,6 +132,8 @@ def find_control(desktop, label, tesseract, evidence, click=True):
             target = find_text(lines, label)
             if target is None:
                 target = find_text(recognize(ImageOps.invert(readable), tesseract), label)
+            if target is None:
+                target = primary_button(image, label, tesseract)
             if target is not None:
                 if user32.GetForegroundWindow() != window:
                     raise RuntimeError("Cannot focus the packaged Droppass window")
@@ -140,22 +151,7 @@ def click_at(x, y):
     user32.mouse_event(4, 0, 0, 0, 0)
 
 
-def allow_button(image):
-    # Sample the right side of Allow, away from the white text and corner radius.
-    x = image.width * 82 // 100
-    run = 0
-    for y in range(image.height - 1, image.height // 2, -1):
-        red, green, blue = image.getpixel((x, y))[:3]
-        if red > 170 and red > green * 2 and green > blue:
-            run += 1
-        elif run:
-            if run >= 20:
-                return x, y + run // 2
-            run = 0
-    return None
-
-
-def approve(desktop, pending, evidence, previous=None):
+def approve(desktop, pending, evidence, tesseract, previous=None):
     deadline = time.monotonic() + 35
     while time.monotonic() < deadline:
         if pending.poll() is not None:
@@ -170,39 +166,12 @@ def approve(desktop, pending, evidence, previous=None):
                 continue
             image, left, top = capture(window)
             image.save(evidence)
-            button = allow_button(image)
+            button = primary_button(image, "Allow", tesseract)
             if button is not None:
                 click_at(left + button[0], top + button[1])
                 return window
         time.sleep(0.3)
     raise TimeoutError("Packaged approval window did not present its Allow button")
-
-
-def fill_editor(desktop, evidence):
-    # The 900 px runner client is stable across the packaged Windows captures.
-    # Wait for the dark Save button on the open editor before driving these controls.
-    client_width = 900
-    password_x, password_y = 582, 357
-    save_x, save_y = 860, 62
-    deadline = time.monotonic() + 35
-    while time.monotonic() < deadline:
-        for window in windows(desktop.pid):
-            if user32.GetForegroundWindow() != window:
-                continue
-            image, left, top = capture(window)
-            image.save(evidence)
-            if image.width != client_width or image.height <= password_y:
-                continue
-            if max(image.getpixel((save_x - 16, save_y))[:3]) >= 64:
-                continue
-            click_at(left + password_x, top + password_y)
-            type_lowercase("synthetic credential")
-            image, _, _ = capture(window)
-            image.save(evidence)
-            click_at(left + save_x, top + save_y)
-            return
-        time.sleep(0.3)
-    raise TimeoutError("Packaged editor did not show its expected Save button")
 
 
 def press_key(key):
@@ -274,15 +243,17 @@ def verify(assets, evidence, tesseract):
                     env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                 )
                 click("Account Login", "add.png")
-                fill_editor(desktop, evidence / "add.png")
+                click("Enter password", "editor.png")
+                type_lowercase("synthetic credential")
+                click("Save", "save.png")
                 output, error = pending.communicate(timeout=15)
                 assert pending.returncode == 0 and json.loads(output)["secret_id"], error
                 pending = subprocess.Popen(
                     [cli, "get", "Synthetic fixture", "--fields", "password", "--json"],
                     env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                 )
-                item_window = approve(desktop, pending, evidence / "approval-item.png")
-                approve(desktop, pending, evidence / "approval-field.png", previous=item_window)
+                item_window = approve(desktop, pending, evidence / "approval-item.png", tesseract)
+                approve(desktop, pending, evidence / "approval-field.png", tesseract, previous=item_window)
                 output, error = pending.communicate(timeout=15)
                 assert pending.returncode == 0 and json.loads(output) == {"password": "synthetic credential"}, error
                 print("Packaged CLI received the approved synthetic credential", flush=True)

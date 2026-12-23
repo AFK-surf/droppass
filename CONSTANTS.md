@@ -273,12 +273,11 @@ register. Repeated uses of the same setting in one file share a row.
 | `.github/workflows/windows-validation.yml` | `msys2/setup-msys2 3c51bf698df1e37b2261f53cb67797b97761185c` | Same UCRT64 environment action as the pinned Pion compiler's Windows bootstrap. |
 | `.github/workflows/release.yml` | `PION_REV 3ce68b25c38f0c548c39889f92d0801c31f6e098` | Compiler revision paired with the workspace Invar dependency. |
 | `.github/workflows/release.yml` | `INVAR_REV 07594fe031befb7cbb5261fc9829e542f471f496` | Build the web bundles with the same Invar revision as the workspace. |
-| `.github/workflows/release.yml` | `FARVIEW_REV 38396b7426e28f1f82544e2375040858b3f35176` | Use the exact browser implementation providing the desktop capture protocol. |
-| `.github/workflows/release.yml` | `FARVIEW_PION_REV f129eac69691cd6806934b4754442db4589c298b` | Build Farview with the compiler revision pinned by that Farview source. |
+| `.github/workflows/release.yml` | `FARVIEW_REV b402644993246fa723f344e247218daa34a1da4b` | Use the exact browser implementation providing the desktop capture protocol. |
 | `.github/workflows/release.yml` | `timeout-minutes 15` | Bounds cold Linux and Windows native packaging and the server/web build in the manual and tag workflow. |
 | `.github/workflows/release.yml` | `actions/checkout 11d5960a326750d5838078e36cf38b85af677262` | Immutable checkout action shared with CI. |
 | `.github/workflows/release.yml` | `actions/cache 0057852bfaa89a56745cba8c7296529d2fc39830` | Immutable cache action for the pinned helper build. |
-| `.github/workflows/release.yml` | `timeout-minutes 12` | Bounds the macOS codesign, notarization and stapling step within the release job. |
+| `.github/workflows/release.yml` | `timeout-minutes 3` | Bound each local macOS signing, packaging and stapling step. |
 | `.github/workflows/release.yml` | `actions/upload-artifact ea165f8d65b6e75b540449e92b4886f43607fa02` | Immutable action for uploading checksummed artifacts. |
 | `.github/workflows/release.yml` | `erlef/setup-beam 54075bcc5e249e4758d363f27d099f55d843f124` | Immutable Erlang and Gleam toolchain setup action shared with CI. |
 | `.github/workflows/release.yml` | `otp-version 29.1.2` | Use the OTP version pinned in the native server build. |
@@ -301,8 +300,9 @@ register. Repeated uses of the same setting in one file share a row.
 | `server/src/open_loop_redis_ffi.erl` | `byte_size(Line) 20` | Bounds RESP integer lines to 20 bytes so 64-bit integers parse without unbounded input. |
 | `server/src/open_loop_s3_http.erl` | `STREAM_CHUNK 16384` | One maximum TLS record per S3 blob stream read; bounds working memory, not object size. |
 | `server/src/open_loop_s3_http.erl` | `byte_size(Clean) 20` | Bounds HTTP Content-Length and chunk-size digit strings to 20 bytes (64-bit unsigned range). |
-| `.github/workflows/release.yml` | `timeout-minutes 10` | Bounds the manual Windows package download, OCR setup and approval smoke test. |
+| `.github/workflows/release.yml` | `timeout-minutes 10` | Bound each Apple notarization wait and the manual Windows acceptance job. |
 | `scripts/release/windows-package-acceptance.py` | `timeout 8` | Bounds one OCR attempt against an isolated window screenshot. |
+| `scripts/release/windows-package-acceptance.py` | `MedianFilter(11)` | An 11-pixel neighborhood suppresses glyph strokes while retaining the dark fill of the compact primary controls on the Windows runner. |
 | `scripts/release/windows-package-acceptance.py` | `deadline 35` | Bounds the wait for a visible control during startup and approval. |
 | `scripts/release/windows-package-acceptance.py` | `timeout 15` | Bounds a packaged CLI request after the fixture has supplied its required UI input. |
 | `scripts/release/windows-package-acceptance.py` | `timeout 10` | Bounds the wait for the fixture desktop to exit after termination. |
@@ -321,7 +321,7 @@ script, which uses the runner's loopback and private temporary directory.
 ## Release assets and landing page
 
 The macOS release job allows 25 minutes for pinned Farview and desktop builds,
-artifact upload and the bounded Apple notarization step.
+artifact upload and separate Apple notarization waits for the app and DMG.
 
 | Setting | Value and source |
 | --- | --- |
@@ -329,7 +329,7 @@ artifact upload and the bounded Apple notarization step.
 | Linux web release | Binaryen 123 and esbuild 0.25.12, archive hashes in `scripts/release/web-tools.sh`. Keep Wasm optimization and JS minification consistent across runners. |
 | Farview Unix runtime | Pinned Farview's Node `v24.10.0`, Node ABI `137`, and micromamba `2.10.0-0`, with SHA-256 verification of micromamba and every exact Node and dependency package URL listed in `scripts/release/node-locks/`. The installation uses those verified local package files offline. macOS compiles the V8 platform, base and Abseil archives from the checksummed matching Node source with two jobs to limit compiler memory use. Those archives provide the platform functions hidden by the conda dylib. |
 | Farview Unix relocation prefix | `/nonexistent/droppass-prefix` keeps the temporary installation path out of bundled libraries. OpenSSL should see a missing config file (ENOENT) when the build environment is gone. |
-| Farview Windows toolchain | Visual Studio 2022 (version 17) and `amd64_win`, the exact pinned Farview release recipe. The compiler seed uses a 16 MiB linker stack and builds the host, app and agent with four jobs, following that recipe. |
+| Farview Windows toolchain | Visual Studio 2022 (version 17) and `amd64_win`. Reuse Droppass’s bootstrapped Pion compiler with the MSVC ABI and four build jobs for the host, app and agent. |
 | macOS identity | Bundle ID `ai.droppass.vault`, Developer ID team `D9AAN3VJK8`, and access group `D9AAN3VJK8.ai.droppass.vault`. The signing metadata checks the profile's authorized identifiers. V8 JIT entitlements apply only to the Farview host. |
 | Landing page layout | 1200 px maximum content width with legacy responsive thresholds of 768 px and 480 px. Typography, palette, terminal chrome, padding and column geometry follow the legacy website stylesheet. The Wasm host registers the bundled regular and bold monospace fonts as host faces 6 and 7. |
 | ASCII pointer and terminal effects | The legacy brush uses 8 × 14 px cells, 10 px monospace glyphs, radius 4, 0.93 decay, 0.018 visibility threshold, 0.12 exit damping and a 12 ms movement interval. Its intensity is 0.3 in the hero and 1.0 in the closing section. Terminal playback starts when 35% is visible, uses the original 400, 500 and 1000 ms steps and a 3000 ms loop pause, and renders the final state under reduced motion. The legacy scramble resolves one position per 30 ms, or three per 8 ms for card illustrations. The copy acknowledgement lasts 2 seconds. |

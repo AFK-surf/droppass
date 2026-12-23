@@ -36,7 +36,7 @@ pionc = Path(os.environ["PIONC"])
 
 # Resolve the exact Invar dependency before staging the SDK checked by its
 # manifest. Fetching through the dependency checkout keeps the pin authoritative.
-subprocess.run([pionc, "check", "apps/vault"], env=env, check=True)
+subprocess.run([pionc, "check", "apps/vault/desktop"], env=env, check=True)
 cache = Path(env["PION_CACHE_DIR"])
 fetch = next(cache.glob("git/checkouts/*/packages/host/tools/fetch-webview2.sh"), None)
 if fetch is None:

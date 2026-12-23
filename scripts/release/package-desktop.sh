@@ -51,7 +51,7 @@ SH
         chmod +x "$stage/cc"
         export CC="$stage/cc"
     fi
-    "${PIONC:-pionc}" build --release apps/vault -o "$dest/$binary"
+    "${PIONC:-pionc}" build --release apps/vault/desktop -o "$dest/$binary"
 )
 
 case "$platform" in
@@ -104,26 +104,29 @@ PLIST
         done < <(find "$resources/farview" -type f -print0)
         codesign "${signing[@]}" ${app_entitlements[@]+"${app_entitlements[@]}"} "$app"
         codesign --verify --deep --strict "$app"
+        if [[ "${DROPPASS_MAC_AD_HOC:-}" != 1 ]]; then
+            # The release workflow submits the app and its DMG separately.
+            signed="${DROPPASS_SIGNED_APP:?pass a staging path for the signed app}"
+            test ! -e "$signed"
+            mv "$app" "$signed"
+            bash "$FARVIEW_SOURCE/tools/mac_signing.sh" zip-app "$signed" "$signed.zip"
+            exit 0
+        fi
         archive="$mac_archive.dmg"
-        if [[ "${DROPPASS_MAC_AD_HOC:-}" == 1 ]]; then
-            mkdir "$stage/dmg"
-            mv "$app" "$stage/dmg/"
-            app="$stage/dmg/Droppass.app"
-            ln -s /Applications "$stage/dmg/Applications"
-            source "$FARVIEW_SOURCE/tools/hdiutil_retry.sh"
-            hdiutil_retry create -volname Droppass \
-                -srcfolder "$stage/dmg" -format UDZO "$output/$archive"
-        else
-            cp "$FARVIEW_SOURCE/tools/hdiutil_retry.sh" "$stage/"
-            sed 's/"Farview"/"Droppass"/; s/Farview.zip/Droppass.zip/g' \
-                "$FARVIEW_SOURCE/tools/mac_signing.sh" > "$stage/mac_signing.sh"
-            bash "$stage/mac_signing.sh" notarize "$app" "$output/$archive"
-        fi
-        if [[ "${DROPPASS_MAC_AD_HOC:-}" == 1 ]]; then
-            python3 "$root/scripts/release/archive.py" "$app" "$output/$mac_archive.app.zip"
-        else
-            ditto -c -k --sequesterRsrc --keepParent "$app" "$output/$mac_archive.app.zip"
-        fi
+        mkdir "$stage/dmg"
+        mv "$app" "$stage/dmg/"
+        app="$stage/dmg/Droppass.app"
+        ln -s /Applications "$stage/dmg/Applications"
+        source "$FARVIEW_SOURCE/tools/hdiutil_retry.sh"
+        # Normalize the HFS+ catalog before compression and the UDIF segment
+        # identifier afterwards. Only ad-hoc images go through this path.
+        raw="$stage/volume.dmg"
+        hdiutil_retry makehybrid -hfs -hfs-volume-name Droppass -o "$raw" "$stage/dmg"
+        python3 "$FARVIEW_SOURCE/tools/normalize_dmg.py" hfs "$raw"
+        hdiutil_retry convert "$raw" -ov -format UDZO -o "$output/$archive"
+        python3 "$FARVIEW_SOURCE/tools/normalize_dmg.py" udif "$output/$archive"
+        hdiutil_retry verify "$output/$archive"
+        python3 "$root/scripts/release/archive.py" "$app" "$output/$mac_archive.app.zip"
         ;;
     linux-x64)
         archive="droppass-desktop-$platform.tar.gz"

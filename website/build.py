@@ -29,12 +29,9 @@ def main():
     (out / "distribution.mjs").write_text(
         f"export const installBase = {json.dumps(base)};\nexport const macosAvailable = {json.dumps(macos)};\n"
     )
-    document = out / "index.html"
-    pattern = re.compile(r'<script type="module">(.*?)</script>', re.DOTALL)
-    html = document.read_text()
-    modules = pattern.findall(html)
-    if len(modules) != 1:
-        raise ValueError("Expected one generated Invar module")
+    sys.path.insert(0, str(source.parent / "scripts"))
+    from invar_boot import externalize_bootstrap
+
     fonts = (
         'for (const [face, path] of [[6, "./noto-mono.ttf"], [7, "./noto-mono-bold.ttf"]]) {\n'
         '  const font = await fetch(path);\n'
@@ -42,8 +39,9 @@ def main():
         '  await window.__mbhost.faceAddAsync(face, await font.arrayBuffer(), 0);\n'
         '}\n'
     )
-    (out / "boot.mjs").write_text('import "./platform.mjs";\n' + fonts + modules[0])
-    html = pattern.sub('<script type="module" src="./boot.mjs"></script>', html)
+    externalize_bootstrap(out, 'import "./platform.mjs";\n' + fonts)
+    document = out / "index.html"
+    html = document.read_text()
     html = html.replace('href="data:,"', 'href="./favicon.svg"', 1)
     description = (
         "Local-first keychain with optional encrypted sync and human-in-the-loop "
