@@ -591,7 +591,8 @@ fn prompt_touch_id(
   let vault = unlock_touch_id(world, dir, id)?
   state.with_lock(fn(session : Session) -> Result[Unit, String] {
     if session.runtime.generation != epoch { return Err("Vault changed during Touch ID unlock") }
-    installed_session(world, root, dir, session, vault, emit)
+    let send = fn(event : AppEvent) -> Unit { emit(event) }
+    installed_session(world, root, dir, session, vault, send)
   })
 }
 
@@ -1043,7 +1044,8 @@ fn install_synced_vault(
     if session.runtime.generation != epoch { return Err("The active vault changed during cloud setup") }
     let catalog = add_vault_descriptor(world, root, session.catalog, descriptor)?
     session.catalog = catalog
-    open_replacement_vault(world, root, local_vault_dir(root, descriptor), session, vault, emit)?
+    let send = fn(event : AppEvent) -> Unit { emit(event) }
+    open_replacement_vault(world, root, local_vault_dir(root, descriptor), session, vault, send)?
     prepare_touch_id(world, vault, emit)
     Ok(())
   })
@@ -1076,7 +1078,8 @@ fn delete_remote_active(
   sync_delete_remote(world, client)?
   state.with_lock(fn(session : Session) -> Result[Unit, String] {
     if session.runtime.generation != epoch { return Err("Cloud vault deleted. The local vault changed during deletion.") }
-    apply_command(world, root, session, .RemoveVault(confirmation), emit)
+    let send = fn(event : AppEvent) -> Unit { emit(event) }
+    apply_command(world, root, session, .RemoveVault(confirmation), send)
   })
 }
 
@@ -1108,7 +1111,8 @@ fn enable_active_sync(world : World, root : String, state : Mutex[Session], expe
   state.with_lock(fn(session : Session) -> Result[Unit, String] {
     if session.runtime.generation == epoch && session.runtime.current is Some(vault) {
       sync_attach_existing(world, dir, vault, client.base)?
-      emit_catalog(world, root, session.catalog, emit)
+      let send = fn(event : AppEvent) -> Unit { emit(event) }
+      emit_catalog(world, root, session.catalog, send)
       emit(.SyncStatus("SYNCING", ""))
       return Ok(())
     }
