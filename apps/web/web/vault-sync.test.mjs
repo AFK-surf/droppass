@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { approvalReplyFits, changedItems, sealLeaseReply, decodeBase64, encodeBase64, flushLeaseOutbox, leaseChangeSettled, monitorPorts, obsoleteBlobs, openApproval, pullVault, watchVault } from "./vault-sync.mjs";
+import { approvalReplyFits, changedItems, sealLeaseReply, decodeBase64, encodeBase64, flushLeaseOutbox, leaseChangeSettled, monitorPorts, obsoleteBlobs, openApproval, pullVault, queueItem, watchVault } from "./vault-sync.mjs";
 
 test("large uneven byte arrays round trip across chunk boundaries", () => {
   const bytes = Uint8Array.from({ length: 1048579 }, (_, i) => i);
@@ -233,4 +233,65 @@ test("only invalid approval packets trigger authenticated best-effort discard", 
   const forged = new Error("Could not authenticate the encrypted remote request");
   await assert.rejects(open(async () => { throw forged; }), e => e === forged);
   assert.deepEqual(calls, [[`/v1/vaults/${vault}/approvals/${id}/request`, "DELETE", "Bearer fixture"]]);
+});
+
+test("queueItem skips outbox and blob scans on pure creates while preserving update/delete paths", async () => {
+  const vault = "c".repeat(32);
+  const store = memoryStore([
+    [[vault, "sync", "clock"], bytes("10")],
+    [[vault, "sync", "cursor"], bytes("4")],
+    [[vault, "outbox", 1], bytes(JSON.stringify({ mutations: [] }))],
+  ]);
+  let outboxScans = 0;
+  let blobKeyScans = 0;
+  const countingStore = {
+    readEncryptedRecord: (db, key) => store.readEncryptedRecord(db, key),
+    listEncryptedRecords: (db, prefix) => {
+      if (prefix[1] === "outbox") outboxScans++;
+      return store.listEncryptedRecords(db, prefix);
+    },
+    listEncryptedKeys: (db, prefix) => {
+      if (prefix[1] === "blobs") blobKeyScans++;
+      return store.listEncryptedKeys(db, prefix);
+    },
+    commitEncryptedRecords: (db, changes) => store.commitEncryptedRecords(db, changes),
+  };
+  const seenRequests = [];
+  const useService = async (op, req) => {
+    assert.equal(op, "plan_indexed_outbox");
+    seenRequests.push(req);
+    const nextClock = Math.max(req.clock + 1, req.now);
+    return [
+      { key: [vault, "sync", "clock"], value: encodeBase64(bytes(String(nextClock))) },
+      { key: [vault, "outbox", nextClock], value: encodeBase64(bytes(JSON.stringify({ item: req.item, after: req.cursor, mutations: [] }))) },
+    ];
+  };
+
+  // Pure create loop (N = 50) must perform zero full outbox enumerations and zero blob key scans.
+  for (let i = 0; i < 50; i++) {
+    const itemId = i.toString(16).padStart(32, "0");
+    const changes = [{ key: [vault, "items", itemId], value: bytes("enc") }];
+    await queueItem(null, { id: vault, cloud: true }, itemId, changes, useService, ["blob-new"], {
+      isCreate: true, store: countingStore,
+    });
+    await countingStore.commitEncryptedRecords(null, changes);
+    assert.ok(changes.some(c => c.key[1] === "outbox"), "outbox mutation queued in same transaction");
+    assert.ok(changes.some(c => c.key[1] === "sync" && c.key[2] === "clock"), "clock updated in same transaction");
+  }
+  assert.equal(outboxScans, 0, "pure create path must not enumerate outbox");
+  assert.equal(blobKeyScans, 0, "pure create path must not enumerate existing blobs");
+  assert.equal(seenRequests[0].clock, 10);
+  assert.equal(seenRequests[0].cursor, 4);
+  assert.deepEqual(seenRequests[0].outbox, []);
+
+  // Update path (isCreate: false) still scans outbox and obsolete blobs.
+  const existingId = "0".repeat(32);
+  await countingStore.commitEncryptedRecords(null, [{ key: [vault, "blobs", existingId, "stale"], value: bytes("b") }]);
+  const updateChanges = [{ key: [vault, "items", existingId], value: bytes("enc-v2") }];
+  await queueItem(null, { id: vault, cloud: true }, existingId, updateChanges, useService, ["kept"], {
+    isCreate: false, store: countingStore,
+  });
+  assert.equal(outboxScans, 1, "update path enumerates outbox");
+  assert.equal(blobKeyScans, 1, "update path enumerates blobs");
+  assert.ok(updateChanges.some(c => c.key[1] === "blobs" && c.key[3] === "stale" && c.value === null), "obsolete blob removed");
 });

@@ -1,0 +1,120 @@
+import "droppass_core" as core
+
+fn fixture_draft(source_key : String, name : String, url : String, password : String) -> ImportedItem {
+  ImportedItem::{
+    source_key, name, url, auth_method: None, tags: ["Ops"], favorite: true,
+    fields: [
+      ImportedField::{ key: "username", label: "Username", kind: "string", value: .Text("lin@example.com") },
+      ImportedField::{ key: "password", label: "Password", kind: "password", value: .Text(password) },
+    ],
+  }
+}
+
+fn fixture_existing(
+  id : String, source_key : String, name : String, url : String, trashed : Bool,
+  include_password : Bool, password : String,
+) -> ImportExistingRecord {
+  let fields : Array[core::Field] = [
+    core::Field::{ wire_tail: None, key: "username", label: "Username", kind: "string", value: .Inline("lin@example.com"), preview: "" },
+  ]
+  let blobs : Map[String, Bytes] = Map::new()
+  if include_password {
+    fields.push(core::Field::{ wire_tail: None, key: "password", label: "Password", kind: "password", value: .BlobReference("blob-pw"), preview: "s3cr...pass" })
+    blobs.set("password", password.to_bytes())
+  }
+  append_import_origin(fields, Some(source_key))
+  let entry = core::SecretEntry::{
+    wire_tail: None, id, name, auth_method: None, fields, url, tags: ["Ops"],
+    favorite: true, trashed, created_at: 100L, updated_at: 100L,
+  }
+  ImportExistingRecord::{ entry, blob_values: blobs }
+}
+
+test "import_plan classifies missing password as Differs without leaking secrets, defaults unchecked, and third import is ExactMatch" {
+  let secret_pw = "s3cr3t-primary-pass-999"
+  let source = "1password:acct-1:vault-1:item-login"
+  let draft = fixture_draft(source, "Acme Portal", "https://user:url-secret@acme.example/login?token=leak-me", secret_pw)
+
+  // Existing item imported before PR #47: missing the primary password field.
+  let legacy = fixture_existing("old-id", source, "Acme Portal", "https://user:url-secret@acme.example/login?token=leak-me", false, false, "")
+  let candidates : Map[String, Array[ImportExistingRecord]] = Map::new()
+  candidates.set(source, [legacy])
+
+  let plan = plan_import("export.1pux", 1, 1, 0, 0, [draft], candidates)
+  let selected : Map[String, Bool] = Map::new()
+  let review = plan.review(selected)
+  debug_assert(review.new_count == 0, "not a brand new item")
+  debug_assert(review.exact_match_count == 0, "missing password is not exact match")
+  debug_assert(review.in_trash_count == 0, "not in trash")
+  debug_assert(review.differs.length() == 1, "one differing item")
+  let diff = review.differs[0]
+  debug_assert(diff.source_key == source, "diff carries source key")
+  debug_assert(diff.selected == false, "diff is unchecked by default")
+  debug_assert(diff.safe_site == "acme.example", "safe_site strips userinfo, path and query")
+  debug_assert(diff.diff_fields.length() == 1 && diff.diff_fields[0] == "Password", "lists only differing field name")
+  // Verify no secret plaintext appears anywhere in the UI DTO.
+  debug_assert(!diff.safe_site.contains("url-secret") && !diff.safe_site.contains("leak-me"), "no URL secrets in DTO")
+  for field_name in diff.diff_fields {
+    debug_assert(!field_name.contains(secret_pw), "no password plaintext in DTO")
+  }
+  debug_assert(!plan.should_import(0, selected), "default unchecked skips differing item")
+
+  // Explicit opt-in selects the recovery copy.
+  selected.set(source, true)
+  debug_assert(plan.should_import(0, selected), "checked differing item is imported as recovery copy")
+  debug_assert(plan.review(selected).differs[0].selected == true, "review reflects selection")
+
+  // Third import sees both the legacy item and the complete recovery copy -> ExactMatch, no third copy.
+  let recovered = fixture_existing("new-copy-id", source, "Acme Portal", "https://user:url-secret@acme.example/login?token=leak-me", false, true, secret_pw)
+  let both : Map[String, Array[ImportExistingRecord]] = Map::new()
+  both.set(source, [legacy, recovered])
+  let third_plan = plan_import("export.1pux", 1, 1, 0, 0, [draft], both)
+  let third_review = third_plan.review(Map::new())
+  debug_assert(third_review.exact_match_count == 1, "complete copy makes repeat import ExactMatch")
+  debug_assert(third_review.differs.is_empty(), "no differs on third import")
+  debug_assert(!third_plan.should_import(0, selected), "ExactMatch never imports a third copy")
+}
+
+test "import_plan keeps Trash items skipped and validates candidate snapshots" {
+  let source_trash = "1password:acct-1:vault-1:item-trash"
+  let source_new = "1password:acct-1:vault-1:item-new"
+  let draft_trash = fixture_draft(source_trash, "Trashed Portal", "https://trash.example", "trash-pass")
+  let draft_new = fixture_draft(source_new, "Fresh Portal", "https://fresh.example", "fresh-pass")
+
+  let trashed = fixture_existing("trash-id", source_trash, "Trashed Portal", "https://trash.example", true, false, "")
+  let candidates : Map[String, Array[ImportExistingRecord]] = Map::new()
+  candidates.set(source_trash, [trashed])
+
+  let plan = plan_import("export.1pux", 1, 1, 0, 0, [draft_trash, draft_new], candidates)
+  let sel : Map[String, Bool] = Map::new()
+  sel.set(source_trash, true)
+  let review = plan.review(sel)
+  debug_assert(review.in_trash_count == 1, "trashed item counted as InTrash")
+  debug_assert(review.new_count == 1, "unmatched item counted as NewItem")
+  debug_assert(!plan.should_import(0, sel), "InTrash item is never auto-restored even if key is set")
+  debug_assert(plan.should_import(1, sel), "NewItem is imported by default")
+
+  // Needed blobs excludes trashed entries and unmatched entries.
+  let entry_index = one_password_source_index([trashed.entry])
+  let needed = import_needed_blobs([draft_trash, draft_new], entry_index)
+  debug_assert(needed.is_empty(), "trashed candidate blobs are not decrypted")
+
+  // Snapshot validation catches edits, additions, removals, and vault switches.
+  let snap_entries : Map[String, String] = Map::new()
+  snap_entries.set("trash-id", "digest-v1")
+  let snapshot = ImportSnapshot::{ vault_id: "vault-a", entries: snap_entries }
+
+  let same : Map[String, String] = Map::new()
+  same.set("trash-id", "digest-v1")
+  debug_assert(import_snapshot_matches(snapshot, "vault-a", same), "matching snapshot accepted")
+  debug_assert(!import_snapshot_matches(snapshot, "vault-b", same), "different vault rejected")
+
+  let mutated : Map[String, String] = Map::new()
+  mutated.set("trash-id", "digest-v2")
+  debug_assert(!import_snapshot_matches(snapshot, "vault-a", mutated), "edited entry rejected")
+
+  let extra : Map[String, String] = Map::new()
+  extra.set("trash-id", "digest-v1")
+  extra.set("other-id", "digest-x")
+  debug_assert(!import_snapshot_matches(snapshot, "vault-a", extra), "added entry rejected")
+}

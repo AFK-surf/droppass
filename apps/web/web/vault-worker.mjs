@@ -307,17 +307,39 @@ async function updateItem(db, command) {
   // Favorites and restores leave content unchanged; every other edit ends
   // the item's leases so an offline CLI cannot keep reading old values.
   const unchanged = command.kind === "favorite" || (command.kind === "trash" && !command.value);
-  await commitItem(db, session, id, result, command.id && !unchanged ? await forgetItemLeases(db, [id]) : []);
+  await commitItem(db, session, id, result, command.id && !unchanged ? await forgetItemLeases(db, [id]) : [], { isCreate: !command.id });
 }
 
-async function commitItem(db, session, id, result, extra = []) {
+async function commitItem(db, session, id, result, extra = [], { isCreate = false } = {}) {
   const changes = [{ key: [session.id, "items", id], value: decodeBase64(result.ciphertext) }];
   for (const blob of result.blobs) changes.push({
     key: [session.id, "blobs", id, blob.id], value: decodeBase64(blob.ciphertext),
   });
   if (result.activity) changes.push(await activityMutation(id, result.activity));
-  await queueItem(db, session, id, changes, useService, result.references);
+  await queueItem(db, session, id, changes, useService, result.references, { isCreate });
   await commitEncryptedRecords(db, [...changes, ...extra]);
+}
+
+async function previewImport(db, command) {
+  const processImport = (kind, params = {}) => useService("vault_one_password_import", { kind, owner: command.owner, ...params });
+  if (command.action === "select") {
+    return { import_status: await processImport("select", { source_key: command.source_key, selected: Boolean(command.selected) }) };
+  }
+  const session = currentSession();
+  const rows = await listEncryptedRecords(db, [session.id, "items"]);
+  let reply = await processImport("preview", {
+    name: command.name, archive: command.archive,
+    entries: rows.map(([key, value]) => ({ id: key[2], ciphertext: encodeBase64(value) })),
+  });
+  if (reply.kind === "need-blobs") {
+    const blobs = [];
+    for (const spec of reply.blobs) {
+      const raw = await readEncryptedRecord(db, [session.id, "blobs", spec.item, spec.blob]);
+      if (raw) blobs.push({ ...spec, ciphertext: encodeBase64(raw) });
+    }
+    reply = await processImport("preview-blobs", { blobs });
+  }
+  return { import_status: reply };
 }
 
 async function runImport(db, owner, onProgress) {
@@ -336,7 +358,7 @@ async function runImport(db, owner, onProgress) {
         id, now: now(), nonce: nonce(),
         fields: Array.from({ length: effect.fields }, () => ({ blob: randomHex(16), nonce: nonce() })),
       });
-      await commitItem(db, session, id, result);
+      await commitItem(db, session, id, result, [], { isCreate: true });
       success = true;
     } catch {
       // Return the storage outcome to the Pion import iterator, which owns duplicate tracking and the summary.
@@ -767,7 +789,7 @@ async function handle(command, onProgress) {
       await deleteItem(db, command.id);
       break;
     case "import-preview":
-      return { import_status: await useService("vault_one_password_import", { ...command, kind: "preview" }) };
+      return previewImport(db, command);
     case "import-apply":
       return runImport(db, command.owner, onProgress);
     case "import-discard":
