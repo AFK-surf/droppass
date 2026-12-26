@@ -12,6 +12,49 @@ fn add_modal_max_height(window_height : Double, compact : Bool) -> Double {
   if compact { window_height - 24.0 } else { min_d(720.0, window_height - 48.0) }
 }
 
+// The tag field lists tags split by commas. A tag holding a comma, a double quote or edge spaces is shown in double
+// quotes with each inner quote doubled, so reading the field back gives the same tags; plain tags read as typed.
+fn tag_text(tags : ImmArray[String]) -> String {
+  let parts : Array[String] = []
+  for tag in tags {
+    parts.push(if tag.contains(",") || tag.contains("\"") || tag.trim() != tag { "\"" + tag.replace("\"", "\"\"") + "\"" } else { tag })
+  }
+  parts.join(", ")
+}
+
+fn parse_tag_text(text : String) -> ImmArray[String] {
+  let labels : Array[String] = []
+  let keep = fn(value : String) -> Unit { if value != "" && !labels.contains(value) { labels.push(value) } }
+  let n = text.length()
+  let mut i = 0
+  while i < n {
+    while i < n && text.slice(i, i + 1).trim() == "" { i += 1 }
+    if i < n && text.slice(i, i + 1) == "\"" {
+      let mut value = ""
+      let mut start = i + 1
+      let mut j = start
+      let mut closed = false
+      while j < n && !closed {
+        if text.slice(j, j + 1) == "\"" {
+          value = value + text.slice(start, j)
+          if j + 1 < n && text.slice(j + 1, j + 2) == "\"" { value = value + "\""; j += 2; start = j } else { closed = true; j += 1 }
+        } else { j += 1 }
+      }
+      if !closed { value = value + text.slice(start, n) }
+      let mut end = j
+      while end < n && text.slice(end, end + 1) != "," { end += 1 }
+      keep(value + text.slice(j, end).trim())
+      i = end + 1
+    } else {
+      let mut end = i
+      while end < n && text.slice(end, end + 1) != "," { end += 1 }
+      keep(text.slice(i, end).trim())
+      i = end + 1
+    }
+  }
+  labels.to_imm()
+}
+
 #render_thread
 fn editor(
   parent : view::View, worker : ui::Worker[AppCommand, AppEvent], editing : signals::Signal[Bool],
@@ -47,7 +90,7 @@ fn editor(
   if item is Some(current) {
     entry.set(current.name)
     url.set(current.url)
-    tags.set(current.tags.to_array().join(", "))
+    tags.set(tag_text(current.tags))
     for field in current.fields { add(field.key, field.kind, field.label, field.value.unwrap_or("")) }
   }
   let clear_values = fn() -> Unit {
@@ -116,10 +159,10 @@ fn editor(
         }
       }
     }
-    let mut labels : Array[String] = []
-    for part in tags.text().split(",") {
-      let value = part.trim()
-      if value != "" && !labels.contains(value) { labels.push(value) }
+    // An untouched tag field returns the item's tags exactly as stored.
+    let labels = match item {
+      Some(current) if tags.text() == tag_text(current.tags) => current.tags
+      _ => parse_tag_text(tags.text())
     }
     let auth_method = match template.untracked() {
       "custom" => Some("generic-manual")
@@ -128,7 +171,7 @@ fn editor(
       "edit" if selected_method.untracked() != "" => Some(selected_method.untracked())
       _ => None
     }
-    let draft = ItemDraft::{ auth_method, name: entry.text(), url: url.text(), tags: labels.to_imm(), fields: values.to_imm() }
+    let draft = ItemDraft::{ auth_method, name: entry.text(), url: url.text(), tags: labels, fields: values.to_imm() }
     if requested is Some((id, _, _)) {
       let _ = worker.send(.SaveRequested(id, draft))
       return
