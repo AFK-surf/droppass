@@ -233,6 +233,54 @@ test "lease erasures commit with item changes and pulled snapshots" (world : Wor
   if result is Err(error) { panic(error) }
 }
 
+fn lease_ids(records : Array[core::AuthorizationRecord]) -> Array[Option[String]] {
+  let ids : Array[Option[String]] = []
+  for record in records { ids.push(record.lease_id) }
+  ids
+}
+
+fn refused_lease_fixture(world : World, root : String) -> Result[Unit, String] {
+  guard core::import_vault_keys(Bytes::new(core::VAULT_KEY_BUNDLE_BYTES)) is Ok(keys) else { panic("keys") }
+  let vault = UnlockedVault::{ id: random_id(world)?, keys }
+  let draft = ItemDraft::{ name: "fixture", url: "", tags: [], auth_method: None, fields: [
+    FieldDraft::{ key: "password", kind: "password", label: "Password", value: .Text("password") },
+  ] }
+  let item = save_item(world, root, vault, draft, None)?
+  let old = "0123456789abcdef0123456789abcdef"
+  let new = "fedcba9876543210fedcba9876543210"
+  save_grants(world, root, vault, [lease_record(item.id, [], old)])?
+  guard lease_candidate(world, root, lease_record(item.id, [], old), item, .Metadata("fixture", false), 1L)? is Some(candidate) else {
+    return Err("lease")
+  }
+  let session = Session::{ answers: Mutex::new(service::ApprovalInbox::new()), catalog: VaultCatalog::{ active: "", vaults: [] },
+    settings: desktop_defaults(), runtime: service::VaultSession::new(), access: load_grants(world, root, vault)?, capture: None,
+    capture_generation: 0L, capture_cancel: -1, pending_import: None, leases: Map::new(), lease_changes: false }
+
+  with_db(world, root, fn(db : Ptr) {
+    control(db, "CREATE TEMP TRIGGER refuse BEFORE INSERT ON records WHEN NEW.id='grants' BEGIN SELECT RAISE(ABORT,'refused'); END")
+  })?
+  debug_assert(record_lease(world, root, vault, session, candidate, new).is_err(), "the grants cannot be written")
+  debug_assert(lease_ids(load_grants(world, root, vault)?) == [Some(old)], "the stored grant keeps its lease")
+  debug_assert(lease_ids(session.access) == [Some(old)], "the session keeps the stored grant")
+  debug_assert(queued_lease_ops(world, root)?.is_empty(), "the old lease is not erased")
+
+  with_db(world, root, fn(db : Ptr) { control(db, "DROP TRIGGER refuse") })?
+  debug_assert(record_lease(world, root, vault, session, candidate, new)?, "the grant takes the lease")
+  debug_assert(lease_ids(load_grants(world, root, vault)?) == [Some(new)] && lease_ids(session.access) == [Some(new)],
+    "stored and in session")
+  debug_assert(queued_lease_ops(world, root)? == [old], "the replaced lease is erased")
+  Ok(())
+}
+
+test "a lease that cannot be recorded leaves the stored and unlocked grants as they were" (world : World) {
+  guard fs::create_temp_dir(world, "", "dp-*") is Ok(root) else { panic("temp") }
+  guard fs::canonicalize(world, root) is Ok(root) else { panic("path") }
+  let result = refused_lease_fixture(world, root)
+  flush_db()
+  let _ = fs::remove_all(world, root)
+  if result is Err(error) { panic(error) }
+}
+
 test "lease change retries back off and wake the sync stream when due" {
   let retry = LeaseRetry::new()
   debug_assert(retry.wait_ms(0L, 30000) == 30000, "nothing pending waits for the heartbeat")
@@ -273,12 +321,11 @@ test "queued lease erasures go out when the event stream is refused" (world : Wo
   let lease = "0123456789abcdef0123456789abcdef"
   guard with_db(world, root, fn(db : Ptr) { insert_record(db, "sync", "server", server.to_bytes()) }) is Ok(_) &&
     queue_lease_deletion(world, root, lease) is Ok(_) else { panic("fixture") }
-  let runtime : service::VaultSession[UnlockedVault] = service::VaultSession::new()
-  runtime.install(vault, clock_monotonic_us())
   let state = Mutex::new(Session::{ answers: Mutex::new(service::ApprovalInbox::new()),
     catalog: VaultCatalog::{ active: id, vaults: [LocalVault::{ id, name: "fixture", legacy_dir: true }] },
-    settings: desktop_defaults(), runtime, access: [], capture: None, capture_generation: 0L, capture_cancel: -1,
+    settings: desktop_defaults(), runtime: service::VaultSession::new(), access: [], capture: None, capture_generation: 0L, capture_cancel: -1,
     pending_import: None, leases: Map::new(), lease_changes: false })
+  state.with_lock(fn(session : Session) { session.runtime.install(vault, clock_monotonic_us()) })
   let (_worker, raw) : (ui::Worker[AppCommand, AppEvent], ui::WorkerCtx[AppCommand, AppEvent]) = ui::Worker::pair()
   let wake : Channel[Unit] = Channel::new()
   let approvals : Channel[(ActiveSync, String)] = Channel::new()

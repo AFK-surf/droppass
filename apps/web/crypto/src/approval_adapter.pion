@@ -33,12 +33,17 @@ fn browser_approval_minutes() -> Int {
 }
 
 struct BrowserApproval {
-  payload : json::JsonValue
+  // JSON text: an entry crosses the lock, a `JsonValue` may not.
+  payload : String
   expires : Int64
-  event : json::JsonValue
+  event : Option[String]
 }
 
 let browser_approvals : Mutex[service::ApprovalInbox[BrowserApproval]] = Mutex::new(service::ApprovalInbox::new())
+
+fn stored_json(body : String) -> Result[json::JsonValue, String] {
+  match json::parse(body) { Ok(value) => Ok(value); Err(_) => Err("Invalid stored approval") }
+}
 
 fn approval_inbox_reply(
   inbox : service::ApprovalInbox[BrowserApproval], request : json::JsonValue,
@@ -54,7 +59,7 @@ fn approval_inbox_reply(
       let now = service::sync_int(property(request, "now"))?
       let events : Array[json::JsonValue] = []
       for approval in inbox.values() {
-        if approval.expires > now && approval.event is .JObj(_) { events.push(approval.event) }
+        if approval.expires > now && approval.event is Some(event) { events.push(stored_json(event)?) }
       }
       Ok(.JArr(events))
     }
@@ -74,11 +79,12 @@ fn approval_inbox_reply(
       let now = service::sync_int(property(request, "now"))?
       match inbox.take(id) {
         Some(approval) if approval.expires > now => {
-          let signed = property(approval.payload, "signed")
+          let payload = stored_json(approval.payload)?
+          let signed = property(payload, "signed")
           let read_records = json::as_bool(property(request, "allow")).unwrap_or(false) &&
             json::as_bool(property(signed, "read_records")).unwrap_or(false)
           Ok(.JObj([
-            json::field("payload", approval.payload), json::field("read_records", .JBool(read_records)),
+            json::field("payload", payload), json::field("read_records", .JBool(read_records)),
           ]))
         }
         _ => Ok(.JNull),
@@ -191,7 +197,8 @@ fn browser_approval_dispatch(vault : String, keys : core::VaultKeys, request : j
       json::field("selected", .JArr(selected)),
     ]), reuse)
   }
-  let value = BrowserApproval::{ payload, expires, event }
+  let kept = if event is .JObj(_) { Some(json::stringify(event)) } else { None }
+  let value = BrowserApproval::{ payload: json::stringify(payload), expires, event: kept }
   if !browser_approvals.with_lock(fn(inbox : service::ApprovalInbox[BrowserApproval]) { inbox.offer(id, value) }) {
     return Ok(.JNull)
   }

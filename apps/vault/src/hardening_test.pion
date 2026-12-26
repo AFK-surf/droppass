@@ -87,10 +87,10 @@ test "hardening lock wakes local approval and finishes prompt" (world : World) {
   guard fs::create_temp_dir(world, "", "dp-*") is Ok(root) else { panic("temp") }
   guard ipc::listen_local(world, root) is Ok(listener) && ipc::connect_local(world, root) is Ok(client) &&
     ipc::accept_local(world, listener) is Some(server) else { panic("IPC") }
-  let answers : Mutex[service::ApprovalInbox[DecisionMailbox]] = Mutex::new(service::ApprovalInbox::new())
-  let state = Mutex::new(Session::{ answers, catalog: VaultCatalog::{ active: "", vaults: [] },
+  let state = Mutex::new(Session::{ answers: Mutex::new(service::ApprovalInbox::new()), catalog: VaultCatalog::{ active: "", vaults: [] },
     settings: desktop_defaults(), runtime: service::VaultSession::new(), access: [], capture: None,
     capture_generation: 0L, capture_cancel: -1, pending_import: None, leases: Map::new(), lease_changes: false })
+  let answers = state.with_lock(fn(session : Session) { session.answers })
   let (worker, raw) : (ui::Worker[AppCommand, AppEvent], ui::WorkerCtx[AppCommand, AppEvent]) = ui::Worker::pair()
   let notify : Channel[Unit] = Channel::new()
   let events = AppEvents::{ ctx: raw, notify: Some(notify) }
@@ -144,11 +144,11 @@ test "hardening discard only unauthentic remote packets from the current unlocke
   guard fs::canonicalize(world, root) is Ok(root) else { panic("canonical temp path") }
   let (id, seed) = match vault_signing_identity(world) { Ok(pair) => pair; Err(error) => panic(error) }
   let vault = match create_vault(world, root, id, seed, "fixture") { Ok(value) => value; Err(error) => panic(error) }
-  let answers : Mutex[service::ApprovalInbox[DecisionMailbox]] = Mutex::new(service::ApprovalInbox::new())
   let runtime : service::VaultSession[UnlockedVault] = service::VaultSession::new()
-  let state = Mutex::new(Session::{ answers, catalog: VaultCatalog::{ active: "", vaults: [] },
-    settings: desktop_defaults(), runtime, access: [], capture: None,
+  let state = Mutex::new(Session::{ answers: Mutex::new(service::ApprovalInbox::new()), catalog: VaultCatalog::{ active: "", vaults: [] },
+    settings: desktop_defaults(), runtime: move runtime, access: [], capture: None,
     capture_generation: 0L, capture_cancel: -1, pending_import: None, leases: Map::new(), lease_changes: false })
+  let answers = state.with_lock(fn(session : Session) { session.answers })
   let (worker, raw) : (ui::Worker[AppCommand, AppEvent], ui::WorkerCtx[AppCommand, AppEvent]) = ui::Worker::pair()
   let events = AppEvents::{ ctx: raw, notify: None }
   let client = SyncClient::{ base: "", vault: id, bearer: "fixture" }

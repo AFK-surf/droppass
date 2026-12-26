@@ -10,11 +10,14 @@ struct BrowserVault {
   mut sync_error : String
 }
 
-struct BrowserVaultStaging {
-  mut candidate : Option[BrowserVault]
+// A vault opened but not yet installed. Immutable, so it can leave its lock.
+struct StagedVault {
+  id : String
+  keys : core::VaultKeys
+  bearer : String
 }
 
-let staged_vault : Mutex[BrowserVaultStaging] = Mutex::new(BrowserVaultStaging::{ candidate: None })
+let staged_vault : Mutex[Option[StagedVault]] = Mutex::new(None)
 let active_vault : Mutex[service::VaultSession[BrowserVault]] = Mutex::new(service::VaultSession::new())
 
 fn with_active_vault(run : (String, core::VaultKeys) -> Result[Bytes, String]) -> Result[Bytes, String] {
@@ -82,8 +85,7 @@ fn activate_vault(id : String, keys : core::VaultKeys) -> Result[Bytes, String] 
     Ok(bytes) => bytes
     Err(_) => return Err("Could not derive the vault synchronization credential")
   }
-  let vault = BrowserVault::{ id, keys, bearer: base64::encode(bearer), cloud: false, sync_error: "" }
-  staged_vault.with_lock(fn(staging : BrowserVaultStaging) { staging.candidate = Some(vault) })
+  staged_vault.set(Some(StagedVault::{ id, keys, bearer: base64::encode(bearer) }))
   let credential = id.to_bytes().concat(bearer)
   core::zero_bytes(bearer)
   Ok(credential)
@@ -122,7 +124,7 @@ pub extern "C" fn connect_vault(input : Ptr, size : Int) -> Ptr = "connect_vault
 }
 
 pub extern "C" fn discard_staged_vault() -> Unit = "discard_staged_vault" {
-  staged_vault.with_lock(fn(staging : BrowserVaultStaging) { staging.candidate = None })
+  staged_vault.set(None)
 }
 
 pub extern "C" fn lock_vault() -> Unit = "lock_vault" {

@@ -2,13 +2,12 @@ import "droppass_vault_service" as service
 import "json"
 
 fn commit_browser_vault(session : service::VaultSession[BrowserVault], request : json::JsonValue) -> Result[Unit, String] {
-  staged_vault.with_lock(fn(staging : BrowserVaultStaging) -> Result[Unit, String] {
-    guard staging.candidate is Some(vault) else { return Err("No vault is ready to install") }
-    staging.candidate = None
-    vault.cloud = json::as_bool(property(request, "cloud")).unwrap_or(false)
-    session.install(vault, 0L)
-    Ok(())
-  })
+  let staged = staged_vault.lock()
+  staged_vault.unlock(None)
+  guard staged is Some(vault) else { return Err("No vault is ready to install") }
+  let cloud = json::as_bool(property(request, "cloud")).unwrap_or(false)
+  session.install(BrowserVault::{ id: vault.id, keys: vault.keys, bearer: vault.bearer, cloud, sync_error: "" }, 0L)
+  Ok(())
 }
 
 fn browser_session(session : service::VaultSession[BrowserVault], request : json::JsonValue) -> Result[Bytes, String] {

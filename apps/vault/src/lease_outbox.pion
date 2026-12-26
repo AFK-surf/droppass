@@ -155,6 +155,24 @@ fn stored_item_record(world : World, dir : String, item : String) -> Result[Opti
   })
 }
 
+// Records a published lease on its grant, on disk and then in the session.
+// Returns whether the grant still wanted it. On an error neither changed.
+fn record_lease(
+  world : World, dir : String, vault : UnlockedVault, session : Session, candidate : LeaseCandidate, lease_id : String,
+) -> Result[Bool, String] {
+  // The item may have changed while the half was published. The bundle
+  // would then hold content the vault no longer has: erase it instead.
+  if !lease_still_current(world, dir, candidate)? {
+    queue_lease_deletion(world, dir, lease_id)?
+    return Ok(false)
+  }
+  let (updated, ops, attached) = vault_service::attach_lease(session.access, candidate.record, candidate.agent,
+    candidate.access_scope, candidate.expires_at, lease_id, candidate.item_name)
+  save_grants(world, dir, vault, updated, leases=ops)?
+  session.access = updated
+  Ok(attached)
+}
+
 // Issues a two-of-two lease for an approved remote read. The server half
 // is published first. The CLI only receives a bundle whose lease is recorded
 // on the authorizing grant. Every failure path queues deletion of a half
@@ -211,17 +229,7 @@ fn issue_remote_lease(
   }
   let recorded = state.with_lock(fn(session : Session) -> Result[Bool, String] {
     let vault = sync_epoch(session, target)?
-    // The item may have changed while the half was published. The bundle
-    // would then hold content the vault no longer has: erase it instead.
-    if !lease_still_current(world, target.dir, candidate)? {
-      queue_lease_deletion(world, target.dir, lease_id)?
-      return Ok(false)
-    }
-    let (updated, ops, attached) = vault_service::attach_lease(session.access, candidate.record, candidate.agent,
-      candidate.access_scope, candidate.expires_at, lease_id, candidate.item_name)
-    save_grants(world, target.dir, vault, updated, leases=ops)?
-    session.access = updated
-    Ok(attached)
+    record_lease(world, target.dir, vault, session, candidate, lease_id)
   })
   let wire = match recorded {
     Ok(true) => match core::encode_lease_bundle(bundle) { Ok(bytes) => Some(bytes); Err(_) => None }

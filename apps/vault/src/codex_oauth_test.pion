@@ -72,24 +72,28 @@ test "Codex loopback listener rejects wrong state then accepts the active callba
 test "Codex connects through a browser callback and reads usage from the local issuer" (world : World) {
   if env_get(world, "DROPPASS_CODEX_TEST_ISSUER") is Some(issuer) {
     scope(world, fn(s : Scope) -> Unit {
-      let launch = fn(link : String) -> Result[Unit, String] {
+      let links : Channel[String] = Channel::new(1)
+      spawn(s, fn() -> Unit {
+        guard links.recv() is Some(link) else { return }
         let params = url::QueryParams::parse(link.split("?")[1])
         let redirect = params.get("redirect_uri").unwrap_or("")
         let state = params.get("state").unwrap_or("")
-        spawn(s, fn() -> Unit {
-          let callback = fetch::request("GET", redirect + "?state=" + state + "&code=fixture-code")
-          fetch::allow_http(callback)
-          match fetch::send(world, callback) {
-            Ok(response) => debug_assert(response.status == 200, "loopback accepts the issuer redirect")
-            Err(_) => panic("could not reach the callback")
-          }
-        })
+        let callback = fetch::request("GET", redirect + "?state=" + state + "&code=fixture-code")
+        fetch::allow_http(callback)
+        match fetch::send(world, callback) {
+          Ok(response) => debug_assert(response.status == 200, "loopback accepts the issuer redirect")
+          Err(_) => panic("could not reach the callback")
+        }
+      })
+      let launch = fn(link : String) -> Result[Unit, String] {
+        let _ = links.send(link)
         Ok(())
       }
       let tokens = match codex_connect(world, issuer, "fixture-client", 0, 5000, launch) {
         Ok(value) => value
         Err(message) => panic(message)
       }
+      links.close()
       let refreshed = match codex_refresh(world, issuer, "fixture-client", tokens.refresh) {
         Ok(value) => value
         Err(message) => panic(message)
@@ -108,7 +112,6 @@ test "Codex connects through a browser callback and reads usage from the local i
     })
   }
 }
-
 
 fn verify_codex_refresh_persistence(
   world : World, path : String, initial : CodexTokens, renewed : CodexTokens, usage : CodexUsage,

@@ -328,11 +328,12 @@ fn exercise_vault(
   debug_assert(dismissed_status == 1, "a cancelled add returns the user-denied exit code")
 }
 
-fn verify_idle_lock(world : World, catalog : VaultCatalog, vault : UnlockedVault) -> Unit {
+fn verify_idle_lock(world : World, root : String, vault : UnlockedVault) -> Result[Unit, String] {
+  let catalog = load_catalog(world, root)?
   let settings = desktop_defaults()
   let idle_us = settings.auto_lock_minutes.to_int64() * SECONDS_PER_MINUTE * 1000000L
   let state = Mutex::new(Session::{ answers: Mutex::new(vault_service::ApprovalInbox::new()),
-    catalog, settings, runtime: vault_service::VaultSession::{ current: Some(vault), generation: 0L, idle_generation: 0L,
+    catalog: move catalog, settings, runtime: vault_service::VaultSession::{ current: Some(vault), generation: 0L, idle_generation: 0L,
       last_activity_us: clock_monotonic_us() - idle_us }, access: [], capture: None, capture_generation: 0L, capture_cancel: -1, pending_import: None,
     leases: Map::new(), lease_changes: false,
   })
@@ -344,6 +345,7 @@ fn verify_idle_lock(world : World, catalog : VaultCatalog, vault : UnlockedVault
     debug_assert(session.runtime.current.is_none() && session.runtime.generation == 1L, "Elapsed idle timeout clears keys and invalidates approvals")
   })
   worker.close()
+  Ok(())
 }
 
 fn attachment_round_trip(world : World, root : String) -> Result[Unit, String] {
@@ -357,7 +359,7 @@ fn attachment_round_trip(world : World, root : String) -> Result[Unit, String] {
   }
   let dir = local_vault_dir(root, descriptor)
   let vault = unlock_vault(world, dir, "example-vault-password")?
-  verify_idle_lock(world, catalog, vault)
+  verify_idle_lock(world, root, vault)?
   let payload = Bytes::new(3)
   payload[1] = 255 as Byte
   let entry = save_item(world, dir, vault, ItemDraft::{
