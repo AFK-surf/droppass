@@ -3,10 +3,50 @@ import { randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
+import { crc32 } from "node:zlib";
 
 const text = new TextDecoder();
 const nonce = () => randomBytes(12).toString("base64");
 const identifier = () => randomBytes(16).toString("hex");
+
+function buildStoredZip(entries) {
+  const localParts = [];
+  const centralParts = [];
+  let offset = 0;
+  for (const [name, raw] of entries) {
+    const nameBytes = Buffer.from(name);
+    const data = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+    const crc = crc32(data) >>> 0;
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(data.length, 18);
+    local.writeUInt32LE(data.length, 22);
+    local.writeUInt16LE(nameBytes.length, 26);
+    localParts.push(local, nameBytes, data);
+
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt32LE(crc, 16);
+    central.writeUInt32LE(data.length, 20);
+    central.writeUInt32LE(data.length, 24);
+    central.writeUInt16LE(nameBytes.length, 28);
+    central.writeUInt32LE(offset, 42);
+    centralParts.push(central, nameBytes);
+    offset += local.length + nameBytes.length + data.length;
+  }
+  const centralSize = centralParts.reduce((sum, part) => sum + part.length, 0);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(centralSize, 12);
+  eocd.writeUInt32LE(offset, 16);
+  return Buffer.concat([...localParts, ...centralParts, eocd]);
+}
 
 // Exercise the worker's plugin ABI, including ownership of the two buffers.
 function invokeWasm(wasm, operation, payload) {
@@ -117,6 +157,108 @@ test("Web Crypto plugin opens encrypted records, plans replay and resets shared 
     assert.equal(listed.length, 1);
     assert.deepEqual(revoked.leases, [{ id: lease, op: "delete" }]);
     assert.deepEqual(revoked.authorizations, []);
+  });
+
+  await t.test("vault_one_password_import previews, seals, stores and reads credentials, whitespace, fail-closed objects and attachments", () => {
+    const topAttachment = Buffer.from([0x00, 0xff, 0x2a, 0x0a]);
+    const secAttachment = Buffer.from([0x0d, 0x25, 0x63, 0xc8]);
+    const manifest = JSON.stringify({
+      accounts: [{
+        attrs: { uuid: "acct-wasm" },
+        vaults: [{
+          attrs: { uuid: "vault-wasm" },
+          items: [
+            { uuid: "archived-wasm", state: "archived", overview: { title: "Archived" } },
+            {
+              uuid: "active-wasm",
+              categoryUuid: "001",
+              favIndex: 1,
+              overview: { title: "Wasm Acme", url: "https://acme.example", tags: ["Ops"] },
+              file: { path: "files/top-wasm___receipt.bin", attrs: { documentId: "top-wasm", fileName: "receipt.bin" } },
+              details: {
+                notesPlain: "  line one\n\tline two\n",
+                loginFields: [
+                  { designation: "username", fieldType: "T", value: "lin@example.com" },
+                  { designation: "password", fieldType: "P", value: "  s3cr3t-pass  " },
+                  { designation: "", fieldType: "P", value: "   " },
+                ],
+                sections: [{
+                  title: "Vault",
+                  fields: [
+                    { title: "PIN", value: { concealed: "482910" } },
+                    { title: "Authenticator", value: { totp: "otpauth://totp/Example:lin@example.com?secret=JBSWY3DPEHPK3PXP" } },
+                    { title: "Deploy Key", value: { sshKey: { privateKey: "-----BEGIN OPENSSH PRIVATE KEY-----\nsynthetic-ssh-secret\n-----END OPENSSH PRIVATE KEY-----" } } },
+                    { title: "Corporate Card", value: { creditCardNumber: "4111-2222-3333-4444" } },
+                    { title: "Recovery File", value: { file: { documentId: "sec-wasm", fileName: "recovery.bin", filePath: "/files/sec-wasm___recovery.bin" } } },
+                  ],
+                }],
+              },
+            },
+          ],
+        }],
+      }],
+    });
+    const archive = buildStoredZip([
+      ["export.data", manifest],
+      ["files/top-wasm___receipt.bin", topAttachment],
+      ["files/sec-wasm___recovery.bin", secAttachment],
+    ]);
+    const owner = 1;
+    const review = json("vault_one_password_import", {
+      kind: "preview", owner, name: "synthetic.1pux", archive: archive.toString("base64"),
+    });
+    assert.deepEqual(review, {
+      kind: "review", name: "synthetic.1pux", accounts: 1, vaults: 1, items: 1, archived: 1, attachments: 1,
+    });
+    const step = json("vault_one_password_import", { kind: "begin", owner, entries: [] });
+    assert.equal(step.kind, "seal");
+    assert.equal(step.position, 1);
+    assert.equal(step.total, 1);
+
+    const importedId = identifier();
+    const fieldRandoms = Array.from({ length: step.fields }, () => ({ blob: identifier(), nonce: nonce() }));
+    const sealed = json("vault_one_password_import", {
+      kind: "seal", owner, id: importedId, now: 200, nonce: nonce(), fields: fieldRandoms,
+    });
+    const done = json("vault_one_password_import", { kind: "stored", owner, success: true });
+    assert.deepEqual(done, { kind: "complete", created: 1, skipped: 0, failed: 0, first: importedId });
+
+    const shown = json("change_record", { operation: "show", id: importedId, ciphertext: sealed.ciphertext });
+    const blobMap = new Map(sealed.blobs.map(b => [b.id, b.ciphertext]));
+    const byKey = new Map(shown.fields.map(f => [f.key, f]));
+    assert.equal(byKey.get("username").value, "lin@example.com");
+    assert.equal(byKey.get("notes").value, "  line one\n\tline two\n");
+
+    // Sensitive fields must be stored as blobs and redacted in metadata.
+    const serializedItem = JSON.stringify(shown);
+    for (const secret of ["s3cr3t-pass", "482910", "JBSWY3DPEHPK3PXP", "synthetic-ssh-secret", "4111-2222-3333-4444"]) {
+      assert.equal(serializedItem.includes(secret), false, `metadata leaked ${secret}`);
+    }
+    const readImported = fieldKey => {
+      const f = byKey.get(fieldKey);
+      assert.ok(f && f.blob, `expected blob field ${fieldKey}`);
+      return invoke("change_record", {
+        operation: "read", id: importedId, field: fieldKey,
+        ciphertext: sealed.ciphertext, blob_ciphertext: blobMap.get(f.blob),
+      });
+    };
+    assert.equal(text.decode(readImported("password")), "  s3cr3t-pass  ");
+    assert.equal(text.decode(readImported("password_2")), "   ");
+    assert.equal(text.decode(readImported("vault_pin")), "482910");
+    assert.ok(text.decode(readImported("vault_authenticator")).includes("JBSWY3DPEHPK3PXP"));
+    assert.ok(text.decode(readImported("vault_deploy_key")).includes("synthetic-ssh-secret"));
+    assert.ok(text.decode(readImported("vault_corporate_card")).includes("4111-2222-3333-4444"));
+    assert.deepEqual(Buffer.from(readImported("attachment_receipt_bin")), topAttachment);
+    assert.deepEqual(Buffer.from(readImported("attachment_recovery_bin")), secAttachment);
+
+    // Repeating the same archive with the stored item skips the duplicate.
+    json("vault_one_password_import", {
+      kind: "preview", owner, name: "synthetic.1pux", archive: archive.toString("base64"),
+    });
+    const repeated = json("vault_one_password_import", {
+      kind: "begin", owner, entries: [{ id: importedId, ciphertext: sealed.ciphertext }],
+    });
+    assert.deepEqual(repeated, { kind: "complete", created: 0, skipped: 1, failed: 0, first: "" });
   });
 
   await t.test("vault_idle_timer ignores the first tab's stale expiry after a second-tab touch", () => {
