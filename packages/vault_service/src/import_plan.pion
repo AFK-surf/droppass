@@ -11,6 +11,7 @@ pub enum ImportDisposition {
 
 #derive(Eq)
 pub struct ImportDiffItem {
+  pub row_id : String
   pub source_key : String
   pub name : String
   pub safe_site : String
@@ -21,6 +22,10 @@ pub struct ImportDiffItem {
 #derive(Eq)
 pub struct ImportReview {
   pub name : String
+  pub file_count : Int
+  pub onepassword_count : Int
+  pub apple_csv_count : Int
+  pub chrome_csv_count : Int
   pub accounts : Int
   pub vaults : Int
   pub total_items : Int
@@ -29,6 +34,7 @@ pub struct ImportReview {
   pub new_count : Int
   pub exact_match_count : Int
   pub in_trash_count : Int
+  pub skipped_invalid : ImmArray[ImportSkippedRow]
   pub differs : ImmArray[ImportDiffItem]
 }
 
@@ -37,8 +43,19 @@ pub struct ImportExistingRecord {
   pub blob_values : Map[String, Bytes]
 }
 
+pub struct ImportCandidateIndex {
+  pub by_source : Map[String, Array[core::SecretEntry]]
+  pub by_origin : Map[String, Array[core::SecretEntry]]
+}
+
+pub struct ImportExistingCandidates {
+  pub by_source : Map[String, Array[ImportExistingRecord]]
+  pub by_origin : Map[String, Array[ImportExistingRecord]]
+}
+
 pub struct ImportPlanEntry {
   pub index : Int
+  pub row_id : String
   pub source_key : String
   pub name : String
   pub safe_site : String
@@ -48,10 +65,15 @@ pub struct ImportPlanEntry {
 
 pub struct ImportPlan {
   pub name : String
+  pub file_count : Int
+  pub onepassword_count : Int
+  pub apple_csv_count : Int
+  pub chrome_csv_count : Int
   pub accounts : Int
   pub vaults : Int
   pub archived : Int
   pub attachments : Int
+  pub skipped_invalid : ImmArray[ImportSkippedRow]
   pub entries : Array[ImportPlanEntry]
 }
 
@@ -68,6 +90,100 @@ pub fn import_safe_site(url : String) -> String {
     Ok(parsed) => parsed.host.trim()
     Err(_) => ""
   }
+}
+
+// Conservative exact origin key for CSV reconciliation (in-memory only, never persisted):
+// exact (scheme, host, non-default port, raw username bytes).
+// - Does NOT merge http:// and https://
+// - Does NOT strip www.
+// - Does NOT fold username case or whitespace
+// - Strips userinfo, path, query, and fragment; normalizes default ports 80/443
+// - Returns None when URL has no explicit scheme / is invalid or username is empty
+pub fn exact_origin_key(url : String, username : String) -> Option[String] {
+  if username == "" { return None }
+  let trimmed = url.trim()
+  if trimmed == "" || !trimmed.contains("://") { return None }
+  match fetch::parse_url(trimmed) {
+    Ok(parsed) => {
+      let host = parsed.host.trim()
+      if host == "" { return None }
+      let port_part = if (parsed.scheme == "http" && parsed.port == 80) ||
+        (parsed.scheme == "https" && parsed.port == 443) {
+        ""
+      } else {
+        ":" + parsed.port.to_string()
+      }
+      Some(parsed.scheme + "://" + host + port_part + "\u{0000}" + username)
+    }
+    Err(_) => None
+  }
+}
+
+pub fn imported_item_username(item : ImportedItem) -> String {
+  for field in item.fields {
+    if field.key == "username" {
+      match field.value {
+        .Text(value) => return value
+        .File(_) => return ""
+      }
+    }
+  }
+  ""
+}
+
+pub fn entry_username(entry : core::SecretEntry) -> String {
+  for field in public_item_fields(entry.fields) {
+    if field.key == "username" {
+      match field.value {
+        .Inline(value) => return value
+        .BlobReference(_) => return ""
+      }
+    }
+  }
+  ""
+}
+
+pub fn index_import_candidates(entries : Array[core::SecretEntry]) -> ImportCandidateIndex {
+  let by_source = one_password_source_index(entries)
+  let by_origin : Map[String, Array[core::SecretEntry]] = Map::new()
+  for entry in entries {
+    let user = entry_username(entry)
+    if exact_origin_key(entry.url, user) is Some(origin_key) {
+      match by_origin.get(origin_key) {
+        Some(list) => list.push(entry)
+        None => by_origin.set(origin_key, [entry])
+      }
+    }
+  }
+  ImportCandidateIndex::{ by_source, by_origin }
+}
+
+pub fn attach_candidate_blobs(
+  index : ImportCandidateIndex, blobs_by_item : Map[String, Map[String, Bytes]],
+) -> ImportExistingCandidates {
+  let by_source : Map[String, Array[ImportExistingRecord]] = Map::new()
+  for key in index.by_source.keys() {
+    if index.by_source.get(key) is Some(list) {
+      let records : Array[ImportExistingRecord] = []
+      for entry in list {
+        let blob_values = match blobs_by_item.get(entry.id) { Some(map) => map; None => Map::new() }
+        records.push(ImportExistingRecord::{ entry, blob_values })
+      }
+      by_source.set(key, records)
+    }
+  }
+  let by_origin : Map[String, Array[ImportExistingRecord]] = Map::new()
+  for key in index.by_origin.keys() {
+    if index.by_origin.get(key) is Some(list) {
+      let records : Array[ImportExistingRecord] = []
+      for entry in list {
+        let blob_values = match blobs_by_item.get(entry.id) { Some(map) => map; None => Map::new() }
+        records.push(ImportExistingRecord::{ entry, blob_values })
+      }
+      by_origin.set(key, records)
+    }
+  }
+  ImportExistingCandidates::{ by_source, by_origin }
 }
 
 fn import_bytes_equal(a : Bytes, b : Bytes) -> Bool {
@@ -119,6 +235,51 @@ fn import_field_matches(draft : ImportedField, existing : core::Field, blobs : M
   }
 }
 
+fn draft_field_matches(a : ImportedField, b : ImportedField) -> Bool {
+  if a.kind != b.kind || a.label != b.label { return false }
+  match a.value {
+    .Text(ta) => match b.value {
+      .Text(tb) => ta == tb
+      .File(_) => false
+    }
+    .File(ba) => match b.value {
+      .File(bb) => import_bytes_equal(ba, bb)
+      .Text(_) => false
+    }
+  }
+}
+
+pub fn diff_imported_drafts(a : ImportedItem, b : ImportedItem) -> Array[String] {
+  let diffs : Array[String] = []
+  if a.name.trim() != b.name.trim() { import_push_unique(diffs, "Name") }
+  if a.url.trim() != b.url.trim() { import_push_unique(diffs, "URL") }
+  if a.auth_method != b.auth_method { import_push_unique(diffs, "Auth method") }
+  if !import_tags_equal(a.tags, b.tags) { import_push_unique(diffs, "Tags") }
+  if a.favorite != b.favorite { import_push_unique(diffs, "Favorite") }
+
+  let b_by_key : Map[String, ImportedField] = Map::new()
+  for field in b.fields { b_by_key.set(field.key, field) }
+
+  let a_keys : Map[String, Bool] = Map::new()
+  for field in a.fields {
+    a_keys.set(field.key, true)
+    match b_by_key.get(field.key) {
+      Some(other) => {
+        if !draft_field_matches(field, other) {
+          import_push_unique(diffs, import_field_display_name(field.label, field.key))
+        }
+      }
+      None => import_push_unique(diffs, import_field_display_name(field.label, field.key))
+    }
+  }
+  for field in b.fields {
+    if a_keys.get(field.key).is_none() {
+      import_push_unique(diffs, import_field_display_name(field.label, field.key))
+    }
+  }
+  diffs
+}
+
 pub fn diff_imported_item(draft : ImportedItem, existing : ImportExistingRecord) -> Array[String] {
   let diffs : Array[String] = []
   let entry = existing.entry
@@ -160,6 +321,23 @@ pub fn import_source_keys(items : Array[ImportedItem]) -> Map[String, Bool] {
   keys
 }
 
+fn collect_entry_blobs(
+  list : Array[core::SecretEntry], seen : Map[String, Bool], needed : Array[(String, String, String)],
+) -> Unit {
+  for entry in list {
+    if entry.trashed { continue }
+    for field in public_item_fields(entry.fields) {
+      if field.value is .BlobReference(blob_id) {
+        let token = entry.id + ":" + field.key + ":" + blob_id
+        if seen.get(token).is_none() {
+          seen.set(token, true)
+          needed.push((entry.id, field.key, blob_id))
+        }
+      }
+    }
+  }
+}
+
 pub fn import_needed_blobs(
   items : Array[ImportedItem], candidates : Map[String, Array[core::SecretEntry]],
 ) -> Array[(String, String, String)] {
@@ -168,43 +346,130 @@ pub fn import_needed_blobs(
   let wanted = import_source_keys(items)
   for source_key in wanted.keys() {
     if candidates.get(source_key) is Some(list) {
-      for entry in list {
-        if entry.trashed { continue }
-        for field in public_item_fields(entry.fields) {
-          if field.value is .BlobReference(blob_id) {
-            let token = entry.id + ":" + field.key + ":" + blob_id
-            if seen.get(token).is_none() {
-              seen.set(token, true)
-              needed.push((entry.id, field.key, blob_id))
-            }
-          }
-        }
+      collect_entry_blobs(list, seen, needed)
+    }
+  }
+  needed
+}
+
+pub fn import_needed_blobs_for_index(
+  items : Array[ImportedItem], index : ImportCandidateIndex,
+) -> Array[(String, String, String)] {
+  let needed : Array[(String, String, String)] = []
+  let seen : Map[String, Bool] = Map::new()
+  for item in items {
+    if item.source_key != "" {
+      if index.by_source.get(item.source_key) is Some(list) {
+        collect_entry_blobs(list, seen, needed)
+      }
+    } else if exact_origin_key(item.url, imported_item_username(item)) is Some(origin_key) {
+      if index.by_origin.get(origin_key) is Some(list) {
+        collect_entry_blobs(list, seen, needed)
       }
     }
   }
   needed
 }
 
-pub fn plan_import(
-  name : String, accounts : Int, vaults : Int, archived : Int, attachments : Int,
-  items : Array[ImportedItem], candidates_by_source : Map[String, Array[ImportExistingRecord]],
+pub fn plan_import_batch(
+  batch : ImportBatch, existing : ImportExistingCandidates,
 ) -> ImportPlan {
   let entries : Array[ImportPlanEntry] = []
-  for i in 0..<items.length() {
-    let draft = items[i]
+  let seen_row_ids : Map[String, Bool] = Map::new()
+  let batch_by_source : Map[String, Array[ImportedItem]] = Map::new()
+  let batch_by_origin : Map[String, Array[ImportedItem]] = Map::new()
+  let batch_keyless : Array[ImportedItem] = []
+
+  for i in 0..<batch.items.length() {
+    let draft = batch.items[i]
     let safe_site = import_safe_site(draft.url)
-    let matched = if draft.source_key == "" { None } else { candidates_by_source.get(draft.source_key) }
-    match matched {
-      None => entries.push(ImportPlanEntry::{
-        index: i, source_key: draft.source_key, name: draft.name, safe_site, disposition: .NewItem, diff_fields: [],
-      })
-      Some(candidates) => {
-        if candidates.is_empty() {
-          entries.push(ImportPlanEntry::{
-            index: i, source_key: draft.source_key, name: draft.name, safe_site, disposition: .NewItem, diff_fields: [],
-          })
-          continue
+    let row_id = if draft.source_key != "" && seen_row_ids.get(draft.source_key).is_none() {
+      draft.source_key
+    } else {
+      "row:" + i.to_string()
+    }
+    seen_row_ids.set(row_id, true)
+
+    let origin_key : Option[String] = if draft.source_key == "" {
+      exact_origin_key(draft.url, imported_item_username(draft))
+    } else {
+      None
+    }
+
+    // 1. Check in-batch exact duplicates and same-key conflicts first.
+    let mut batch_exact = false
+    let mut batch_best_diffs : Option[Array[String]] = None
+    if draft.source_key != "" {
+      if batch_by_source.get(draft.source_key) is Some(earlier_list) {
+        for earlier in earlier_list {
+          let diffs = diff_imported_drafts(draft, earlier)
+          if diffs.is_empty() {
+            batch_exact = true
+            break
+          }
+          match batch_best_diffs {
+            None => batch_best_diffs = Some(diffs)
+            Some(current) => if diffs.length() < current.length() { batch_best_diffs = Some(diffs) }
+          }
         }
+      }
+    } else if origin_key is Some(ok) {
+      if batch_by_origin.get(ok) is Some(earlier_list) {
+        for earlier in earlier_list {
+          let diffs = diff_imported_drafts(draft, earlier)
+          if diffs.is_empty() {
+            batch_exact = true
+            break
+          }
+          match batch_best_diffs {
+            None => batch_best_diffs = Some(diffs)
+            Some(current) => if diffs.length() < current.length() { batch_best_diffs = Some(diffs) }
+          }
+        }
+      }
+    } else {
+      for earlier in batch_keyless {
+        if diff_imported_drafts(draft, earlier).is_empty() {
+          batch_exact = true
+          break
+        }
+      }
+    }
+
+    if batch_exact {
+      entries.push(ImportPlanEntry::{
+        index: i, row_id, source_key: draft.source_key, name: draft.name, safe_site,
+        disposition: .ExactMatch, diff_fields: [],
+      })
+      continue
+    }
+
+    // Record this item in the in-batch index before vault evaluation.
+    if draft.source_key != "" {
+      match batch_by_source.get(draft.source_key) {
+        Some(list) => list.push(draft)
+        None => batch_by_source.set(draft.source_key, [draft])
+      }
+    } else if origin_key is Some(ok) {
+      match batch_by_origin.get(ok) {
+        Some(list) => list.push(draft)
+        None => batch_by_origin.set(ok, [draft])
+      }
+    } else {
+      batch_keyless.push(draft)
+    }
+
+    // 2. Evaluate against existing vault entries (active and Trash).
+    let matched : Option[Array[ImportExistingRecord]] = if draft.source_key != "" {
+      existing.by_source.get(draft.source_key)
+    } else if origin_key is Some(ok) {
+      existing.by_origin.get(ok)
+    } else {
+      None
+    }
+
+    match matched {
+      Some(candidates) if !candidates.is_empty() => {
         let mut has_active = false
         let mut exact = false
         let mut best_diffs : Option[Array[String]] = None
@@ -223,22 +488,68 @@ pub fn plan_import(
         }
         if !has_active {
           entries.push(ImportPlanEntry::{
-            index: i, source_key: draft.source_key, name: draft.name, safe_site, disposition: .InTrash, diff_fields: [],
+            index: i, row_id, source_key: draft.source_key, name: draft.name, safe_site,
+            disposition: .InTrash, diff_fields: [],
           })
         } else if exact {
           entries.push(ImportPlanEntry::{
-            index: i, source_key: draft.source_key, name: draft.name, safe_site, disposition: .ExactMatch, diff_fields: [],
+            index: i, row_id, source_key: draft.source_key, name: draft.name, safe_site,
+            disposition: .ExactMatch, diff_fields: [],
           })
         } else {
           let diffs = match best_diffs { Some(list) => list.to_imm(); None => [] }
           entries.push(ImportPlanEntry::{
-            index: i, source_key: draft.source_key, name: draft.name, safe_site, disposition: .Differs, diff_fields: diffs,
+            index: i, row_id, source_key: draft.source_key, name: draft.name, safe_site,
+            disposition: .Differs, diff_fields: diffs,
           })
         }
       }
+      _ => match batch_best_diffs {
+        Some(bdiffs) => entries.push(ImportPlanEntry::{
+          index: i, row_id, source_key: draft.source_key, name: draft.name, safe_site,
+          disposition: .Differs, diff_fields: bdiffs.to_imm(),
+        })
+        None => entries.push(ImportPlanEntry::{
+          index: i, row_id, source_key: draft.source_key, name: draft.name, safe_site,
+          disposition: .NewItem, diff_fields: [],
+        })
+      }
     }
   }
-  ImportPlan::{ name, accounts, vaults, archived, attachments, entries }
+
+  ImportPlan::{
+    name: batch.name,
+    file_count: batch.file_count,
+    onepassword_count: batch.onepassword_count,
+    apple_csv_count: batch.apple_csv_count,
+    chrome_csv_count: batch.chrome_csv_count,
+    accounts: batch.account_count,
+    vaults: batch.vault_count,
+    archived: batch.archived_count,
+    attachments: batch.items_with_attachments,
+    skipped_invalid: batch.skipped_invalid.to_imm(),
+    entries,
+  }
+}
+
+pub fn plan_import(
+  name : String, accounts : Int, vaults : Int, archived : Int, attachments : Int,
+  items : Array[ImportedItem], candidates_by_source : Map[String, Array[ImportExistingRecord]],
+) -> ImportPlan {
+  let batch = ImportBatch::{
+    name,
+    file_count: 1,
+    onepassword_count: items.length(),
+    apple_csv_count: 0,
+    chrome_csv_count: 0,
+    account_count: accounts,
+    vault_count: vaults,
+    archived_count: archived,
+    items_with_attachments: attachments,
+    items,
+    skipped_invalid: [],
+  }
+  plan_import_batch(batch, ImportExistingCandidates::{ by_source: candidates_by_source, by_origin: Map::new() })
 }
 
 pub fn ImportPlan::review(self : ImportPlan, selected_recovery : Map[String, Bool]) -> ImportReview {
@@ -252,18 +563,30 @@ pub fn ImportPlan::review(self : ImportPlan, selected_recovery : Map[String, Boo
       .ExactMatch => exact_match_count += 1
       .InTrash => in_trash_count += 1
       .Differs => {
-        let selected = selected_recovery.get(entry.source_key).unwrap_or(false)
+        let selected = selected_recovery.get(entry.row_id).unwrap_or(false)
         differs.push(ImportDiffItem::{
-          source_key: entry.source_key, name: entry.name, safe_site: entry.safe_site,
+          row_id: entry.row_id, source_key: entry.source_key, name: entry.name, safe_site: entry.safe_site,
           diff_fields: entry.diff_fields, selected,
         })
       }
     }
   }
   ImportReview::{
-    name: self.name, accounts: self.accounts, vaults: self.vaults, total_items: self.entries.length(),
-    archived: self.archived, attachments: self.attachments,
-    new_count, exact_match_count, in_trash_count, differs: differs.to_imm(),
+    name: self.name,
+    file_count: self.file_count,
+    onepassword_count: self.onepassword_count,
+    apple_csv_count: self.apple_csv_count,
+    chrome_csv_count: self.chrome_csv_count,
+    accounts: self.accounts,
+    vaults: self.vaults,
+    total_items: self.entries.length(),
+    archived: self.archived,
+    attachments: self.attachments,
+    new_count,
+    exact_match_count,
+    in_trash_count,
+    skipped_invalid: self.skipped_invalid,
+    differs: differs.to_imm(),
   }
 }
 
@@ -273,7 +596,7 @@ pub fn ImportPlan::should_import(self : ImportPlan, index : Int, selected_recove
   match entry.disposition {
     .NewItem => true
     .ExactMatch | .InTrash => false
-    .Differs => selected_recovery.get(entry.source_key).unwrap_or(false)
+    .Differs => selected_recovery.get(entry.row_id).unwrap_or(false)
   }
 }
 

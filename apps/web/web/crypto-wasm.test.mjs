@@ -208,8 +208,9 @@ test("Web Crypto plugin opens encrypted records, plans replay and resets shared 
       kind: "preview", owner, name: "synthetic.1pux", archive: archive.toString("base64"),
     });
     assert.deepEqual(review, {
-      kind: "review", name: "synthetic.1pux", accounts: 1, vaults: 1, items: 1, archived: 1, attachments: 1,
-      new_count: 1, exact_match_count: 0, in_trash_count: 0, differs: [],
+      kind: "review", name: "synthetic.1pux", file_count: 1, onepassword_count: 1, apple_csv_count: 0, chrome_csv_count: 0,
+      accounts: 1, vaults: 1, items: 1, archived: 1, attachments: 1,
+      new_count: 1, exact_match_count: 0, in_trash_count: 0, skipped_invalid: [], differs: [],
     });
     const step = json("vault_one_password_import", { kind: "begin", owner, entries: [] });
     assert.equal(step.kind, "seal");
@@ -375,6 +376,113 @@ test("Web Crypto plugin opens encrypted records, plans replay and resets shared 
     assert.throws(
       () => json("vault_one_password_import", { kind: "begin", owner: 13, entries }),
       /changed since preview/,
+    );
+  });
+
+  await t.test("vault_one_password_import handles multi-file Apple + Chrome CSV, exact origin reconciliation, row_id selection, lock clear, and zero plaintext in JS/DTO", () => {
+    const appleCsv = Buffer.from(
+      "\uFEFFTitle,URL,Username,Password,Notes,OTPAuth\r\n" +
+      "Web Apple,https://apple-web.example/login,lin@example.com,\"  web-apple-pw  \",\"web-note-secret\",otpauth://totp/Web:lin@example.com?secret=WEBSECRET32\r\n" +
+      ",,,,,\r\n",
+      "utf8",
+    );
+    const chromeCsv = Buffer.from(
+      "name,url,username,password,note\n" +
+      "Web Chrome,https://chrome-web.example/signin,sam@example.com,web-chrome-pw-1,chrome-note-secret\n",
+      "utf8",
+    );
+    const files = [
+      { name: "apple.csv", archive: appleCsv.toString("base64") },
+      { name: "chrome.csv", archive: chromeCsv.toString("base64") },
+    ];
+
+    const preview = json("vault_one_password_import", { kind: "preview", owner: 20, files, entries: [] });
+    assert.equal(preview.kind, "review");
+    assert.equal(preview.file_count, 2);
+    assert.equal(preview.apple_csv_count, 1);
+    assert.equal(preview.chrome_csv_count, 1);
+    assert.equal(preview.new_count, 2);
+    assert.equal(preview.skipped_invalid.length, 1);
+    assert.equal(preview.skipped_invalid[0].file_name, "apple.csv");
+    assert.equal(preview.skipped_invalid[0].line, 3);
+    const previewJson = JSON.stringify(preview);
+    for (const secret of ["web-apple-pw", "web-note-secret", "WEBSECRET32", "web-chrome-pw-1", "chrome-note-secret"]) {
+      assert.equal(previewJson.includes(secret), false, `CSV preview DTO leaked ${secret}`);
+    }
+
+    // Apply both CSV items via encrypted seal loop.
+    const storedEntries = [];
+    const storedBlobs = new Map();
+    let step = json("vault_one_password_import", { kind: "begin", owner: 20, entries: [] });
+    while (step.kind === "seal") {
+      const id = identifier();
+      const sealed = json("vault_one_password_import", {
+        kind: "seal", owner: 20, id, now: 300, nonce: nonce(),
+        fields: Array.from({ length: step.fields }, () => ({ blob: identifier(), nonce: nonce() })),
+      });
+      storedEntries.push({ id, ciphertext: sealed.ciphertext });
+      for (const blob of sealed.blobs) storedBlobs.set(`${id}:${blob.id}`, blob.ciphertext);
+      step = json("vault_one_password_import", { kind: "stored", owner: 20, success: true });
+    }
+    assert.equal(step.kind, "complete");
+    assert.equal(step.created, 2);
+    assert.equal(step.skipped, 0);
+
+    // Re-previewing identical CSVs passes only encrypted entries & candidate blobs from JS to Wasm -> ExactMatch.
+    const needBlobs = json("vault_one_password_import", { kind: "preview", owner: 21, files, entries: storedEntries });
+    assert.equal(needBlobs.kind, "need-blobs");
+    assert.ok(needBlobs.blobs.length >= 2);
+    const exactReview = json("vault_one_password_import", {
+      kind: "preview-blobs", owner: 21,
+      blobs: needBlobs.blobs.map(spec => ({ ...spec, ciphertext: storedBlobs.get(`${spec.item}:${spec.blob}`) })),
+    });
+    assert.equal(exactReview.exact_match_count, 2);
+    assert.equal(exactReview.new_count, 0);
+    assert.deepEqual(exactReview.differs, []);
+
+    // Differing Chrome CSV triggers Differs with non-empty row_id and empty source_key, zero plaintext in DTO.
+    const updatedChrome = Buffer.from(
+      "name,url,username,password,note\n" +
+      "Web Chrome,https://chrome-web.example/other,sam@example.com,web-chrome-pw-2,chrome-note-secret\n",
+      "utf8",
+    );
+    const diffNeed = json("vault_one_password_import", {
+      kind: "preview", owner: 22,
+      files: [{ name: "chrome-v2.csv", archive: updatedChrome.toString("base64") }],
+      entries: storedEntries,
+    });
+    assert.equal(diffNeed.kind, "need-blobs");
+    const diffReview = json("vault_one_password_import", {
+      kind: "preview-blobs", owner: 22,
+      blobs: diffNeed.blobs.map(spec => ({ ...spec, ciphertext: storedBlobs.get(`${spec.item}:${spec.blob}`) })),
+    });
+    assert.equal(diffReview.differs.length, 1);
+    assert.equal(diffReview.differs[0].source_key, "");
+    assert.ok(diffReview.differs[0].row_id.length > 0);
+    assert.equal(diffReview.differs[0].selected, false);
+    assert.equal(JSON.stringify(diffReview).includes("web-chrome-pw-2"), false);
+
+    // Opt in via row_id and verify recovery copy creation.
+    const selected = json("vault_one_password_import", {
+      kind: "select", owner: 22, row_id: diffReview.differs[0].row_id, selected: true,
+    });
+    assert.equal(selected.differs[0].selected, true);
+    const recStep = json("vault_one_password_import", { kind: "begin", owner: 22, entries: storedEntries });
+    assert.equal(recStep.kind, "seal");
+
+    // Locking the vault invalidates and clears staged CSV previews.
+    wasm.lock_vault();
+    json("vault_one_password_import", { kind: "discard" });
+    assert.throws(
+      () => json("vault_one_password_import", { kind: "begin", owner: 22, entries: storedEntries }),
+      /Unlock the vault first/,
+    );
+    // Re-unlock so subsequent tests in this suite continue cleanly.
+    invokeWasm(wasm, "unlock_vault", Buffer.concat([length, Buffer.from(vault), bootstrap, password]));
+    json("vault_browser_session", { kind: "commit", cloud: false });
+    assert.throws(
+      () => json("vault_one_password_import", { kind: "begin", owner: 22, entries: storedEntries }),
+      /Choose an import file first/,
     );
   });
 

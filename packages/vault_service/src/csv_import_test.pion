@@ -1,0 +1,258 @@
+import "droppass_core" as core
+
+fn with_utf8_bom(text : String) -> Bytes {
+  let body = text.to_bytes()
+  let out = Bytes::new(3 + body.length())
+  out[0] = 0xEF.to_byte()
+  out[1] = 0xBB.to_byte()
+  out[2] = 0xBF.to_byte()
+  for i in 0..<body.length() {
+    out[3 + i] = body[i]
+  }
+  out
+}
+
+fn find_draft_field(item : ImportedItem, key : String) -> Option[ImportedField] {
+  for field in item.fields {
+    if field.key == key { return Some(field) }
+  }
+  None
+}
+
+fn make_existing_login(
+  id : String, name : String, url : String, username : String, password : String,
+  notes : String, otp : String, trashed : Bool,
+) -> ImportExistingRecord {
+  let fields : Array[core::Field] = []
+  let blobs : Map[String, Bytes] = Map::new()
+  if url != "" {
+    fields.push(core::Field::{ wire_tail: None, key: "url", label: "URL", kind: "url", value: .Inline(url), preview: "" })
+  }
+  if username != "" {
+    let user_kind = if username.contains("@") { "email" } else { "string" }
+    fields.push(core::Field::{ wire_tail: None, key: "username", label: "Username", kind: user_kind, value: .Inline(username), preview: "" })
+  }
+  if password != "" {
+    fields.push(core::Field::{ wire_tail: None, key: "password", label: "Password", kind: "password", value: .BlobReference("blob-pw-" + id), preview: "••••••••" })
+    blobs.set("password", password.to_bytes())
+  }
+  if notes != "" {
+    fields.push(core::Field::{ wire_tail: None, key: "notes", label: "Notes", kind: "password", value: .BlobReference("blob-notes-" + id), preview: "••••••••" })
+    blobs.set("notes", notes.to_bytes())
+  }
+  if otp != "" {
+    fields.push(core::Field::{ wire_tail: None, key: "authenticator", label: "Authenticator", kind: "totp", value: .BlobReference("blob-otp-" + id), preview: "••••••••" })
+    blobs.set("authenticator", otp.to_bytes())
+  }
+  let entry = core::SecretEntry::{
+    wire_tail: None, id, name, auth_method: Some("website-manual"), fields, url, tags: [],
+    favorite: false, trashed, created_at: 100L, updated_at: 100L,
+  }
+  ImportExistingRecord::{ entry, blob_values: blobs }
+}
+
+test "CSV parses Apple Passwords with BOM, CRLF, multiline notes, whitespace password, fallback title and TOTP" {
+  let csv_text = "Title,URL,Username,Password,Notes,OTPAuth\r\n" +
+    ",https://acme.example/login,lin@example.com,\"  s3cr3t pass  \",\"line 1, \"\"quoted\"\"\r\n  line 2  \",otpauth://totp/Acme:lin@example.com?secret=JBSWY3DPEHPK3PXP\r\n" +
+    ",,,,,\r\n"
+  let parsed = match parse_csv_import("/private/path/apple-passwords.csv", with_utf8_bom(csv_text)) {
+    Ok(res) => res
+    Err(err) => panic(err)
+  }
+  debug_assert(parsed.format == .Apple, "detected Apple CSV format")
+  debug_assert(parsed.items.length() == 1, "one valid item")
+  debug_assert(parsed.skipped_invalid.length() == 1, "one empty row skipped")
+  debug_assert(parsed.skipped_invalid[0].file_name == "apple-passwords.csv", "basename only, no path leak")
+  debug_assert(parsed.skipped_invalid[0].line == 4, "1-based line number of skipped empty row")
+
+  let item = parsed.items[0]
+  debug_assert(item.source_key == "", "CSV items carry zero persistent source fingerprint")
+  debug_assert(item.name == "acme.example", "empty Title falls back to safe host")
+  debug_assert(item.url == "https://acme.example/login", "URL preserved")
+
+  guard find_draft_field(item, "password") is Some(pw) else { panic("missing password") }
+  debug_assert(pw.kind == "password", "password kind")
+  debug_assert(pw.value is .Text("  s3cr3t pass  "), "password preserves leading/trailing whitespace")
+
+  guard find_draft_field(item, "notes") is Some(notes) else { panic("missing notes") }
+  debug_assert(notes.kind == "password", "notes stored as sensitive password kind for blob encryption")
+  debug_assert(notes.value is .Text("line 1, \"quoted\"\r\n  line 2  "), "multiline notes whitespace preserved")
+
+  guard find_draft_field(item, "authenticator") is Some(otp) else { panic("missing authenticator") }
+  debug_assert(otp.kind == "totp", "OTPAuth mapped to totp")
+  debug_assert(otp.value is .Text("otpauth://totp/Acme:lin@example.com?secret=JBSWY3DPEHPK3PXP"), "TOTP URI preserved")
+}
+
+test "CSV parses Chrome 4-column legacy and 5-column modern formats" {
+  let chrome4 = "name,url,username,password\n" +
+    "Legacy App,https://legacy.example,sam@example.com,  legacy-pw \n"
+  let parsed4 = match parse_csv_import("chrome-v4.csv", chrome4.to_bytes()) {
+    Ok(res) => res
+    Err(err) => panic(err)
+  }
+  debug_assert(parsed4.format == .Chrome && parsed4.items.length() == 1, "4-col Chrome parsed")
+  guard find_draft_field(parsed4.items[0], "password") is Some(pw4) else { panic("missing chrome4 pw") }
+  debug_assert(pw4.value is .Text("  legacy-pw "), "chrome4 password whitespace preserved")
+
+  let chrome5 = "name,url,username,password,note\n" +
+    "Modern App,https://modern.example,alex@example.com,modern-pw,\"recovery: 1111-2222\"\n"
+  let parsed5 = match parse_csv_import("chrome-v5.csv", chrome5.to_bytes()) {
+    Ok(res) => res
+    Err(err) => panic(err)
+  }
+  debug_assert(parsed5.format == .Chrome && parsed5.items.length() == 1, "5-col Chrome parsed")
+  guard find_draft_field(parsed5.items[0], "notes") is Some(n5) else { panic("missing chrome5 note") }
+  debug_assert(n5.kind == "password" && n5.value is .Text("recovery: 1111-2222"), "chrome5 note protected as sensitive blob")
+}
+
+test "CSV rejects unknown/duplicate headers, empty/binary/invalid-UTF8/oversized files without echoing secrets" {
+  let secret = "ULTRA_SECRET_DO_NOT_LEAK_98765"
+
+  // Unknown header
+  let unknown = "Site,Login,Secret\nacme.example,lin@example.com," + secret + "\n"
+  match parse_csv_import("bad.csv", unknown.to_bytes()) {
+    Ok(_) => panic("must reject unknown header")
+    Err(err) => {
+      debug_assert(err.contains("bad.csv"), "error names file")
+      debug_assert(!err.contains(secret), "error leaks no secret")
+    }
+  }
+
+  // Duplicate column
+  let dup = "name,url,username,password,password\nA,https://a.example,u," + secret + "," + secret + "\n"
+  match parse_csv_import("dup.csv", dup.to_bytes()) {
+    Ok(_) => panic("must reject duplicate column")
+    Err(err) => {
+      debug_assert(err.contains("dup.csv") && err.contains("duplicate"), "reports duplicate column")
+      debug_assert(!err.contains(secret), "error leaks no secret")
+    }
+  }
+
+  // Empty file
+  debug_assert(parse_csv_import("empty.csv", Bytes::new(0)) is Err(_), "must reject empty file")
+
+  // Binary / NUL file
+  let bin = Bytes::new(8)
+  bin[0] = 65.to_byte()
+  bin[1] = 0.to_byte()
+  debug_assert(parse_csv_import("bin.csv", bin) is Err(_), "must reject binary file")
+
+  // Invalid UTF-8
+  let bad_utf8 = Bytes::new(6)
+  bad_utf8[0] = 0xFF.to_byte()
+  bad_utf8[1] = 0xFE.to_byte()
+  bad_utf8[2] = 0xFD.to_byte()
+  debug_assert(parse_csv_import("badutf8.csv", bad_utf8) is Err(_), "must reject invalid UTF-8")
+
+  // Unclosed quote error reports line without leaking secret
+  let broken = "name,url,username,password,note\nApp,https://a.example,lin@example.com,\"" + secret + ",note\n"
+  match parse_csv_import("broken.csv", broken.to_bytes()) {
+    Ok(_) => panic("must reject unclosed quote")
+    Err(err) => {
+      debug_assert(err.contains("broken.csv") && err.contains("line 2"), "reports file and line")
+      debug_assert(!err.contains(secret), "error leaks no password plaintext")
+    }
+  }
+}
+
+test "CSV conservative exact origin matching never folds scheme, www, port, or username bytes" {
+  let k_https = exact_origin_key("https://user:secret@acme.example:443/login?token=1#frag", "lin@example.com")
+  let k_https_clean = exact_origin_key("https://acme.example/dashboard", "lin@example.com")
+  debug_assert(k_https.is_some() && k_https == k_https_clean, "strips userinfo/path/query/fragment and normalizes :443")
+
+  let k_http = exact_origin_key("http://acme.example:80/login", "lin@example.com")
+  debug_assert(k_http.is_some() && k_http != k_https, "http and https never merged")
+
+  let k_www = exact_origin_key("https://www.acme.example/login", "lin@example.com")
+  debug_assert(k_www.is_some() && k_www != k_https, "www. never stripped")
+
+  let k_port = exact_origin_key("https://acme.example:8443/login", "lin@example.com")
+  debug_assert(k_port.is_some() && k_port != k_https, "non-default port preserved")
+
+  let k_upper_user = exact_origin_key("https://acme.example/login", "Lin@example.com")
+  debug_assert(k_upper_user.is_some() && k_upper_user != k_https, "username case never folded")
+
+  let k_ws_user = exact_origin_key("https://acme.example/login", " lin@example.com ")
+  debug_assert(k_ws_user.is_some() && k_ws_user != k_https, "username whitespace never folded")
+
+  debug_assert(exact_origin_key("acme.example/login", "lin@example.com").is_none(), "missing scheme -> None")
+  debug_assert(exact_origin_key("https://acme.example/login", "").is_none(), "empty username -> None")
+}
+
+test "multi-file CSV batch handles independent row_id selection, in-batch dedup vs conflict, Trash, and zero plaintext DTO" {
+  let apple_csv = "Title,URL,Username,Password,Notes,OTPAuth\n" +
+    "Acme Portal,https://acme.example/login,lin@example.com,pw-new-1,secret-note-1,\n" +
+    "Cloud Console,https://console.example,lin@example.com,pw-new-2,,otpauth://totp/Cloud:lin@example.com?secret=SEEDSECRET\n" +
+    "Trashed Site,https://trash.example,lin@example.com,pw-trash,,\n" +
+    "Shared Exact,https://shared.example,lin@example.com,pw-same,,\n" +
+    "Conflict Site,https://conflict.example,lin@example.com,pw-apple,,\n" +
+    "No Scheme,noscheme.example,lin@example.com,pw-noscheme,,\n" +
+    "No User,https://nouser.example,,pw-nouser,,\n"
+  let chrome_csv = "name,url,username,password,note\n" +
+    "Shared Exact,https://shared.example,lin@example.com,pw-same,\n" +
+    "Conflict Site,https://conflict.example,lin@example.com,pw-chrome,\n"
+
+  let batch = match prepare_multi_file_import([
+    ImportFileInput::{ name: "apple.csv", bytes: apple_csv.to_bytes() },
+    ImportFileInput::{ name: "chrome.csv", bytes: chrome_csv.to_bytes() },
+  ]) {
+    Ok(b) => b
+    Err(err) => panic(err)
+  }
+  debug_assert(batch.file_count == 2 && batch.apple_csv_count == 7 && batch.chrome_csv_count == 2, "source counts accurate")
+
+  let existing_acme = make_existing_login("id-acme", "Acme Portal", "https://acme.example/login", "lin@example.com", "pw-old-1", "secret-note-1", "", false)
+  let existing_cloud = make_existing_login("id-cloud", "Cloud Console", "https://console.example", "lin@example.com", "pw-old-2", "", "", false)
+  let existing_trash = make_existing_login("id-trash", "Trashed Site", "https://trash.example", "lin@example.com", "pw-trash", "", "", true)
+
+  let index = index_import_candidates([existing_acme.entry, existing_cloud.entry, existing_trash.entry])
+  let blobs : Map[String, Map[String, Bytes]] = Map::new()
+  blobs.set("id-acme", existing_acme.blob_values)
+  blobs.set("id-cloud", existing_cloud.blob_values)
+  let candidates = attach_candidate_blobs(index, blobs)
+
+  let plan = plan_import_batch(batch, candidates)
+  let selected : Map[String, Bool] = Map::new()
+  let review = plan.review(selected)
+
+  // Expected:
+  // 0: Acme Portal -> Differs (vs vault)
+  // 1: Cloud Console -> Differs (vs vault)
+  // 2: Trashed Site -> InTrash (never resurrected)
+  // 3: Shared Exact (apple) -> NewItem
+  // 4: Conflict Site (apple) -> NewItem
+  // 5: No Scheme -> NewItem (invalid/no scheme)
+  // 6: No User -> NewItem (empty username)
+  // 7: Shared Exact (chrome) -> ExactMatch (identical in-batch duplicate)
+  // 8: Conflict Site (chrome) -> Differs (in-batch conflict with row 4, never silently dropped!)
+  debug_assert(review.new_count == 4, "4 new items")
+  debug_assert(review.exact_match_count == 1, "1 exact in-batch duplicate skipped")
+  debug_assert(review.in_trash_count == 1, "1 trashed item skipped")
+  debug_assert(review.differs.length() == 3, "3 differing items (2 vs vault + 1 in-batch conflict)")
+
+  // Verify independent row_id selection when all source_key == "".
+  let row_a = review.differs[0].row_id
+  let row_b = review.differs[1].row_id
+  let row_c = review.differs[2].row_id
+  debug_assert(row_a != "" && row_b != "" && row_c != "", "each CSV diff has non-empty row_id")
+  debug_assert(row_a != row_b && row_b != row_c && row_a != row_c, "row_ids are distinct")
+  debug_assert(review.differs[0].source_key == "" && review.differs[1].source_key == "", "CSV diffs have empty source_key")
+
+  selected.set(row_b, true)
+  let updated = plan.review(selected)
+  debug_assert(!updated.differs[0].selected && updated.differs[1].selected && !updated.differs[2].selected, "selecting one CSV row_id does not affect others")
+  debug_assert(!plan.should_import(0, selected) && plan.should_import(1, selected), "should_import respects per-row_id selection")
+  debug_assert(!plan.should_import(2, selected), "Trash item never imported")
+  debug_assert(!plan.should_import(7, selected), "exact in-batch duplicate never imported")
+  debug_assert(!plan.should_import(8, selected), "in-batch conflict unchecked by default")
+
+  // Verify zero secret plaintext in review DTO.
+  for diff in updated.differs {
+    for forbidden in ["pw-new-1", "pw-new-2", "pw-chrome", "secret-note-1", "SEEDSECRET"] {
+      debug_assert(!diff.name.contains(forbidden) && !diff.safe_site.contains(forbidden), "no secret in diff name/site")
+      for f in diff.diff_fields {
+        debug_assert(!f.contains(forbidden), "no secret in diff_fields")
+      }
+    }
+  }
+}

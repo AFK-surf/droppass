@@ -79,9 +79,22 @@ fn item_command(command : vault::AppCommand) -> Option[Array[json::JsonField]] {
       json::field("kind", .JStr("import-preview")), json::field("name", .JStr(name)),
       json::field("archive", .JStr(base64::encode(bytes.to_bytes()))),
     ]
-    .SetImportRecovery(source_key, selected) => [
+    .PreviewImportFiles(files) => {
+      let list : Array[json::JsonValue] = []
+      for file in files {
+        let (name, value) = file
+        if value is .FileBytes(bytes) {
+          list.push(.JObj([
+            json::field("name", .JStr(name)),
+            json::field("archive", .JStr(base64::encode(bytes.to_bytes()))),
+          ]))
+        }
+      }
+      [json::field("kind", .JStr("import-preview")), json::field("files", .JArr(list))]
+    }
+    .SetImportRecovery(row_id, selected) => [
       json::field("kind", .JStr("import-preview")), json::field("action", .JStr("select")),
-      json::field("source_key", .JStr(source_key)), json::field("selected", .JBool(selected)),
+      json::field("row_id", .JStr(row_id)), json::field("source_key", .JStr(row_id)), json::field("selected", .JBool(selected)),
     ]
     .ApplyImport => [json::field("kind", .JStr("import-apply"))]
     .DiscardImport => [json::field("kind", .JStr("import-discard"))]

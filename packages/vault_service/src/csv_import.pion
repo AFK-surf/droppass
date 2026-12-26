@@ -1,0 +1,492 @@
+pub let CSV_MAX_FILE_BYTES : Int = 16777216
+pub let CSV_MAX_BATCH_FILES : Int = 64
+pub let CSV_MAX_BATCH_ROWS : Int = 50000
+pub let CSV_MAX_FIELDS_PER_RECORD : Int = 64
+
+#derive(Eq)
+pub enum CsvFormat {
+  Apple
+  Chrome
+}
+
+pub struct ImportFileInput {
+  pub name : String
+  pub bytes : Bytes
+}
+
+#derive(Eq)
+pub struct ImportSkippedRow {
+  pub file_name : String
+  pub line : Int
+  pub reason : String
+}
+
+pub struct CsvImportResult {
+  pub format : CsvFormat
+  pub items : Array[ImportedItem]
+  pub skipped_invalid : Array[ImportSkippedRow]
+}
+
+pub struct ImportBatch {
+  pub name : String
+  pub file_count : Int
+  pub onepassword_count : Int
+  pub apple_csv_count : Int
+  pub chrome_csv_count : Int
+  pub account_count : Int
+  pub vault_count : Int
+  pub archived_count : Int
+  pub items_with_attachments : Int
+  pub items : Array[ImportedItem]
+  pub skipped_invalid : Array[ImportSkippedRow]
+}
+
+struct CsvParsedRow {
+  line : Int
+  fields : Array[String]
+}
+
+fn safe_import_filename(name : String) -> String {
+  let trimmed = name.trim()
+  if trimmed == "" { return "import.csv" }
+  let slash_parts = trimmed.split("/")
+  let tail = if slash_parts.is_empty() { trimmed } else { slash_parts[slash_parts.length() - 1] }
+  let back_parts = tail.split("\\")
+  let base = if back_parts.is_empty() { tail } else { back_parts[back_parts.length() - 1] }
+  let clean = base.trim()
+  if clean == "" { "import.csv" } else { clean }
+}
+
+fn csv_err(file_name : String, line : Int, reason : String) -> String {
+  if line > 0 {
+    file_name + " (line " + line.to_string() + "): " + reason
+  } else {
+    file_name + ": " + reason
+  }
+}
+
+fn is_zip_magic(bytes : Bytes) -> Bool {
+  bytes.length() >= 4 &&
+    bytes[0] == 80.to_byte() &&
+    bytes[1] == 75.to_byte() &&
+    bytes[2] == 3.to_byte() &&
+    bytes[3] == 4.to_byte()
+}
+
+fn is_utf8_cont(b : Int) -> Bool {
+  b >= 0x80 && b <= 0xBF
+}
+
+// Strict RFC 3629 UTF-8 validation that also rejects NUL bytes (binary files).
+fn validate_csv_utf8(file_name : String, bytes : Bytes) -> Result[Unit, String] {
+  let len = bytes.length()
+  let mut i = 0
+  let mut line = 1
+  while i < len {
+    let b0 = bytes[i].to_int()
+    if b0 == 0 {
+      return Err(csv_err(file_name, line, "binary or NUL-containing file is not a valid CSV"))
+    }
+    if b0 < 0x80 {
+      if b0 == 10 { line += 1 }
+      i += 1
+      continue
+    }
+    if b0 >= 0xC2 && b0 <= 0xDF {
+      if i + 1 >= len || !is_utf8_cont(bytes[i + 1].to_int()) {
+        return Err(csv_err(file_name, line, "invalid UTF-8 encoding"))
+      }
+      i += 2
+      continue
+    }
+    if b0 == 0xE0 {
+      if i + 2 >= len { return Err(csv_err(file_name, line, "invalid UTF-8 encoding")) }
+      let b1 = bytes[i + 1].to_int()
+      let b2 = bytes[i + 2].to_int()
+      if b1 < 0xA0 || b1 > 0xBF || !is_utf8_cont(b2) {
+        return Err(csv_err(file_name, line, "invalid UTF-8 encoding"))
+      }
+      i += 3
+      continue
+    }
+    if (b0 >= 0xE1 && b0 <= 0xEC) || (b0 >= 0xEE && b0 <= 0xEF) {
+      if i + 2 >= len || !is_utf8_cont(bytes[i + 1].to_int()) || !is_utf8_cont(bytes[i + 2].to_int()) {
+        return Err(csv_err(file_name, line, "invalid UTF-8 encoding"))
+      }
+      i += 3
+      continue
+    }
+    if b0 == 0xED {
+      if i + 2 >= len { return Err(csv_err(file_name, line, "invalid UTF-8 encoding")) }
+      let b1 = bytes[i + 1].to_int()
+      let b2 = bytes[i + 2].to_int()
+      if b1 < 0x80 || b1 > 0x9F || !is_utf8_cont(b2) {
+        return Err(csv_err(file_name, line, "invalid UTF-8 encoding"))
+      }
+      i += 3
+      continue
+    }
+    if b0 == 0xF0 {
+      if i + 3 >= len { return Err(csv_err(file_name, line, "invalid UTF-8 encoding")) }
+      let b1 = bytes[i + 1].to_int()
+      let b2 = bytes[i + 2].to_int()
+      let b3 = bytes[i + 3].to_int()
+      if b1 < 0x90 || b1 > 0xBF || !is_utf8_cont(b2) || !is_utf8_cont(b3) {
+        return Err(csv_err(file_name, line, "invalid UTF-8 encoding"))
+      }
+      i += 4
+      continue
+    }
+    if b0 >= 0xF1 && b0 <= 0xF3 {
+      if i + 3 >= len || !is_utf8_cont(bytes[i + 1].to_int()) || !is_utf8_cont(bytes[i + 2].to_int()) || !is_utf8_cont(bytes[i + 3].to_int()) {
+        return Err(csv_err(file_name, line, "invalid UTF-8 encoding"))
+      }
+      i += 4
+      continue
+    }
+    if b0 == 0xF4 {
+      if i + 3 >= len { return Err(csv_err(file_name, line, "invalid UTF-8 encoding")) }
+      let b1 = bytes[i + 1].to_int()
+      let b2 = bytes[i + 2].to_int()
+      let b3 = bytes[i + 3].to_int()
+      if b1 < 0x80 || b1 > 0x8F || !is_utf8_cont(b2) || !is_utf8_cont(b3) {
+        return Err(csv_err(file_name, line, "invalid UTF-8 encoding"))
+      }
+      i += 4
+      continue
+    }
+    return Err(csv_err(file_name, line, "invalid UTF-8 encoding"))
+  }
+  Ok(())
+}
+
+// Pure Send-safe RFC 4180 CSV parser (preserves all field whitespace, supports UTF-8 BOM, CRLF/LF,
+// multiline quoted fields, and doubled-quote escaping; never echoes field contents in errors).
+fn parse_rfc4180_rows(file_name : String, bytes : Bytes, max_data_rows : Int) -> Result[Array[CsvParsedRow], String] {
+  validate_csv_utf8(file_name, bytes)?
+  let len = bytes.length()
+  let mut i = 0
+  // Strip UTF-8 BOM if present.
+  if len >= 3 && bytes[0] == 0xEF.to_byte() && bytes[1] == 0xBB.to_byte() && bytes[2] == 0xBF.to_byte() {
+    i = 3
+  }
+  let text = bytes.to_string()
+  let rows : Array[CsvParsedRow] = []
+  let mut line = 1
+  while i < len {
+    let rec_line = line
+    let fields : Array[String] = []
+    let mut record_done = false
+    while !record_done {
+      if fields.length() >= CSV_MAX_FIELDS_PER_RECORD {
+        return Err(csv_err(file_name, rec_line, "too many columns"))
+      }
+      if i < len && bytes[i] == 34.to_byte() {
+        // Quoted field
+        i += 1
+        let sb = StringBuilder::new()
+        let mut seg_start = i
+        let mut closed = false
+        while i < len {
+          let b = bytes[i].to_int()
+          if b == 34 {
+            if i > seg_start { sb.write_string(text.slice(seg_start, i)) }
+            if i + 1 < len && bytes[i + 1] == 34.to_byte() {
+              sb.write_string("\"")
+              i += 2
+              seg_start = i
+              continue
+            }
+            i += 1
+            closed = true
+            break
+          }
+          if b == 10 { line += 1 }
+          i += 1
+        }
+        if !closed {
+          return Err(csv_err(file_name, rec_line, "unclosed quoted field"))
+        }
+        fields.push(sb.to_string())
+        if i >= len {
+          record_done = true
+        } else if bytes[i] == 44.to_byte() {
+          i += 1
+          if i >= len {
+            if fields.length() >= CSV_MAX_FIELDS_PER_RECORD {
+              return Err(csv_err(file_name, rec_line, "too many columns"))
+            }
+            fields.push("")
+            record_done = true
+          }
+        } else if bytes[i] == 13.to_byte() {
+          i += 1
+          if i < len && bytes[i] == 10.to_byte() { i += 1 }
+          line += 1
+          record_done = true
+        } else if bytes[i] == 10.to_byte() {
+          i += 1
+          line += 1
+          record_done = true
+        } else {
+          return Err(csv_err(file_name, line, "unexpected character after closing quote"))
+        }
+      } else {
+        // Unquoted field
+        let start = i
+        while i < len {
+          let b = bytes[i].to_int()
+          if b == 44 || b == 13 || b == 10 { break }
+          if b == 34 {
+            return Err(csv_err(file_name, line, "unexpected quote in unquoted field"))
+          }
+          i += 1
+        }
+        fields.push(text.slice(start, i))
+        if i >= len {
+          record_done = true
+        } else if bytes[i] == 44.to_byte() {
+          i += 1
+          if i >= len {
+            if fields.length() >= CSV_MAX_FIELDS_PER_RECORD {
+              return Err(csv_err(file_name, rec_line, "too many columns"))
+            }
+            fields.push("")
+            record_done = true
+          }
+        } else if bytes[i] == 13.to_byte() {
+          i += 1
+          if i < len && bytes[i] == 10.to_byte() { i += 1 }
+          line += 1
+          record_done = true
+        } else if bytes[i] == 10.to_byte() {
+          i += 1
+          line += 1
+          record_done = true
+        }
+      }
+    }
+    rows.push(CsvParsedRow::{ line: rec_line, fields })
+    // Header row + max_data_rows
+    if rows.length() > max_data_rows + 1 {
+      return Err(csv_err(file_name, rec_line, "row count exceeds maximum batch limit"))
+    }
+  }
+  Ok(rows)
+}
+
+struct CsvColumnMap {
+  format : CsvFormat
+  expected_cols : Int
+  title_col : Int
+  url_col : Int
+  username_col : Int
+  password_col : Int
+  notes_col : Int
+  otp_col : Int
+}
+
+fn detect_csv_columns(file_name : String, headers : Array[String]) -> Result[CsvColumnMap, String] {
+  let count = headers.length()
+  if count == 0 {
+    return Err(file_name + ": empty CSV header")
+  }
+  let cols : Map[String, Int] = Map::new()
+  for i in 0..<count {
+    let col_name = headers[i]
+    if col_name == "" {
+      return Err(file_name + ": empty column name in CSV header")
+    }
+    if cols.get(col_name).is_some() {
+      return Err(file_name + ": duplicate column name in CSV header")
+    }
+    cols.set(col_name, i)
+  }
+
+  // Apple Passwords CSV: Title,URL,Username,Password,Notes,OTPAuth
+  if count == 6 {
+    if cols.get("Title") is Some(title_col) &&
+      cols.get("URL") is Some(url_col) &&
+      cols.get("Username") is Some(username_col) &&
+      cols.get("Password") is Some(password_col) &&
+      cols.get("Notes") is Some(notes_col) &&
+      cols.get("OTPAuth") is Some(otp_col) {
+      return Ok(CsvColumnMap::{
+        format: .Apple, expected_cols: 6, title_col, url_col, username_col, password_col, notes_col, otp_col,
+      })
+    }
+  }
+
+  // Google Chrome Passwords CSV: name,url,username,password[,note]
+  if count == 4 || count == 5 {
+    if cols.get("name") is Some(title_col) &&
+      cols.get("url") is Some(url_col) &&
+      cols.get("username") is Some(username_col) &&
+      cols.get("password") is Some(password_col) {
+      if count == 4 {
+        return Ok(CsvColumnMap::{
+          format: .Chrome, expected_cols: 4, title_col, url_col, username_col, password_col, notes_col: -1, otp_col: -1,
+        })
+      }
+      if cols.get("note") is Some(notes_col) {
+        return Ok(CsvColumnMap::{
+          format: .Chrome, expected_cols: 5, title_col, url_col, username_col, password_col, notes_col, otp_col: -1,
+        })
+      }
+    }
+  }
+
+  Err(file_name + ": unrecognized CSV header (expected Apple Passwords or Google Chrome export)")
+}
+
+fn parse_csv_import_with_budget(
+  name : String, bytes : Bytes, remaining_rows : Int,
+) -> Result[CsvImportResult, String] {
+  let file_name = safe_import_filename(name)
+  if bytes.is_empty() {
+    return Err(file_name + ": file is empty")
+  }
+  if bytes.length() > CSV_MAX_FILE_BYTES {
+    return Err(file_name + ": file exceeds maximum size limit")
+  }
+  let rows = parse_rfc4180_rows(file_name, bytes, remaining_rows)?
+  if rows.is_empty() {
+    return Err(file_name + ": empty CSV header")
+  }
+  let columns = detect_csv_columns(file_name, rows[0].fields)?
+  let items : Array[ImportedItem] = []
+  let skipped_invalid : Array[ImportSkippedRow] = []
+  for r in 1..<rows.length() {
+    let row = rows[r]
+    if row.fields.length() != columns.expected_cols {
+      return Err(csv_err(
+        file_name, row.line,
+        "column count mismatch (expected " + columns.expected_cols.to_string() + ", got " + row.fields.length().to_string() + ")",
+      ))
+    }
+    let raw_title = row.fields[columns.title_col]
+    let raw_url = row.fields[columns.url_col]
+    let raw_username = row.fields[columns.username_col]
+    let raw_password = row.fields[columns.password_col]
+    let raw_notes = if columns.notes_col >= 0 { row.fields[columns.notes_col] } else { "" }
+    let raw_otp = if columns.otp_col >= 0 { row.fields[columns.otp_col] } else { "" }
+    if raw_title.trim() == "" && raw_url.trim() == "" && raw_username == "" &&
+      raw_password == "" && raw_notes == "" && raw_otp == "" {
+      skipped_invalid.push(ImportSkippedRow::{ file_name, line: row.line, reason: "empty row" })
+      continue
+    }
+    if items.length() >= remaining_rows {
+      return Err(csv_err(file_name, row.line, "batch exceeds maximum row limit"))
+    }
+    let url = raw_url.trim()
+    let title_trimmed = raw_title.trim()
+    let item_name = if title_trimmed != "" {
+      title_trimmed
+    } else {
+      let host = import_safe_site(url)
+      if host != "" { host } else { "Untitled" }
+    }
+    let fields : Array[ImportedField] = []
+    let used : Map[String, Bool] = Map::new()
+    used.set(ONE_PASSWORD_SOURCE_FIELD, true)
+    if url != "" {
+      append_import_text(fields, used, "URL", "url", url)
+    }
+    if raw_username != "" {
+      append_import_text(fields, used, "Username", imported_kind("Username", raw_username, false), raw_username)
+    }
+    if raw_password != "" {
+      append_import_text(fields, used, "Password", "password", raw_password)
+    }
+    // Notes from password managers often hold recovery codes or PINs.
+    // Store under kind="password" so it stays in an encrypted blob and is never
+    // downgraded to inline metadata plaintext by v0.1.0 clients on edit.
+    if raw_notes != "" {
+      append_import_text(fields, used, "Notes", "password", raw_notes)
+    }
+    if raw_otp != "" {
+      append_import_text(fields, used, "Authenticator", "totp", raw_otp)
+    }
+    items.push(ImportedItem::{
+      source_key: "",
+      name: item_name,
+      url,
+      auth_method: Some("website-manual"),
+      tags: [],
+      favorite: false,
+      fields,
+    })
+  }
+  Ok(CsvImportResult::{ format: columns.format, items, skipped_invalid })
+}
+
+pub fn parse_csv_import(name : String, bytes : Bytes) -> Result[CsvImportResult, String] {
+  parse_csv_import_with_budget(name, bytes, CSV_MAX_BATCH_ROWS)
+}
+
+fn batch_display_name(files : Array[ImportFileInput]) -> String {
+  if files.is_empty() { return "" }
+  if files.length() == 1 { return safe_import_filename(files[0].name) }
+  if files.length() == 2 {
+    return safe_import_filename(files[0].name) + ", " + safe_import_filename(files[1].name)
+  }
+  files.length().to_string() + " files"
+}
+
+pub fn prepare_multi_file_import(files : Array[ImportFileInput]) -> Result[ImportBatch, String] {
+  if files.is_empty() {
+    return Err("Choose at least one .1pux or .csv file")
+  }
+  if files.length() > CSV_MAX_BATCH_FILES {
+    return Err("Too many files selected in one batch")
+  }
+  let all_items : Array[ImportedItem] = []
+  let skipped_invalid : Array[ImportSkippedRow] = []
+  let mut onepassword_count = 0
+  let mut apple_csv_count = 0
+  let mut chrome_csv_count = 0
+  let mut account_count = 0
+  let mut vault_count = 0
+  let mut archived_count = 0
+  let mut items_with_attachments = 0
+  for file in files {
+    let safe_name = safe_import_filename(file.name)
+    let lower = import_lower(safe_name)
+    if lower.ends_with(".1pux") || (!lower.ends_with(".csv") && is_zip_magic(file.bytes)) {
+      let parsed = prepare_one_password_import(file.bytes)?
+      if all_items.length() + parsed.items.length() > CSV_MAX_BATCH_ROWS {
+        return Err(safe_name + ": batch exceeds maximum row limit")
+      }
+      account_count += parsed.account_count
+      vault_count += parsed.vault_count
+      archived_count += parsed.archived_count
+      items_with_attachments += parsed.items_with_attachments
+      onepassword_count += parsed.items.length()
+      for item in parsed.items { all_items.push(item) }
+    } else if lower.ends_with(".csv") {
+      let budget = CSV_MAX_BATCH_ROWS - all_items.length()
+      let parsed = parse_csv_import_with_budget(safe_name, file.bytes, budget)?
+      match parsed.format {
+        .Apple => apple_csv_count += parsed.items.length()
+        .Chrome => chrome_csv_count += parsed.items.length()
+      }
+      for item in parsed.items { all_items.push(item) }
+      for row in parsed.skipped_invalid { skipped_invalid.push(row) }
+    } else {
+      return Err(safe_name + ": unsupported file type (expected .1pux or .csv)")
+    }
+  }
+  Ok(ImportBatch::{
+    name: batch_display_name(files),
+    file_count: files.length(),
+    onepassword_count,
+    apple_csv_count,
+    chrome_csv_count,
+    account_count,
+    vault_count,
+    archived_count,
+    items_with_attachments,
+    items: all_items,
+    skipped_invalid,
+  })
+}
