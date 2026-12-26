@@ -1,0 +1,147 @@
+import "droppass_core" as core
+import "droppass_local_ipc" as ipc
+import "droppass_vault_service" as vault_service
+import "fs"
+import "ui"
+import "zip"
+
+fn build_synthetic_1pux_fixture() -> (Bytes, Bytes, Bytes) {
+  let manifest = "{\"accounts\":[{\"attrs\":{\"uuid\":\"acct-e2e\"},\"vaults\":[{\"attrs\":{\"uuid\":\"vault-e2e\"},\"items\":[" +
+    "{\"uuid\":\"archived-e2e\",\"state\":\"archived\",\"overview\":{\"title\":\"Old Archived\"}}," +
+    "{\"uuid\":\"active-e2e\",\"categoryUuid\":\"001\",\"favIndex\":1," +
+      "\"overview\":{\"title\":\"Acme Portal\",\"url\":\"https://acme.example\",\"tags\":[\"Ops\",\" Ops \"]}," +
+      "\"file\":{\"path\":\"files/top-doc___receipt.bin\",\"attrs\":{\"documentId\":\"top-doc\",\"fileName\":\"receipt.bin\"}}," +
+      "\"details\":{" +
+        "\"notesPlain\":\"  line one\\n\\tline two\\n\"," +
+        "\"loginFields\":[" +
+          "{\"designation\":\"username\",\"fieldType\":\"T\",\"value\":\"lin@example.com\"}," +
+          "{\"designation\":\"password\",\"fieldType\":\"P\",\"value\":\"  s3cr3t-pass  \"}," +
+          "{\"designation\":\"\",\"fieldType\":\"P\",\"value\":\"   \"}" +
+        "]," +
+        "\"sections\":[{\"title\":\"Vault\",\"fields\":[" +
+          "{\"title\":\"PIN\",\"value\":{\"concealed\":\"482910\"}}," +
+          "{\"title\":\"Authenticator\",\"value\":{\"totp\":\"otpauth://totp/Example:lin@example.com?secret=JBSWY3DPEHPK3PXP\"}}," +
+          "{\"title\":\"Deploy Key\",\"value\":{\"sshKey\":{\"privateKey\":\"-----BEGIN OPENSSH PRIVATE KEY-----\\nsynthetic-ssh-secret\\n-----END OPENSSH PRIVATE KEY-----\"}}}," +
+          "{\"title\":\"Corporate Card\",\"value\":{\"creditCardNumber\":\"4111-2222-3333-4444\"}}," +
+          "{\"title\":\"Recovery File\",\"value\":{\"file\":{\"documentId\":\"sec-doc\",\"fileName\":\"recovery.bin\",\"filePath\":\"/files/sec-doc___recovery.bin\"}}}" +
+        "]}]" +
+      "}" +
+    "}" +
+  "]}]}]}"
+  let top_bytes = Bytes::new(4)
+  top_bytes[0] = 0.to_byte()
+  top_bytes[1] = 255.to_byte()
+  top_bytes[2] = 42.to_byte()
+  top_bytes[3] = 10.to_byte()
+  let sec_bytes = Bytes::new(4)
+  sec_bytes[0] = 13.to_byte()
+  sec_bytes[1] = 37.to_byte()
+  sec_bytes[2] = 99.to_byte()
+  sec_bytes[3] = 200.to_byte()
+  let writer = zip::ZipWriter::new()
+  debug_assert(writer.add_file_stored("export.data", manifest.to_bytes()) is Ok(_), "write export.data")
+  debug_assert(writer.add_file("files/top-doc___receipt.bin", top_bytes) is Ok(_), "write top attachment")
+  debug_assert(writer.add_file("files/sec-doc___recovery.bin", sec_bytes) is Ok(_), "write section attachment")
+  guard writer.finish() is Ok(archive) else { panic("Could not finish synthetic 1PUX fixture") }
+  (archive, top_bytes, sec_bytes)
+}
+
+fn build_broken_1pux_fixture() -> Bytes {
+  let manifest = "{\"accounts\":[{\"attrs\":{\"uuid\":\"acct-e2e\"},\"vaults\":[{\"attrs\":{\"uuid\":\"vault-e2e\"},\"items\":[" +
+    "{\"uuid\":\"good-before-bad\",\"overview\":{\"title\":\"Should Not Write\"}}," +
+    "{\"uuid\":\"broken-item\",\"details\":{\"sections\":[{\"fields\":[{\"title\":\"Missing\",\"value\":{\"file\":{\"documentId\":\"missing-sec\",\"fileName\":\"missing.bin\"}}}]}]}}" +
+  "]}]}]}"
+  let writer = zip::ZipWriter::new()
+  debug_assert(writer.add_file_stored("export.data", manifest.to_bytes()) is Ok(_), "write broken export.data")
+  guard writer.finish() is Ok(archive) else { panic("Could not finish broken 1PUX fixture") }
+  archive
+}
+
+fn assert_metadata_redacted(fields : Array[core::Field], forbidden : Array[String]) -> Unit {
+  for field in vault_service::agent_metadata_fields(fields) {
+    let text = match field.value { .Inline(v) => v; .BlobReference(_) => "" }
+    for secret in forbidden {
+      debug_assert(!text.contains(secret), "metadata inline value leaked secret: " + field.key)
+      debug_assert(!field.preview.contains(secret), "metadata preview leaked secret: " + field.key)
+    }
+  }
+}
+
+test "native 1PUX import preserves credentials, whitespace, attachments, redaction and Trash dedup" (world : World) {
+  let base_root = match env_get(world, "DROPPASS_DATA_DIR") {
+    Some(path) => path
+    None => env_get(world, "TMPDIR").unwrap_or("/tmp") + "/droppass-import-e2e"
+  }
+  let root = match ipc::ensure_private_dir(world, base_root) { Ok(path) => path; Err(error) => panic(error) }
+  let dir = match ipc::ensure_private_dir(world, root + "/import-fidelity") { Ok(path) => path; Err(error) => panic(error) }
+  let (archive, top_bytes, sec_bytes) = build_synthetic_1pux_fixture()
+  let broken_archive = build_broken_1pux_fixture()
+  let archive_path = dir + "/synthetic.1pux"
+  debug_assert(fs::write_file(world, archive_path, archive) is Ok(_), "write synthetic 1pux file")
+  let password = "Synthetic import fidelity password"
+
+  let result = with_test_app(world, dir, fn(worker : ui::Worker[AppCommand, AppEvent], notify : Channel[Unit]) -> Unit {
+    let _ = worker.send(.Create("Import fidelity vault", password))
+    wait_for_sync_event(notify, worker, "Create fidelity vault", fn(event) { event is .VaultOpened(_, _, _, _, _) })
+
+    // Broken archive with missing section attachment must fail preview and write zero items.
+    let _ = worker.send(.PreviewImport("broken.1pux", .FileBytes(broken_archive.to_imm())))
+    wait_for_sync_event(notify, worker, "Reject broken 1PUX", fn(event) { event is .ImportChanged(.Failed(_)) })
+
+    // Valid synthetic archive preview -> apply.
+    let _ = worker.send(.PreviewImport("synthetic.1pux", .FilePath(archive_path)))
+    wait_for_sync_event(notify, worker, "Preview synthetic 1PUX", fn(event) { event is .ImportChanged(.Review(_, 1, 1, 1, 1, 1)) })
+    let _ = worker.send(.ApplyImport)
+    let mut imported_id = ""
+    wait_for_sync_event(notify, worker, "Apply synthetic 1PUX", fn(event) {
+      if event is .ImportChanged(.Complete(1, 0, 0, id)) { imported_id = id; true } else { false }
+    })
+
+    // Move to Trash and re-import to verify Trash duplicate skip.
+    let _ = worker.send(.ModifyItem(imported_id, .Trash(true)))
+    wait_for_sync_event(notify, worker, "Trash imported item", fn(event) {
+      if event is .Items(items) { items.length() == 1 && items[0].trashed } else { false }
+    })
+    let _ = worker.send(.PreviewImport("synthetic.1pux", .FilePath(archive_path)))
+    wait_for_sync_event(notify, worker, "Preview repeat import", fn(event) { event is .ImportChanged(.Review(_, 1, 1, 1, 1, 1)) })
+    let _ = worker.send(.ApplyImport)
+    wait_for_sync_event(notify, worker, "Skip Trash duplicate", fn(event) { event is .ImportChanged(.Complete(0, 1, 0, "")) })
+  })
+  if result is Err(error) { panic(error) }
+
+  guard reopen_fixture_vault(world, dir, password) is Ok((folder, vault)) else { panic("Could not reopen fidelity vault") }
+  guard list_items(world, folder, vault) is Ok(items) else { panic("Could not list imported items") }
+  debug_assert(items.length() == 1 && items[0].favorite && items[0].trashed, "archived, broken and duplicate items excluded")
+  let item = items[0]
+
+  // Verify metadata redaction: no secret, TOTP seed, SSH key, PIN, or card number in metadata/preview.
+  assert_metadata_redacted(item.fields, [
+    "s3cr3t-pass", "482910", "JBSWY3DPEHPK3PXP", "synthetic-ssh-secret", "4111-2222-3333-4444",
+  ])
+
+  // Verify inline fields.
+  guard vault_service::item_field(item, "username") is Ok(user_field) else { panic("missing username field") }
+  debug_assert(user_field.value is .Inline("lin@example.com"), "username preserved")
+  guard vault_service::item_field(item, "notes") is Ok(notes_field) else { panic("missing notes field") }
+  debug_assert(notes_field.value is .Inline("  line one\n\tline two\n"), "multiline notes whitespace preserved")
+
+  // Verify sensitive blob fields decrypt byte-for-byte.
+  guard read_field(world, folder, vault, item, "password") is Ok(pw1) else { panic("could not read primary password") }
+  debug_assert(pw1.to_string() == "  s3cr3t-pass  ", "primary password preserves leading/trailing spaces")
+  guard read_field(world, folder, vault, item, "password_2") is Ok(pw2) else { panic("could not read whitespace-only password") }
+  debug_assert(pw2.to_string() == "   ", "whitespace-only password preserved")
+  guard read_field(world, folder, vault, item, "vault_pin") is Ok(pin) else { panic("could not read section PIN") }
+  debug_assert(pin.to_string() == "482910", "section PIN preserved independently")
+  guard read_field(world, folder, vault, item, "vault_authenticator") is Ok(totp) else { panic("could not read TOTP") }
+  debug_assert(totp.to_string().contains("JBSWY3DPEHPK3PXP"), "TOTP preserved as sensitive blob")
+  guard read_field(world, folder, vault, item, "vault_deploy_key") is Ok(ssh) else { panic("could not read SSH key") }
+  debug_assert(ssh.to_string().contains("synthetic-ssh-secret"), "SSH private key preserved as sensitive blob")
+  guard read_field(world, folder, vault, item, "vault_corporate_card") is Ok(card) else { panic("could not read unknown card object") }
+  debug_assert(card.to_string().contains("4111-2222-3333-4444"), "unknown object preserved as sensitive blob")
+
+  // Verify top-level and section-embedded attachments decrypt byte-for-byte.
+  guard read_field(world, folder, vault, item, "attachment_receipt_bin") is Ok(got_top) else { panic("could not read top attachment") }
+  debug_assert(got_top.to_imm() == top_bytes.to_imm(), "top attachment bytes preserved")
+  guard read_field(world, folder, vault, item, "attachment_recovery_bin") is Ok(got_sec) else { panic("could not read section attachment") }
+  debug_assert(got_sec.to_imm() == sec_bytes.to_imm(), "section attachment bytes preserved")
+}

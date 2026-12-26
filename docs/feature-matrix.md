@@ -47,11 +47,11 @@ direct evidence before sign-off.
 | Sidebar — Favorites, tags and compact Collections | Shared Sidebar, ItemList and in-window sheet | Native fixtures passed. Chromium width/theme references provided in PR 7 | `199d3a0` |
 | Sidebar and ItemDetail — move to Trash, restore, permanently delete | Shared item mutation and Trash views | Native lifecycle and browser Worker record deletion passed. Real Chromium confirm was dismissed and then accepted. [Transcript](evidence/web-delete-confirmation.json) | `199d3a0` |
 | Sidebar — Trash badge and navigation placement | Shared Sidebar | Chromium with one trashed item shows the badge. Wide navigation now uses the legacy 2 px row gap | Slice 8 candidate |
-| Import1PasswordModal — pick a 1PUX file, preview and confirm, show progress and summary | Shared `import_view.pion`, native service and Browser Worker adapter | Chromium production picker, import and result passed. Native SQLite round trip passed. Native host file picker evidence pending | Slice 8 candidate |
-| `web/src/common/importers/one-password-1pux.ts` — skip archived items and map fields | Shared `packages/vault_service/src/one_password*.pion` | Focused fixture passed for archived skip, field classification and bytes | Slice 8 candidate |
-| Import1PasswordModal — skip duplicate sources in active vault and Trash | Shared encrypted source marker and import adapters | Chromium Worker repeated the import after moving the original to Trash and skipped the duplicate | Slice 8 candidate |
-| Import1PasswordModal — import file attachments | Shared ZIP reader, existing encrypted file blob | Chromium production download and native SQLite reopen preserved original filename and all four fixture bytes | Slice 8 candidate |
-| Import1PasswordModal — reject an invalid archive | Shared full preflight before storage | Missing referenced attachment rejects the complete batch in unit test | Slice 8 candidate |
+| Import1PasswordModal — pick a 1PUX file, preview and confirm, show progress and summary | Shared `import_view.pion`, native service and Browser Worker adapter | CI runs synthetic native SQLite (`import_e2e_test.pion`) and Web Wasm (`crypto-wasm.test.mjs`) preview-to-read suites unconditionally. Real desktop OS file-picker and real 1Password export sample verification remain pending | Slice 8 candidate |
+| `web/src/common/importers/one-password-1pux.ts` — skip archived items and map fields | Shared `packages/vault_service/src/one_password*.pion` | CI covers `loginFields`, Password (`005`), whitespace preservation, structured objects (`totp`, `sshKey`, `date`), fail-closed unknown objects, archived skip and section/top-level attachment bytes on synthetic fixtures; real 1Password export sample pending | Slice 8 candidate |
+| Import1PasswordModal — skip duplicate sources in active vault and Trash | Shared encrypted source marker and import adapters | CI covers native Trash duplicate skip (`import_e2e_test.pion`) and Web Wasm repeat-import skip (`crypto-wasm.test.mjs`) | Slice 8 candidate |
+| Import1PasswordModal — import file attachments | Shared ZIP reader, existing encrypted file blob | CI covers top-level and section-embedded attachment byte round-trips on both native SQLite and Web Wasm | Slice 8 candidate |
+| Import1PasswordModal — reject an invalid archive | Shared full preflight before storage | CI covers missing top-level and section-embedded attachments rejecting the batch with zero writes | Slice 8 candidate |
 | `electron/src/main/embedded-browser.ts` — interactive session capture and confirmation | Native Farview launcher and shared capture review | Native Farview fixture passed with synthetic HttpOnly cookie and localStorage. Legacy Web hides this capability | `199d3a0` |
 | `electron/src/main/codex-oauth.ts` — browser login, callback and token refresh | Native Codex OAuth and shared detail cards | Native local-issuer fixture passed for callback, rotation and usage. Web hides native callback | `199d3a0` |
 | `web/src/providers` — credential inspection and setup links | Shared provider details and native request adapters | Native local provider HTTP fixtures passed. Web exposes provider setup links and hides privileged HTTP inspection under its legacy capability profile | `199d3a0` native |
@@ -121,6 +121,8 @@ isolated fixtures.
 ## Repeatable evidence
 
 - [Shared 1PUX parser and preflight tests](../packages/vault_service/src/one_password_test.pion)
+- [Native synthetic 1PUX end-to-end fidelity tests](../apps/vault/src/import_e2e_test.pion)
+- [Web Wasm 1PUX import and crypto tests](../apps/web/web/crypto-wasm.test.mjs)
 - [Native CLI, SQLite, and import fixtures](../apps/vault/src/local_e2e_test.pion)
 - [Chromium cloud, WebSocket, remote CLI, cross-tab and outbox fixture](../scripts/web-e2e.mjs)
 - [Real MinIO CAS, snapshots, whole-vault deletion and re-registration](../server/test/s3_sync.py)
