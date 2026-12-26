@@ -274,3 +274,138 @@ test "native 1PUX recovery saves opted-in copy without overwriting legacy item, 
   }
   debug_assert(saw_legacy && saw_recovered, "both legacy and recovery items exist")
 }
+
+test "native multi-file CSV import preserves credentials, whitespace, sensitive notes, TOTP, exact origin dedup and recovery copies" (world : World) {
+  let base_root = match env_get(world, "DROPPASS_DATA_DIR") {
+    Some(path) => path
+    None => env_get(world, "TMPDIR").unwrap_or("/tmp") + "/droppass-import-e2e"
+  }
+  let root = match ipc::ensure_private_dir(world, base_root) { Ok(path) => path; Err(error) => panic(error) }
+  let dir = match ipc::ensure_private_dir(world, root + "/import-csv") { Ok(path) => path; Err(error) => panic(error) }
+  let password = "Synthetic CSV import test password"
+
+  let apple_csv = "Title,URL,Username,Password,Notes,OTPAuth\r\n" +
+    "Acme Apple,https://acme.example/login,lin@example.com,\"  apple-pw  \",\"recovery 1111\r\n  line 2\",otpauth://totp/Acme:lin@example.com?secret=JBSWY3DPEHPK3PXP\r\n" +
+    ",,,,,\r\n"
+  let chrome_csv = "name,url,username,password,note\n" +
+    "Chrome Portal,https://chrome.example/signin,sam@example.com,chrome-pw-1,chrome-secret-note\n"
+  let apple_path = dir + "/apple-passwords.csv"
+  let chrome_path = dir + "/chrome-passwords.csv"
+  debug_assert(fs::write_file(world, apple_path, apple_csv.to_bytes()) is Ok(_), "write apple csv")
+  debug_assert(fs::write_file(world, chrome_path, chrome_csv.to_bytes()) is Ok(_), "write chrome csv")
+
+  let mut first_id = ""
+  let mut second_copy_id = ""
+  let run = with_test_app(world, dir, fn(worker : ui::Worker[AppCommand, AppEvent], notify : Channel[Unit]) -> Unit {
+    let _ = worker.send(.Create("CSV vault", password))
+    wait_for_sync_event(notify, worker, "Create CSV vault", fn(event) { event is .VaultOpened(_, _, _, _, _) })
+
+    // 1. Multi-file preview (Apple CSV + Chrome CSV) and apply.
+    let _ = worker.send(.PreviewImportFiles([
+      ("apple-passwords.csv", .FilePath(apple_path)),
+      ("chrome-passwords.csv", .FilePath(chrome_path)),
+    ]))
+    wait_for_sync_event(notify, worker, "Preview dual CSV files", fn(event) {
+      if event is .ImportChanged(.ReviewPlan(review)) {
+        debug_assert(review.file_count == 2 && review.apple_csv_count == 1 && review.chrome_csv_count == 1, "dual CSV source counts")
+        debug_assert(review.new_count == 2 && review.exact_match_count == 0 && review.differs.is_empty(), "two new items")
+        debug_assert(review.skipped_invalid.length() == 1 && review.skipped_invalid[0].line == 4, "empty row skipped with line number")
+        true
+      } else { false }
+    })
+    let _ = worker.send(.ApplyImport)
+    wait_for_sync_event(notify, worker, "Apply dual CSV files", fn(event) {
+      if event is .ImportChanged(.Complete(2, 0, 0, id)) { first_id = id; true } else { false }
+    })
+
+    // 2. Re-importing exact same files -> ExactMatch skipped.
+    let _ = worker.send(.PreviewImportFiles([
+      ("apple-passwords.csv", .FilePath(apple_path)),
+      ("chrome-passwords.csv", .FilePath(chrome_path)),
+    ]))
+    wait_for_sync_event(notify, worker, "Re-preview identical CSVs", fn(event) {
+      if event is .ImportChanged(.ReviewPlan(review)) {
+        review.new_count == 0 && review.exact_match_count == 2 && review.differs.is_empty()
+      } else { false }
+    })
+    let _ = worker.send(.ApplyImport)
+    wait_for_sync_event(notify, worker, "Skip identical CSV re-import", fn(event) {
+      event is .ImportChanged(.Complete(0, 2, 0, ""))
+    })
+
+    // 3. Differing CSV on same origin + username -> Differs, unchecked skips, opted-in creates copy without altering original.
+    let updated_chrome = "name,url,username,password,note\n" +
+      "Chrome Portal,https://chrome.example/other-path,sam@example.com,chrome-pw-rotated,chrome-secret-note\n"
+    let _ = worker.send(.PreviewImport("chrome-updated.csv", .FileBytes(updated_chrome.to_bytes().to_imm())))
+    let mut diff_row_id = ""
+    wait_for_sync_event(notify, worker, "Preview differing Chrome CSV", fn(event) {
+      if event is .ImportChanged(.ReviewPlan(review)) {
+        debug_assert(review.differs.length() == 1 && !review.differs[0].selected, "one unchecked differing CSV item")
+        debug_assert(review.differs[0].row_id != "" && review.differs[0].source_key == "", "CSV diff uses row_id without source_key")
+        diff_row_id = review.differs[0].row_id
+        true
+      } else { false }
+    })
+    let _ = worker.send(.ApplyImport)
+    wait_for_sync_event(notify, worker, "Default skips differing CSV", fn(event) {
+      event is .ImportChanged(.Complete(0, 1, 0, ""))
+    })
+
+    // Opt in via row_id and apply -> saves recovery copy.
+    let _ = worker.send(.PreviewImport("chrome-updated.csv", .FileBytes(updated_chrome.to_bytes().to_imm())))
+    wait_for_sync_event(notify, worker, "Re-preview differing Chrome CSV", fn(event) { event is .ImportChanged(.ReviewPlan(_)) })
+    let _ = worker.send(.SetImportRecovery(diff_row_id, true))
+    wait_for_sync_event(notify, worker, "Select CSV recovery copy", fn(event) {
+      if event is .ImportChanged(.ReviewPlan(review)) {
+        review.differs.length() == 1 && review.differs[0].selected
+      } else { false }
+    })
+    let _ = worker.send(.ApplyImport)
+    wait_for_sync_event(notify, worker, "Create CSV recovery copy", fn(event) {
+      if event is .ImportChanged(.Complete(1, 0, 0, id)) { second_copy_id = id; true } else { false }
+    })
+    debug_assert(second_copy_id != "" && second_copy_id != first_id, "recovery copy has fresh ID")
+
+    // 4. Snapshot mutation after preview rejects stale confirmation.
+    let _ = worker.send(.PreviewImport("chrome-updated.csv", .FileBytes(updated_chrome.to_bytes().to_imm())))
+    wait_for_sync_event(notify, worker, "Preview before snapshot edit", fn(event) { event is .ImportChanged(.ReviewPlan(_)) })
+    let _ = worker.send(.ModifyItem(first_id, .Favorite(true)))
+    wait_for_sync_event(notify, worker, "Mutate item after preview", fn(event) { event is .Items(_) })
+    let _ = worker.send(.ApplyImport)
+    wait_for_sync_event(notify, worker, "Reject stale CSV preview", fn(event) { event is .ImportChanged(.Failed(_)) })
+  })
+  if run is Err(error) { panic(error) }
+
+  guard reopen_fixture_vault(world, dir, password) is Ok((folder, vault)) else { panic("Could not reopen CSV vault") }
+  guard list_items(world, folder, vault) is Ok(all) else { panic("Could not list CSV items") }
+  debug_assert(all.length() == 3, "two initial CSV items plus one opted-in recovery copy")
+
+  let mut verified_apple = false
+  let mut verified_chrome_orig = false
+  let mut verified_chrome_copy = false
+  for entry in all {
+    // Zero persistent fingerprint / import_origin on CSV items.
+    debug_assert(vault_service::one_password_source(entry).is_none(), "CSV items must not persist import_origin fingerprint")
+    assert_metadata_redacted(entry.fields, [
+      "apple-pw", "recovery 1111", "JBSWY3DPEHPK3PXP", "chrome-pw-1", "chrome-pw-rotated", "chrome-secret-note",
+    ])
+    if entry.name == "Acme Apple" {
+      verified_apple = true
+      guard read_field(world, folder, vault, entry, "password") is Ok(pw) else { panic("missing apple pw") }
+      debug_assert(pw.to_string() == "  apple-pw  ", "apple password whitespace preserved")
+      guard read_field(world, folder, vault, entry, "notes") is Ok(notes) else { panic("missing apple sensitive notes blob") }
+      debug_assert(notes.to_string() == "recovery 1111\r\n  line 2", "apple multiline notes preserved as encrypted blob")
+      guard read_field(world, folder, vault, entry, "authenticator") is Ok(otp) else { panic("missing apple totp") }
+      debug_assert(otp.to_string() == "otpauth://totp/Acme:lin@example.com?secret=JBSWY3DPEHPK3PXP", "apple totp preserved")
+    } else if entry.id == second_copy_id {
+      verified_chrome_copy = true
+      guard read_field(world, folder, vault, entry, "password") is Ok(pw) else { panic("missing chrome copy pw") }
+      debug_assert(pw.to_string() == "chrome-pw-rotated", "chrome recovery copy has rotated password")
+    } else if entry.name == "Chrome Portal" {
+      verified_chrome_orig = true
+      guard read_field(world, folder, vault, entry, "password") is Ok(pw) else { panic("missing chrome orig pw") }
+      debug_assert(pw.to_string() == "chrome-pw-1", "original chrome item untouched")
+    }
+  }
+  debug_assert(verified_apple && verified_chrome_orig && verified_chrome_copy, "all three CSV entries verified")
+}

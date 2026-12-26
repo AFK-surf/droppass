@@ -347,3 +347,10 @@ same Node embedder ABI on each platform.
 | Update check interval | 6 hours (21,600,000 ms), inherited from the legacy Electron updater. The first check runs when an installed desktop app starts. |
 | Release source and metadata | The public release repository serves archives by tag and the signed manifest through its latest release. The landing page loads the shell installer from the public repository’s protected `main`. The publication step signs the exact bytes of `latest.json` with context `droppass/release-manifest/v1`; the manifest contains the version, platform file names, sizes and SHA-256 digests. Versions compare numerically. |
 | Update download and integrity | The existing 15-second connect and idle read budgets apply. Release metadata has the same total request deadline. Its response cap is 64 KiB, enough for the release inventory, and the detached signature response is bounded by ML-DSA-87’s fixed 4,627-byte signature size. The public key and private seed sizes follow the standard at 2,592 and 32 bytes. The installer is streamed, bounded by the exact asset size, and verified against the manifest’s SHA-256 digest before appearing at its final path. HTTPS redirects use fetch’s normal limit. |
+
+## Multi-file CSV import
+
+| Setting | Value and source |
+| --- | --- |
+| CSV parser and batch limits | `CSV_MAX_FILE_BYTES` = 16,777,216 (16 MiB per file), `CSV_MAX_BATCH_FILES` = 64 files, `CSV_MAX_BATCH_ROWS` = 50,000 rows per batch, `CSV_MAX_FIELDS_PER_RECORD` = 64 columns in [csv_import.pion](packages/vault_service/src/csv_import.pion). Bounds untrusted CSV memory and CPU use across desktop and browser Wasm workers while comfortably covering large Apple Passwords (6 columns) and Chrome (4–5 columns) exports. |
+| Skipped invalid-row UI preview | Up to 5 skipped invalid-row locations shown inline in [import_view.pion](apps/vault/src/import_view.pion), with the total count always shown. Keeps the review dialog compact while surfacing file names and 1-based line numbers with zero secret plaintext. |

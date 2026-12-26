@@ -75,6 +75,7 @@ pub enum AppCommand {
   SaveCapture(String)
   DiscardCapture
   PreviewImport(String, DraftValue)
+  PreviewImportFiles(ImmArray[(String, DraftValue)])
   SetImportRecovery(String, Bool)
   ApplyImport
   DiscardImport
@@ -215,18 +216,27 @@ pub enum ImportStatus {
   Failed(String)
 }
 
+pub fn import_skipped_row(file_name : String, line : Int, reason : String) -> vault_service::ImportSkippedRow {
+  vault_service::ImportSkippedRow::{ file_name, line, reason }
+}
+
 pub fn import_diff_item(
-  source_key : String, name : String, safe_site : String, diff_fields : ImmArray[String], selected : Bool,
+  row_id : String, source_key : String, name : String, safe_site : String, diff_fields : ImmArray[String], selected : Bool,
 ) -> vault_service::ImportDiffItem {
-  vault_service::ImportDiffItem::{ source_key, name, safe_site, diff_fields, selected }
+  vault_service::ImportDiffItem::{ row_id, source_key, name, safe_site, diff_fields, selected }
 }
 
 pub fn import_review_status(
-  name : String, accounts : Int, vaults : Int, total_items : Int, archived : Int, attachments : Int,
-  new_count : Int, exact_match_count : Int, in_trash_count : Int, differs : ImmArray[vault_service::ImportDiffItem],
+  name : String, file_count : Int, onepassword_count : Int, apple_csv_count : Int, chrome_csv_count : Int,
+  accounts : Int, vaults : Int, total_items : Int, archived : Int, attachments : Int,
+  new_count : Int, exact_match_count : Int, in_trash_count : Int,
+  skipped_invalid : ImmArray[vault_service::ImportSkippedRow],
+  differs : ImmArray[vault_service::ImportDiffItem],
 ) -> ImportStatus {
   .ReviewPlan(vault_service::ImportReview::{
-    name, accounts, vaults, total_items, archived, attachments, new_count, exact_match_count, in_trash_count, differs,
+    name, file_count, onepassword_count, apple_csv_count, chrome_csv_count,
+    accounts, vaults, total_items, archived, attachments,
+    new_count, exact_match_count, in_trash_count, skipped_invalid, differs,
   })
 }
 
@@ -379,16 +389,16 @@ fn native_import_snapshot(world : World, dir : String) -> Result[Map[String, Str
 
 fn load_native_import_candidates(
   world : World, dir : String, vault : UnlockedVault, items : Array[vault_service::ImportedItem],
-) -> Result[(vault_service::ImportSnapshot, Map[String, Array[vault_service::ImportExistingRecord]]), String] {
-  with_db(world, dir, fn(db : Ptr) -> Result[(vault_service::ImportSnapshot, Map[String, Array[vault_service::ImportExistingRecord]]), String] {
+) -> Result[(vault_service::ImportSnapshot, vault_service::ImportExistingCandidates), String] {
+  with_db(world, dir, fn(db : Ptr) -> Result[(vault_service::ImportSnapshot, vault_service::ImportExistingCandidates), String] {
     let digests : Map[String, String] = Map::new()
     let entries : Array[core::SecretEntry] = []
     for record in all_records(db, "entries")? {
       digests.set(record.0, crypto::sha256_hex(record.1))
       entries.push(decode_entry(vault, record.0, record.1)?)
     }
-    let indexed = vault_service::one_password_source_index(entries)
-    let needed = vault_service::import_needed_blobs(items, indexed)
+    let indexed = vault_service::index_import_candidates(entries)
+    let needed = vault_service::import_needed_blobs_for_index(items, indexed)
     let blobs_by_item : Map[String, Map[String, Bytes]] = Map::new()
     for spec in needed {
       let (item_id, field_key, blob_id) = spec
@@ -405,41 +415,33 @@ fn load_native_import_candidates(
         }
       }
     }
-    let candidates : Map[String, Array[vault_service::ImportExistingRecord]] = Map::new()
-    for source_key in indexed.keys() {
-      if indexed.get(source_key) is Some(list) {
-        let records : Array[vault_service::ImportExistingRecord] = []
-        for entry in list {
-          let blob_values = match blobs_by_item.get(entry.id) { Some(map) => map; None => Map::new() }
-          records.push(vault_service::ImportExistingRecord::{ entry, blob_values })
-        }
-        candidates.set(source_key, records)
-      }
-    }
+    let candidates = vault_service::attach_candidate_blobs(indexed, blobs_by_item)
     Ok((vault_service::ImportSnapshot::{ vault_id: vault.id, entries: digests }, candidates))
   })
 }
 
-fn preview_native_import(
-  world : World, root : String, session : Session, name : String, file : DraftValue,
+fn preview_native_import_files(
+  world : World, root : String, session : Session, files : Array[(String, DraftValue)],
 ) -> Result[(ImportStatus, vault_service::ImportReview), String] {
   session.pending_import = None
   guard session.runtime.current is Some(vault) else { return Err("Unlock the vault first") }
-  let bytes = match file {
-    .FilePath(path) => match fs::read_file(world, path) {
-      Ok(bytes) => bytes
-      Err(error) => return Err(error.message)
+  let inputs : Array[vault_service::ImportFileInput] = []
+  for file in files {
+    let (name, source) = file
+    let bytes = match source {
+      .FilePath(path) => match fs::read_file(world, path) {
+        Ok(bytes) => bytes
+        Err(error) => return Err(error.message)
+      }
+      .FileBytes(bytes) => bytes.to_bytes()
+      _ => return Err("Choose one or more .1pux or .csv files"),
     }
-    .FileBytes(bytes) => bytes.to_bytes()
-    _ => return Err("Choose a 1PUX archive"),
+    inputs.push(vault_service::ImportFileInput::{ name, bytes })
   }
-  let prepared = vault_service::prepare_one_password_import(bytes)?
+  let prepared = vault_service::prepare_multi_file_import(inputs)?
   let dir = active_directory(root, session)?
   let (snapshot, candidates) = load_native_import_candidates(world, dir, vault, prepared.items)?
-  let plan = vault_service::plan_import(
-    name, prepared.account_count, prepared.vault_count, prepared.archived_count, prepared.items_with_attachments,
-    prepared.items, candidates,
-  )
+  let plan = vault_service::plan_import_batch(prepared, candidates)
   let selected_recovery : Map[String, Bool] = Map::new()
   let review = plan.review(selected_recovery)
   let staged : Array[StagedNativeImportItem] = []
@@ -459,7 +461,7 @@ fn preview_native_import(
     vault_id: vault.id, generation: session.runtime.generation, snapshot, items: staged, plan, selected_recovery,
   })
   Ok((
-    .Review(name, prepared.account_count, prepared.vault_count, prepared.items.length(), prepared.archived_count, prepared.items_with_attachments),
+    .Review(prepared.name, prepared.account_count, prepared.vault_count, prepared.items.length(), prepared.archived_count, prepared.items_with_attachments),
     review,
   ))
 }
@@ -495,7 +497,8 @@ fn apply_native_import(
           skipped += 1
           continue
         }
-        guard prepare_item(world, vault, item.draft, None, Some(item.source_key), item.favorite) is Ok(row) else {
+        let origin = if item.source_key == "" { None } else { Some(item.source_key) }
+        guard prepare_item(world, vault, item.draft, None, origin, item.favorite) is Ok(row) else {
           failed += 1
           continue
         }
@@ -535,17 +538,24 @@ fn apply_command(
       session.pending_import = None
       emit(.ImportChanged(.Choose))
     }
-    .PreviewImport(name, file) => match preview_native_import(world, root, session, name, file) {
+    .PreviewImport(name, file) => match preview_native_import_files(world, root, session, [(name, file)]) {
       Ok((summary, review)) => {
         emit(.ImportChanged(summary))
         emit(.ImportChanged(.ReviewPlan(review)))
       }
       Err(error) => emit(.ImportChanged(.Failed(error))),
     }
-    .SetImportRecovery(source_key, selected) => {
+    .PreviewImportFiles(files) => match preview_native_import_files(world, root, session, files.to_array()) {
+      Ok((summary, review)) => {
+        emit(.ImportChanged(summary))
+        emit(.ImportChanged(.ReviewPlan(review)))
+      }
+      Err(error) => emit(.ImportChanged(.Failed(error))),
+    }
+    .SetImportRecovery(row_id, selected) => {
       if session.pending_import is Some(pending) && session.runtime.current is Some(vault) &&
         pending.vault_id == vault.id && pending.generation == session.runtime.generation {
-        pending.selected_recovery.set(source_key, selected)
+        pending.selected_recovery.set(row_id, selected)
         emit(.ImportChanged(.ReviewPlan(pending.plan.review(pending.selected_recovery))))
       }
     }

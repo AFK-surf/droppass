@@ -323,12 +323,16 @@ async function commitItem(db, session, id, result, extra = [], { isCreate = fals
 async function previewImport(db, command) {
   const processImport = (kind, params = {}) => useService("vault_one_password_import", { kind, owner: command.owner, ...params });
   if (command.action === "select") {
-    return { import_status: await processImport("select", { source_key: command.source_key, selected: Boolean(command.selected) }) };
+    const rowId = command.row_id ?? command.source_key ?? "";
+    return { import_status: await processImport("select", { row_id: rowId, source_key: command.source_key ?? rowId, selected: Boolean(command.selected) }) };
   }
   const session = currentSession();
   const rows = await listEncryptedRecords(db, [session.id, "items"]);
+  const payload = Array.isArray(command.files)
+    ? { files: command.files }
+    : { name: command.name, archive: command.archive };
   let reply = await processImport("preview", {
-    name: command.name, archive: command.archive,
+    ...payload,
     entries: rows.map(([key, value]) => ({ id: key[2], ciphertext: encodeBase64(value) })),
   });
   if (reply.kind === "need-blobs") {

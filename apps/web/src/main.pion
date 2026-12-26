@@ -85,14 +85,23 @@ fn apply_reply(reply : json::JsonValue, emit : (vault::AppEvent) -> Unit) -> Uni
             for field in json::as_arr(property(row, "diff_fields")).unwrap_or([]) {
               if field is .JStr(label) { fields.push(label) }
             }
+            let row_id = text(row, "row_id")
+            let source_key = text(row, "source_key")
             differs.push(vault::import_diff_item(
-              text(row, "source_key"), text(row, "name"), text(row, "safe_site"),
+              if row_id != "" { row_id } else { source_key }, source_key, text(row, "name"), text(row, "safe_site"),
               fields.to_imm(), json::as_bool(property(row, "selected")).unwrap_or(false),
             ))
           }
+          let skipped_invalid = []
+          for row in json::as_arr(property(status, "skipped_invalid")).unwrap_or([]) {
+            skipped_invalid.push(vault::import_skipped_row(
+              text(row, "file_name"), json::as_int(property(row, "line")).unwrap_or(0L).to_int(), text(row, "reason"),
+            ))
+          }
           vault::import_review_status(
-            text(status, "name"), count("accounts"), count("vaults"), count("items"), count("archived"), count("attachments"),
-            count("new_count"), count("exact_match_count"), count("in_trash_count"), differs.to_imm(),
+            text(status, "name"), count("file_count"), count("onepassword_count"), count("apple_csv_count"), count("chrome_csv_count"),
+            count("accounts"), count("vaults"), count("items"), count("archived"), count("attachments"),
+            count("new_count"), count("exact_match_count"), count("in_trash_count"), skipped_invalid.to_imm(), differs.to_imm(),
           )
         } else {
           .Review(text(status, "name"), count("accounts"), count("vaults"), count("items"), count("archived"), count("attachments"))

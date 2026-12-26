@@ -4,6 +4,17 @@ import "signals"
 import "ui"
 import "view"
 
+fn format_skipped_invalid_summary(rows : ImmArray[vault_service::ImportSkippedRow]) -> String {
+  let limit = if rows.length() > 5 { 5 } else { rows.length() }
+  let parts : Array[String] = []
+  for i in 0..<limit {
+    let row = rows[i]
+    parts.push(row.file_name + " line " + row.line.to_string() + " (" + row.reason + ")")
+  }
+  let suffix = if rows.length() > limit { ", …" } else { "" }
+  "Skipped " + rows.length().to_string() + " invalid row(s): " + parts.join(", ") + suffix
+}
+
 #render_thread
 fn import_one_password_view(
   parent : view::View, worker : ui::Worker[AppCommand, AppEvent], status : signals::Signal[ImportStatus],
@@ -12,22 +23,29 @@ fn import_one_password_view(
   let choose = fn() {
     let _ = ui::pick(.Files, by_path=by_path, on_got=fn(files) {
       if files.length() == 0 { return }
-      let file = files[0]
-      let contents : DraftValue = if file.src == "" { .FileBytes(file.bytes.to_imm()) } else { .FilePath(file.src) }
-      let _ = worker.send(.PreviewImport(file.name, contents))
+      let chosen : Array[(String, DraftValue)] = []
+      for file in files {
+        let contents : DraftValue = if file.src == "" { .FileBytes(file.bytes.to_imm()) } else { .FilePath(file.src) }
+        chosen.push((file.name, contents))
+      }
+      if chosen.length() == 1 {
+        let _ = worker.send(.PreviewImport(chosen[0].0, chosen[0].1))
+      } else {
+        let _ = worker.send(.PreviewImportFiles(chosen.to_imm()))
+      }
     })
   }
   parent.switch_by(fn() { status.get() }, fn(section : view::View, current : ImportStatus) -> Unit {
     let _ = section.gap(view::Live::Is(SPACE_3))
     match current {
       .Choose | .Failed(_) => {
-        <DesktopText in={section} text="Choose a 1Password export (.1pux) to preview the items and attachments." size={TYPE_BODY} wrap />
+        <DesktopText in={section} text="Choose one or more 1Password (.1pux), Apple Passwords (.csv), or Chrome (.csv) files to preview and reconcile before importing." size={TYPE_BODY} wrap />
         if current is .Failed(message) {
           <DesktopText in={section} text={message} size={TYPE_BODY} color=>{ tone_danger() } wrap />
         }
         <ui::Row in={section} gap={SPACE_2} ref_view={fn(actions : view::View) -> Unit {
           detail_toolbar_action(actions, "Cancel", close)
-          detail_toolbar_action(actions, "Choose 1PUX file", choose, primary=true)
+          detail_toolbar_action(actions, "Choose files", choose, primary=true)
         }} />
       }
       .Review(name, accounts, vaults, items, archived, attachments) => {
@@ -53,46 +71,73 @@ fn import_one_password_view(
           if diff.selected { selected_differs += 1 }
         }
         let will_import = review.new_count + selected_differs
-        <DesktopText in={section} text={review.name} size={TYPE_CALLOUT} weight={600} wrap />
-        <ui::Col in={section} gap={SPACE_1} pad={SPACE_3} radius={RADIUS_CONTROL} bg_by={tone_well} ref_view={fn(facts : view::View) -> Unit {
-          import_fact(facts, "Accounts", review.accounts)
-          import_fact(facts, "Vaults", review.vaults)
-          import_fact(facts, "New items", review.new_count)
-          if review.exact_match_count > 0 {
-            import_fact(facts, "Already up to date (skipped)", review.exact_match_count)
+        let scroll = ui::scroll_box(section, fn(content : view::View) -> Unit {
+          let _ = content.gap(view::Live::Is(SPACE_3))
+          <DesktopText in={content} text={review.name} size={TYPE_CALLOUT} weight={600} wrap />
+          <ui::Col in={content} gap={SPACE_1} pad={SPACE_3} radius={RADIUS_CONTROL} bg_by={tone_well} ref_view={fn(facts : view::View) -> Unit {
+            if review.onepassword_count > 0 {
+              import_fact(facts, "1Password (.1pux)", review.onepassword_count)
+            }
+            if review.apple_csv_count > 0 {
+              import_fact(facts, "Apple Passwords (.csv)", review.apple_csv_count)
+            }
+            if review.chrome_csv_count > 0 {
+              import_fact(facts, "Chrome (.csv)", review.chrome_csv_count)
+            }
+            if review.accounts > 0 {
+              import_fact(facts, "Accounts", review.accounts)
+            }
+            if review.vaults > 0 {
+              import_fact(facts, "Vaults", review.vaults)
+            }
+            import_fact(facts, "New items", review.new_count)
+            if review.exact_match_count > 0 {
+              import_fact(facts, "Already up to date (skipped)", review.exact_match_count)
+            }
+            if review.in_trash_count > 0 {
+              import_fact(facts, "In Trash (skipped)", review.in_trash_count)
+            }
+            if !review.differs.is_empty() {
+              import_fact(facts, "Items with differences", review.differs.length())
+            }
+            if review.archived > 0 {
+              import_fact(facts, "Archived items skipped", review.archived)
+            }
+            if review.attachments > 0 {
+              import_fact(facts, "Items with attachments", review.attachments)
+            }
+            if !review.skipped_invalid.is_empty() {
+              import_fact(facts, "Invalid rows skipped", review.skipped_invalid.length())
+            }
+          }} />
+          if !review.skipped_invalid.is_empty() {
+            <ui::Col in={content} gap={SPACE_1} pad={SPACE_3} radius={RADIUS_CONTROL} bg_by={tone_warning_wash} ref_view={fn(note : view::View) -> Unit {
+              <DesktopText in={note} text={format_skipped_invalid_summary(review.skipped_invalid)} size={TYPE_CAPTION} color_by={tone_warning} wrap />
+            }} />
           }
           if review.in_trash_count > 0 {
-            import_fact(facts, "In Trash (skipped)", review.in_trash_count)
+            <ui::Col in={content} gap={SPACE_1} pad={SPACE_3} radius={RADIUS_CONTROL} bg_by={tone_warning_wash} ref_view={fn(note : view::View) -> Unit {
+              <DesktopText in={note} text="Items already in Trash are skipped and never auto-restored. Restore them from Trash manually if needed." size={TYPE_CAPTION} color_by={tone_warning} wrap />
+            }} />
           }
           if !review.differs.is_empty() {
-            import_fact(facts, "Items with differences", review.differs.length())
+            <ui::Col in={content} gap={SPACE_2} ref_view={fn(block : view::View) -> Unit {
+              let _ = SectionLabel(block, text="Optional recovery copies")
+              <DesktopText in={block} text="Select differing items to save as new copies. Existing items and authorizations are never overwritten." size={TYPE_CAPTION} color_by={tone_muted} wrap />
+              <ui::Col in={block} gap={SPACE_2} ref_view={fn(list : view::View) -> Unit {
+                for diff in review.differs {
+                  import_diff_row(list, diff, fn() {
+                    let _ = worker.send(.SetImportRecovery(diff.row_id, !diff.selected))
+                  })
+                }
+              }} />
+            }} />
           }
-          import_fact(facts, "Archived items skipped", review.archived)
-          import_fact(facts, "Items with attachments", review.attachments)
-        }} />
-        if review.in_trash_count > 0 {
-          <ui::Col in={section} gap={SPACE_1} pad={SPACE_3} radius={RADIUS_CONTROL} bg_by={tone_warning_wash} ref_view={fn(note : view::View) -> Unit {
-            <DesktopText in={note} text="Items already in Trash are skipped and never auto-restored. Restore them from Trash manually if needed." size={TYPE_CAPTION} color_by={tone_warning} wrap />
-          }} />
-        }
-        if !review.differs.is_empty() {
-          <ui::Col in={section} gap={SPACE_2} ref_view={fn(block : view::View) -> Unit {
-            let _ = SectionLabel(block, text="Optional recovery copies")
-            <DesktopText in={block} text="Select differing items to save as new recovery copies. Existing items and authorizations are never overwritten." size={TYPE_CAPTION} color_by={tone_muted} wrap />
-            let scroll = ui::scroll_box(block, fn(list : view::View) -> Unit {
-              let _ = list.gap(view::Live::Is(SPACE_2))
-              for diff in review.differs {
-                import_diff_row(list, diff, fn() {
-                  let _ = worker.send(.SetImportRecovery(diff.source_key, !diff.selected))
-                })
-              }
-            }, fill=false)
-            let _ = scroll.max_height(view::Live::By(fn() {
-              let h = block.window_h() * 0.30
-              Some(if h > 280.0 { 280.0 } else if h < 120.0 { 120.0 } else { h })
-            }))
-          }} />
-        }
+        }, fill=false)
+        let _ = scroll.max_height(view::Live::By(fn() {
+          let h = section.window_h() - 220.0
+          Some(if h > 160.0 { h } else { 160.0 })
+        }))
         let action_label = if will_import > 0 { "Import (" + will_import.to_string() + ")" } else { "Import" }
         <ui::Row in={section} gap={SPACE_2} ref_view={fn(actions : view::View) -> Unit {
           detail_toolbar_action(actions, "Cancel", close)
