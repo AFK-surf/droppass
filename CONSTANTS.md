@@ -174,6 +174,7 @@ register. Repeated uses of the same setting in one file share a row.
 | `apps/vault/src/codex_oauth.pion` | `CODEX_AUTH_TIMEOUT_MS 300000` | Inherited five-minute authorization window. |
 | `apps/vault/src/local_e2e_test.pion` | `E2E_BUDGET_MS 10000` | Guard for the end-to-end fixture described above. |
 | `apps/vault/src/provider_setup.pion` | `PROVIDER_VALIDATE_DEBOUNCE_MS 800.0` | Preserve the legacy form's credential-check debounce. |
+| `apps/vault/src/totp_view.pion` | `TOTP_REFRESH_INTERVAL_MS 1000.0` | Refresh the live TOTP countdown once per second while a valid TOTP field is revealed. |
 | `apps/vault/src/provider_validation.pion` | `limit 1000` | Existing Anthropic model-list query used for credential validation. |
 | `apps/vault/src/provider_validation_test.pion` | `limit 1000` | Matches the provider route in the local fixture. |
 | `apps/vault/src/sync_e2e_test.pion` | `deadline 20000000L` | Existing 20-second guard for an expected sync or approval event. |
