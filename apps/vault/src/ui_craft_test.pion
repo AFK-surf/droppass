@@ -328,3 +328,45 @@ test "an item trashed or deleted while Settings is open is reconciled before the
     t.dispose()
   }
 }
+
+fn saved_tags(tags : ImmArray[String]) -> (String, ImmArray[String]) {
+  let sent : Array[AppCommand] = []
+  let item = ItemSummary::{ ..synthetic_items(1)[0], tags }
+  let t = ui::Tester::tree(signal_page(recording_worker(sent), signals::signal([item].to_imm()), signals::signal(item.id),
+    signals::signal(None)), w=1280.0, h=900.0, theme=fn() { legacy_theme(false) })
+  settle(t)
+  t.click(.Button, label="Edit")
+  settle(t)
+  t.click(.TextField, label="Item name")
+  t.type_text(" renamed")
+  t.click(.Button, label="Save")
+  settle(t)
+  t.dispose()
+  for command in sent {
+    if command is .ModifyItem(_, .Edit(draft)) { return (draft.name, draft.tags) }
+  }
+  panic("Save was expected to send the edited item")
+}
+
+test "saving an edited item keeps a tag that holds a comma as one tag" {
+  let (name, tags) = saved_tags(["Team, West"])
+  debug_assert(name.ends_with(" renamed"), "the title edit is saved: " + name)
+  debug_assert(tags.length() == 1 && tags[0] == "Team, West", "the tag is not split: " + tags.length().to_string())
+  let (_, plain) = saved_tags(["Ops", "Prod"])
+  debug_assert(plain.length() == 2 && plain[0] == "Ops" && plain[1] == "Prod", "two tags stay two")
+}
+
+test "the tag field reads back the tags it shows, quotes and edge spaces included" {
+  let cases : Array[ImmArray[String]] = [["Ops", "Prod"], ["Team, West"], ["say \"hi\"", " padded ", "Ops"],
+    ["\"", ",", "a\"\"b"], ["Équipe, Nord", "团队", " 東京 "]]
+  for tags in cases {
+    let back = parse_tag_text(tag_text(tags))
+    debug_assert(back.length() == tags.length(), "round trip keeps the count: " + tag_text(tags))
+    for i in 0..<tags.length() { debug_assert(back[i] == tags[i], "round trip keeps the tag: " + tags[i]) }
+  }
+  debug_assert(tag_text(["Ops", "Prod"]) == "Ops, Prod", "plain tags show as typed")
+  debug_assert(tag_text(["Team, West"]) == "\"Team, West\"", "a comma tag shows quoted")
+  let typed = parse_tag_text(" Ops , Prod,Ops,, \"Team, West\" , \"Team, West\", \"open")
+  debug_assert(typed.length() == 4 && typed[0] == "Ops" && typed[1] == "Prod" && typed[2] == "Team, West" && typed[3] == "open",
+    "typed tags are trimmed, deduplicated, and a quote left open keeps its text")
+}
