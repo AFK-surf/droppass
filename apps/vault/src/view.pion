@@ -510,7 +510,11 @@ fn detail_field_value(
     <MetaLine in={parent} text_by=>{ vault_service::safe_website_preview(field.preview) } size={TYPE_BODY} color_by={tone_ink} wrap />
     return
   }
-  let monospace = field.value.is_none() || ["file", "password", "api_key", "token", "totp", "ssh_key", "json"].contains(field.kind)
+  if field.kind == "totp" {
+    totp_detail_field_value(parent, field, item_id, runtime, reveal, trashed=trashed)
+    return
+  }
+  let monospace = field.value.is_none() || ["file", "password", "api_key", "token", "ssh_key", "json"].contains(field.kind)
   <ui::Col in={parent} grow={1.0} min_width={0.0} ref_view={fn(label : view::View) -> Unit {
     let _ = label.words_runs(view::Live::By(fn() {
       let (displayed, masked) = value()
@@ -577,7 +581,7 @@ fn item_icon_color(item : ItemSummary, opacity : Int) -> Int64 {
 fn item_detail(
   parent : view::View, worker : ui::Worker[AppCommand, AppEvent], item : ItemSummary,
   reveal : signals::Signal[Option[(FieldReadDestination, String, String, String)]], records : signals::Signal[ImmArray[AgentSummary]], activity : signals::Signal[(String, ImmArray[ActivityEvent])], inspection : signals::Signal[(String, Option[Result[ProviderDetails, String]])], edit : () -> Unit, clear : () -> Unit,
-  runtime : VaultViewRuntime,
+  runtime : VaultViewRuntime, pending_copy_totp~ : Array[Bool] = [],
 ) -> Unit {
   let service = item_icon_service(item)
   let codex_icon = codex_item_icon(item)
@@ -667,7 +671,7 @@ fn item_detail(
               }} />
             }
             index = index + 1
-            detail_field_row(list, worker, item, field, reveal, runtime, compact)
+            detail_field_row(list, worker, item, field, reveal, runtime, compact, pending_copy_totp=pending_copy_totp)
           }
         }} />
         if inspect {
@@ -834,7 +838,7 @@ fn nav_back_button(parent : view::View, label : String, title : String, press : 
 fn detail_field_row(
   parent : view::View, worker : ui::Worker[AppCommand, AppEvent], item : ItemSummary, field : DisplayField,
   reveal : signals::Signal[Option[(FieldReadDestination, String, String, String)]], runtime : VaultViewRuntime,
-  compact : () -> Bool,
+  compact : () -> Bool, pending_copy_totp~ : Array[Bool] = [],
 ) -> Unit {
   let target = field.value.unwrap_or("")
   let link = field.kind == "url" && (target.starts_with("https://") || target.starts_with("http://"))
@@ -887,16 +891,34 @@ fn detail_field_row(
                 }
               }, field_control=true)
             }
-            icon_action(controls, "Copy " + field.label, "Copy", 14.0, fn() {
-              match field.value {
-                Some(value) => ui::clipboard_set_then(value, fn(_) {})
-                None => { let _ = worker.send(.ReadItemField(item.id, field.key, .Clipboard)) }
-              }
-            }, field_control=true)
+            <ui::Show in={controls} when=>{ totp_is_valid_revealed(field, item.id, reveal, item.trashed).is_none() }
+              children={fn(copy_slot : view::View) -> Unit {
+                icon_action(copy_slot, "Copy " + field.label, "Copy", 14.0, fn() {
+                  match field.value {
+                    Some(value) => ui::clipboard_set_then(
+                      if field.kind == "totp" { totp_clipboard_value(value, runtime.now_seconds()) } else { value },
+                      fn(_) {},
+                    )
+                    None => {
+                      match reveal.untracked() {
+                        Some((.Detail, id, key, value)) if !item.trashed && id == item.id && key == field.key => {
+                          let text = if field.kind == "totp" { totp_clipboard_value(value, runtime.now_seconds()) } else { value }
+                          ui::clipboard_set_then(text, fn(_) {})
+                        }
+                        _ => {
+                          pending_copy_totp.push(field.kind == "totp")
+                          let _ = worker.send(.ReadItemField(item.id, field.key, .Clipboard))
+                        }
+                      }
+                    }
+                  }
+                }, field_control=true)
+              }} />
           }
         }} />
       }
     }} />
+    totp_detail_actions_bar(row, field, item.id, runtime, reveal, item.trashed)
   }} />
 }
 
@@ -1033,6 +1055,7 @@ fn vault_content(
   manage : () -> Unit, settings : () -> Unit, agents : () -> Unit, setup : () -> Unit, sync_status : () -> (String, String),
   initial_method~ : String = "",
   runtime~ : VaultViewRuntime = desktop_view_runtime(),
+  pending_copy_totp~ : Array[Bool] = [],
 ) -> Unit {
   let editing = signals::signal(initial_method != "")
   let inline_draft = signals::signal(false)
@@ -1044,7 +1067,7 @@ fn vault_content(
   let compact = fn() -> Bool { touch_layout(parent) }
   let detail_open = fn() -> Bool { active.get() != "" }
   let list_open = fn() -> Bool { !compact() || !detail_open() }
-  let clear = fn() -> Unit { active.set(""); editing.set(false); reveal.set(None) }
+  let clear = fn() -> Unit { active.set(""); editing.set(false); reveal.set(None); clear_pending_copy_totp(pending_copy_totp) }
   let select_filter = fn(next : ItemFilter) -> Unit { clear(); compact_selected.set(""); filter.set(next); browsing.set(false) }
   // Rows look their item up by key in O(1): the index is rebuilt once each time the filtered list changes.
   let index : signals::Ref[Map[String, ItemSummary]] = signals::ref_new(Map::new())
@@ -1168,7 +1191,7 @@ fn vault_content(
           let _ = node.fill()
           match state {
             (Some(item), true) => editor(node, worker, editing, draft_inspection, connections, Some(item), inline_draft, reveal, runtime=runtime)
-            (Some(item), false) => item_detail(node, worker, item, reveal, records, activity, inspection, fn() { editing.set(true); reveal.set(None) }, clear, runtime)
+            (Some(item), false) => item_detail(node, worker, item, reveal, records, activity, inspection, fn() { editing.set(true); reveal.set(None) }, clear, runtime, pending_copy_totp=pending_copy_totp)
             _ => {
               <ui::Col in={node} fill center gap={SPACE_2}>
                 <DesktopText text="Select an item to view details" size={TYPE_BODY} color=>{ tone_text_tertiary() } />
@@ -1307,7 +1330,11 @@ fn item_row(
 }
 
 #render_thread
-pub fn build_view(root : view::View, worker : ui::Worker[AppCommand, AppEvent], runtime~ : VaultViewRuntime = desktop_view_runtime()) -> Unit {
+pub fn build_view(
+  root : view::View, worker : ui::Worker[AppCommand, AppEvent],
+  runtime~ : VaultViewRuntime = desktop_view_runtime(),
+  on_copy~ : (String) -> Unit = fn(text) { ui::clipboard_set_then(text, fn(_) {}) },
+) -> Unit {
   let filter = signals::signal(ItemFilter::All)
   let active_item = signals::signal("")
   let activity : signals::Signal[(String, ImmArray[ActivityEvent])] = signals::signal(("", []))
@@ -1381,6 +1408,7 @@ pub fn build_view(root : view::View, worker : ui::Worker[AppCommand, AppEvent], 
   let open_manager = fn() -> Unit { managing.set(true) }
   let close_manager = fn() -> Unit { managing.set(false) }
   let reveal : signals::Signal[Option[(FieldReadDestination, String, String, String)]] = signals::signal(None)
+  let pending_copy_totp : Array[Bool] = []
   let items : signals::Signal[ImmArray[ItemSummary]] = signals::signal([])
   let prompt : signals::Signal[Option[Prompt]] = signals::signal(None)
   let create_requests : signals::Signal[ImmArray[(String, String, String)]] = signals::signal([])
@@ -1435,8 +1463,8 @@ pub fn build_view(root : view::View, worker : ui::Worker[AppCommand, AppEvent], 
     let id = active_item.untracked()
     if id == "" { return }
     match find_item(values, id) {
-      None => { active_item.set(""); reveal.set(None) }
-      Some(item) if item.trashed => reveal.set(None)
+      None => { active_item.set(""); reveal.set(None); clear_pending_copy_totp(pending_copy_totp) }
+      Some(item) if item.trashed => { reveal.set(None); clear_pending_copy_totp(pending_copy_totp) }
       Some(_) => ()
     }
   }
@@ -1444,6 +1472,7 @@ pub fn build_view(root : view::View, worker : ui::Worker[AppCommand, AppEvent], 
     agents.set([])
     active_item.set("")
     reveal.set(None)
+    clear_pending_copy_totp(pending_copy_totp)
     settings_open.set(false)
     agents_open.set(false)
     setup_open.set(false)
@@ -1502,7 +1531,7 @@ pub fn build_view(root : view::View, worker : ui::Worker[AppCommand, AppEvent], 
         .ItemField(destination, id, field, value) => if active_item.untracked() == id && item_is_live(items.untracked(), id) {
           reveal.set(Some((destination, id, field, value)))
         },
-        .CopyItemField(value) => ui::clipboard_set_then(value, fn(_) {})
+        .CopyItemField(value) => on_copy(consume_copy_item_field(pending_copy_totp, value, runtime.now_seconds()))
         .CaptureStatus(status, message) => connections.capture.set((status, message))
         .CodexStatus(status, message) => connections.codex.set((status, message))
         .ImportChanged(status) => connections.importing.set(status)
@@ -1522,7 +1551,10 @@ pub fn build_view(root : view::View, worker : ui::Worker[AppCommand, AppEvent], 
         .SyncStatus(status, message) => sync_status.set((status, message))
         .UpdateAvailable(update) => if update_notice.untracked().is_none() { update_notice.set(Some(.Offer(update))) }
         .UpdateDownloaded(result) => update_notice.set(Some(.Finished(result)))
-        .Error(message) => error.set(message)
+        .Error(message) => {
+          clear_pending_copy_totp(pending_copy_totp)
+          view::answering(fn() { error.set(message) })
+        }
         .Prompt(pending) => {
           if prompt.untracked().is_none() { present(pending) }
           else { queue.push(pending) }
@@ -1580,7 +1612,7 @@ pub fn build_view(root : view::View, worker : ui::Worker[AppCommand, AppEvent], 
               <DesktopText text="Opening vault…" />
             </ui::Col>
           },
-          "vault" => vault_content(node, worker, items, agents, activity, inspection, draft_inspection, connections, reveal, vault_name, vault_id, filter, active_item, open_manager, open_settings, open_agents, open_setup, current_sync, runtime=runtime),
+          "vault" => vault_content(node, worker, items, agents, activity, inspection, draft_inspection, connections, reveal, vault_name, vault_id, filter, active_item, open_manager, open_settings, open_agents, open_setup, current_sync, runtime=runtime, pending_copy_totp=pending_copy_totp),
           "agents" | "settings" => {
             let is_unlocked = unlocked.untracked()
             <ui::Row in={node} fill>

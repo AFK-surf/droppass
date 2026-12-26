@@ -22,6 +22,10 @@ pub fn reference_view(
 fn reference_page(root : view::View, page : String, compact : Bool, runtime : VaultViewRuntime) -> Unit {
   let worker : ui::Worker[AppCommand, AppEvent] = ui::Worker::inline(fn(_, _) {})
   let empty : signals::Signal[ImmArray[ItemSummary]] = signals::signal([])
+  let deterministic_totp = page == "item-detail-totp"
+  let runtime = if deterministic_totp {
+    VaultViewRuntime::{ ..runtime, now_seconds: fn() { 1234567898L }, now_milliseconds: fn() { 1234567898000L } }
+  } else { runtime }
   let fixture_time = runtime.now_seconds()
   let browser = runtime.confirm_delete.is_some()
   let filter_fixture = page == "favorites" || page == "tags" || page == "trash-detail" || page == "delete-confirmation" || page == "collections" || page == "setup-agent"
@@ -105,6 +109,22 @@ fn reference_page(root : view::View, page : String, compact : Bool, runtime : Va
     "locked-vault" => vault_gate(root, true, worker, fn() {}, fn() { false }, signals::signal([(id, "My Vault", false)]), fn() { id }, fn() { DEFAULT_TIMEOUT_MINUTES }, signals::signal(""), browser=browser)
     "empty-vault" => vault_content(root, worker, empty, records, activity, inspection, draft_inspection, connections, signals::signal(None), fn() { "My Vault" }, fn() { id }, signals::signal(ItemFilter::All), signals::signal(""), fn() {}, fn() {}, fn() {}, fn() {}, local_sync, runtime=runtime)
     "items" | "item-detail" | "item-detail-authorizations" | "item-edit" | "favorites" | "tags" | "collections" => vault_content(root, worker, items, records, activity, inspection, draft_inspection, connections, reveal, fn() { "My Vault" }, fn() { id }, signals::signal(ItemFilter::All), signals::signal(""), fn() {}, fn() {}, fn() {}, fn() {}, local_sync, runtime=runtime)
+    "item-detail-totp" => {
+      let totp_item = ItemSummary::{
+        auth_method: None, id: "example-item", name: "Example workspace", url: "https://example.com",
+        tags: [], favorite: false, trashed: false, created_at: fixture_time - 3600L, updated_at: fixture_time - 60L,
+        fields: [
+          DisplayField::{ key: "username", label: "Username", kind: "string", preview: "", value: Some("lin@example.com") },
+          DisplayField::{ key: "password", label: "Password", kind: "password", preview: "••••••••", value: None },
+          DisplayField::{ key: "totp", label: "Authenticator", kind: "totp", preview: "••••••", value: None },
+        ],
+      }
+      let totp_items : signals::Signal[ImmArray[ItemSummary]] = signals::signal([samples[0], totp_item])
+      reveal.set(Some((.Detail, "example-item", "totp", "otpauth://totp/Example:lin@example.com?secret=JBSWY3DPEHPK3PXP&issuer=Example")))
+      vault_content(root, worker, totp_items, records, activity, inspection, draft_inspection, connections, reveal,
+        fn() { "My Vault" }, fn() { id }, signals::signal(ItemFilter::All), signals::signal("example-item"),
+        fn() {}, fn() {}, fn() {}, fn() {}, local_sync, runtime=runtime)
+    }
     "trash" | "trash-detail" | "delete-confirmation" =>
       vault_content(root, worker, trash, records, activity, inspection, draft_inspection, connections, reveal, fn() { "My Vault" }, fn() { id }, signals::signal(ItemFilter::All), signals::signal(""), fn() {}, fn() {}, fn() {}, fn() {}, local_sync, runtime=runtime)
     "service-picker" | "service-method" | "add-account" | "add-custom" | "field-menu"

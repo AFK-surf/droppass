@@ -1,0 +1,323 @@
+import "signals"
+import "ui"
+import "view"
+
+// RFC 6238 official ASCII test secrets in RFC 4648 Base32 (no real credentials).
+let RFC6238_SHA1_B32 : String = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+let RFC6238_SHA256_B32 : String = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZA"
+let RFC6238_SHA512_B32 : String = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNA"
+
+fn assert_totp_code(raw : String, unix_time : Int64, expected_code : String, expected_formatted : String, expected_remaining : Int, expected_expiring : Bool) -> Unit {
+  match compute_totp_state(raw, unix_time) {
+    .Code(display) => {
+      debug_assert(display.code == expected_code, "code mismatch: got " + display.code + ", want " + expected_code)
+      debug_assert(display.formatted == expected_formatted, "formatted mismatch: got " + display.formatted + ", want " + expected_formatted)
+      debug_assert(display.remaining == expected_remaining, "remaining mismatch: got " + display.remaining.to_string() + ", want " + expected_remaining.to_string())
+      debug_assert(display.expiring == expected_expiring, "expiring mismatch")
+      debug_assert(totp_clipboard_value(raw, unix_time) == expected_code, "clipboard value must be unspaced digits")
+    }
+    .Fallback(_, notice) => panic("expected live TOTP code, got fallback: " + notice)
+  }
+}
+
+test "totp RFC 6238 SHA1, SHA256 and SHA512 vectors match specification" {
+  // SHA1 8-digit vectors from RFC 6238 Appendix B
+  let sha1_8 = "otpauth://totp/Example:lin@example.com?secret=" + RFC6238_SHA1_B32 + "&algorithm=SHA1&digits=8&period=30"
+  assert_totp_code(sha1_8, 59L, "94287082", "9428 7082", 1, true)
+  assert_totp_code(sha1_8, 1111111109L, "07081804", "0708 1804", 1, true)
+  assert_totp_code(sha1_8, 1234567890L, "89005924", "8900 5924", 30, false)
+  assert_totp_code(sha1_8, 2000000000L, "69279037", "6927 9037", 10, false)
+
+  // SHA256 8-digit vectors
+  let sha256_8 = "otpauth://totp/Example:lin@example.com?secret=" + RFC6238_SHA256_B32 + "&algorithm=SHA256&digits=8&period=30"
+  assert_totp_code(sha256_8, 59L, "46119246", "4611 9246", 1, true)
+  assert_totp_code(sha256_8, 1234567890L, "91819424", "9181 9424", 30, false)
+
+  // SHA512 8-digit vectors
+  let sha512_8 = "otpauth://totp/Example:lin@example.com?secret=" + RFC6238_SHA512_B32 + "&algorithm=SHA512&digits=8&period=30"
+  assert_totp_code(sha512_8, 59L, "90693936", "9069 3936", 1, true)
+  assert_totp_code(sha512_8, 1234567890L, "93441116", "9344 1116", 30, false)
+}
+
+test "totp parses otpauth URIs with case-insensitive scheme, 6/7/8 digits and custom periods" {
+  let uri6 = "OTPAUTH://totp/Example:lin@example.com?secret=" + RFC6238_SHA1_B32 + "&digits=6&period=30"
+  assert_totp_code(uri6, 59L, "287082", "287 082", 1, true)
+  assert_totp_code(uri6, 1234567890L, "005924", "005 924", 30, false)
+
+  let uri7 = "otpauth://totp/Example:lin@example.com?secret=" + RFC6238_SHA1_B32 + "&digits=7&period=60"
+  match compute_totp_state(uri7, 60L) {
+    .Code(display) => {
+      debug_assert(display.code.length() == 7, "7-digit code length")
+      debug_assert(display.formatted == display.code.slice(0, 4) + " " + display.code.slice(4, 7), "7-digit grouping")
+      debug_assert(display.period == 60 && display.remaining == 60, "custom 60s period")
+    }
+    .Fallback(_, notice) => panic("expected valid 7-digit TOTP: " + notice)
+  }
+}
+
+test "totp decodes raw Base32 secrets with spaces, hyphens, lowercase and optional padding" {
+  let canonical = "JBSWY3DPEHPK3PXP"
+  let messy = "  jbsw y3dp-ehpk 3pxp====  "
+  let expected = totp_clipboard_value(canonical, 1234567890L)
+  debug_assert(expected.length() == 6, "default raw Base32 produces 6 digits")
+  debug_assert(totp_clipboard_value(messy, 1234567890L) == expected, "normalized Base32 matches canonical secret")
+}
+
+test "totp falls back gracefully for HOTP URIs and invalid secrets" {
+  let hotp_uri = "otpauth://hotp/Example:lin@example.com?secret=JBSWY3DPEHPK3PXP&counter=0"
+  match compute_totp_state(hotp_uri, 1234567890L) {
+    .Fallback(raw, notice) => {
+      debug_assert(raw == hotp_uri, "HOTP fallback preserves raw URI")
+      debug_assert(notice.contains("HOTP"), "HOTP fallback gives neutral notice")
+      debug_assert(totp_clipboard_value(hotp_uri, 1234567890L) == hotp_uri, "HOTP clipboard falls back to raw URI")
+    }
+    .Code(_) => panic("HOTP must not be rendered as timed TOTP")
+  }
+
+  for invalid in ["", "   ", "not-valid-base32!@#", "otpauth://totp/Example:lin@example.com?secret=INVALID!"] {
+    match compute_totp_state(invalid, 1234567890L) {
+      .Fallback(raw, notice) => {
+        debug_assert(raw == invalid, "invalid fallback preserves raw text")
+        debug_assert(notice != "", "invalid fallback includes a neutral notice")
+        debug_assert(totp_clipboard_value(invalid, 1234567890L) == invalid, "invalid clipboard falls back to raw text")
+      }
+      .Code(_) => panic("invalid input must not produce a code: " + invalid)
+    }
+  }
+}
+
+test "totp formatting, remaining_seconds boundaries and window transitions" {
+  debug_assert(format_totp_code("123456") == "123 456", "6-digit formatting")
+  debug_assert(format_totp_code("1234567") == "1234 567", "7-digit formatting")
+  debug_assert(format_totp_code("12345678") == "1234 5678", "8-digit formatting")
+
+  debug_assert(remaining_seconds(0L, 30) == 30, "t=0 has full 30s remaining")
+  debug_assert(remaining_seconds(24L, 30) == 6, "t=24 has 6s remaining")
+  debug_assert(remaining_seconds(25L, 30) == 5, "t=25 has 5s remaining")
+  debug_assert(remaining_seconds(29L, 30) == 1, "t=29 has 1s remaining")
+  debug_assert(remaining_seconds(30L, 30) == 30, "t=30 resets to 30s remaining")
+  debug_assert(remaining_seconds(-1L, 30) == 1, "negative unix_time handled safely")
+  debug_assert(remaining_seconds(10L, 0) == 0, "non-positive period handled safely")
+
+  let before_boundary = totp_clipboard_value(RFC6238_SHA1_B32, 59L)
+  let after_boundary = totp_clipboard_value(RFC6238_SHA1_B32, 60L)
+  debug_assert(before_boundary != after_boundary, "code rotates across 30s window boundary")
+}
+
+fn totp_test_item(trashed : Bool) -> ItemSummary {
+  ItemSummary::{
+    auth_method: None, id: "totp-item", name: "Example TOTP", url: "https://example.com",
+    tags: [], favorite: false, trashed, created_at: 1234567800L, updated_at: 1234567800L,
+    fields: [
+      DisplayField::{ key: "totp", label: "Authenticator", kind: "totp", preview: "••••••", value: None },
+    ],
+  }
+}
+
+test "totp revealed view ticks with clock, toggles raw secret and stops timer on hide" {
+  let clock = signals::ref_new(1234567898L)
+  let runtime = VaultViewRuntime::{
+    ..desktop_view_runtime(),
+    now_seconds: fn() { clock.v },
+    now_milliseconds: fn() { clock.v * 1000L },
+  }
+  let item = totp_test_item(false)
+  let uri = "otpauth://totp/Example:lin@example.com?secret=" + RFC6238_SHA1_B32 + "&digits=6&period=30"
+  let reveal : signals::Signal[Option[(FieldReadDestination, String, String, String)]] = signals::signal(None)
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+    lend_touch_layout(root)
+    let _ = root.ground(view::Live::By(tone_canvas))
+    vault_content(root, ui::Worker::inline(fn(_, _) {}), signals::signal([item]), signals::signal([]),
+      signals::signal(("", [])), signals::signal(("", None)), draft_inspection_view(), provider_connection_view(),
+      reveal, fn() { "My Vault" }, fn() { "8c44b96A" }, signals::signal(ItemFilter::All), signals::signal(item.id),
+      fn() {}, fn() {}, fn() {}, fn() {}, fn() { ("LOCAL ONLY", "") }, runtime=runtime)
+  }, w=1280.0, h=900.0, theme=fn() { legacy_theme(false) })
+  settle(t)
+  // Masked at rest: no code shown and no timer running.
+  debug_assert(t.find("005 924").is_none(), "masked TOTP does not show code")
+  t.assert_idle()
+
+  // Reveal the TOTP field: live code + countdown + actions appear.
+  reveal.set(Some((.Detail, item.id, "totp", uri)))
+  t.frame(ms=16.0)
+  debug_assert(t.find("005 924").is_some(), "revealed TOTP displays formatted live code")
+  debug_assert(t.find("22s").is_some(), "revealed TOTP displays remaining seconds")
+  debug_assert(t.query(.Button, label="Copy code").is_some(), "Copy code button is shown")
+  debug_assert(t.query(.Button, label="Copy secret").is_some(), "Copy secret button is shown")
+  debug_assert(t.find(uri).is_none(), "raw URI stays hidden until Show secret is pressed")
+
+  // Toggle Show secret -> raw URI is visible; Hide secret -> hidden again.
+  t.click(.Button, label="Show secret")
+  t.frame(ms=16.0)
+  debug_assert(t.find(uri).is_some(), "Show secret reveals raw URI")
+  t.click(.Button, label="Hide secret")
+  t.frame(ms=16.0)
+  debug_assert(t.find(uri).is_none(), "Hide secret hides raw URI again")
+
+  // Advance clock across the 1-second tick boundary.
+  clock.v = 1234567899L
+  t.frame(ms=1000.0)
+  t.frame(ms=16.0)
+  debug_assert(t.find("21s").is_some(), "countdown updates on tick")
+
+  // Hide the revealed TOTP field: code disappears and timer stops immediately.
+  reveal.set(None)
+  settle(t)
+  debug_assert(t.find("005 924").is_none(), "hiding clears displayed code")
+  t.assert_idle()
+  t.dispose()
+}
+
+test "totp fallback HOTP view renders raw URI with neutral notice and no timer" {
+  let runtime = VaultViewRuntime::{
+    ..desktop_view_runtime(),
+    now_seconds: fn() { 1234567898L },
+    now_milliseconds: fn() { 1234567898000L },
+  }
+  let item = totp_test_item(false)
+  let hotp_uri = "otpauth://hotp/Example:lin@example.com?secret=JBSWY3DPEHPK3PXP&counter=0"
+  let reveal : signals::Signal[Option[(FieldReadDestination, String, String, String)]] =
+    signals::signal(Some((.Detail, item.id, "totp", hotp_uri)))
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+    lend_touch_layout(root)
+    let _ = root.ground(view::Live::By(tone_canvas))
+    vault_content(root, ui::Worker::inline(fn(_, _) {}), signals::signal([item]), signals::signal([]),
+      signals::signal(("", [])), signals::signal(("", None)), draft_inspection_view(), provider_connection_view(),
+      reveal, fn() { "My Vault" }, fn() { "8c44b96A" }, signals::signal(ItemFilter::All), signals::signal(item.id),
+      fn() {}, fn() {}, fn() {}, fn() {}, fn() { ("LOCAL ONLY", "") }, runtime=runtime)
+  }, w=1280.0, h=900.0, theme=fn() { legacy_theme(false) })
+  settle(t)
+  debug_assert(t.find(hotp_uri).is_some(), "HOTP fallback shows raw URI")
+  debug_assert(t.find("Counter-based (HOTP) codes aren't timed; showing raw URI.").is_some(), "HOTP fallback shows notice")
+  t.assert_idle()
+  t.dispose()
+}
+
+test "totp never renders code or secret for a trashed item" {
+  let runtime = VaultViewRuntime::{
+    ..desktop_view_runtime(),
+    now_seconds: fn() { 1234567898L },
+    now_milliseconds: fn() { 1234567898000L },
+  }
+  let item = totp_test_item(true)
+  let uri = "otpauth://totp/Example:lin@example.com?secret=" + RFC6238_SHA1_B32 + "&digits=6&period=30"
+  let reveal : signals::Signal[Option[(FieldReadDestination, String, String, String)]] =
+    signals::signal(Some((.Detail, item.id, "totp", uri)))
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+    lend_touch_layout(root)
+    let _ = root.ground(view::Live::By(tone_canvas))
+    vault_content(root, ui::Worker::inline(fn(_, _) {}), signals::signal([item]), signals::signal([]),
+      signals::signal(("", [])), signals::signal(("", None)), draft_inspection_view(), provider_connection_view(),
+      reveal, fn() { "My Vault" }, fn() { "8c44b96A" }, signals::signal(ItemFilter::Trash), signals::signal(item.id),
+      fn() {}, fn() {}, fn() {}, fn() {}, fn() { ("LOCAL ONLY", "") }, runtime=runtime)
+  }, w=1280.0, h=900.0, theme=fn() { legacy_theme(false) })
+  settle(t)
+  debug_assert(t.find("005 924").is_none(), "trashed item never renders TOTP code")
+  debug_assert(t.find(uri).is_none(), "trashed item never renders raw TOTP URI")
+  debug_assert(t.query(.Button, label="Copy code").is_none(), "trashed item offers no Copy code button")
+  t.assert_idle()
+  t.dispose()
+}
+
+test "totp reference page passes UI craft audit in wide and compact light and dark" {
+  for dark in [false, true] {
+    for compact in [false, true] {
+      let (w, h) = if compact { (390.0, 844.0) } else { (1280.0, 900.0) }
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit { reference_view(root, "item-detail-totp", compact) },
+        w=w, h=h, dark=dark, theme=fn() { legacy_theme(dark) })
+      t.frame(ms=16.0)
+      t.frame(ms=16.0)
+      let label = "item-detail-totp" + (if compact { " compact" } else { " wide" }) + (if dark { " dark" } else { " light" })
+      t.assert_ui_craft(label=label)
+      let scroll = t.scroll_faults()
+      debug_assert(scroll.length() == 0, label + ": " + scroll.join("\n"))
+      debug_assert(t.query(.Button, label="Copy Authenticator").is_none(), label + ": redundant row-end Copy icon is hidden when valid TOTP is revealed")
+      debug_assert(t.query(.Button, label="Reveal or hide Authenticator").is_some(), label + ": Eye hide toggle stays visible")
+      if compact {
+        let (_, y1, _, _) = t.get(.Button, label="Copy code").rect
+        let (_, y2, _, _) = t.get(.Button, label="Copy secret").rect
+        let (_, y3, _, _) = t.get(.Button, label="Show secret").rect
+        debug_assert((y1 - y2).abs() < 1.0 && (y2 - y3).abs() < 1.0,
+          label + ": Copy code, Copy secret and Show secret align on one row in compact 390x844")
+      }
+      t.dispose()
+    }
+  }
+}
+
+test "totp failed clipboard read or item switch does not corrupt a subsequent Base32-like password copy" {
+  let runtime = VaultViewRuntime::{
+    ..desktop_view_runtime(),
+    now_seconds: fn() { 1234567898L },
+    now_milliseconds: fn() { 1234567898000L },
+  }
+  let item_a = ItemSummary::{
+    auth_method: None, id: "item-a", name: "Example TOTP", url: "https://example.com",
+    tags: [], favorite: false, trashed: false, created_at: 1234567800L, updated_at: 1234567800L,
+    fields: [
+      DisplayField::{ key: "password", label: "Password", kind: "password", preview: "••••••••", value: None },
+      DisplayField::{ key: "totp", label: "Authenticator", kind: "totp", preview: "••••••", value: None },
+    ],
+  }
+  let item_b = ItemSummary::{ ..item_a, id: "item-b", name: "Second Item" }
+  let copied : Array[String] = []
+  let totp_calls = signals::ref_new(0)
+  let worker : ui::Worker[AppCommand, AppEvent] = ui::Worker::inline(fn(command, emit) {
+    match command {
+      .Load => {
+        emit(.VaultOpened("8c44b96A", [("8c44b96A", "My Vault", false)], [item_a, item_b], [], "LOCAL ONLY"))
+        emit(.Error("initial notice"))
+      }
+      .ReadItemField(_, key, .Clipboard) => {
+        if key == "totp" {
+          totp_calls.v = totp_calls.v + 1
+          if totp_calls.v == 1 {
+            // 1) Simulate a failed clipboard read returning .Error instead of .CopyItemField.
+            emit(.Error("failed to read totp blob"))
+          } else if totp_calls.v == 2 {
+            // 2) Simulate an unanswered/in-flight read abandoned on item switch.
+            ()
+          } else {
+            // 3) Normal unrevealed TOTP read succeeds.
+            emit(.CopyItemField(RFC6238_SHA1_B32))
+          }
+        } else if key == "password" {
+          // A Base32-valid password string that must NEVER be transformed into a TOTP code.
+          emit(.CopyItemField("MYSECRET2345"))
+        }
+      }
+      _ => ()
+    }
+  })
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+    build_view(root, worker, runtime=runtime, on_copy=fn(text) { copied.push(text) })
+  }, w=1280.0, h=900.0, theme=fn() { legacy_theme(false) }, pointing=ui::Pointing::Finger)
+  settle(t)
+  t.click(.Button, label="Example TOTP")
+  settle(t)
+
+  // 1) Failed TOTP clipboard read (.Error) -> next Base32-like password copies verbatim.
+  t.click(.Button, label="Copy Authenticator")
+  settle(t)
+  t.click(.Button, label="Copy Password")
+  settle(t)
+  debug_assert(copied.length() == 1 && copied[0] == "MYSECRET2345",
+    "after .Error, Base32-like password must be copied verbatim, got: " + (if copied.length() > 0 { copied[0] } else { "<none>" }))
+
+  // 2) Unanswered TOTP clipboard read -> switch item -> next Base32-like password copies verbatim.
+  t.click(.Button, label="Copy Authenticator")
+  settle(t)
+  t.click(.Button, label="Second Item")
+  settle(t)
+  t.click(.Button, label="Copy Password")
+  settle(t)
+  debug_assert(copied.length() == 2 && copied[1] == "MYSECRET2345",
+    "after item switch, Base32-like password must be copied verbatim, got: " + (if copied.length() > 1 { copied[1] } else { "<none>" }))
+
+  // 3) Normal unrevealed TOTP copy still computes live 6-digit code.
+  t.click(.Button, label="Copy Authenticator")
+  settle(t)
+  debug_assert(copied.length() == 3 && copied[2] == "005924",
+    "normal unrevealed TOTP copy computes live unspaced code, got: " + (if copied.length() > 2 { copied[2] } else { "<none>" }))
+  t.dispose()
+}

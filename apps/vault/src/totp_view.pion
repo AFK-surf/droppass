@@ -1,0 +1,312 @@
+import "headless"
+import "http"
+import "signals"
+import "totp"
+import "ui"
+import "view"
+
+// Live TOTP code parsing, formatting, countdown calculation and revealed-field view.
+// Pure parsing and calculation run identically on Desktop and Web Wasm; the refresh timer
+// only runs while a valid TOTP field is revealed for a live (non-trashed) item.
+
+let TOTP_DEFAULT_PERIOD : Int = 30
+let TOTP_DEFAULT_DIGITS : Int = 6
+let TOTP_EXPIRING_SECONDS : Int = 5
+let TOTP_REFRESH_INTERVAL_MS : Double = 1000.0
+let TOTP_PROGRESS_WIDTH : Double = 168.0
+let TOTP_PROGRESS_HEIGHT : Double = 3.0
+
+struct TotpConfig {
+  secret : Bytes
+  algorithm : totp::Algorithm
+  digits : Int
+  period : Int
+}
+
+enum TotpParse {
+  Valid(TotpConfig)
+  UnsupportedHotp
+  Invalid
+}
+
+struct TotpDisplay {
+  code : String
+  formatted : String
+  remaining : Int
+  period : Int
+  expiring : Bool
+}
+
+enum TotpState {
+  Code(TotpDisplay)
+  Fallback(String, String)
+}
+
+fn parse_totp_value(raw : String) -> TotpParse {
+  let trimmed = raw.trim()
+  if trimmed == "" { return .Invalid }
+  if http::ascii_lower(trimmed).starts_with("otpauth://") {
+    match totp::parse_otpauth_uri(trimmed) {
+      Ok(auth) => match auth.otp_type {
+        totp::OtpType::Totp => .Valid(TotpConfig::{
+          secret: auth.secret, algorithm: auth.algorithm, digits: auth.digits, period: auth.period,
+        })
+        totp::OtpType::Hotp => .UnsupportedHotp
+      }
+      Err(_) => .Invalid
+    }
+  } else {
+    match totp::decode_base32_secret(trimmed) {
+      Ok(secret) => .Valid(TotpConfig::{
+        secret, algorithm: totp::Algorithm::Sha1, digits: TOTP_DEFAULT_DIGITS, period: TOTP_DEFAULT_PERIOD,
+      })
+      Err(_) => .Invalid
+    }
+  }
+}
+
+fn format_totp_code(code : String) -> String {
+  let n = code.length()
+  if n == 6 { code.slice(0, 3) + " " + code.slice(3, 6) }
+  else if n == 7 { code.slice(0, 4) + " " + code.slice(4, 7) }
+  else if n == 8 { code.slice(0, 4) + " " + code.slice(4, 8) }
+  else { code }
+}
+
+fn remaining_seconds(unix_time : Int64, period : Int) -> Int {
+  if period <= 0 { return 0 }
+  let p = period.to_int64()
+  let rem = ((unix_time % p) + p) % p
+  (p - rem).to_int()
+}
+
+fn compute_totp_state(raw : String, unix_time : Int64) -> TotpState {
+  match parse_totp_value(raw) {
+    .Valid(config) => match totp::totp(config.secret, unix_time, config.period, config.digits, config.algorithm) {
+      Ok(code) => {
+        let remaining = remaining_seconds(unix_time, config.period)
+        .Code(TotpDisplay::{
+          code,
+          formatted: format_totp_code(code),
+          remaining,
+          period: config.period,
+          expiring: remaining <= TOTP_EXPIRING_SECONDS,
+        })
+      }
+      Err(_) => .Fallback(raw, "Unrecognized authenticator key; showing raw value.")
+    }
+    .UnsupportedHotp => .Fallback(raw, "Counter-based (HOTP) codes aren't timed; showing raw URI.")
+    .Invalid => .Fallback(raw, "Unrecognized authenticator key; showing raw value.")
+  }
+}
+
+fn totp_clipboard_value(raw : String, unix_time : Int64) -> String {
+  match compute_totp_state(raw, unix_time) {
+    .Code(display) => display.code
+    .Fallback(original, _) => original
+  }
+}
+
+fn clear_pending_copy_totp(pending : Array[Bool]) -> Unit {
+  while pending.length() > 0 { let _ = pending.remove(pending.length() - 1) }
+}
+
+fn consume_copy_item_field(pending : Array[Bool], value : String, unix_time : Int64) -> String {
+  let is_totp = if pending.length() > 0 { pending.remove(0) } else { false }
+  if is_totp { totp_clipboard_value(value, unix_time) } else { value }
+}
+
+fn totp_is_valid_revealed(
+  field : DisplayField, item_id : String,
+  reveal : signals::Signal[Option[(FieldReadDestination, String, String, String)]], trashed : Bool,
+) -> Option[String] {
+  if trashed || field.kind != "totp" { return None }
+  let raw = match field.value {
+    Some(value) => value
+    None => match reveal.get() {
+      Some((.Detail, id, key, value)) if id == item_id && key == field.key => value
+      _ => return None
+    }
+  }
+  match parse_totp_value(raw) {
+    .Valid(_) => Some(raw)
+    _ => None
+  }
+}
+
+fn totp_next_tick_ms(now_ms : Int64) -> Double {
+  let ms_in_sec = ((now_ms % 1000L) + 1000L) % 1000L
+  let delay = (1000L - ms_in_sec).to_double()
+  if delay < 50.0 { TOTP_REFRESH_INTERVAL_MS } else { delay }
+}
+
+#render_thread
+fn totp_action_button(
+  parent : view::View, label : String, icon : String, press : () -> Unit, secondary~ : Bool = false,
+) -> Unit {
+  let tone = if secondary { ControlTone::Secondary } else { ControlTone::Quiet }
+  let _ = headless::button(parent, fn() { label }, fn(_) { press() },
+    fn(button : view::View, state : headless::Button) -> Unit {
+      control_skin(button, state, tone, fn() { false }, inset=SPACE_2, height=CONTROL_HEIGHT_SMALL, radius=RADIUS_SMALL)
+      <ui::Row in={button} gap={SPACE_1} align={.Middle} ref_view={fn(row : view::View) -> Unit {
+        let ink = fn() { if secondary { tone_ink() } else { tone_muted() } }
+        if icon != "" { desktop_icon(row, icon, 13.0, ink) }
+        <DesktopText in={row} text={label} size={TYPE_CAPTION} weight={500} color_by={ink} />
+      }} />
+    })
+}
+
+#render_thread
+fn totp_revealed_value(
+  parent : view::View, raw : String, runtime : VaultViewRuntime,
+) -> Unit {
+  match parse_totp_value(raw) {
+    .Valid(config) => {
+      let now_sec = signals::signal(runtime.now_seconds())
+      let alive = signals::ref_new(true)
+      let stop_timer : signals::Ref[() -> Unit] = signals::ref_new(fn() {})
+      let schedule_ref : signals::Ref[() -> Unit] = signals::ref_new(fn() {})
+      schedule_ref.v = fn() -> Unit {
+        if !alive.v { return }
+        let delay = totp_next_tick_ms(runtime.now_milliseconds())
+        stop_timer.v = parent.at_moment(parent.cause_at() + delay, fn() {
+          if !alive.v { return }
+          now_sec.set(runtime.now_seconds())
+          (schedule_ref.v)()
+        })
+      }
+      (schedule_ref.v)()
+      let _ = parent.owns_while(fn() {
+        alive.v = false
+        (stop_timer.v)()
+      })
+
+      let current = fn() -> TotpDisplay {
+        let t = now_sec.get()
+        let code = match totp::totp(config.secret, t, config.period, config.digits, config.algorithm) {
+          Ok(c) => c
+          Err(_) => ""
+        }
+        let remaining = remaining_seconds(t, config.period)
+        TotpDisplay::{
+          code,
+          formatted: format_totp_code(code),
+          remaining,
+          period: config.period,
+          expiring: remaining <= TOTP_EXPIRING_SECONDS,
+        }
+      }
+
+      <ui::Col in={parent} gap={SPACE_2} min_width={0.0}>
+        <ui::Row gap={SPACE_2} align={.Middle} ref_view={fn(top : view::View) -> Unit {
+          let _ = top.wraps(view::Live::Is(Some(SPACE_1)))
+          <DesktopText in={top} text_by=>{ current().formatted } size={TYPE_TITLE} weight={600}
+            mono tabular tracking={0.04} color_by={tone_ink} />
+          <ui::Row in={top} radius={RADIUS_PILL} pad_x={SPACE_2} min_height={20.0} shrink={0.0} align={.Middle}
+            bg_by=>{ if current().expiring { tone_warning_wash() } else { tone_neutral_wash() } }
+            ref_view={fn(badge : view::View) -> Unit {
+              let words = DesktopText(badge, text_by=fn() { current().remaining.to_string() + "s" },
+                size=TYPE_CAPTION, weight=500, tabular=true,
+                color_by=fn() { if current().expiring { tone_warning() } else { tone_muted() } })
+              let _ = words.shrink(view::Live::Is(0.0))
+            }} />
+        }} />
+        <ui::Row width={TOTP_PROGRESS_WIDTH} height={TOTP_PROGRESS_HEIGHT} radius={RADIUS_PILL} bg_by={tone_well}
+          ref_view={fn(track : view::View) -> Unit {
+            let _ = track.clips(view::Live::Is(true))
+            <ui::Col in={track} height={TOTP_PROGRESS_HEIGHT} radius={RADIUS_PILL}
+              bg_by=>{ if current().expiring { tone_warning() } else { tone_muted() } }
+              ref_view={fn(bar : view::View) -> Unit {
+                let _ = bar.width(view::Live::By(fn() {
+                  let d = current()
+                  let ratio = if d.period > 0 { d.remaining.to_double() / d.period.to_double() } else { 0.0 }
+                  let clamped = if ratio < 0.0 { 0.0 } else if ratio > 1.0 { 1.0 } else { ratio }
+                  Some(TOTP_PROGRESS_WIDTH * clamped)
+                }))
+              }} />
+          }} />
+      </ui::Col>
+    }
+    .UnsupportedHotp | .Invalid => {
+      let notice = match compute_totp_state(raw, runtime.now_seconds()) {
+        .Fallback(_, message) => message
+        .Code(_) => ""
+      }
+      <ui::Col in={parent} gap={SPACE_1} min_width={0.0}>
+        <DesktopText text={raw} mono size={TYPE_BODY} line_height={1.45} color_by={tone_ink} wrap />
+        if notice != "" {
+          <DesktopText text={notice} size={TYPE_CAPTION} line_height={1.4} color_by={tone_muted} wrap />
+        }
+      </ui::Col>
+    }
+  }
+}
+
+#render_thread
+fn totp_detail_field_value(
+  parent : view::View, field : DisplayField, item_id : String, runtime : VaultViewRuntime,
+  reveal : signals::Signal[Option[(FieldReadDestination, String, String, String)]], trashed~ : Bool = false,
+) -> Unit {
+  let revealed_raw = fn() -> Option[String] {
+    if trashed { return None }
+    match field.value {
+      Some(value) => Some(value)
+      None => match reveal.get() {
+        Some((.Detail, id, key, value)) if id == item_id && key == field.key => Some(value)
+        _ => None
+      }
+    }
+  }
+  <ui::Col in={parent} grow={1.0} min_width={0.0} ref_view={fn(slot : view::View) -> Unit {
+    slot.switch_by(revealed_raw, fn(node : view::View, state : Option[String]) -> Unit {
+      match state {
+        Some(raw) => totp_revealed_value(node, raw, runtime)
+        None => {
+          let _ = node.words_runs(view::Live::Is([text::span("••••••••••••••••", mono=false)]))
+            .words_look(view::Live::Is(view::WordsLook::of(TYPE_BODY, line= -1.45, tracking=.Points(2.0))))
+            .ink(view::Live::By(tone_muted))
+        }
+      }
+    })
+  }} />
+}
+
+#render_thread
+fn totp_detail_actions_bar(
+  parent : view::View, field : DisplayField, item_id : String, runtime : VaultViewRuntime,
+  reveal : signals::Signal[Option[(FieldReadDestination, String, String, String)]], trashed : Bool,
+) -> Unit {
+  if trashed || field.kind != "totp" { return }
+  <ui::Col in={parent} min_width={0.0} ref_view={fn(slot : view::View) -> Unit {
+    slot.switch_by(fn() { totp_is_valid_revealed(field, item_id, reveal, trashed) },
+      fn(node : view::View, state : Option[String]) -> Unit {
+        match state {
+          None => ()
+          Some(raw) => {
+            let show_secret = signals::signal(false)
+            let _ = node.gap(view::Live::Is(SPACE_2)).margin(view::Live::Is((0.0, SPACE_1, 0.0, 0.0)))
+            <ui::Row in={node} gap={SPACE_1} ref_view={fn(actions : view::View) -> Unit {
+              let _ = actions.wraps(view::Live::Is(Some(SPACE_1)))
+              totp_action_button(actions, "Copy code", "Copy", fn() {
+                let code = totp_clipboard_value(raw, runtime.now_seconds())
+                ui::clipboard_set_then(code, fn(_) {})
+              }, secondary=true)
+              totp_action_button(actions, "Copy secret", "Key", fn() {
+                ui::clipboard_set_then(raw, fn(_) {})
+              })
+              actions.switch_by(fn() { show_secret.get() }, fn(toggle : view::View, showing : Bool) -> Unit {
+                totp_action_button(toggle, if showing { "Hide secret" } else { "Show secret" }, "Eye", fn() {
+                  show_secret.set(!show_secret.untracked())
+                })
+              })
+            }} />
+            <ui::Show in={node} when=>{ show_secret.get() }>
+              <ui::Col pad={SPACE_2} radius={RADIUS_SMALL} bg_by={tone_well} min_width={0.0}>
+                <DesktopText text={raw} mono size={TYPE_CAPTION} line_height={1.45} color_by={tone_muted} wrap />
+              </ui::Col>
+            </ui::Show>
+          }
+        }
+      })
+  }} />
+}
