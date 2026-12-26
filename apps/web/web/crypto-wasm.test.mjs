@@ -209,6 +209,7 @@ test("Web Crypto plugin opens encrypted records, plans replay and resets shared 
     });
     assert.deepEqual(review, {
       kind: "review", name: "synthetic.1pux", accounts: 1, vaults: 1, items: 1, archived: 1, attachments: 1,
+      new_count: 1, exact_match_count: 0, in_trash_count: 0, differs: [],
     });
     const step = json("vault_one_password_import", { kind: "begin", owner, entries: [] });
     assert.equal(step.kind, "seal");
@@ -251,14 +252,130 @@ test("Web Crypto plugin opens encrypted records, plans replay and resets shared 
     assert.deepEqual(Buffer.from(readImported("attachment_receipt_bin")), topAttachment);
     assert.deepEqual(Buffer.from(readImported("attachment_recovery_bin")), secAttachment);
 
-    // Repeating the same archive with the stored item skips the duplicate.
-    json("vault_one_password_import", {
+    // Repeating the same archive with the stored item and blobs classifies as ExactMatch and skips.
+    const needBlobs = json("vault_one_password_import", {
       kind: "preview", owner, name: "synthetic.1pux", archive: archive.toString("base64"),
+      entries: [{ id: importedId, ciphertext: sealed.ciphertext }],
     });
+    assert.equal(needBlobs.kind, "need-blobs");
+    assert.ok(needBlobs.blobs.length > 0);
+    const repeatReview = json("vault_one_password_import", {
+      kind: "preview-blobs", owner,
+      blobs: needBlobs.blobs.map(spec => ({ ...spec, ciphertext: blobMap.get(spec.blob) })),
+    });
+    assert.equal(repeatReview.kind, "review");
+    assert.equal(repeatReview.exact_match_count, 1);
+    assert.deepEqual(repeatReview.differs, []);
     const repeated = json("vault_one_password_import", {
       kind: "begin", owner, entries: [{ id: importedId, ciphertext: sealed.ciphertext }],
     });
     assert.deepEqual(repeated, { kind: "complete", created: 0, skipped: 1, failed: 0, first: "" });
+  });
+
+  await t.test("vault_one_password_import recovery copy isolates ports, rejects stale snapshots, never leaks plaintext, and clears on lock", () => {
+    const recoverySecret = "wasm-recovery-secret-47";
+    const sourceKey = "1password:acct-rec:vault-rec:item-rec";
+    const legacyManifest = JSON.stringify({
+      accounts: [{
+        attrs: { uuid: "acct-rec" },
+        vaults: [{
+          attrs: { uuid: "vault-rec" },
+          items: [{
+            uuid: "item-rec",
+            categoryUuid: "001",
+            overview: { title: "Wasm Recovery", url: "https://user:url-secret@rec.example/login?tok=leak" },
+            details: { loginFields: [{ designation: "username", fieldType: "T", value: "lin@example.com" }] },
+          }],
+        }],
+      }],
+    });
+    const fullManifest = JSON.stringify({
+      accounts: [{
+        attrs: { uuid: "acct-rec" },
+        vaults: [{
+          attrs: { uuid: "vault-rec" },
+          items: [{
+            uuid: "item-rec",
+            categoryUuid: "001",
+            overview: { title: "Wasm Recovery", url: "https://user:url-secret@rec.example/login?tok=leak" },
+            details: {
+              loginFields: [
+                { designation: "username", fieldType: "T", value: "lin@example.com" },
+                { designation: "password", fieldType: "P", value: recoverySecret },
+              ],
+            },
+          }],
+        }],
+      }],
+    });
+    const legacyArchive = buildStoredZip([["export.data", legacyManifest]]);
+    const fullArchive = buildStoredZip([["export.data", fullManifest]]);
+
+    // Import legacy item (missing password).
+    json("vault_one_password_import", { kind: "preview", owner: 10, name: "legacy.1pux", archive: legacyArchive.toString("base64"), entries: [] });
+    const legacyStep = json("vault_one_password_import", { kind: "begin", owner: 10, entries: [] });
+    const legacyId = identifier();
+    const legacySealed = json("vault_one_password_import", {
+      kind: "seal", owner: 10, id: legacyId, now: 210, nonce: nonce(),
+      fields: Array.from({ length: legacyStep.fields }, () => ({ blob: identifier(), nonce: nonce() })),
+    });
+    json("vault_one_password_import", { kind: "stored", owner: 10, success: true });
+    const entries = [{ id: legacyId, ciphertext: legacySealed.ciphertext }];
+
+    // Two ports preview the full archive independently.
+    const reviewA = json("vault_one_password_import", {
+      kind: "preview", owner: 11, name: "full.1pux", archive: fullArchive.toString("base64"), entries,
+    });
+    const reviewB = json("vault_one_password_import", {
+      kind: "preview", owner: 12, name: "full.1pux", archive: fullArchive.toString("base64"), entries,
+    });
+    assert.equal(reviewA.kind, "review");
+    assert.equal(reviewA.differs.length, 1);
+    assert.equal(reviewA.differs[0].selected, false);
+    assert.equal(reviewA.differs[0].safe_site, "rec.example");
+    assert.deepEqual(reviewA.differs[0].diff_fields, ["Password"]);
+    const reviewJson = JSON.stringify(reviewA);
+    assert.equal(reviewJson.includes(recoverySecret), false, "review DTO leaked password");
+    assert.equal(reviewJson.includes("url-secret"), false, "review DTO leaked URL userinfo");
+    assert.equal(reviewJson.includes("leak"), false, "review DTO leaked URL query");
+    assert.equal(reviewB.differs[0].selected, false);
+
+    // Port 11 opts in; Port 12 stays unchecked and skips.
+    const selectedA = json("vault_one_password_import", { kind: "select", owner: 11, source_key: sourceKey, selected: true });
+    assert.equal(selectedA.differs[0].selected, true);
+    const doneB = json("vault_one_password_import", { kind: "begin", owner: 12, entries });
+    assert.deepEqual(doneB, { kind: "complete", created: 0, skipped: 1, failed: 0, first: "" });
+
+    // Port 11 applies and creates a fresh recovery copy.
+    const stepA = json("vault_one_password_import", { kind: "begin", owner: 11, entries });
+    assert.equal(stepA.kind, "seal");
+    const recoveryId = identifier();
+    const recoverySealed = json("vault_one_password_import", {
+      kind: "seal", owner: 11, id: recoveryId, now: 220, nonce: nonce(),
+      fields: Array.from({ length: stepA.fields }, () => ({ blob: identifier(), nonce: nonce() })),
+    });
+    const doneA = json("vault_one_password_import", { kind: "stored", owner: 11, success: true });
+    assert.deepEqual(doneA, { kind: "complete", created: 1, skipped: 0, failed: 0, first: recoveryId });
+
+    // Third import with both legacy and recovery entries -> ExactMatch.
+    const bothEntries = [...entries, { id: recoveryId, ciphertext: recoverySealed.ciphertext }];
+    const recBlobs = new Map(recoverySealed.blobs.map(b => [b.id, b.ciphertext]));
+    const thirdNeed = json("vault_one_password_import", {
+      kind: "preview", owner: 13, name: "full.1pux", archive: fullArchive.toString("base64"), entries: bothEntries,
+    });
+    assert.equal(thirdNeed.kind, "need-blobs");
+    const thirdReview = json("vault_one_password_import", {
+      kind: "preview-blobs", owner: 13,
+      blobs: thirdNeed.blobs.map(spec => ({ ...spec, ciphertext: recBlobs.get(spec.blob) })),
+    });
+    assert.equal(thirdReview.exact_match_count, 1);
+    assert.deepEqual(thirdReview.differs, []);
+
+    // Stale snapshot rejected when entries change after preview.
+    assert.throws(
+      () => json("vault_one_password_import", { kind: "begin", owner: 13, entries }),
+      /changed since preview/,
+    );
   });
 
   await t.test("vault_idle_timer ignores the first tab's stale expiry after a second-tab touch", () => {

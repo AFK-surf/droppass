@@ -1,3 +1,5 @@
+import "droppass_vault_service" as vault_service
+import "headless"
 import "signals"
 import "ui"
 import "view"
@@ -45,22 +47,136 @@ fn import_one_password_view(
           }, primary=true)
         }} />
       }
+      .ReviewPlan(review) => {
+        let mut selected_differs = 0
+        for diff in review.differs {
+          if diff.selected { selected_differs += 1 }
+        }
+        let will_import = review.new_count + selected_differs
+        <DesktopText in={section} text={review.name} size={TYPE_CALLOUT} weight={600} wrap />
+        <ui::Col in={section} gap={SPACE_1} pad={SPACE_3} radius={RADIUS_CONTROL} bg_by={tone_well} ref_view={fn(facts : view::View) -> Unit {
+          import_fact(facts, "Accounts", review.accounts)
+          import_fact(facts, "Vaults", review.vaults)
+          import_fact(facts, "New items", review.new_count)
+          if review.exact_match_count > 0 {
+            import_fact(facts, "Already up to date (skipped)", review.exact_match_count)
+          }
+          if review.in_trash_count > 0 {
+            import_fact(facts, "In Trash (skipped)", review.in_trash_count)
+          }
+          if !review.differs.is_empty() {
+            import_fact(facts, "Items with differences", review.differs.length())
+          }
+          import_fact(facts, "Archived items skipped", review.archived)
+          import_fact(facts, "Items with attachments", review.attachments)
+        }} />
+        if review.in_trash_count > 0 {
+          <ui::Col in={section} gap={SPACE_1} pad={SPACE_3} radius={RADIUS_CONTROL} bg_by={tone_warning_wash} ref_view={fn(note : view::View) -> Unit {
+            <DesktopText in={note} text="Items already in Trash are skipped and never auto-restored. Restore them from Trash manually if needed." size={TYPE_CAPTION} color_by={tone_warning} wrap />
+          }} />
+        }
+        if !review.differs.is_empty() {
+          <ui::Col in={section} gap={SPACE_2} ref_view={fn(block : view::View) -> Unit {
+            let _ = SectionLabel(block, text="Optional recovery copies")
+            <DesktopText in={block} text="Select differing items to save as new recovery copies. Existing items and authorizations are never overwritten." size={TYPE_CAPTION} color_by={tone_muted} wrap />
+            let scroll = ui::scroll_box(block, fn(list : view::View) -> Unit {
+              let _ = list.gap(view::Live::Is(SPACE_2))
+              for diff in review.differs {
+                import_diff_row(list, diff, fn() {
+                  let _ = worker.send(.SetImportRecovery(diff.source_key, !diff.selected))
+                })
+              }
+            }, fill=false)
+            let _ = scroll.max_height(view::Live::By(fn() {
+              let h = block.window_h() * 0.30
+              Some(if h > 280.0 { 280.0 } else if h < 120.0 { 120.0 } else { h })
+            }))
+          }} />
+        }
+        let action_label = if will_import > 0 { "Import (" + will_import.to_string() + ")" } else { "Import" }
+        <ui::Row in={section} gap={SPACE_2} ref_view={fn(actions : view::View) -> Unit {
+          detail_toolbar_action(actions, "Cancel", close)
+          detail_toolbar_action(actions, action_label, fn() {
+            status.set(.Progress(0, review.total_items))
+            let _ = worker.send(.ApplyImport)
+          }, primary=true)
+        }} />
+      }
       .Progress(done, total) => {
         <DesktopText in={section} text={"Importing " + done.to_string() + " of " + total.to_string() + " items…"} size={TYPE_BODY} />
       }
       .Complete(created, skipped, failed, first) => {
-        <DesktopText in={section} text="Import complete" size={TYPE_CALLOUT} weight={600} />
-        <ui::Col in={section} gap={SPACE_1} pad={SPACE_3} radius={RADIUS_CONTROL} bg_by={tone_well} ref_view={fn(facts : view::View) -> Unit {
-          import_fact(facts, "Imported", created)
-          import_fact(facts, "Duplicates skipped", skipped)
-          import_fact(facts, "Failed", failed)
-        }} />
-        let _ = desktop_button(section, "Done", fn() {
-          close()
-          on_done(first)
-        })
+        import_complete_view(section, created, skipped, failed, first, "", close, on_done)
+      }
+      .CompleteWithWarning(created, skipped, failed, first, warning) => {
+        import_complete_view(section, created, skipped, failed, first, warning, close, on_done)
       }
     }
+  })
+}
+
+#render_thread
+fn import_diff_row(parent : view::View, diff : vault_service::ImportDiffItem, on_toggle : () -> Unit) -> Unit {
+  let label = (if diff.selected { "Deselect recovery copy: " } else { "Select recovery copy: " }) + diff.name
+  let _ = headless::button(parent, fn() { label }, fn(_) { on_toggle() }, fn(button : view::View, state : headless::Button) -> Unit {
+    let _ = button
+      .min_height(view::Live::By(fn() { Some(if touch_layout(button) { TOUCH_TARGET } else { CONTROL_HEIGHT }) }))
+      .padding(view::Live::Is((SPACE_3, SPACE_2, SPACE_3, SPACE_2)))
+      .corners(view::Live::Is(Some((RADIUS_CONTROL, RADIUS_CONTROL, RADIUS_CONTROL, RADIUS_CONTROL))))
+      .ground(view::Live::By(fn() {
+        if state.pressed() { tone_pressed() }
+        else if diff.selected { tone_selected() }
+        else if state.hovered() { tone_soft() }
+        else { tone_well() }
+      }))
+      .edge(view::Live::By(fn() {
+        (1.0, if state.focus_shown() { tone_focus_ring() } else { tone_hairline() })
+      }))
+    control_feel(button, fn() { false })
+    <ui::Row in={button} gap={SPACE_3} align={.Start} ref_view={fn(row : view::View) -> Unit {
+      // Align checkbox with first line of text (16px box centered in 16px line-height).
+      <ui::Row in={row} width={16.0} height={16.0} radius={RADIUS_SMALL} shrink={0.0} align={.Middle}
+        bg_by={fn() { if diff.selected { tone_primary_fill() } else { tone_surface() } }}
+        ref_view={fn(box : view::View) -> Unit {
+          let _ = box.center().edge(view::Live::By(fn() {
+            (1.0, if diff.selected { tone_primary_fill() } else { tone_text_tertiary() })
+          }))
+          if diff.selected { desktop_icon(box, "Check", 11.0, tone_on_ink) }
+        }} />
+      <ui::Col in={row} grow={1.0} min_width={0.0} gap={SPACE_1} ref_view={fn(meta : view::View) -> Unit {
+        <ui::Row in={meta} gap={SPACE_2} align={.Start} ref_view={fn(title_row : view::View) -> Unit {
+          let _ = title_row.wraps(view::Live::Is(Some(SPACE_1)))
+          <DesktopText in={title_row} text={diff.name} size={TYPE_BODY} weight={500} wrap />
+          if diff.safe_site != "" {
+            <DesktopText in={title_row} text={diff.safe_site} size={TYPE_CAPTION} color_by={tone_muted} wrap />
+          }
+        }} />
+        let fields_text = "Differs: " + diff.diff_fields.to_array().join(", ")
+        <DesktopText in={meta} text={fields_text} size={TYPE_CAPTION} color_by={tone_muted} wrap />
+      }} />
+    }} />
+  })
+}
+
+#render_thread
+fn import_complete_view(
+  section : view::View, created : Int, skipped : Int, failed : Int, first : String, warning : String,
+  close : () -> Unit, on_done : (String) -> Unit,
+) -> Unit {
+  <DesktopText in={section} text="Import complete" size={TYPE_CALLOUT} weight={600} />
+  if warning != "" {
+    <ui::Col in={section} gap={SPACE_1} pad={SPACE_3} radius={RADIUS_CONTROL} bg_by={tone_warning_wash} ref_view={fn(note : view::View) -> Unit {
+      <DesktopText in={note} text={warning} size={TYPE_CAPTION} color_by={tone_warning} wrap />
+    }} />
+  }
+  <ui::Col in={section} gap={SPACE_1} pad={SPACE_3} radius={RADIUS_CONTROL} bg_by={tone_well} ref_view={fn(facts : view::View) -> Unit {
+    import_fact(facts, "Imported", created)
+    import_fact(facts, "Duplicates skipped", skipped)
+    import_fact(facts, "Failed", failed)
+  }} />
+  let _ = desktop_button(section, "Done", fn() {
+    close()
+    on_done(first)
   })
 }
 

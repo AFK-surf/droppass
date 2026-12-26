@@ -204,14 +204,14 @@ export async function flushLeaseOutbox(db, { id, bearer }, { store = indexedStor
   if (failure) throw failure;
 }
 
-export async function queueItem(db, { id, cloud }, item, changes, useService, live) {
+export async function queueItem(db, { id, cloud }, item, changes, useService, live, { isCreate = false, store = indexedStore } = {}) {
   const [clock, cursor, outbox] = await Promise.all([
-    readEncryptedRecord(db, [id, "sync", "clock"]),
-    readEncryptedRecord(db, [id, "sync", "cursor"]),
-    listEncryptedRecords(db, [id, "outbox"]),
+    store.readEncryptedRecord(db, [id, "sync", "clock"]),
+    store.readEncryptedRecord(db, [id, "sync", "cursor"]),
+    isCreate ? Promise.resolve([]) : store.listEncryptedRecords(db, [id, "outbox"]),
   ]);
-  if (live) {
-    const keys = await listEncryptedKeys(db, [id, "blobs", item]);
+  if (live && !isCreate) {
+    const keys = await store.listEncryptedKeys(db, [id, "blobs", item]);
     changes.push(...obsoleteBlobs(keys, live, outbox.map(([, bytes]) => readJson(bytes))));
   }
   const edits = await useService("plan_indexed_outbox", {

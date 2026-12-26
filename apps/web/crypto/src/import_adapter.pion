@@ -1,12 +1,18 @@
 import "base64"
+import "crypto"
 import "droppass_core" as core
 import "droppass_vault_service" as service
 import "json"
 
 struct BrowserImport {
   vault : String
+  name : String
   batch : service::OnePasswordImport
-  sources : Map[String, Bool]
+  snapshot : Option[service::ImportSnapshot]
+  candidates : Map[String, Array[core::SecretEntry]]
+  mut plan : Option[service::ImportPlan]
+  selected_recovery : Map[String, Bool]
+  batch_created : Map[String, Bool]
   mut index : Int
   mut created : Int
   mut skipped : Int
@@ -24,8 +30,72 @@ let browser_import : Mutex[BrowserImportState] = Mutex::new(BrowserImportState::
 fn import_reply(fields : Array[json::JsonField]) -> Bytes { json::stringify(.JObj(fields)).to_bytes() }
 fn import_count(key : String, value : Int) -> json::JsonField { json::field(key, .JInt(value.to_int64())) }
 
+fn review_reply(review : service::ImportReview) -> Bytes {
+  let differs : Array[json::JsonValue] = []
+  for item in review.differs {
+    let fields : Array[json::JsonValue] = []
+    for name in item.diff_fields { fields.push(.JStr(name)) }
+    differs.push(.JObj([
+      json::field("source_key", .JStr(item.source_key)),
+      json::field("name", .JStr(item.name)),
+      json::field("safe_site", .JStr(item.safe_site)),
+      json::field("diff_fields", .JArr(fields)),
+      json::field("selected", .JBool(item.selected)),
+    ]))
+  }
+  import_reply([
+    json::field("kind", .JStr("review")),
+    json::field("name", .JStr(review.name)),
+    import_count("accounts", review.accounts),
+    import_count("vaults", review.vaults),
+    import_count("items", review.total_items),
+    import_count("archived", review.archived),
+    import_count("attachments", review.attachments),
+    import_count("new_count", review.new_count),
+    import_count("exact_match_count", review.exact_match_count),
+    import_count("in_trash_count", review.in_trash_count),
+    json::field("differs", .JArr(differs)),
+  ])
+}
+
+fn build_browser_plan(job : BrowserImport, blobs_by_item : Map[String, Map[String, Bytes]]) -> service::ImportPlan {
+  let existing : Map[String, Array[service::ImportExistingRecord]] = Map::new()
+  for source_key in job.candidates.keys() {
+    if job.candidates.get(source_key) is Some(list) {
+      let records : Array[service::ImportExistingRecord] = []
+      for entry in list {
+        let blob_values = match blobs_by_item.get(entry.id) { Some(map) => map; None => Map::new() }
+        records.push(service::ImportExistingRecord::{ entry, blob_values })
+      }
+      existing.set(source_key, records)
+    }
+  }
+  service::plan_import(
+    job.name, job.batch.account_count, job.batch.vault_count, job.batch.archived_count, job.batch.items_with_attachments,
+    job.batch.items, existing,
+  )
+}
+
+fn decode_entry_digests(rows : Array[json::JsonValue]) -> Result[Map[String, String], String] {
+  let digests : Map[String, String] = Map::new()
+  for row in rows {
+    let id = text(row, "id")
+    let raw = binary(text(row, "ciphertext"))?
+    digests.set(id, crypto::sha256_hex(raw))
+  }
+  Ok(digests)
+}
+
 fn next_import_item(job : BrowserImport) -> Bytes {
-  while job.index < job.batch.items.length() && job.sources.get(job.batch.items[job.index].source_key).is_some() {
+  while job.index < job.batch.items.length() {
+    let item = job.batch.items[job.index]
+    let allowed = match job.plan {
+      Some(plan) => plan.should_import(job.index, job.selected_recovery)
+      None => false
+    }
+    if allowed && (item.source_key == "" || job.batch_created.get(item.source_key).is_none()) {
+      break
+    }
     job.index += 1
     job.skipped += 1
   }
@@ -80,21 +150,109 @@ fn browser_import_effect(vault : String, keys : core::VaultKeys, state : Browser
   let owner = service::sync_int(property(request, "owner"))?
   if operation == "preview" {
     let _ = state.jobs.remove(owner)
+    let name = text(request, "name")
     let batch = service::prepare_one_password_import(binary(text(request, "archive"))?)?
-    state.jobs.set(owner, BrowserImport::{ vault, batch, sources: Map([]), index: 0, created: 0, skipped: 0, failed: 0, first: "", awaiting: "" })
-    return Ok(import_reply([
-      json::field("kind", .JStr("review")), json::field("name", property(request, "name")),
-      import_count("accounts", batch.account_count), import_count("vaults", batch.vault_count),
-      import_count("items", batch.items.length()), import_count("archived", batch.archived_count),
-      import_count("attachments", batch.items_with_attachments),
-    ]))
+    let has_entries = json::obj_get(request, "entries") is Some(.JArr(_))
+    let entries : Array[core::SecretEntry] = []
+    let snapshot : Option[service::ImportSnapshot] = if has_entries {
+      let rows = list(request, "entries")
+      let digests = decode_entry_digests(rows)?
+      for row in rows {
+        entries.push(open_entry(vault, keys, text(row, "id"), text(row, "ciphertext"))?)
+      }
+      Some(service::ImportSnapshot::{ vault_id: vault, entries: digests })
+    } else {
+      None
+    }
+    let candidates = service::one_password_source_index(entries)
+    let job = BrowserImport::{
+      vault, name, batch, snapshot, candidates, plan: None,
+      selected_recovery: Map::new(), batch_created: Map::new(),
+      index: 0, created: 0, skipped: 0, failed: 0, first: "", awaiting: "",
+    }
+    if has_entries {
+      let needed = service::import_needed_blobs(job.batch.items, job.candidates)
+      if !needed.is_empty() {
+        let specs : Array[json::JsonValue] = []
+        for spec in needed {
+          let (item_id, field_key, blob_id) = spec
+          specs.push(.JObj([
+            json::field("item", .JStr(item_id)),
+            json::field("field", .JStr(field_key)),
+            json::field("blob", .JStr(blob_id)),
+          ]))
+        }
+        state.jobs.set(owner, job)
+        return Ok(import_reply([
+          json::field("kind", .JStr("need-blobs")),
+          json::field("blobs", .JArr(specs)),
+        ]))
+      }
+    }
+    let plan = build_browser_plan(job, Map::new())
+    let review = plan.review(job.selected_recovery)
+    job.plan = Some(plan)
+    state.jobs.set(owner, job)
+    return Ok(review_reply(review))
   }
   guard state.jobs.get(owner) is Some(job) && job.vault == vault else { return Err("Choose a 1PUX archive first") }
   match operation {
+    "preview-blobs" => {
+      let blobs_by_item : Map[String, Map[String, Bytes]] = Map::new()
+      for row in list(request, "blobs") {
+        let item_id = text(row, "item")
+        let field_key = text(row, "field")
+        let blob_id = text(row, "blob")
+        let cipher = text(row, "ciphertext")
+        if cipher == "" { continue }
+        if open_bytes(vault, keys, .Blob, item_id, blob_id, cipher) is Ok(plain) {
+          match blobs_by_item.get(item_id) {
+            Some(map) => map.set(field_key, plain)
+            None => {
+              let map : Map[String, Bytes] = Map::new()
+              map.set(field_key, plain)
+              blobs_by_item.set(item_id, map)
+            }
+          }
+        }
+      }
+      let plan = build_browser_plan(job, blobs_by_item)
+      let review = plan.review(job.selected_recovery)
+      job.plan = Some(plan)
+      Ok(review_reply(review))
+    }
+    "select" => {
+      guard job.plan is Some(plan) else { return Err("Preview the 1PUX archive first") }
+      let source_key = text(request, "source_key")
+      let selected = json::as_bool(property(request, "selected")).unwrap_or(false)
+      job.selected_recovery.set(source_key, selected)
+      Ok(review_reply(plan.review(job.selected_recovery)))
+    }
     "begin" => {
-      for row in list(request, "entries") {
-        let entry = open_entry(vault, keys, text(row, "id"), text(row, "ciphertext"))?
-        if service::one_password_source(entry) is Some(source) { job.sources.set(source, true) }
+      let rows = list(request, "entries")
+      match job.snapshot {
+        Some(expected) => {
+          let current_digests = decode_entry_digests(rows)?
+          if !service::import_snapshot_matches(expected, vault, current_digests) {
+            let _ = state.jobs.remove(owner)
+            return Err("Vault contents changed since preview. Please preview the archive again.")
+          }
+          if job.plan.is_none() {
+            return Err("Preview the 1PUX archive first")
+          }
+        }
+        None => {
+          // Compatibility path when caller invoked preview without entries.
+          let entries : Array[core::SecretEntry] = []
+          for row in rows {
+            entries.push(open_entry(vault, keys, text(row, "id"), text(row, "ciphertext"))?)
+          }
+          let indexed = service::one_password_source_index(entries)
+          for source_key in indexed.keys() {
+            if indexed.get(source_key) is Some(list) { job.candidates.set(source_key, list) }
+          }
+          job.plan = Some(build_browser_plan(job, Map::new()))
+        }
       }
       Ok(next_import_item(job))
     }
@@ -103,7 +261,8 @@ fn browser_import_effect(vault : String, keys : core::VaultKeys, state : Browser
       if job.index >= job.batch.items.length() { return Err("No 1PUX item is ready to finish") }
       if json::as_bool(property(request, "success")).unwrap_or(false) {
         if job.awaiting == "" { return Err("No sealed 1PUX item is awaiting storage") }
-        job.sources.set(job.batch.items[job.index].source_key, true)
+        let source_key = job.batch.items[job.index].source_key
+        if source_key != "" { job.batch_created.set(source_key, true) }
         if job.first == "" { job.first = job.awaiting }
         job.created += 1
       } else { job.failed += 1 }

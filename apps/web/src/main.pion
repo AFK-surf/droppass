@@ -77,7 +77,27 @@ fn apply_reply(reply : json::JsonValue, emit : (vault::AppEvent) -> Unit) -> Uni
     let status = property(result, "import_status")
     let count = fn(key : String) -> Int { json::as_int(property(status, key)).unwrap_or(0L).to_int() }
     let outcome : vault::ImportStatus = match text(status, "kind") {
-      "review" => .Review(text(status, "name"), count("accounts"), count("vaults"), count("items"), count("archived"), count("attachments"))
+      "review" => {
+        if property(status, "differs") is .JArr(rows) {
+          let differs = []
+          for row in rows {
+            let fields : Array[String] = []
+            for field in json::as_arr(property(row, "diff_fields")).unwrap_or([]) {
+              if field is .JStr(label) { fields.push(label) }
+            }
+            differs.push(vault::import_diff_item(
+              text(row, "source_key"), text(row, "name"), text(row, "safe_site"),
+              fields.to_imm(), json::as_bool(property(row, "selected")).unwrap_or(false),
+            ))
+          }
+          vault::import_review_status(
+            text(status, "name"), count("accounts"), count("vaults"), count("items"), count("archived"), count("attachments"),
+            count("new_count"), count("exact_match_count"), count("in_trash_count"), differs.to_imm(),
+          )
+        } else {
+          .Review(text(status, "name"), count("accounts"), count("vaults"), count("items"), count("archived"), count("attachments"))
+        }
+      }
       "progress" => .Progress(count("position"), count("total"))
       "complete" => .Complete(count("created"), count("skipped"), count("failed"), text(status, "first"))
       "error" => .Failed(text(status, "message"))

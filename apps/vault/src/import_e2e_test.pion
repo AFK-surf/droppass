@@ -145,3 +145,132 @@ test "native 1PUX import preserves credentials, whitespace, attachments, redacti
   guard read_field(world, folder, vault, item, "attachment_recovery_bin") is Ok(got_sec) else { panic("could not read section attachment") }
   debug_assert(got_sec.to_imm() == sec_bytes.to_imm(), "section attachment bytes preserved")
 }
+
+fn build_recovery_1pux_fixture() -> (Bytes, String) {
+  let source = "1password:acct-rec:vault-rec:item-rec"
+  let manifest = "{\"accounts\":[{\"attrs\":{\"uuid\":\"acct-rec\"},\"vaults\":[{\"attrs\":{\"uuid\":\"vault-rec\"},\"items\":[" +
+    "{\"uuid\":\"item-rec\",\"categoryUuid\":\"001\",\"favIndex\":1," +
+      "\"overview\":{\"title\":\"Acme Recovery\",\"url\":\"https://acme.example/login\",\"tags\":[\"Ops\"]}," +
+      "\"details\":{" +
+        "\"loginFields\":[" +
+          "{\"designation\":\"username\",\"fieldType\":\"T\",\"value\":\"lin@example.com\"}," +
+          "{\"designation\":\"password\",\"fieldType\":\"P\",\"value\":\"recovered-secret-47\"}" +
+        "]" +
+      "}" +
+    "}" +
+  "]}]}]}"
+  let writer = zip::ZipWriter::new()
+  debug_assert(writer.add_file_stored("export.data", manifest.to_bytes()) is Ok(_), "write recovery export.data")
+  guard writer.finish() is Ok(archive) else { panic("Could not finish recovery 1PUX fixture") }
+  (archive, source)
+}
+
+test "native 1PUX recovery saves opted-in copy without overwriting legacy item, skips third import, and rejects stale preview" (world : World) {
+  let base_root = match env_get(world, "DROPPASS_DATA_DIR") {
+    Some(path) => path
+    None => env_get(world, "TMPDIR").unwrap_or("/tmp") + "/droppass-import-e2e"
+  }
+  let root = match ipc::ensure_private_dir(world, base_root) { Ok(path) => path; Err(error) => panic(error) }
+  let dir = match ipc::ensure_private_dir(world, root + "/import-recovery") { Ok(path) => path; Err(error) => panic(error) }
+  let (archive, source_key) = build_recovery_1pux_fixture()
+  let password = "Synthetic recovery test password"
+
+  // Seed vault with a legacy pre-#47 item (same source_key, missing primary password).
+  let seed_result = with_test_app(world, dir, fn(worker : ui::Worker[AppCommand, AppEvent], notify : Channel[Unit]) -> Unit {
+    let _ = worker.send(.Create("Recovery vault", password))
+    wait_for_sync_event(notify, worker, "Create recovery vault", fn(event) { event is .VaultOpened(_, _, _, _, _) })
+  })
+  if seed_result is Err(error) { panic(error) }
+
+  guard reopen_fixture_vault(world, dir, password) is Ok((folder, vault)) else { panic("Could not reopen recovery vault") }
+  let legacy_draft = ItemDraft::{
+    name: "Acme Recovery", url: "https://acme.example/login", tags: ["Ops"], auth_method: Some("website-manual"),
+    fields: [
+      FieldDraft::{ key: "url", kind: "url", label: "URL", value: .Text("https://acme.example/login") },
+      FieldDraft::{ key: "username", kind: "email", label: "Username", value: .Text("lin@example.com") },
+    ],
+  }
+  guard save_item(world, folder, vault, legacy_draft, None, import_source=Some(source_key), initial_favorite=true) is Ok(legacy_entry) else {
+    panic("Could not seed legacy item")
+  }
+  let legacy_id = legacy_entry.id
+
+  let mut recovered_id = ""
+  let run = with_test_app(world, dir, fn(worker : ui::Worker[AppCommand, AppEvent], notify : Channel[Unit]) -> Unit {
+    let _ = worker.send(.Unlock(password))
+    wait_for_sync_event(notify, worker, "Unlock recovery vault", fn(event) { event is .VaultOpened(_, _, _, _, _) })
+
+    // Preview detects missing Password as Differs, unchecked by default, with no secret plaintext in DTO.
+    let _ = worker.send(.PreviewImport("recovery.1pux", .FileBytes(archive.to_imm())))
+    wait_for_sync_event(notify, worker, "Preview differing item", fn(event) {
+      if event is .ImportChanged(.ReviewPlan(review)) {
+        debug_assert(review.new_count == 0 && review.exact_match_count == 0 && review.in_trash_count == 0, "expected only differs")
+        debug_assert(review.differs.length() == 1, "one differing item")
+        let diff = review.differs[0]
+        debug_assert(diff.source_key == source_key && !diff.selected, "default unchecked")
+        debug_assert(diff.safe_site == "acme.example", "safe host only")
+        debug_assert(diff.diff_fields.length() == 1 && diff.diff_fields[0] == "Password", "Password diff listed")
+        true
+      } else { false }
+    })
+
+    // Default apply skips the differing item.
+    let _ = worker.send(.ApplyImport)
+    wait_for_sync_event(notify, worker, "Skip unchecked differing item", fn(event) {
+      event is .ImportChanged(.Complete(0, 1, 0, ""))
+    })
+
+    // Preview again, opt in to recovery copy, and apply -> creates a new copy ID.
+    let _ = worker.send(.PreviewImport("recovery.1pux", .FileBytes(archive.to_imm())))
+    wait_for_sync_event(notify, worker, "Preview for opt-in", fn(event) { event is .ImportChanged(.ReviewPlan(_)) })
+    let _ = worker.send(.SetImportRecovery(source_key, true))
+    wait_for_sync_event(notify, worker, "Select recovery copy", fn(event) {
+      if event is .ImportChanged(.ReviewPlan(review)) {
+        review.differs.length() == 1 && review.differs[0].selected
+      } else { false }
+    })
+    let _ = worker.send(.ApplyImport)
+    wait_for_sync_event(notify, worker, "Create recovery copy", fn(event) {
+      if event is .ImportChanged(.Complete(1, 0, 0, id)) { recovered_id = id; true } else { false }
+    })
+    debug_assert(recovered_id != "" && recovered_id != legacy_id, "recovery copy uses fresh ID")
+
+    // Third import sees the complete recovery copy -> ExactMatch, zero new copies.
+    let _ = worker.send(.PreviewImport("recovery.1pux", .FileBytes(archive.to_imm())))
+    wait_for_sync_event(notify, worker, "Third preview ExactMatch", fn(event) {
+      if event is .ImportChanged(.ReviewPlan(review)) {
+        review.exact_match_count == 1 && review.differs.is_empty() && review.new_count == 0
+      } else { false }
+    })
+    let _ = worker.send(.ApplyImport)
+    wait_for_sync_event(notify, worker, "Third apply skips", fn(event) {
+      event is .ImportChanged(.Complete(0, 1, 0, ""))
+    })
+
+    // Stale preview rejection: edit vault after preview, then ApplyImport must fail.
+    let _ = worker.send(.PreviewImport("recovery.1pux", .FileBytes(archive.to_imm())))
+    wait_for_sync_event(notify, worker, "Preview before edit", fn(event) { event is .ImportChanged(.ReviewPlan(_)) })
+    let _ = worker.send(.ModifyItem(legacy_id, .Favorite(false)))
+    wait_for_sync_event(notify, worker, "Mutate legacy item", fn(event) { event is .Items(_) })
+    let _ = worker.send(.ApplyImport)
+    wait_for_sync_event(notify, worker, "Reject stale preview", fn(event) { event is .ImportChanged(.Failed(_)) })
+  })
+  if run is Err(error) { panic(error) }
+
+  // Verify legacy item ID & content untouched, and recovery copy has the recovered password.
+  guard list_items(world, folder, vault) is Ok(all) else { panic("Could not list recovery items") }
+  debug_assert(all.length() == 2, "legacy item plus one recovery copy")
+  let mut saw_legacy = false
+  let mut saw_recovered = false
+  for entry in all {
+    if entry.id == legacy_id {
+      saw_legacy = true
+      debug_assert(vault_service::item_field(entry, "password") is Err(_), "legacy item was not overwritten")
+    } else if entry.id == recovered_id {
+      saw_recovered = true
+      guard read_field(world, folder, vault, entry, "password") is Ok(pw) else { panic("missing recovered password") }
+      debug_assert(pw.to_string() == "recovered-secret-47", "recovered password matches")
+    }
+  }
+  debug_assert(saw_legacy && saw_recovered, "both legacy and recovery items exist")
+}
