@@ -114,18 +114,20 @@ test "native 1PUX import preserves credentials, whitespace, attachments, redacti
   debug_assert(items.length() == 1 && items[0].favorite && items[0].trashed, "archived, broken and duplicate items excluded")
   let item = items[0]
 
-  // Verify metadata redaction: no secret, TOTP seed, SSH key, PIN, or card number in metadata/preview.
+  // Verify metadata redaction: no secret, notesPlain, TOTP seed, SSH key, PIN, or card number in metadata/preview.
   assert_metadata_redacted(item.fields, [
-    "s3cr3t-pass", "482910", "JBSWY3DPEHPK3PXP", "synthetic-ssh-secret", "4111-2222-3333-4444",
+    "s3cr3t-pass", "line one", "line two", "482910", "JBSWY3DPEHPK3PXP", "synthetic-ssh-secret", "4111-2222-3333-4444",
   ])
 
   // Verify inline fields.
   guard vault_service::item_field(item, "username") is Ok(user_field) else { panic("missing username field") }
   debug_assert(user_field.value is .Inline("lin@example.com"), "username preserved")
-  guard vault_service::item_field(item, "notes") is Ok(notes_field) else { panic("missing notes field") }
-  debug_assert(notes_field.value is .Inline("  line one\n\tline two\n"), "multiline notes whitespace preserved")
 
-  // Verify sensitive blob fields decrypt byte-for-byte.
+  // Verify sensitive blob fields decrypt byte-for-byte (including 1PUX notesPlain).
+  guard vault_service::item_field(item, "notes") is Ok(notes_field) else { panic("missing notes field") }
+  debug_assert(notes_field.kind == "password" && notes_field.value is .BlobReference(_), "1PUX notesPlain stored as encrypted password blob")
+  guard read_field(world, folder, vault, item, "notes") is Ok(notes_val) else { panic("could not read notes blob") }
+  debug_assert(notes_val.to_string() == "  line one\n\tline two\n", "multiline notes whitespace preserved byte-for-byte")
   guard read_field(world, folder, vault, item, "password") is Ok(pw1) else { panic("could not read primary password") }
   debug_assert(pw1.to_string() == "  s3cr3t-pass  ", "primary password preserves leading/trailing spaces")
   guard read_field(world, folder, vault, item, "password_2") is Ok(pw2) else { panic("could not read whitespace-only password") }
@@ -476,10 +478,101 @@ test "native desktop import supports opt-in complementary merge for dual CSV wit
   debug_assert(entry.name == "Merge Portal", "merged entry uses non-host title")
   debug_assert(vault_service::one_password_source(entry).is_none(), "CSV merge persists no import_origin")
   assert_metadata_redacted(entry.fields, ["merged-pw", "recovery 9999", "JBSWY3DPEHPK3PXP"])
+  guard vault_service::item_field(entry, "url") is Ok(u1) else { panic("missing merged primary url") }
+  debug_assert(u1.value is .Inline("https://merge.example/signin"), "merged primary URL preserved")
+  guard vault_service::item_field(entry, "url_2") is Ok(u2) else { panic("missing merged secondary url") }
+  debug_assert(u2.value is .Inline("https://merge.example/login"), "merged secondary URL preserved")
   guard read_field(world, folder_m, vault_m, entry, "password") is Ok(pw) else { panic("missing merged pw") }
   debug_assert(pw.to_string() == "  merged-pw  ", "merged password whitespace preserved")
   guard read_field(world, folder_m, vault_m, entry, "notes") is Ok(notes) else { panic("missing merged notes") }
   debug_assert(notes.to_string() == "recovery 9999", "merged encrypted notes preserved")
   guard read_field(world, folder_m, vault_m, entry, "authenticator") is Ok(otp) else { panic("missing merged totp") }
   debug_assert(otp.to_string() == "otpauth://totp/Merge:lin@example.com?secret=JBSWY3DPEHPK3PXP", "merged TOTP preserved")
+}
+
+fn build_dup_source_1pux_fixture(otp_first : Bool) -> Bytes {
+  let plain_item = "{\"uuid\":\"dup-item\",\"categoryUuid\":\"001\"," +
+    "\"overview\":{\"title\":\"Acme Dup\",\"url\":\"https://dup.example/login\"}," +
+    "\"details\":{\"loginFields\":[" +
+      "{\"designation\":\"username\",\"fieldType\":\"T\",\"value\":\"lin@example.com\"}," +
+      "{\"designation\":\"password\",\"fieldType\":\"P\",\"value\":\"dup-secret-pw\"}" +
+    "]}}"
+  let otp_item = "{\"uuid\":\"dup-item\",\"categoryUuid\":\"001\"," +
+    "\"overview\":{\"title\":\"Acme Dup\",\"url\":\"https://dup.example/login\"}," +
+    "\"details\":{\"loginFields\":[" +
+      "{\"designation\":\"username\",\"fieldType\":\"T\",\"value\":\"lin@example.com\"}," +
+      "{\"designation\":\"password\",\"fieldType\":\"P\",\"value\":\"dup-secret-pw\"}" +
+    "],\"sections\":[{\"title\":\"\",\"fields\":[" +
+      "{\"title\":\"Authenticator\",\"value\":{\"totp\":\"otpauth://totp/Dup:lin@example.com?secret=DUPOTPSECRET777\"}}" +
+    "]}]}}"
+  let items_json = if otp_first { otp_item + "," + plain_item } else { plain_item + "," + otp_item }
+  let manifest = "{\"accounts\":[{\"attrs\":{\"uuid\":\"acct-dup\"},\"vaults\":[{\"attrs\":{\"uuid\":\"vault-dup\"},\"items\":[" + items_json + "]}]}]}"
+  let writer = zip::ZipWriter::new()
+  debug_assert(writer.add_file_stored("export.data", manifest.to_bytes()) is Ok(_), "write dup source export.data")
+  guard writer.finish() is Ok(archive) else { panic("Could not finish dup source 1PUX fixture") }
+  archive
+}
+
+test "native 1PUX import saves opted-in duplicate source_key recovery copy in both orders and skips re-import" (world : World) {
+  let base_root = match env_get(world, "DROPPASS_IMPORT_E2E_DIR") {
+    Some(path) => path
+    None => env_get(world, "TMPDIR").unwrap_or("/tmp") + "/droppass-import-e2e"
+  }
+  let root = match ipc::ensure_private_dir(world, base_root) { Ok(path) => path; Err(error) => panic(error) }
+  let password = "Synthetic dup source import password"
+
+  for otp_first in [false, true] {
+    let sub = if otp_first { "/import-dup-sk-rev" } else { "/import-dup-sk-fwd" }
+    let dir = match ipc::ensure_private_dir(world, root + sub) { Ok(path) => path; Err(error) => panic(error) }
+    let archive = build_dup_source_1pux_fixture(otp_first)
+
+    let run = with_test_app(world, dir, fn(worker : ui::Worker[AppCommand, AppEvent], notify : Channel[Unit]) -> Unit {
+      let _ = worker.send(.Create("Dup source vault", password))
+      wait_for_sync_event(notify, worker, "Create dup vault", fn(event) { event is .VaultOpened(_, _, _, _, _) })
+
+      let _ = worker.send(.PreviewImport("dup.1pux", .FileBytes(archive.to_imm())))
+      let mut diff_row_id = ""
+      wait_for_sync_event(notify, worker, "Preview dup source archive", fn(event) {
+        if event is .ImportChanged(.ReviewPlan(review)) {
+          debug_assert(review.new_count == 1 && review.differs.length() == 1 && review.merge_groups.is_empty(), "1 new + 1 differs + 0 merge")
+          diff_row_id = review.differs[0].row_id
+          true
+        } else { false }
+      })
+      let _ = worker.send(.SetImportRecovery(diff_row_id, true))
+      wait_for_sync_event(notify, worker, "Opt in duplicate source recovery copy", fn(event) {
+        if event is .ImportChanged(.ReviewPlan(review)) {
+          review.differs.length() == 1 && review.differs[0].selected
+        } else { false }
+      })
+      let _ = worker.send(.ApplyImport)
+      wait_for_sync_event(notify, worker, "Apply both duplicate source rows", fn(event) {
+        event is .ImportChanged(.Complete(2, 0, 0, _))
+      })
+
+      // Re-importing the exact same archive must classify both rows as ExactMatch and create zero new copies.
+      let _ = worker.send(.PreviewImport("dup.1pux", .FileBytes(archive.to_imm())))
+      wait_for_sync_event(notify, worker, "Re-preview dup source archive", fn(event) {
+        if event is .ImportChanged(.ReviewPlan(review)) {
+          review.exact_match_count == 2 && review.new_count == 0 && review.differs.is_empty()
+        } else { false }
+      })
+      let _ = worker.send(.ApplyImport)
+      wait_for_sync_event(notify, worker, "Re-import skips both rows", fn(event) {
+        event is .ImportChanged(.Complete(0, 2, 0, ""))
+      })
+    })
+    if run is Err(error) { panic(error) }
+
+    guard reopen_fixture_vault(world, dir, password) is Ok((folder, vault)) else { panic("reopen dup vault") }
+    guard list_items(world, folder, vault) is Ok(all) else { panic("list dup items") }
+    debug_assert(all.length() == 2, "both duplicate source_key versions stored")
+    let mut saw_otp = false
+    for entry in all {
+      if read_field(world, folder, vault, entry, "authenticator") is Ok(otp) {
+        if otp.to_string().contains("DUPOTPSECRET777") { saw_otp = true }
+      }
+    }
+    debug_assert(saw_otp, "OTP from duplicate source_key version preserved")
+  }
 }

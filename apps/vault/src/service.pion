@@ -530,7 +530,6 @@ fn apply_native_import(
       let mut skipped = 0
       let mut failed = 0
       let mut first = ""
-      let batch_created : Map[String, Bool] = Map::new()
       for i in 0..<items.length() {
         emit(.ImportChanged(.Progress(i + 1, items.length())))
         if !plan.should_import(i, selected, selected_merges=selected_merges) {
@@ -538,10 +537,6 @@ fn apply_native_import(
           continue
         }
         guard plan.apply_item(i, items, selected_merges) is Some(item) else {
-          skipped += 1
-          continue
-        }
-        if item.source_key != "" && batch_created.get(item.source_key).is_some() {
           skipped += 1
           continue
         }
@@ -554,7 +549,6 @@ fn apply_native_import(
         match store_prepared_item(world, db, vault, row) {
           Ok(entry) => {
             created += 1
-            if item.source_key != "" { batch_created.set(item.source_key, true) }
             if first == "" { first = entry.id }
           }
           Err(_) => {
