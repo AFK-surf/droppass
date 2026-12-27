@@ -2,7 +2,7 @@
 
 | Name | Value | Definition | Necessity | Choice and source |
 | --- | --- | --- | --- | --- |
-| Pion revision | `3ce68b25c38f0c548c39889f92d0801c31f6e098` | [ci.yml:16](.github/workflows/ci.yml#L16) | Reproducible frontend/compiler ABI. | Revision pinned by [Invar CI](https://github.com/AFK-surf/invar/blob/07594fe031befb7cbb5261fc9829e542f471f496/.github/workflows/ci.yml). |
+| Pion revision | `49b75114aec9155552b093c830811c117c3ef217` | [ci.yml:16](.github/workflows/ci.yml#L16) | Reproducible frontend/compiler ABI. | Revision pinned by [Invar CI](https://github.com/AFK-surf/invar/blob/07594fe031befb7cbb5261fc9829e542f471f496/.github/workflows/ci.yml). |
 | CI native libraries | `libgtk-4-dev`, `libepoxy-dev`, `libsqlite3-dev` | [ci.yml](.github/workflows/ci.yml) | Build the native Invar host and link the vault's SQLite adapter for windowless tests. | [Pinned Invar host manifest](https://github.com/AFK-surf/invar/blob/07594fe031befb7cbb5261fc9829e542f471f496/packages/host/pion.toml) and [vault manifest](apps/vault/pion.toml). |
 | CI image | `ubuntu-24.04` | [ci.yml:20](.github/workflows/ci.yml#L20) | The bootstrap script targets Linux x86-64 and requires a C toolchain. | GitHub-hosted Linux image used by the reference Invar Linux CI. |
 | CI deadline | 3 minutes | [ci.yml:21](.github/workflows/ci.yml#L21) | Bounds resource use and enforces the delivery budget. | Pion project CI rule for all consumers. |
@@ -151,7 +151,7 @@ register. Repeated uses of the same setting in one file share a row.
 
 | Source | Setting | Why |
 | --- | --- | --- |
-| `.github/workflows/ci.yml` | `PION_REV 3ce68b25c38f0c548c39889f92d0801c31f6e098` | Compiler pin recorded above. |
+| `.github/workflows/ci.yml` | `PION_REV 49b75114aec9155552b093c830811c117c3ef217` | Compiler pin recorded above. |
 | `.github/workflows/ci.yml` | `timeout-minutes 3` | Single-job Pion deadline. |
 | `.github/workflows/ci.yml` | `elapsed 60` | Pion CI slow-job warning threshold in seconds. |
 | `.github/workflows/ci.yml` | `actions/checkout 11d5960a326750d5838078e36cf38b85af677262` | Existing immutable checkout action. |
@@ -272,7 +272,7 @@ register. Repeated uses of the same setting in one file share a row.
 | `.github/workflows/windows-validation.yml` | `actions/cache/restore 0057852bfaa89a56745cba8c7296529d2fc39830` | Restore the pinned compiler independent of the integration result. |
 | `.github/workflows/windows-validation.yml` | `actions/cache/save 0057852bfaa89a56745cba8c7296529d2fc39830` | Cache the completed bootstrap before native integration. |
 | `.github/workflows/windows-validation.yml` | `msys2/setup-msys2 3c51bf698df1e37b2261f53cb67797b97761185c` | Same UCRT64 environment action as the pinned Pion compiler's Windows bootstrap. |
-| `.github/workflows/release.yml` | `PION_REV 3ce68b25c38f0c548c39889f92d0801c31f6e098` | Compiler revision paired with the workspace Invar dependency. |
+| `.github/workflows/release.yml` | `PION_REV 49b75114aec9155552b093c830811c117c3ef217` | Compiler revision paired with the workspace Invar dependency. |
 | `.github/workflows/release.yml` | `INVAR_REV 07594fe031befb7cbb5261fc9829e542f471f496` | Build the web bundles with the same Invar revision as the workspace. |
 | `.github/workflows/release.yml` | `FARVIEW_REV b402644993246fa723f344e247218daa34a1da4b` | Use the exact browser implementation providing the desktop capture protocol. |
 | `.github/workflows/release.yml` | `timeout-minutes 15` | Bounds cold Linux and Windows native packaging and the server/web build in the manual and tag workflow. |
