@@ -70,7 +70,15 @@ fn import_one_password_view(
         for diff in review.differs {
           if diff.selected { selected_differs += 1 }
         }
-        let will_import = review.new_count + selected_differs
+        let mut selected_merges = 0
+        let mut merged_away = 0
+        for group in review.merge_groups {
+          if group.selected {
+            selected_merges += 1
+            if group.row_count > 1 { merged_away += group.row_count - 1 }
+          }
+        }
+        let will_import = review.new_count + selected_differs - merged_away
         let scroll = ui::scroll_box(section, fn(content : view::View) -> Unit {
           let _ = content.gap(view::Live::Is(SPACE_3))
           <DesktopText in={content} text={review.name} size={TYPE_CALLOUT} weight={600} wrap />
@@ -91,6 +99,9 @@ fn import_one_password_view(
               import_fact(facts, "Vaults", review.vaults)
             }
             import_fact(facts, "New items", review.new_count)
+            if !review.merge_groups.is_empty() {
+              import_fact(facts, "Complementary pairs", review.merge_groups.length())
+            }
             if review.exact_match_count > 0 {
               import_fact(facts, "Already up to date (skipped)", review.exact_match_count)
             }
@@ -118,6 +129,30 @@ fn import_one_password_view(
           if review.in_trash_count > 0 {
             <ui::Col in={content} gap={SPACE_1} pad={SPACE_3} radius={RADIUS_CONTROL} bg_by={tone_warning_wash} ref_view={fn(note : view::View) -> Unit {
               <DesktopText in={note} text="Items already in Trash are skipped and never auto-restored. Restore them from Trash manually if needed." size={TYPE_CAPTION} color_by={tone_warning} wrap />
+            }} />
+          }
+          if !review.merge_groups.is_empty() {
+            let all_selected = selected_merges == review.merge_groups.length()
+            let bulk_label = if all_selected { "Clear" } else { "Merge all (" + review.merge_groups.length().to_string() + ")" }
+            <ui::Col in={content} gap={SPACE_2} ref_view={fn(block : view::View) -> Unit {
+              <ui::Row in={block} gap={SPACE_2} align={.Middle} ref_view={fn(header : view::View) -> Unit {
+                let _ = SectionLabel(header, text="Optional complementary merges")
+                <ui::Spacer in={header} />
+                let _ = headless::button(header, fn() { bulk_label }, fn(_) {
+                  let _ = worker.send(.SetAllImportMerges(!all_selected))
+                }, fn(button : view::View, state : headless::Button) -> Unit {
+                  control_skin(button, state, .Secondary, fn() { false }, height=CONTROL_HEIGHT_SMALL)
+                  <DesktopText in={button} text={bulk_label} size={TYPE_CAPTION} weight={500} color=>{ control_ink(.Secondary) } />
+                })
+              }} />
+              <DesktopText in={block} text="Combine matching new logins from different files without overwriting conflicting values. Unchecked rows import separately." size={TYPE_CAPTION} color_by={tone_muted} wrap />
+              <ui::Col in={block} gap={SPACE_2} ref_view={fn(list : view::View) -> Unit {
+                for group in review.merge_groups {
+                  import_merge_row(list, group, fn() {
+                    let _ = worker.send(.SetImportMerge(group.merge_id, !group.selected))
+                  })
+                }
+              }} />
             }} />
           }
           if !review.differs.is_empty() {
@@ -157,6 +192,56 @@ fn import_one_password_view(
         import_complete_view(section, created, skipped, failed, first, warning, close, on_done)
       }
     }
+  })
+}
+
+#render_thread
+fn import_merge_row(parent : view::View, group : vault_service::ImportMergeGroup, on_toggle : () -> Unit) -> Unit {
+  let label = (if group.selected { "Deselect complementary merge: " } else { "Select complementary merge: " }) + group.name
+  let _ = headless::button(parent, fn() { label }, fn(_) { on_toggle() }, fn(button : view::View, state : headless::Button) -> Unit {
+    let _ = button
+      .min_height(view::Live::By(fn() { Some(if touch_layout(button) { TOUCH_TARGET } else { CONTROL_HEIGHT }) }))
+      .padding(view::Live::Is((SPACE_3, SPACE_2, SPACE_3, SPACE_2)))
+      .corners(view::Live::Is(Some((RADIUS_CONTROL, RADIUS_CONTROL, RADIUS_CONTROL, RADIUS_CONTROL))))
+      .ground(view::Live::By(fn() {
+        if state.pressed() { tone_pressed() }
+        else if group.selected { tone_selected() }
+        else if state.hovered() { tone_soft() }
+        else { tone_well() }
+      }))
+      .edge(view::Live::By(fn() {
+        (1.0, if state.focus_shown() { tone_focus_ring() } else { tone_hairline() })
+      }))
+    control_feel(button, fn() { false })
+    <ui::Row in={button} gap={SPACE_3} align={.Start} ref_view={fn(row : view::View) -> Unit {
+      <ui::Row in={row} width={16.0} height={16.0} radius={RADIUS_SMALL} shrink={0.0} align={.Middle}
+        bg_by={fn() { if group.selected { tone_primary_fill() } else { tone_surface() } }}
+        ref_view={fn(box : view::View) -> Unit {
+          let _ = box.center().edge(view::Live::By(fn() {
+            (1.0, if group.selected { tone_primary_fill() } else { tone_text_tertiary() })
+          }))
+          if group.selected { desktop_icon(box, "Check", 11.0, tone_on_ink) }
+        }} />
+      <ui::Col in={row} grow={1.0} min_width={0.0} gap={SPACE_1} ref_view={fn(meta : view::View) -> Unit {
+        <ui::Row in={meta} gap={SPACE_2} align={.Start} ref_view={fn(title_row : view::View) -> Unit {
+          let _ = title_row.wraps(view::Live::Is(Some(SPACE_1)))
+          <DesktopText in={title_row} text={group.name} size={TYPE_BODY} weight={500} wrap />
+          if group.safe_site != "" {
+            <DesktopText in={title_row} text={group.safe_site} size={TYPE_CAPTION} color_by={tone_muted} wrap />
+          }
+          if group.source_summary != "" {
+            <DesktopText in={title_row} text={group.source_summary} size={TYPE_CAPTION} color_by={tone_muted} wrap />
+          }
+        }} />
+        let base_text = "Combines " + group.row_count.to_string() + " rows"
+        let detail_text = if group.added_fields.is_empty() {
+          base_text
+        } else {
+          base_text + " · Adds: " + group.added_fields.to_array().join(", ")
+        }
+        <DesktopText in={meta} text={detail_text} size={TYPE_CAPTION} color_by={tone_muted} wrap />
+      }} />
+    }} />
   })
 }
 

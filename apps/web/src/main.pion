@@ -98,10 +98,23 @@ fn apply_reply(reply : json::JsonValue, emit : (vault::AppEvent) -> Unit) -> Uni
               text(row, "file_name"), json::as_int(property(row, "line")).unwrap_or(0L).to_int(), text(row, "reason"),
             ))
           }
+          let merge_groups = []
+          for row in json::as_arr(property(status, "merge_groups")).unwrap_or([]) {
+            let added : Array[String] = []
+            for label in json::as_arr(property(row, "added_fields")).unwrap_or([]) {
+              if label is .JStr(name) { added.push(name) }
+            }
+            merge_groups.push(vault::import_merge_group(
+              text(row, "merge_id"), text(row, "name"), text(row, "safe_site"), text(row, "source_summary"),
+              json::as_int(property(row, "row_count")).unwrap_or(2L).to_int(),
+              added.to_imm(), json::as_bool(property(row, "selected")).unwrap_or(false),
+            ))
+          }
           vault::import_review_status(
             text(status, "name"), count("file_count"), count("onepassword_count"), count("apple_csv_count"), count("chrome_csv_count"),
             count("accounts"), count("vaults"), count("items"), count("archived"), count("attachments"),
             count("new_count"), count("exact_match_count"), count("in_trash_count"), skipped_invalid.to_imm(), differs.to_imm(),
+            merge_groups=merge_groups.to_imm(),
           )
         } else {
           .Review(text(status, "name"), count("accounts"), count("vaults"), count("items"), count("archived"), count("attachments"))

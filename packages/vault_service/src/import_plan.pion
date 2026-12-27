@@ -20,6 +20,17 @@ pub struct ImportDiffItem {
 }
 
 #derive(Eq)
+pub struct ImportMergeGroup {
+  pub merge_id : String
+  pub name : String
+  pub safe_site : String
+  pub source_summary : String
+  pub row_count : Int
+  pub added_fields : ImmArray[String]
+  pub selected : Bool
+}
+
+#derive(Eq)
 pub struct ImportReview {
   pub name : String
   pub file_count : Int
@@ -36,6 +47,7 @@ pub struct ImportReview {
   pub in_trash_count : Int
   pub skipped_invalid : ImmArray[ImportSkippedRow]
   pub differs : ImmArray[ImportDiffItem]
+  pub merge_groups : ImmArray[ImportMergeGroup]
 }
 
 pub struct ImportExistingRecord {
@@ -63,6 +75,16 @@ pub struct ImportPlanEntry {
   pub diff_fields : ImmArray[String]
 }
 
+pub struct ImportPlanMergeGroup {
+  pub merge_id : String
+  pub primary_index : Int
+  pub secondary_indices : Array[Int]
+  pub name : String
+  pub safe_site : String
+  pub source_summary : String
+  pub added_fields : ImmArray[String]
+}
+
 pub struct ImportPlan {
   pub name : String
   pub file_count : Int
@@ -75,6 +97,7 @@ pub struct ImportPlan {
   pub attachments : Int
   pub skipped_invalid : ImmArray[ImportSkippedRow]
   pub entries : Array[ImportPlanEntry]
+  pub merge_groups : Array[ImportPlanMergeGroup]
 }
 
 pub struct ImportSnapshot {
@@ -371,6 +394,266 @@ pub fn import_needed_blobs_for_index(
   needed
 }
 
+// Pure in-memory canonical bucket key for O(N) keyless exact-duplicate indexing.
+// Never persisted; bucket hits are still confirmed with diff_imported_drafts.
+fn canonical_draft_bucket_key(draft : ImportedItem) -> String {
+  let sb = StringBuilder::new()
+  let name = draft.name.trim()
+  let url = draft.url.trim()
+  sb.write_string("N:")
+  sb.write_string(name.length().to_string())
+  sb.write_string(":")
+  sb.write_string(name)
+  sb.write_string("|U:")
+  sb.write_string(url.length().to_string())
+  sb.write_string(":")
+  sb.write_string(url)
+  sb.write_string("|A:")
+  match draft.auth_method {
+    Some(m) => {
+      sb.write_string("1:")
+      sb.write_string(m.length().to_string())
+      sb.write_string(":")
+      sb.write_string(m)
+    }
+    None => sb.write_string("0")
+  }
+  sb.write_string("|T:")
+  sb.write_string(draft.tags.length().to_string())
+  for tag in draft.tags {
+    sb.write_string(":")
+    sb.write_string(tag.length().to_string())
+    sb.write_string(":")
+    sb.write_string(tag)
+  }
+  sb.write_string("|F:")
+  sb.write_string(if draft.favorite { "1" } else { "0" })
+  let by_key : Map[String, ImportedField] = Map::new()
+  for field in draft.fields { by_key.set(field.key, field) }
+  let keys : Array[String] = []
+  for k in by_key.keys() { keys.push(k) }
+  for i in 1..<keys.length() {
+    let cur = keys[i]
+    let mut j = i
+    while j > 0 && keys[j - 1] > cur {
+      keys[j] = keys[j - 1]
+      j -= 1
+    }
+    keys[j] = cur
+  }
+  sb.write_string("|K:")
+  sb.write_string(keys.length().to_string())
+  for k in keys {
+    if by_key.get(k) is Some(field) {
+      sb.write_string("|")
+      sb.write_string(field.key.length().to_string())
+      sb.write_string(":")
+      sb.write_string(field.key)
+      sb.write_string(",")
+      sb.write_string(field.kind.length().to_string())
+      sb.write_string(":")
+      sb.write_string(field.kind)
+      sb.write_string(",")
+      sb.write_string(field.label.length().to_string())
+      sb.write_string(":")
+      sb.write_string(field.label)
+      sb.write_string(",")
+      match field.value {
+        .Text(t) => {
+          sb.write_string("T:")
+          sb.write_string(t.length().to_string())
+          sb.write_string(":")
+          sb.write_string(t)
+        }
+        .File(b) => {
+          sb.write_string("B:")
+          sb.write_string(b.length().to_string())
+        }
+      }
+    }
+  }
+  sb.to_string()
+}
+
+fn import_kind_sensitivity_rank(kind : String) -> Int {
+  match kind {
+    "file" => 5
+    "ssh_key" => 4
+    "totp" => 3
+    "password" | "api_key" | "token" => 2
+    "url" | "email" | "date" | "note" => 1
+    _ => 0
+  }
+}
+
+fn field_is_nonempty(field : ImportedField) -> Bool {
+  match field.value {
+    .Text(t) => t != ""
+    .File(_) => true
+  }
+}
+
+fn merge_complementary_items(
+  items : Array[ImportedItem], group_indices : Array[Int],
+) -> Option[(ImportedItem, Map[String, Int], Bool)] {
+  if group_indices.length() < 2 { return None }
+
+  // 1. At most one row may carry a non-empty .1pux source_key (otherwise unchecked
+  //    import would collide in batch_created[source_key]); compatible auth_method.
+  let mut merged_source_key = ""
+  let mut merged_auth_method : Option[String] = None
+  for idx in group_indices {
+    if idx < 0 || idx >= items.length() { return None }
+    let item = items[idx]
+    if item.source_key != "" {
+      if merged_source_key == "" {
+        merged_source_key = item.source_key
+      } else {
+        return None
+      }
+    }
+    match (merged_auth_method, item.auth_method) {
+      (None, Some(m)) => merged_auth_method = Some(m)
+      (Some(a), Some(b)) => if a != b { return None }
+      _ => ()
+    }
+  }
+
+  // 2. Field-by-field zero-conflict merge keyed by field.key.
+  let merged_fields : Array[ImportedField] = []
+  let key_to_pos : Map[String, Int] = Map::new()
+  let presence_count : Map[String, Int] = Map::new()
+
+  for idx in group_indices {
+    let item = items[idx]
+    let seen_in_row : Map[String, Bool] = Map::new()
+    for field in item.fields {
+      if !field_is_nonempty(field) { continue }
+      if seen_in_row.get(field.key).is_none() {
+        seen_in_row.set(field.key, true)
+        let prev_count = presence_count.get(field.key).unwrap_or(0)
+        presence_count.set(field.key, prev_count + 1)
+      }
+      if field.key == "url" {
+        if key_to_pos.get("url").is_none() {
+          key_to_pos.set("url", merged_fields.length())
+          merged_fields.push(field)
+        }
+        continue
+      }
+      match key_to_pos.get(field.key) {
+        None => {
+          key_to_pos.set(field.key, merged_fields.length())
+          merged_fields.push(field)
+        }
+        Some(pos) => {
+          let existing_field = merged_fields[pos]
+          match (existing_field.value, field.value) {
+            (.Text(prev_t), .Text(next_t)) => {
+              if prev_t != next_t { return None }
+              let best_kind = if import_kind_sensitivity_rank(field.kind) > import_kind_sensitivity_rank(existing_field.kind) {
+                field.kind
+              } else {
+                existing_field.kind
+              }
+              merged_fields[pos] = ImportedField::{ ..existing_field, kind: best_kind }
+            }
+            (.File(prev_b), .File(next_b)) => {
+              if !import_bytes_equal(prev_b, next_b) { return None }
+            }
+            _ => return None
+          }
+        }
+      }
+    }
+  }
+
+  let primary_item = items[group_indices[0]]
+  let mut chosen_name = ""
+  let mut chosen_url = ""
+  let merged_tags : Array[String] = []
+  let mut merged_favorite = false
+  let mut any_not_favorite = false
+
+  for idx in group_indices {
+    let item = items[idx]
+    if chosen_url == "" && item.url != "" { chosen_url = item.url }
+    let trimmed = item.name.trim()
+    let host = import_safe_site(item.url)
+    if chosen_name == "" && trimmed != "" && trimmed != "Untitled" && trimmed != host {
+      chosen_name = trimmed
+    }
+    for tag in item.tags {
+      import_push_unique(merged_tags, tag)
+    }
+    if item.favorite { merged_favorite = true } else { any_not_favorite = true }
+  }
+  if chosen_name == "" { chosen_name = primary_item.name }
+  if chosen_url == "" { chosen_url = primary_item.url }
+
+  let merged_item = ImportedItem::{
+    source_key: merged_source_key,
+    name: chosen_name,
+    url: chosen_url,
+    auth_method: merged_auth_method,
+    tags: merged_tags.to_imm(),
+    favorite: merged_favorite,
+    fields: merged_fields,
+  }
+  Some((merged_item, presence_count, merged_favorite && any_not_favorite))
+}
+
+fn try_merge_complementary_group(
+  batch : ImportBatch, group_indices : Array[Int],
+) -> Option[ImportPlanMergeGroup] {
+  guard merge_complementary_items(batch.items, group_indices) is Some((merged_item, presence_count, favorite_differs)) else {
+    return None
+  }
+  let primary_index = group_indices[0]
+  let sources : Array[String] = []
+  for idx in group_indices {
+    if idx < batch.item_sources.length() {
+      import_push_unique(sources, batch.item_sources[idx])
+    }
+  }
+
+  let added_fields : Array[String] = []
+  for field in merged_item.fields {
+    if field.key == "url" || field.key == "username" { continue }
+    let count = presence_count.get(field.key).unwrap_or(0)
+    if count < group_indices.length() {
+      import_push_unique(added_fields, import_field_display_name(field.label, field.key))
+    }
+  }
+  if !merged_item.tags.is_empty() {
+    let mut tags_differ = false
+    for idx in group_indices {
+      if batch.items[idx].tags.length() != merged_item.tags.length() {
+        tags_differ = true
+        break
+      }
+    }
+    if tags_differ { import_push_unique(added_fields, "Tags") }
+  }
+  if favorite_differs {
+    import_push_unique(added_fields, "Favorite")
+  }
+
+  let secondary_indices : Array[Int] = []
+  for j in 1..<group_indices.length() {
+    secondary_indices.push(group_indices[j])
+  }
+  Some(ImportPlanMergeGroup::{
+    merge_id: "merge:" + primary_index.to_string(),
+    primary_index,
+    secondary_indices,
+    name: merged_item.name,
+    safe_site: import_safe_site(merged_item.url),
+    source_summary: sources.join(" + "),
+    added_fields: added_fields.to_imm(),
+  })
+}
+
 pub fn plan_import_batch(
   batch : ImportBatch, existing : ImportExistingCandidates,
 ) -> ImportPlan {
@@ -378,7 +661,10 @@ pub fn plan_import_batch(
   let seen_row_ids : Map[String, Bool] = Map::new()
   let batch_by_source : Map[String, Array[ImportedItem]] = Map::new()
   let batch_by_origin : Map[String, Array[ImportedItem]] = Map::new()
-  let batch_keyless : Array[ImportedItem] = []
+  let batch_keyless : Map[String, Array[Int]] = Map::new()
+  let origin_groups : Map[String, Array[Int]] = Map::new()
+  let origin_order : Array[String] = []
+  let origin_vault_hit : Map[String, Bool] = Map::new()
 
   for i in 0..<batch.items.length() {
     let draft = batch.items[i]
@@ -390,15 +676,32 @@ pub fn plan_import_batch(
     }
     seen_row_ids.set(row_id, true)
 
-    let origin_key : Option[String] = if draft.source_key == "" {
-      exact_origin_key(draft.url, imported_item_username(draft))
-    } else {
-      None
+    let item_origin_key = exact_origin_key(draft.url, imported_item_username(draft))
+    let origin_key : Option[String] = if draft.source_key == "" { item_origin_key } else { None }
+
+    // Track whether this origin collides with any existing vault entry (active or Trash).
+    if item_origin_key is Some(iok) {
+      let hit_by_origin = match existing.by_origin.get(iok) {
+        Some(list) => !list.is_empty()
+        None => false
+      }
+      let hit_by_source = if draft.source_key != "" {
+        match existing.by_source.get(draft.source_key) {
+          Some(list) => !list.is_empty()
+          None => false
+        }
+      } else {
+        false
+      }
+      if hit_by_origin || hit_by_source {
+        origin_vault_hit.set(iok, true)
+      }
     }
 
     // 1. Check in-batch exact duplicates and same-key conflicts first.
     let mut batch_exact = false
     let mut batch_best_diffs : Option[Array[String]] = None
+    let mut keyless_bucket = ""
     if draft.source_key != "" {
       if batch_by_source.get(draft.source_key) is Some(earlier_list) {
         for earlier in earlier_list {
@@ -428,10 +731,13 @@ pub fn plan_import_batch(
         }
       }
     } else {
-      for earlier in batch_keyless {
-        if diff_imported_drafts(draft, earlier).is_empty() {
-          batch_exact = true
-          break
+      keyless_bucket = canonical_draft_bucket_key(draft)
+      if batch_keyless.get(keyless_bucket) is Some(indices) {
+        for earlier_idx in indices {
+          if diff_imported_drafts(draft, batch.items[earlier_idx]).is_empty() {
+            batch_exact = true
+            break
+          }
         }
       }
     }
@@ -456,7 +762,10 @@ pub fn plan_import_batch(
         None => batch_by_origin.set(ok, [draft])
       }
     } else {
-      batch_keyless.push(draft)
+      match batch_keyless.get(keyless_bucket) {
+        Some(indices) => indices.push(i)
+        None => batch_keyless.set(keyless_bucket, [i])
+      }
     }
 
     // 2. Evaluate against existing vault entries (active and Trash).
@@ -504,15 +813,45 @@ pub fn plan_import_batch(
           })
         }
       }
-      _ => match batch_best_diffs {
-        Some(bdiffs) => entries.push(ImportPlanEntry::{
-          index: i, row_id, source_key: draft.source_key, name: draft.name, safe_site,
-          disposition: .Differs, diff_fields: bdiffs.to_imm(),
-        })
-        None => entries.push(ImportPlanEntry::{
-          index: i, row_id, source_key: draft.source_key, name: draft.name, safe_site,
-          disposition: .NewItem, diff_fields: [],
-        })
+      _ => {
+        if item_origin_key is Some(iok) {
+          match origin_groups.get(iok) {
+            Some(list) => list.push(i)
+            None => {
+              origin_order.push(iok)
+              origin_groups.set(iok, [i])
+            }
+          }
+        }
+        match batch_best_diffs {
+          Some(bdiffs) => entries.push(ImportPlanEntry::{
+            index: i, row_id, source_key: draft.source_key, name: draft.name, safe_site,
+            disposition: .Differs, diff_fields: bdiffs.to_imm(),
+          })
+          None => entries.push(ImportPlanEntry::{
+            index: i, row_id, source_key: draft.source_key, name: draft.name, safe_site,
+            disposition: .NewItem, diff_fields: [],
+          })
+        }
+      }
+    }
+  }
+
+  // Pass 2: Identify zero-conflict complementary new-row groups across all sources (.1pux + CSV).
+  let merge_groups : Array[ImportPlanMergeGroup] = []
+  for ok in origin_order {
+    if origin_vault_hit.get(ok).unwrap_or(false) { continue }
+    if origin_groups.get(ok) is Some(group_indices) && group_indices.length() >= 2 {
+      if try_merge_complementary_group(batch, group_indices) is Some(group) {
+        // Promote secondary rows out of in-batch Differs into NewItem so they never appear in both
+        // differs and merge_groups, and import independently if the user leaves the merge unchecked.
+        for sec_idx in group.secondary_indices {
+          let current = entries[sec_idx]
+          if current.disposition is .Differs {
+            entries[sec_idx] = ImportPlanEntry::{ ..current, disposition: .NewItem, diff_fields: [] }
+          }
+        }
+        merge_groups.push(group)
       }
     }
   }
@@ -529,6 +868,7 @@ pub fn plan_import_batch(
     attachments: batch.items_with_attachments,
     skipped_invalid: batch.skipped_invalid.to_imm(),
     entries,
+    merge_groups,
   }
 }
 
@@ -536,6 +876,8 @@ pub fn plan_import(
   name : String, accounts : Int, vaults : Int, archived : Int, attachments : Int,
   items : Array[ImportedItem], candidates_by_source : Map[String, Array[ImportExistingRecord]],
 ) -> ImportPlan {
+  let item_sources : Array[String] = []
+  for _ in 0..<items.length() { item_sources.push("1Password") }
   let batch = ImportBatch::{
     name,
     file_count: 1,
@@ -547,12 +889,24 @@ pub fn plan_import(
     archived_count: archived,
     items_with_attachments: attachments,
     items,
+    item_sources,
     skipped_invalid: [],
   }
   plan_import_batch(batch, ImportExistingCandidates::{ by_source: candidates_by_source, by_origin: Map::new() })
 }
 
-pub fn ImportPlan::review(self : ImportPlan, selected_recovery : Map[String, Bool]) -> ImportReview {
+pub fn ImportPlan::set_all_merges(
+  self : ImportPlan, selected_merges : Map[String, Bool], selected : Bool,
+) -> Unit {
+  for group in self.merge_groups {
+    selected_merges.set(group.merge_id, selected)
+  }
+}
+
+pub fn ImportPlan::review(
+  self : ImportPlan, selected_recovery : Map[String, Bool],
+  selected_merges~ : Map[String, Bool] = Map::new(),
+) -> ImportReview {
   let mut new_count = 0
   let mut exact_match_count = 0
   let mut in_trash_count = 0
@@ -571,6 +925,19 @@ pub fn ImportPlan::review(self : ImportPlan, selected_recovery : Map[String, Boo
       }
     }
   }
+  let merge_groups : Array[ImportMergeGroup] = []
+  for group in self.merge_groups {
+    let selected = selected_merges.get(group.merge_id).unwrap_or(false)
+    merge_groups.push(ImportMergeGroup::{
+      merge_id: group.merge_id,
+      name: group.name,
+      safe_site: group.safe_site,
+      source_summary: group.source_summary,
+      row_count: 1 + group.secondary_indices.length(),
+      added_fields: group.added_fields,
+      selected,
+    })
+  }
   ImportReview::{
     name: self.name,
     file_count: self.file_count,
@@ -587,11 +954,22 @@ pub fn ImportPlan::review(self : ImportPlan, selected_recovery : Map[String, Boo
     in_trash_count,
     skipped_invalid: self.skipped_invalid,
     differs: differs.to_imm(),
+    merge_groups: merge_groups.to_imm(),
   }
 }
 
-pub fn ImportPlan::should_import(self : ImportPlan, index : Int, selected_recovery : Map[String, Bool]) -> Bool {
+pub fn ImportPlan::should_import(
+  self : ImportPlan, index : Int, selected_recovery : Map[String, Bool],
+  selected_merges~ : Map[String, Bool] = Map::new(),
+) -> Bool {
   if index < 0 || index >= self.entries.length() { return false }
+  for group in self.merge_groups {
+    if selected_merges.get(group.merge_id).unwrap_or(false) {
+      for sec in group.secondary_indices {
+        if sec == index { return false }
+      }
+    }
+  }
   let entry = self.entries[index]
   match entry.disposition {
     .NewItem => true
@@ -600,10 +978,35 @@ pub fn ImportPlan::should_import(self : ImportPlan, index : Int, selected_recove
   }
 }
 
-pub fn ImportPlan::selected_total(self : ImportPlan, selected_recovery : Map[String, Bool]) -> Int {
+pub fn ImportPlan::apply_item(
+  self : ImportPlan, index : Int, items : Array[ImportedItem], selected_merges : Map[String, Bool],
+) -> Option[ImportedItem] {
+  if index < 0 || index >= items.length() { return None }
+  for group in self.merge_groups {
+    if selected_merges.get(group.merge_id).unwrap_or(false) {
+      if group.primary_index == index {
+        let indices : Array[Int] = [group.primary_index]
+        for sec in group.secondary_indices { indices.push(sec) }
+        return match merge_complementary_items(items, indices) {
+          Some((merged, _, _)) => Some(merged)
+          None => Some(items[index])
+        }
+      }
+      for sec in group.secondary_indices {
+        if sec == index { return None }
+      }
+    }
+  }
+  Some(items[index])
+}
+
+pub fn ImportPlan::selected_total(
+  self : ImportPlan, selected_recovery : Map[String, Bool],
+  selected_merges~ : Map[String, Bool] = Map::new(),
+) -> Int {
   let mut count = 0
   for i in 0..<self.entries.length() {
-    if self.should_import(i, selected_recovery) { count += 1 }
+    if self.should_import(i, selected_recovery, selected_merges=selected_merges) { count += 1 }
   }
   count
 }
