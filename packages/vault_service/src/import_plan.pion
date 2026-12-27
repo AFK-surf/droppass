@@ -98,6 +98,8 @@ pub struct ImportPlan {
   pub skipped_invalid : ImmArray[ImportSkippedRow]
   pub entries : Array[ImportPlanEntry]
   pub merge_groups : Array[ImportPlanMergeGroup]
+  merge_primary_by_index : Map[Int, Int]
+  merge_secondary_by_index : Map[Int, Int]
 }
 
 pub struct ImportSnapshot {
@@ -130,13 +132,18 @@ pub fn exact_origin_key(url : String, username : String) -> Option[String] {
     Ok(parsed) => {
       let host = parsed.host.trim()
       if host == "" { return None }
+      let formatted_host = if host.contains(":") && !(host.starts_with("[") && host.ends_with("]")) {
+        "[" + host + "]"
+      } else {
+        host
+      }
       let port_part = if (parsed.scheme == "http" && parsed.port == 80) ||
         (parsed.scheme == "https" && parsed.port == 443) {
         ""
       } else {
         ":" + parsed.port.to_string()
       }
-      Some(parsed.scheme + "://" + host + port_part + "\u{0000}" + username)
+      Some(parsed.scheme + "://" + formatted_host + port_part + "\u{0000}" + username)
     }
     Err(_) => None
   }
@@ -493,15 +500,24 @@ fn field_is_nonempty(field : ImportedField) -> Bool {
   }
 }
 
+struct MergeComplementaryResult {
+  item : ImportedItem
+  presence_count : Map[String, Int]
+  favorite_differs : Bool
+  name_improved : Bool
+  kind_upgraded : Bool
+}
+
 fn merge_complementary_items(
   items : Array[ImportedItem], group_indices : Array[Int],
-) -> Option[(ImportedItem, Map[String, Int], Bool)] {
+) -> Option[MergeComplementaryResult] {
   if group_indices.length() < 2 { return None }
 
-  // 1. At most one row may carry a non-empty .1pux source_key (otherwise unchecked
-  //    import would collide in batch_created[source_key]); compatible auth_method.
+  // 1. At most one row may carry a non-empty .1pux source_key; compatible auth_method;
+  //    reject conflicting distinct custom (non-fallback) names.
   let mut merged_source_key = ""
   let mut merged_auth_method : Option[String] = None
+  let mut chosen_name = ""
   for idx in group_indices {
     if idx < 0 || idx >= items.length() { return None }
     let item = items[idx]
@@ -517,12 +533,23 @@ fn merge_complementary_items(
       (Some(a), Some(b)) => if a != b { return None }
       _ => ()
     }
+    let trimmed = item.name.trim()
+    let host = import_safe_site(item.url)
+    if trimmed != "" && trimmed != "Untitled" && trimmed != host {
+      if chosen_name == "" {
+        chosen_name = trimmed
+      } else if chosen_name != trimmed {
+        return None
+      }
+    }
   }
 
   // 2. Field-by-field zero-conflict merge keyed by field.key.
   let merged_fields : Array[ImportedField] = []
   let key_to_pos : Map[String, Int] = Map::new()
   let presence_count : Map[String, Int] = Map::new()
+  let extra_urls : Array[String] = []
+  let mut kind_upgraded = false
 
   for idx in group_indices {
     let item = items[idx]
@@ -535,9 +562,16 @@ fn merge_complementary_items(
         presence_count.set(field.key, prev_count + 1)
       }
       if field.key == "url" {
-        if key_to_pos.get("url").is_none() {
-          key_to_pos.set("url", merged_fields.length())
-          merged_fields.push(field)
+        match field.value {
+          .Text(u) => {
+            if key_to_pos.get("url").is_none() {
+              key_to_pos.set("url", merged_fields.length())
+              merged_fields.push(field)
+            } else {
+              import_push_unique(extra_urls, u)
+            }
+          }
+          .File(_) => return None
         }
         continue
       }
@@ -551,7 +585,10 @@ fn merge_complementary_items(
           match (existing_field.value, field.value) {
             (.Text(prev_t), .Text(next_t)) => {
               if prev_t != next_t { return None }
-              let best_kind = if import_kind_sensitivity_rank(field.kind) > import_kind_sensitivity_rank(existing_field.kind) {
+              let prev_rank = import_kind_sensitivity_rank(existing_field.kind)
+              let next_rank = import_kind_sensitivity_rank(field.kind)
+              if next_rank != prev_rank { kind_upgraded = true }
+              let best_kind = if next_rank > prev_rank {
                 field.kind
               } else {
                 existing_field.kind
@@ -568,20 +605,49 @@ fn merge_complementary_items(
     }
   }
 
+  // Preserve any distinct non-empty URLs across the group as URL 2, URL 3, ...
+  let existing_urls : Map[String, Bool] = Map::new()
+  for field in merged_fields {
+    if field.kind == "url" || field.key == "url" {
+      if field.value is .Text(u) && u.trim() != "" {
+        existing_urls.set(u.trim(), true)
+      }
+    }
+  }
+  for idx in group_indices {
+    let u = items[idx].url
+    if u.trim() != "" && existing_urls.get(u.trim()).is_none() {
+      import_push_unique(extra_urls, u)
+    }
+  }
+  let mut next_url_num = 2
+  for u in extra_urls {
+    let trimmed_u = u.trim()
+    if trimmed_u == "" || existing_urls.get(trimmed_u).is_some() { continue }
+    existing_urls.set(trimmed_u, true)
+    while key_to_pos.get("url_" + next_url_num.to_string()).is_some() {
+      next_url_num += 1
+    }
+    let key = "url_" + next_url_num.to_string()
+    let label = "URL " + next_url_num.to_string()
+    key_to_pos.set(key, merged_fields.length())
+    merged_fields.push(ImportedField::{ key, label, kind: "url", value: .Text(u) })
+    presence_count.set(key, 1)
+    next_url_num += 1
+  }
+
   let primary_item = items[group_indices[0]]
-  let mut chosen_name = ""
   let mut chosen_url = ""
   let merged_tags : Array[String] = []
   let mut merged_favorite = false
   let mut any_not_favorite = false
+  let mut name_improved = false
 
   for idx in group_indices {
     let item = items[idx]
     if chosen_url == "" && item.url != "" { chosen_url = item.url }
-    let trimmed = item.name.trim()
-    let host = import_safe_site(item.url)
-    if chosen_name == "" && trimmed != "" && trimmed != "Untitled" && trimmed != host {
-      chosen_name = trimmed
+    if chosen_name != "" && item.name.trim() != chosen_name {
+      name_improved = true
     }
     for tag in item.tags {
       import_push_unique(merged_tags, tag)
@@ -600,15 +666,23 @@ fn merge_complementary_items(
     favorite: merged_favorite,
     fields: merged_fields,
   }
-  Some((merged_item, presence_count, merged_favorite && any_not_favorite))
+  Some(MergeComplementaryResult::{
+    item: merged_item,
+    presence_count,
+    favorite_differs: merged_favorite && any_not_favorite,
+    name_improved,
+    kind_upgraded,
+  })
 }
 
 fn try_merge_complementary_group(
   batch : ImportBatch, group_indices : Array[Int],
 ) -> Option[ImportPlanMergeGroup] {
-  guard merge_complementary_items(batch.items, group_indices) is Some((merged_item, presence_count, favorite_differs)) else {
+  guard merge_complementary_items(batch.items, group_indices) is Some(merged) else {
     return None
   }
+  let merged_item = merged.item
+  let presence_count = merged.presence_count
   let primary_index = group_indices[0]
   let sources : Array[String] = []
   for idx in group_indices {
@@ -635,8 +709,11 @@ fn try_merge_complementary_group(
     }
     if tags_differ { import_push_unique(added_fields, "Tags") }
   }
-  if favorite_differs {
+  if merged.favorite_differs {
     import_push_unique(added_fields, "Favorite")
+  }
+  if added_fields.is_empty() && !merged.name_improved && !merged.kind_upgraded {
+    return None
   }
 
   let secondary_indices : Array[Int] = []
@@ -838,10 +915,30 @@ pub fn plan_import_batch(
   }
 
   // Pass 2: Identify zero-conflict complementary new-row groups across all sources (.1pux + CSV).
+  // Any non-empty source_key that appears more than once in the batch is excluded from merge_groups
+  // so duplicate .1pux rows stay explicit Differs and never leave a primary row unselected while skipping secondaries.
+  let source_key_counts : Map[String, Int] = Map::new()
+  for draft in batch.items {
+    if draft.source_key != "" {
+      source_key_counts.set(draft.source_key, source_key_counts.get(draft.source_key).unwrap_or(0) + 1)
+    }
+  }
   let merge_groups : Array[ImportPlanMergeGroup] = []
+  let merge_primary_by_index : Map[Int, Int] = Map::new()
+  let merge_secondary_by_index : Map[Int, Int] = Map::new()
   for ok in origin_order {
     if origin_vault_hit.get(ok).unwrap_or(false) { continue }
     if origin_groups.get(ok) is Some(group_indices) && group_indices.length() >= 2 {
+      let mut has_dup_source_key = false
+      for idx in group_indices {
+        let sk = batch.items[idx].source_key
+        if sk != "" && source_key_counts.get(sk).unwrap_or(0) > 1 {
+          has_dup_source_key = true
+          break
+        }
+      }
+      if has_dup_source_key { continue }
+      if !(entries[group_indices[0]].disposition is .NewItem) { continue }
       if try_merge_complementary_group(batch, group_indices) is Some(group) {
         // Promote secondary rows out of in-batch Differs into NewItem so they never appear in both
         // differs and merge_groups, and import independently if the user leaves the merge unchecked.
@@ -850,6 +947,11 @@ pub fn plan_import_batch(
           if current.disposition is .Differs {
             entries[sec_idx] = ImportPlanEntry::{ ..current, disposition: .NewItem, diff_fields: [] }
           }
+        }
+        let group_idx = merge_groups.length()
+        merge_primary_by_index.set(group.primary_index, group_idx)
+        for sec_idx in group.secondary_indices {
+          merge_secondary_by_index.set(sec_idx, group_idx)
         }
         merge_groups.push(group)
       }
@@ -869,6 +971,8 @@ pub fn plan_import_batch(
     skipped_invalid: batch.skipped_invalid.to_imm(),
     entries,
     merge_groups,
+    merge_primary_by_index,
+    merge_secondary_by_index,
   }
 }
 
@@ -963,11 +1067,10 @@ pub fn ImportPlan::should_import(
   selected_merges~ : Map[String, Bool] = Map::new(),
 ) -> Bool {
   if index < 0 || index >= self.entries.length() { return false }
-  for group in self.merge_groups {
+  if self.merge_secondary_by_index.get(index) is Some(group_idx) {
+    let group = self.merge_groups[group_idx]
     if selected_merges.get(group.merge_id).unwrap_or(false) {
-      for sec in group.secondary_indices {
-        if sec == index { return false }
-      }
+      return false
     }
   }
   let entry = self.entries[index]
@@ -982,19 +1085,21 @@ pub fn ImportPlan::apply_item(
   self : ImportPlan, index : Int, items : Array[ImportedItem], selected_merges : Map[String, Bool],
 ) -> Option[ImportedItem] {
   if index < 0 || index >= items.length() { return None }
-  for group in self.merge_groups {
+  if self.merge_primary_by_index.get(index) is Some(group_idx) {
+    let group = self.merge_groups[group_idx]
     if selected_merges.get(group.merge_id).unwrap_or(false) {
-      if group.primary_index == index {
-        let indices : Array[Int] = [group.primary_index]
-        for sec in group.secondary_indices { indices.push(sec) }
-        return match merge_complementary_items(items, indices) {
-          Some((merged, _, _)) => Some(merged)
-          None => Some(items[index])
-        }
+      let indices : Array[Int] = [group.primary_index]
+      for sec in group.secondary_indices { indices.push(sec) }
+      return match merge_complementary_items(items, indices) {
+        Some(merged) => Some(merged.item)
+        None => Some(items[index])
       }
-      for sec in group.secondary_indices {
-        if sec == index { return None }
-      }
+    }
+  }
+  if self.merge_secondary_by_index.get(index) is Some(group_idx) {
+    let group = self.merge_groups[group_idx]
+    if selected_merges.get(group.merge_id).unwrap_or(false) {
+      return None
     }
   }
   Some(items[index])

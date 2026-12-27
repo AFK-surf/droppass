@@ -229,11 +229,10 @@ test("Web Crypto plugin opens encrypted records, plans replay and resets shared 
     const blobMap = new Map(sealed.blobs.map(b => [b.id, b.ciphertext]));
     const byKey = new Map(shown.fields.map(f => [f.key, f]));
     assert.equal(byKey.get("username").value, "lin@example.com");
-    assert.equal(byKey.get("notes").value, "  line one\n\tline two\n");
 
-    // Sensitive fields must be stored as blobs and redacted in metadata.
+    // Sensitive fields (including 1PUX notesPlain) must be stored as blobs and redacted in metadata.
     const serializedItem = JSON.stringify(shown);
-    for (const secret of ["s3cr3t-pass", "482910", "JBSWY3DPEHPK3PXP", "synthetic-ssh-secret", "4111-2222-3333-4444"]) {
+    for (const secret of ["s3cr3t-pass", "line one", "line two", "482910", "JBSWY3DPEHPK3PXP", "synthetic-ssh-secret", "4111-2222-3333-4444"]) {
       assert.equal(serializedItem.includes(secret), false, `metadata leaked ${secret}`);
     }
     const readImported = fieldKey => {
@@ -244,6 +243,7 @@ test("Web Crypto plugin opens encrypted records, plans replay and resets shared 
         ciphertext: sealed.ciphertext, blob_ciphertext: blobMap.get(f.blob),
       });
     };
+    assert.equal(text.decode(readImported("notes")), "  line one\n\tline two\n");
     assert.equal(text.decode(readImported("password")), "  s3cr3t-pass  ");
     assert.equal(text.decode(readImported("password_2")), "   ");
     assert.equal(text.decode(readImported("vault_pin")), "482910");
@@ -514,24 +514,29 @@ test("Web Crypto plugin opens encrypted records, plans replay and resets shared 
     assert.equal(preview.merge_groups[0].row_count, 2);
     assert.ok(preview.merge_groups[0].added_fields.includes("Notes"));
     assert.ok(preview.merge_groups[0].added_fields.includes("Authenticator"));
+    assert.ok(preview.merge_groups[0].added_fields.includes("URL 2"));
     const previewJson = JSON.stringify(preview);
     for (const secret of ["web-merge-pw", "web-merge-note", "WEBMERGESECRET", "lin@example.com"]) {
       assert.equal(previewJson.includes(secret), false, `merge preview DTO leaked ${secret}`);
     }
 
-    // Bulk opt-in via select-all-merges -> primary row (Chrome, originally 3 fields) now seals 5 merged fields!
+    // Bulk opt-in via select-all-merges -> primary row (Chrome, originally 3 fields) now seals 6 merged fields (including URL 2)!
     const selected = json("vault_one_password_import", { kind: "select-all-merges", owner: 30, selected: true });
     assert.equal(selected.merge_groups[0].selected, true);
 
     let step = json("vault_one_password_import", { kind: "begin", owner: 30, entries: [] });
     assert.equal(step.kind, "seal");
-    assert.equal(step.fields, 5, "merged primary row requests identifiers for all 5 combined fields");
+    assert.equal(step.fields, 6, "merged primary row requests identifiers for all 6 combined fields including URL 2");
     const id = identifier();
     const sealed = json("vault_one_password_import", {
       kind: "seal", owner: 30, id, now: 400, nonce: nonce(),
       fields: Array.from({ length: step.fields }, () => ({ blob: identifier(), nonce: nonce() })),
     });
     assert.equal(sealed.blobs.length, 3, "password, notes, and authenticator are all sealed as encrypted blobs");
+    const shownMerged = json("change_record", { operation: "show", id, ciphertext: sealed.ciphertext });
+    const mergedByKey = new Map(shownMerged.fields.map(f => [f.key, f]));
+    assert.equal(mergedByKey.get("url")?.value, "https://web-merge.example/signin");
+    assert.equal(mergedByKey.get("url_2")?.value, "https://web-merge.example/login");
     step = json("vault_one_password_import", { kind: "stored", owner: 30, success: true });
     assert.equal(step.kind, "complete");
     assert.equal(step.created, 1);
@@ -548,6 +553,94 @@ test("Web Crypto plugin opens encrypted records, plans replay and resets shared 
       () => json("vault_one_password_import", { kind: "begin", owner: 31, entries: [] }),
       /Choose an import file first/,
     );
+  });
+
+  await t.test("vault_one_password_import saves opted-in duplicate source_key recovery copies in both orders and skips re-import", () => {
+    const plainItem = {
+      uuid: "dup-wasm-item",
+      categoryUuid: "001",
+      overview: { title: "Wasm Dup", url: "https://dup-wasm.example/login" },
+      details: {
+        loginFields: [
+          { designation: "username", fieldType: "T", value: "lin@example.com" },
+          { designation: "password", fieldType: "P", value: "dup-wasm-pw" },
+        ],
+      },
+    };
+    const otpItem = {
+      ...plainItem,
+      details: {
+        ...plainItem.details,
+        sections: [{
+          title: "",
+          fields: [{ title: "Authenticator", value: { totp: "otpauth://totp/DupWasm:lin@example.com?secret=WASMDUPOSECRET" } }],
+        }],
+      },
+    };
+
+    for (const [idx, items] of [[plainItem, otpItem], [otpItem, plainItem]].entries()) {
+      const owner = 40 + idx * 2;
+      const manifest = JSON.stringify({
+        accounts: [{ attrs: { uuid: "acct-dup-w" }, vaults: [{ attrs: { uuid: "vault-dup-w" }, items }] }],
+      });
+      const archive = buildStoredZip([["export.data", manifest]]);
+      const preview = json("vault_one_password_import", {
+        kind: "preview", owner, name: "dup.1pux", archive: archive.toString("base64"), entries: [],
+      });
+      assert.equal(preview.kind, "review");
+      assert.equal(preview.new_count, 1);
+      assert.equal(preview.differs.length, 1);
+      assert.deepEqual(preview.merge_groups, []);
+
+      const selected = json("vault_one_password_import", {
+        kind: "select", owner, row_id: preview.differs[0].row_id, selected: true,
+      });
+      assert.equal(selected.differs[0].selected, true);
+
+      const savedEntries = [];
+      const savedBlobs = new Map();
+      let step = json("vault_one_password_import", { kind: "begin", owner, entries: [] });
+      while (step.kind === "seal") {
+        const id = identifier();
+        const sealed = json("vault_one_password_import", {
+          kind: "seal", owner, id, now: 500 + idx, nonce: nonce(),
+          fields: Array.from({ length: step.fields }, () => ({ blob: identifier(), nonce: nonce() })),
+        });
+        savedEntries.push({ id, ciphertext: sealed.ciphertext });
+        for (const blob of sealed.blobs) savedBlobs.set(`${id}:${blob.id}`, blob.ciphertext);
+        step = json("vault_one_password_import", { kind: "stored", owner, success: true });
+      }
+      assert.deepEqual(step, { kind: "complete", created: 2, skipped: 0, failed: 0, first: savedEntries[0].id });
+
+      // Verify OTP is present and readable on one of the two saved entries.
+      let sawOtp = false;
+      for (const entry of savedEntries) {
+        const shown = json("change_record", { operation: "show", id: entry.id, ciphertext: entry.ciphertext });
+        const authField = shown.fields.find(f => f.key === "authenticator");
+        if (authField && authField.blob) {
+          const plainOtp = text.decode(invoke("change_record", {
+            operation: "read", id: entry.id, field: "authenticator",
+            ciphertext: entry.ciphertext, blob_ciphertext: savedBlobs.get(`${entry.id}:${authField.blob}`),
+          }));
+          if (plainOtp.includes("WASMDUPOSECRET")) sawOtp = true;
+        }
+      }
+      assert.equal(sawOtp, true, "OTP from duplicate source_key version must be stored");
+
+      // Re-previewing the same archive with both saved entries skips all rows.
+      const reOwner = owner + 1;
+      const needBlobs = json("vault_one_password_import", {
+        kind: "preview", owner: reOwner, name: "dup.1pux", archive: archive.toString("base64"), entries: savedEntries,
+      });
+      assert.equal(needBlobs.kind, "need-blobs");
+      const reReview = json("vault_one_password_import", {
+        kind: "preview-blobs", owner: reOwner,
+        blobs: needBlobs.blobs.map(spec => ({ ...spec, ciphertext: savedBlobs.get(`${spec.item}:${spec.blob}`) })),
+      });
+      assert.equal(reReview.exact_match_count, 2);
+      assert.equal(reReview.new_count, 0);
+      assert.deepEqual(reReview.differs, []);
+    }
   });
 
   await t.test("vault_idle_timer ignores the first tab's stale expiry after a second-tab touch", () => {

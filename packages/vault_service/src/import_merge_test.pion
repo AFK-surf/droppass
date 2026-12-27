@@ -62,7 +62,7 @@ test "complementary merge pairs Apple CSV + Chrome CSV with opt-in default false
   debug_assert(group.safe_site == "acme.example", "safe_site is host only")
   debug_assert(group.source_summary == "Chrome CSV + Apple CSV", "tracks source summary")
   debug_assert(group.row_count == 2, "combines 2 rows")
-  debug_assert(group.added_fields.contains("Notes") && group.added_fields.contains("Authenticator"), "lists safe added field labels")
+  debug_assert(group.added_fields.contains("Notes") && group.added_fields.contains("Authenticator") && group.added_fields.contains("URL 2"), "lists safe added field labels including distinct URL 2")
   debug_assert(plan.selected_total(sel_rec, selected_merges=sel_merge) == 2, "unchecked imports both rows separately")
 
   // Opt in via merge_id -> primary row gets merged item, secondary row skipped.
@@ -75,6 +75,10 @@ test "complementary merge pairs Apple CSV + Chrome CSV with opt-in default false
   guard plan.apply_item(0, batch.items, sel_merge) is Some(merged) else { panic("missing merged primary item") }
   debug_assert(merged.source_key == "", "CSV-only merge keeps empty source_key")
   debug_assert(merged.name == "Acme Workspace", "merged item uses non-host title")
+  guard find_draft_field(merged, "url") is Some(u1) else { panic("missing primary url") }
+  debug_assert(u1.kind == "url" && u1.value is .Text("https://acme.example/signin"), "primary URL preserved")
+  guard find_draft_field(merged, "url_2") is Some(u2) else { panic("missing secondary url") }
+  debug_assert(u2.kind == "url" && u2.label == "URL 2" && u2.value is .Text("https://acme.example/login"), "distinct secondary URL preserved")
   guard find_draft_field(merged, "password") is Some(pw) else { panic("missing password") }
   debug_assert(pw.kind == "password" && pw.value is .Text("  s3cr3t-pw  "), "password whitespace preserved")
   guard find_draft_field(merged, "notes") is Some(notes) else { panic("missing notes") }
@@ -179,8 +183,7 @@ test "complementary merge rejects conflicts on password, notes, OTP, distinct 1P
   debug_assert(plan_import_batch(b_att, empty_existing_candidates()).review(Map::new()).merge_groups.is_empty(), "differing attachment bytes rejected")
 
   // 6. Two rows sharing the SAME non-empty .1pux source_key (e.g. two versions of the same export,
-  //    second with extra OTPAuth) must NOT enter merge_groups: otherwise unchecked import would
-  //    silently skip row 1 in batch_created[source_key] and drop its extra fields.
+  //    second with extra OTPAuth) must NOT enter merge_groups: both stay explicit review items.
   let b_same_1pux = ImportBatch::{
     ..b_pw, onepassword_count: 2, apple_csv_count: 0, chrome_csv_count: 0,
     items: [
@@ -310,4 +313,71 @@ test "batch_keyless deduplicates 2000 keyless rows in O(N) with exact accuracy" 
   debug_assert(review.new_count == 2000, "2000 unique keyless rows")
   debug_assert(review.exact_match_count == 50, "50 exact keyless duplicates deduplicated")
   debug_assert(review.merge_groups.is_empty(), "keyless rows never form merge groups")
+}
+
+test "complementary merge rejects cross-group duplicate source_key, conflicting custom names, zero-gain pairs, and IPv6 port collisions" {
+  // 1. Cross-group duplicate non-empty .1pux source_key: row 0 (alice) and row 1 (bob) share
+  //    source_key, while CSV row 2 matches bob's origin. Row 1 + row 2 must NOT form a merge group.
+  let dup_sk = "1password:acct:vault:shared-cross-group"
+  let b_cross = ImportBatch::{
+    name: "cross.1pux, apple.csv", file_count: 2, onepassword_count: 2, apple_csv_count: 1, chrome_csv_count: 0,
+    account_count: 1, vault_count: 1, archived_count: 0, items_with_attachments: 0,
+    items: [
+      make_merge_item(dup_sk, "Acme", "https://acme.example/login", "alice@example.com", "pw-a", "", "password", "", [], false, None),
+      make_merge_item(dup_sk, "Acme", "https://acme.example/login", "bob@example.com", "pw-b", "", "password", "", [], false, None),
+      make_merge_item("", "Acme", "https://acme.example/login", "bob@example.com", "pw-b", "extra-note", "password", "", [], false, None),
+    ],
+    item_sources: ["1Password", "1Password", "Apple CSV"],
+    skipped_invalid: [],
+  }
+  let p_cross = plan_import_batch(b_cross, empty_existing_candidates())
+  let r_cross = p_cross.review(Map::new())
+  debug_assert(r_cross.merge_groups.is_empty(), "cross-group duplicate source_key excluded from merge_groups")
+  debug_assert(r_cross.new_count == 2 && r_cross.differs.length() == 1, "row 0 and CSV stay NewItem while duplicate source_key stays Differs")
+
+  // 2. Conflicting custom (non-fallback) names reject merge; fallback + custom or trimmed-equal custom still merges.
+  let b_name_conflict = ImportBatch::{
+    name: "name-conflict.csv", file_count: 2, onepassword_count: 0, apple_csv_count: 1, chrome_csv_count: 1,
+    account_count: 0, vault_count: 0, archived_count: 0, items_with_attachments: 0,
+    items: [
+      make_merge_item("", "Acme Work", "https://name.example/login", "lin@example.com", "pw-1", "", "password", "", [], false, None),
+      make_merge_item("", "Acme Personal", "https://name.example/login", "lin@example.com", "pw-1", "extra-note", "password", "", [], false, None),
+    ],
+    item_sources: ["Chrome CSV", "Apple CSV"],
+    skipped_invalid: [],
+  }
+  let r_name_conflict = plan_import_batch(b_name_conflict, empty_existing_candidates()).review(Map::new())
+  debug_assert(r_name_conflict.merge_groups.is_empty(), "conflicting custom names must not merge")
+  debug_assert(r_name_conflict.new_count == 1 && r_name_conflict.differs.length() == 1, "conflicting custom names fall back to NewItem + Differs")
+
+  // 3. Zero complementary gain (identical content across 1PUX + CSV, no new field/URL/tag/favorite/title/kind upgrade) must not enter merge_groups.
+  let b_no_gain = ImportBatch::{
+    name: "no-gain", file_count: 2, onepassword_count: 1, apple_csv_count: 1, chrome_csv_count: 0,
+    account_count: 1, vault_count: 1, archived_count: 0, items_with_attachments: 0,
+    items: [
+      make_merge_item("1password:a:v:nogain", "Same Site", "https://nogain.example/login", "lin@example.com", "pw-same", "same-note", "password", "", ["Ops"], false, None),
+      make_merge_item("", "Same Site", "https://nogain.example/login", "lin@example.com", "pw-same", "same-note", "password", "", ["Ops"], false, None),
+    ],
+    item_sources: ["1Password", "Apple CSV"],
+    skipped_invalid: [],
+  }
+  let r_no_gain = plan_import_batch(b_no_gain, empty_existing_candidates()).review(Map::new())
+  debug_assert(r_no_gain.merge_groups.is_empty(), "zero-gain pair must not enter merge_groups")
+
+  // 4. IPv6 bracketed host + port must not collide with IPv6 literal ending in the same digits.
+  let k_port = exact_origin_key("https://[2001:db8::1]:8443/login", "lin@example.com")
+  let k_addr = exact_origin_key("https://[2001:db8::1:8443]/login", "lin@example.com")
+  debug_assert(k_port.is_some() && k_addr.is_some() && k_port != k_addr, "IPv6 [2001:db8::1]:8443 must differ from [2001:db8::1:8443]")
+  let b_ipv6 = ImportBatch::{
+    name: "ipv6.csv", file_count: 2, onepassword_count: 0, apple_csv_count: 1, chrome_csv_count: 1,
+    account_count: 0, vault_count: 0, archived_count: 0, items_with_attachments: 0,
+    items: [
+      make_merge_item("", "IPv6 Port", "https://[2001:db8::1]:8443/login", "lin@example.com", "pw-v6", "", "password", "", [], false, None),
+      make_merge_item("", "IPv6 Port", "https://[2001:db8::1:8443]/login", "lin@example.com", "pw-v6", "extra-note", "password", "", [], false, None),
+    ],
+    item_sources: ["Chrome CSV", "Apple CSV"],
+    skipped_invalid: [],
+  }
+  let r_ipv6 = plan_import_batch(b_ipv6, empty_existing_candidates()).review(Map::new())
+  debug_assert(r_ipv6.merge_groups.is_empty() && r_ipv6.new_count == 2, "distinct IPv6 origins never merge or collide")
 }

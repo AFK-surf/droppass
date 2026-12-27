@@ -12,7 +12,6 @@ struct BrowserImport {
   mut plan : Option[service::ImportPlan]
   selected_recovery : Map[String, Bool]
   selected_merges : Map[String, Bool]
-  batch_created : Map[String, Bool]
   mut index : Int
   mut created : Int
   mut skipped : Int
@@ -135,7 +134,7 @@ fn next_import_item(job : BrowserImport) -> Bytes {
       None => false
     }
     if allowed {
-      if current_import_item(job) is Some(item) && (item.source_key == "" || job.batch_created.get(item.source_key).is_none()) {
+      if current_import_item(job) is Some(_) {
         break
       }
     }
@@ -215,7 +214,7 @@ fn browser_import_effect(vault : String, keys : core::VaultKeys, state : Browser
     let candidates = service::index_import_candidates(entries)
     let job = BrowserImport::{
       vault, batch, snapshot, candidates, plan: None,
-      selected_recovery: Map::new(), selected_merges: Map::new(), batch_created: Map::new(),
+      selected_recovery: Map::new(), selected_merges: Map::new(),
       index: 0, created: 0, skipped: 0, failed: 0, first: "", awaiting: "",
     }
     if has_entries {
@@ -320,11 +319,6 @@ fn browser_import_effect(vault : String, keys : core::VaultKeys, state : Browser
       if job.index >= job.batch.items.length() { return Err("No import item is ready to finish") }
       if json::as_bool(property(request, "success")).unwrap_or(false) {
         if job.awaiting == "" { return Err("No sealed import item is awaiting storage") }
-        let source_key = match current_import_item(job) {
-          Some(item) => item.source_key
-          None => job.batch.items[job.index].source_key
-        }
-        if source_key != "" { job.batch_created.set(source_key, true) }
         if job.first == "" { job.first = job.awaiting }
         job.created += 1
       } else { job.failed += 1 }
