@@ -100,10 +100,10 @@ fn compute_totp_state(raw : String, unix_time : Int64) -> TotpState {
   }
 }
 
-fn totp_clipboard_value(raw : String, unix_time : Int64) -> String {
+fn totp_clipboard_value(raw : String, unix_time : Int64) -> Option[String] {
   match compute_totp_state(raw, unix_time) {
-    .Code(display) => display.code
-    .Fallback(original, _) => original
+    .Code(display) => Some(display.code)
+    .Fallback(_, _) => None
   }
 }
 
@@ -163,12 +163,23 @@ fn consume_copy_item_field(
   if req.item_id != reply_item_id || req.field_key != reply_field_key { return None }
   if req.item_id != current_active_item { return None }
   if req.totp_code {
-    match compute_totp_state(value, unix_time) {
-      .Code(display) => Some(display.code)
-      .Fallback(_, _) => None
-    }
+    totp_clipboard_value(value, unix_time)
   } else {
     Some(value)
+  }
+}
+
+fn totp_revealed_raw(
+  field : DisplayField, item_id : String,
+  reveal : signals::Signal[Option[(FieldReadDestination, String, String, String)]], trashed : Bool,
+) -> Option[String] {
+  if trashed || field.kind != "totp" { return None }
+  match field.value {
+    Some(value) => Some(value)
+    None => match reveal.get() {
+      Some((.Detail, id, key, value)) if id == item_id && key == field.key => Some(value)
+      _ => None
+    }
   }
 }
 
@@ -176,17 +187,12 @@ fn totp_is_valid_revealed(
   field : DisplayField, item_id : String,
   reveal : signals::Signal[Option[(FieldReadDestination, String, String, String)]], trashed : Bool,
 ) -> Option[String] {
-  if trashed || field.kind != "totp" { return None }
-  let raw = match field.value {
-    Some(value) => value
-    None => match reveal.get() {
-      Some((.Detail, id, key, value)) if id == item_id && key == field.key => value
-      _ => return None
+  match totp_revealed_raw(field, item_id, reveal, trashed) {
+    Some(raw) => match parse_totp_value(raw) {
+      .Valid(_) => Some(raw)
+      _ => None
     }
-  }
-  match parse_totp_value(raw) {
-    .Valid(_) => Some(raw)
-    _ => None
+    None => None
   }
 }
 
@@ -331,36 +337,49 @@ fn totp_detail_field_value(
 fn totp_detail_actions_bar(
   parent : view::View, field : DisplayField, item_id : String, runtime : VaultViewRuntime,
   reveal : signals::Signal[Option[(FieldReadDestination, String, String, String)]], trashed : Bool,
+  on_copy~ : (String) -> Unit = fn(text) { ui::clipboard_set_then(text, fn(_) {}) },
 ) -> Unit {
   if trashed || field.kind != "totp" { return }
   <ui::Col in={parent} min_width={0.0} ref_view={fn(slot : view::View) -> Unit {
-    slot.switch_by(fn() { totp_is_valid_revealed(field, item_id, reveal, trashed) },
+    slot.switch_by(fn() { totp_revealed_raw(field, item_id, reveal, trashed) },
       fn(node : view::View, state : Option[String]) -> Unit {
         match state {
           None => ()
-          Some(raw) => {
-            let show_secret = signals::signal(false)
-            let _ = node.gap(view::Live::Is(SPACE_2)).margin(view::Live::Is((0.0, SPACE_1, 0.0, 0.0)))
-            <ui::Row in={node} gap={SPACE_1} ref_view={fn(actions : view::View) -> Unit {
-              let _ = actions.wraps(view::Live::Is(Some(SPACE_1)))
-              totp_action_button(actions, "Copy code", "Copy", fn() {
-                let code = totp_clipboard_value(raw, runtime.now_seconds())
-                ui::clipboard_set_then(code, fn(_) {})
-              }, secondary=true)
-              totp_action_button(actions, "Copy secret", "Key", fn() {
-                ui::clipboard_set_then(raw, fn(_) {})
-              })
-              actions.switch_by(fn() { show_secret.get() }, fn(toggle : view::View, showing : Bool) -> Unit {
-                totp_action_button(toggle, if showing { "Hide secret" } else { "Show secret" }, "Eye", fn() {
-                  show_secret.set(!show_secret.untracked())
+          Some(raw) => match parse_totp_value(raw) {
+            .Valid(_) => {
+              let show_secret = signals::signal(false)
+              let _ = node.gap(view::Live::Is(SPACE_2)).margin(view::Live::Is((0.0, SPACE_1, 0.0, 0.0)))
+              <ui::Row in={node} gap={SPACE_1} ref_view={fn(actions : view::View) -> Unit {
+                let _ = actions.wraps(view::Live::Is(Some(SPACE_1)))
+                totp_action_button(actions, "Copy code", "Copy", fn() {
+                  if totp_clipboard_value(raw, runtime.now_seconds()) is Some(code) {
+                    on_copy(code)
+                  }
+                }, secondary=true)
+                totp_action_button(actions, "Copy secret", "Key", fn() {
+                  on_copy(raw)
                 })
-              })
-            }} />
-            <ui::Show in={node} when=>{ show_secret.get() }>
-              <ui::Col pad={SPACE_2} radius={RADIUS_SMALL} bg_by={tone_well} min_width={0.0}>
-                <DesktopText text={raw} mono size={TYPE_CAPTION} line_height={1.45} color_by={tone_muted} wrap />
-              </ui::Col>
-            </ui::Show>
+                actions.switch_by(fn() { show_secret.get() }, fn(toggle : view::View, showing : Bool) -> Unit {
+                  totp_action_button(toggle, if showing { "Hide secret" } else { "Show secret" }, "Eye", fn() {
+                    show_secret.set(!show_secret.untracked())
+                  })
+                })
+              }} />
+              <ui::Show in={node} when=>{ show_secret.get() }>
+                <ui::Col pad={SPACE_2} radius={RADIUS_SMALL} bg_by={tone_well} min_width={0.0}>
+                  <DesktopText text={raw} mono size={TYPE_CAPTION} line_height={1.45} color_by={tone_muted} wrap />
+                </ui::Col>
+              </ui::Show>
+            }
+            .UnsupportedHotp | .Invalid => {
+              let _ = node.gap(view::Live::Is(SPACE_2)).margin(view::Live::Is((0.0, SPACE_1, 0.0, 0.0)))
+              <ui::Row in={node} gap={SPACE_1} ref_view={fn(actions : view::View) -> Unit {
+                let _ = actions.wraps(view::Live::Is(Some(SPACE_1)))
+                totp_action_button(actions, "Copy raw value", "Copy", fn() {
+                  on_copy(raw)
+                }, secondary=true)
+              }} />
+            }
           }
         }
       })

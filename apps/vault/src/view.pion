@@ -582,6 +582,7 @@ fn item_detail(
   parent : view::View, worker : ui::Worker[AppCommand, AppEvent], item : ItemSummary,
   reveal : signals::Signal[Option[(FieldReadDestination, String, String, String)]], records : signals::Signal[ImmArray[AgentSummary]], activity : signals::Signal[(String, ImmArray[ActivityEvent])], inspection : signals::Signal[(String, Option[Result[ProviderDetails, String]])], edit : () -> Unit, clear : () -> Unit,
   runtime : VaultViewRuntime, vault_id : () -> String, copy_requests~ : CopyRequestState = copy_request_state(),
+  on_copy~ : (String) -> Unit = fn(text) { ui::clipboard_set_then(text, fn(_) {}) },
 ) -> Unit {
   let service = item_icon_service(item)
   let codex_icon = codex_item_icon(item)
@@ -671,7 +672,7 @@ fn item_detail(
               }} />
             }
             index = index + 1
-            detail_field_row(list, worker, item, field, reveal, runtime, compact, vault_id, copy_requests=copy_requests)
+            detail_field_row(list, worker, item, field, reveal, runtime, compact, vault_id, copy_requests=copy_requests, on_copy=on_copy)
           }
         }} />
         if inspect {
@@ -839,6 +840,7 @@ fn detail_field_row(
   parent : view::View, worker : ui::Worker[AppCommand, AppEvent], item : ItemSummary, field : DisplayField,
   reveal : signals::Signal[Option[(FieldReadDestination, String, String, String)]], runtime : VaultViewRuntime,
   compact : () -> Bool, vault_id : () -> String, copy_requests~ : CopyRequestState = copy_request_state(),
+  on_copy~ : (String) -> Unit = fn(text) { ui::clipboard_set_then(text, fn(_) {}) },
 ) -> Unit {
   let target = field.value.unwrap_or("")
   let link = field.kind == "url" && (target.starts_with("https://") || target.starts_with("http://"))
@@ -891,19 +893,29 @@ fn detail_field_row(
                 }
               }, field_control=true)
             }
-            <ui::Show in={controls} when=>{ totp_is_valid_revealed(field, item.id, reveal, item.trashed).is_none() }
+            <ui::Show in={controls} when=>{ field.kind != "totp" || totp_revealed_raw(field, item.id, reveal, item.trashed).is_none() }
               children={fn(copy_slot : view::View) -> Unit {
                 icon_action(copy_slot, "Copy " + field.label, "Copy", 14.0, fn() {
                   match field.value {
-                    Some(value) => ui::clipboard_set_then(
-                      if field.kind == "totp" { totp_clipboard_value(value, runtime.now_seconds()) } else { value },
-                      fn(_) {},
-                    )
+                    Some(value) => {
+                      if field.kind == "totp" {
+                        if totp_clipboard_value(value, runtime.now_seconds()) is Some(code) {
+                          on_copy(code)
+                        }
+                      } else {
+                        on_copy(value)
+                      }
+                    }
                     None => {
                       match reveal.untracked() {
                         Some((.Detail, id, key, value)) if !item.trashed && id == item.id && key == field.key => {
-                          let text = if field.kind == "totp" { totp_clipboard_value(value, runtime.now_seconds()) } else { value }
-                          ui::clipboard_set_then(text, fn(_) {})
+                          if field.kind == "totp" {
+                            if totp_clipboard_value(value, runtime.now_seconds()) is Some(code) {
+                              on_copy(code)
+                            }
+                          } else {
+                            on_copy(value)
+                          }
                         }
                         _ => {
                           let request_id = register_copy_request(
@@ -920,7 +932,7 @@ fn detail_field_row(
         }} />
       }
     }} />
-    totp_detail_actions_bar(row, field, item.id, runtime, reveal, item.trashed)
+    totp_detail_actions_bar(row, field, item.id, runtime, reveal, item.trashed, on_copy=on_copy)
   }} />
 }
 
@@ -1058,6 +1070,7 @@ fn vault_content(
   initial_method~ : String = "",
   runtime~ : VaultViewRuntime = desktop_view_runtime(),
   copy_requests~ : CopyRequestState = copy_request_state(),
+  on_copy~ : (String) -> Unit = fn(text) { ui::clipboard_set_then(text, fn(_) {}) },
 ) -> Unit {
   let editing = signals::signal(initial_method != "")
   let inline_draft = signals::signal(false)
@@ -1194,7 +1207,7 @@ fn vault_content(
           let _ = node.fill()
           match state {
             (Some(item), true) => editor(node, worker, editing, draft_inspection, connections, Some(item), inline_draft, reveal, runtime=runtime)
-            (Some(item), false) => item_detail(node, worker, item, reveal, records, activity, inspection, fn() { editing.set(true); reveal.set(None) }, clear, runtime, vault_id, copy_requests=copy_requests)
+            (Some(item), false) => item_detail(node, worker, item, reveal, records, activity, inspection, fn() { editing.set(true); reveal.set(None) }, clear, runtime, vault_id, copy_requests=copy_requests, on_copy=on_copy)
             _ => {
               <ui::Col in={node} fill center gap={SPACE_2}>
                 <DesktopText text="Select an item to view details" size={TYPE_BODY} color=>{ tone_text_tertiary() } />
@@ -1626,7 +1639,7 @@ pub fn build_view(
               <DesktopText text="Opening vault…" />
             </ui::Col>
           },
-          "vault" => vault_content(node, worker, items, agents, activity, inspection, draft_inspection, connections, reveal, vault_name, vault_id, filter, active_item, open_manager, open_settings, open_agents, open_setup, current_sync, runtime=runtime, copy_requests=copy_requests),
+          "vault" => vault_content(node, worker, items, agents, activity, inspection, draft_inspection, connections, reveal, vault_name, vault_id, filter, active_item, open_manager, open_settings, open_agents, open_setup, current_sync, runtime=runtime, copy_requests=copy_requests, on_copy=on_copy),
           "agents" | "settings" => {
             let is_unlocked = unlocked.untracked()
             <ui::Row in={node} fill>
