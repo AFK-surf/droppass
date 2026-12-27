@@ -410,3 +410,15 @@ export function watchVault({ id, bearer }, signal, onMessage, { idle = 30000, ti
     socket.addEventListener("close", finish, { once: true });
   });
 }
+
+export function fieldReadReply(command, vaultId, value) {
+  const reply = {
+    field: value,
+    item: command.id,
+    key: command.field,
+    destination: command.destination,
+    vault_id: vaultId,
+  };
+  if (Number.isInteger(command.request_id)) reply.request_id = command.request_id;
+  return reply;
+}

@@ -45,7 +45,7 @@ struct Session {
 pub enum FieldReadDestination {
   Detail
   Editor
-  Clipboard
+  Clipboard(Int)
 }
 
 pub enum AppCommand {
@@ -201,7 +201,7 @@ pub enum AppEvent {
   CodexStatus(String, String)
   ImportChanged(ImportStatus)
   ItemField(FieldReadDestination, String, String, String)
-  CopyItemField(String)
+  CopyItemField(Int, String, String, String, String)
   Error(String)
   Prompt(Prompt)
   CreateRequested(String, String, String)
@@ -761,8 +761,10 @@ fn apply_command(
       vault_service::require_active_item(entry)?
       let value = read_field(world, dir, vault, entry, field)?.to_string()
       session.runtime.touch(clock_monotonic_us())
-      if destination is .Clipboard { emit(.CopyItemField(value)) }
-      else { emit(.ItemField(destination, id, field, value)) }
+      match destination {
+        .Clipboard(request_id) => emit(.CopyItemField(request_id, vault.id, id, field, value))
+        _ => emit(.ItemField(destination, id, field, value))
+      }
     }
     .Decide(_) | .SaveRequested(_, _) | .UnlockTouchId => return Err("Unexpected command"),
     .Lock => clear_session(world, session, emit)

@@ -268,7 +268,7 @@ test "totp failed clipboard read or item switch does not corrupt a subsequent Ba
         emit(.VaultOpened("8c44b96A", [("8c44b96A", "My Vault", false)], [item_a, item_b], [], "LOCAL ONLY"))
         emit(.Error("initial notice"))
       }
-      .ReadItemField(_, key, .Clipboard) => {
+      .ReadItemField(id, key, .Clipboard(request_id)) => {
         if key == "totp" {
           totp_calls.v = totp_calls.v + 1
           if totp_calls.v == 1 {
@@ -279,11 +279,11 @@ test "totp failed clipboard read or item switch does not corrupt a subsequent Ba
             ()
           } else {
             // 3) Normal unrevealed TOTP read succeeds.
-            emit(.CopyItemField(RFC6238_SHA1_B32))
+            emit(.CopyItemField(request_id, "8c44b96A", id, key, RFC6238_SHA1_B32))
           }
         } else if key == "password" {
           // A Base32-valid password string that must NEVER be transformed into a TOTP code.
-          emit(.CopyItemField("MYSECRET2345"))
+          emit(.CopyItemField(request_id, "8c44b96A", id, key, "MYSECRET2345"))
         }
       }
       _ => ()
@@ -320,4 +320,153 @@ test "totp failed clipboard read or item switch does not corrupt a subsequent Ba
   debug_assert(copied.length() == 3 && copied[2] == "005924",
     "normal unrevealed TOTP copy computes live unspaced code, got: " + (if copied.length() > 2 { copied[2] } else { "<none>" }))
   t.dispose()
+}
+
+test "totp copy request correlation drops late, mismatched, locked and invalid replies without leaking raw seed" {
+  let uri = "otpauth://totp/Example:lin@example.com?secret=" + RFC6238_SHA1_B32 + "&digits=6&period=30"
+  let hotp_uri = "otpauth://hotp/Example:lin@example.com?secret=JBSWY3DPEHPK3PXP&counter=0"
+
+  // Unit-level correlation checks: vault, item, field, live-status, unknown id, invalid TOTP payload.
+  let state = copy_request_state()
+  let r1 = register_copy_request(state, "vault-a", "item-a", "totp", true)
+  let r2 = register_copy_request(state, "vault-a", "item-a", "password", false)
+  // Out-of-order: r2 arrives before r1 and copies verbatim (never treated as TOTP).
+  debug_assert(
+    consume_copy_item_field(state, r2, "vault-a", "item-a", "password", "MYSECRET2345", "vault-a", "item-a", true, 1234567898L) == Some("MYSECRET2345"),
+    "out-of-order password reply copies verbatim",
+  )
+  // Vault mismatch drops r1 without leaking raw seed.
+  debug_assert(
+    consume_copy_item_field(state, r1, "vault-a", "item-a", "totp", uri, "vault-b", "item-a", true, 1234567898L).is_none(),
+    "vault mismatch drops TOTP reply",
+  )
+  // Unknown/already-consumed request_id drops reply.
+  debug_assert(
+    consume_copy_item_field(state, r1, "vault-a", "item-a", "totp", uri, "vault-a", "item-a", true, 1234567898L).is_none(),
+    "replayed request_id is dropped",
+  )
+  // Trashed item (item_live = false) drops reply.
+  let r3 = register_copy_request(state, "vault-a", "item-a", "totp", true)
+  debug_assert(
+    consume_copy_item_field(state, r3, "vault-a", "item-a", "totp", uri, "vault-a", "item-a", false, 1234567898L).is_none(),
+    "trashed item drops TOTP reply",
+  )
+  // Corrupted/HOTP payload on totp_code=true refuses to copy raw seed.
+  let r4 = register_copy_request(state, "vault-a", "item-a", "totp", true)
+  debug_assert(
+    consume_copy_item_field(state, r4, "vault-a", "item-a", "totp", "not-a-valid-totp-secret!", "vault-a", "item-a", true, 1234567898L).is_none(),
+    "invalid TOTP payload must never copy raw string",
+  )
+  let r5 = register_copy_request(state, "vault-a", "item-a", "totp", true)
+  debug_assert(
+    consume_copy_item_field(state, r5, "vault-a", "item-a", "totp", hotp_uri, "vault-a", "item-a", true, 1234567898L).is_none(),
+    "HOTP payload on totp_code=true must never copy raw URI",
+  )
+  // Valid TOTP copy returns 6-digit RFC 6238 code.
+  let r6 = register_copy_request(state, "vault-a", "item-a", "totp", true)
+  debug_assert(
+    consume_copy_item_field(state, r6, "vault-a", "item-a", "totp", uri, "vault-a", "item-a", true, 1234567898L) == Some("005924"),
+    "valid TOTP copy returns 6-digit RFC 6238 code",
+  )
+
+  // End-to-end view test with real deferred/late replies across item switch, .Error, vault switch and lock.
+  let runtime = VaultViewRuntime::{
+    ..desktop_view_runtime(),
+    now_seconds: fn() { 1234567898L },
+    now_milliseconds: fn() { 1234567898000L },
+  }
+  let item_a = ItemSummary::{
+    auth_method: None, id: "item-a", name: "Example TOTP", url: "https://example.com",
+    tags: [], favorite: false, trashed: false, created_at: 1234567800L, updated_at: 1234567800L,
+    fields: [
+      DisplayField::{ key: "password", label: "Password", kind: "password", preview: "••••••••", value: None },
+      DisplayField::{ key: "totp", label: "Authenticator", kind: "totp", preview: "••••••", value: None },
+    ],
+  }
+  let item_b = ItemSummary::{ ..item_a, id: "item-b", name: "Second Item" }
+  let copied : Array[String] = []
+  let emit_ref : signals::Ref[(AppEvent) -> Unit] = signals::ref_new(fn(_) {})
+  let captured_reads : Array[(Int, String, String)] = []
+  let worker : ui::Worker[AppCommand, AppEvent] = ui::Worker::inline(fn(command, emit) {
+    emit_ref.v = emit
+    match command {
+      .Load => {
+        emit(.VaultOpened("vault-a", [("vault-a", "Vault A", false), ("vault-b", "Vault B", false)], [item_a, item_b], [], "LOCAL ONLY"))
+        emit(.Error("initial notice"))
+      }
+      .ReadItemField(id, key, .Clipboard(request_id)) => {
+        captured_reads.push((request_id, id, key))
+      }
+      _ => ()
+    }
+  })
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+    build_view(root, worker, runtime=runtime, on_copy=fn(text) { copied.push(text) })
+  }, w=1280.0, h=900.0, theme=fn() { legacy_theme(false) }, pointing=ui::Pointing::Finger)
+  settle(t)
+  t.click(.Button, label="Example TOTP")
+  settle(t)
+
+  // 1) Late TOTP reply after item switch must be silently dropped (never leak raw seed).
+  t.click(.Button, label="Copy Authenticator")
+  settle(t)
+  debug_assert(captured_reads.length() == 1, "first TOTP read sent")
+  let (late_req_1, _, _) = captured_reads[0]
+  t.click(.Button, label="Second Item")
+  settle(t)
+  (emit_ref.v)(.CopyItemField(late_req_1, "vault-a", "item-a", "totp", uri))
+  settle(t)
+  debug_assert(copied.length() == 0, "late TOTP reply after item switch must trigger zero clipboard writes")
+
+  // 2) Concurrent out-of-order: req A (TOTP) + req B (Password); req B returns first -> verbatim;
+  //    then .Error arrives, then req A arrives late -> req A dropped (zero leak).
+  t.click(.Button, label="Copy Authenticator")
+  settle(t)
+  t.click(.Button, label="Copy Password")
+  settle(t)
+  debug_assert(captured_reads.length() == 3, "concurrent TOTP + Password reads sent")
+  let (totp_req, _, _) = captured_reads[1]
+  let (pwd_req, _, _) = captured_reads[2]
+  (emit_ref.v)(.CopyItemField(pwd_req, "vault-a", "item-b", "password", "MYSECRET2345"))
+  settle(t)
+  debug_assert(copied.length() == 1 && copied[0] == "MYSECRET2345", "concurrent password reply copies verbatim")
+  (emit_ref.v)(.Error("transient error"))
+  settle(t)
+  (emit_ref.v)(.CopyItemField(totp_req, "vault-a", "item-b", "totp", uri))
+  settle(t)
+  debug_assert(copied.length() == 1, "late TOTP reply after .Error must trigger zero clipboard writes")
+
+  // 3) Late TOTP reply after vault switch must be silently dropped.
+  t.click(.Button, label="Copy Authenticator")
+  settle(t)
+  let (vault_req, _, _) = captured_reads[3]
+  (emit_ref.v)(.VaultOpened("vault-b", [("vault-a", "Vault A", false), ("vault-b", "Vault B", false)], [item_b], [], "LOCAL ONLY"))
+  settle(t)
+  (emit_ref.v)(.CopyItemField(vault_req, "vault-a", "item-b", "totp", uri))
+  settle(t)
+  debug_assert(copied.length() == 1, "late TOTP reply after vault switch must trigger zero clipboard writes")
+
+  // 4) Late TOTP reply after lock must be silently dropped.
+  t.click(.Button, label="Second Item")
+  settle(t)
+  t.click(.Button, label="Copy Authenticator")
+  settle(t)
+  let (lock_req, _, _) = captured_reads[4]
+  (emit_ref.v)(.VaultReady(true, false))
+  settle(t)
+  (emit_ref.v)(.CopyItemField(lock_req, "vault-b", "item-b", "totp", uri))
+  settle(t)
+  debug_assert(copied.length() == 1, "late TOTP reply after lock must trigger zero clipboard writes")
+  t.dispose()
+}
+
+test "totp_next_tick_ms boundary near whole second does not delay a full second" {
+  debug_assert(totp_next_tick_ms(0L) == 1000.0, "exact second boundary waits 1000ms")
+  debug_assert(totp_next_tick_ms(1000L) == 1000.0, "exact 1000ms waits 1000ms")
+  debug_assert(totp_next_tick_ms(500L) == 500.0, "mid-second waits remaining 500ms")
+  debug_assert(totp_next_tick_ms(950L) == 50.0, "50ms before second boundary waits 50ms")
+  let d980 = totp_next_tick_ms(980L)
+  debug_assert(d980 >= 50.0 && d980 < 150.0 && d980 == 70.0, "980ms boundary wakes 70ms later, not 1000ms")
+  let d999 = totp_next_tick_ms(999L)
+  debug_assert(d999 >= 50.0 && d999 < 150.0 && d999 == 51.0, "999ms boundary wakes 51ms later, not 1000ms")
 }
