@@ -152,7 +152,11 @@ fn apply_reply(reply : json::JsonValue, emit : (vault::AppEvent) -> Unit) -> Uni
     let item = text(result, "item")
     let field = text(result, "key")
     match text(result, "destination") {
-      "clipboard" => emit(.CopyItemField(value))
+      "clipboard" => {
+        if json::as_int(property(result, "request_id")) is Some(req_id) {
+          emit(.CopyItemField(req_id.to_int(), text(result, "vault_id"), item, field, value))
+        }
+      }
       "editor" => emit(.ItemField(.Editor, item, field, value))
       _ => emit(.ItemField(.Detail, item, field, value))
     }

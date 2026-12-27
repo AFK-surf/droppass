@@ -107,13 +107,69 @@ fn totp_clipboard_value(raw : String, unix_time : Int64) -> String {
   }
 }
 
-fn clear_pending_copy_totp(pending : Array[Bool]) -> Unit {
-  while pending.length() > 0 { let _ = pending.remove(pending.length() - 1) }
+struct PendingCopyRequest {
+  request_id : Int
+  vault_id : String
+  item_id : String
+  field_key : String
+  totp_code : Bool
 }
 
-fn consume_copy_item_field(pending : Array[Bool], value : String, unix_time : Int64) -> String {
-  let is_totp = if pending.length() > 0 { pending.remove(0) } else { false }
-  if is_totp { totp_clipboard_value(value, unix_time) } else { value }
+struct CopyRequestState {
+  mut next_id : Int
+  mut pending : Map[Int, PendingCopyRequest]
+}
+
+fn copy_request_state() -> CopyRequestState {
+  CopyRequestState::{ next_id: 1, pending: Map::new() }
+}
+
+fn register_copy_request(
+  state : CopyRequestState, vault_id : String, item_id : String, field_key : String, totp_code : Bool,
+) -> Int {
+  let request_id = state.next_id
+  state.next_id = state.next_id + 1
+  state.pending.set(request_id, PendingCopyRequest::{
+    request_id, vault_id, item_id, field_key, totp_code,
+  })
+  request_id
+}
+
+fn clear_pending_copies(state : CopyRequestState) -> Unit {
+  state.pending = Map::new()
+}
+
+fn consume_copy_item_field(
+  state : CopyRequestState,
+  request_id : Int,
+  reply_vault_id : String,
+  reply_item_id : String,
+  reply_field_key : String,
+  value : String,
+  current_vault_id : String,
+  current_active_item : String,
+  item_live : Bool,
+  unix_time : Int64,
+) -> Option[String] {
+  let req = match state.pending.get(request_id) {
+    Some(req) => {
+      state.pending.remove(request_id)
+      req
+    }
+    None => return None
+  }
+  if !item_live || current_vault_id == "" { return None }
+  if req.vault_id != current_vault_id || reply_vault_id != current_vault_id { return None }
+  if req.item_id != reply_item_id || req.field_key != reply_field_key { return None }
+  if req.item_id != current_active_item { return None }
+  if req.totp_code {
+    match compute_totp_state(value, unix_time) {
+      .Code(display) => Some(display.code)
+      .Fallback(_, _) => None
+    }
+  } else {
+    Some(value)
+  }
 }
 
 fn totp_is_valid_revealed(
@@ -136,8 +192,8 @@ fn totp_is_valid_revealed(
 
 fn totp_next_tick_ms(now_ms : Int64) -> Double {
   let ms_in_sec = ((now_ms % 1000L) + 1000L) % 1000L
-  let delay = (1000L - ms_in_sec).to_double()
-  if delay < 50.0 { TOTP_REFRESH_INTERVAL_MS } else { delay }
+  let delay = TOTP_REFRESH_INTERVAL_MS - ms_in_sec.to_double()
+  if delay < 50.0 { delay + 50.0 } else { delay }
 }
 
 #render_thread

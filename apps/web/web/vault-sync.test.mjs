@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { approvalReplyFits, changedItems, sealLeaseReply, decodeBase64, encodeBase64, flushLeaseOutbox, leaseChangeSettled, monitorPorts, obsoleteBlobs, openApproval, pullVault, queueItem, watchVault } from "./vault-sync.mjs";
+import { approvalReplyFits, changedItems, fieldReadReply, sealLeaseReply, decodeBase64, encodeBase64, flushLeaseOutbox, leaseChangeSettled, monitorPorts, obsoleteBlobs, openApproval, pullVault, queueItem, watchVault } from "./vault-sync.mjs";
 
 test("large uneven byte arrays round trip across chunk boundaries", () => {
   const bytes = Uint8Array.from({ length: 1048579 }, (_, i) => i);
@@ -294,4 +294,34 @@ test("queueItem skips outbox and blob scans on pure creates while preserving upd
   assert.equal(outboxScans, 1, "update path enumerates outbox");
   assert.equal(blobKeyScans, 1, "update path enumerates blobs");
   assert.ok(updateChanges.some(c => c.key[1] === "blobs" && c.key[3] === "stale" && c.value === null), "obsolete blob removed");
+});
+
+test("fieldReadReply echoes request_id, vault_id, item and key for clipboard reads", () => {
+  const clipboard = fieldReadReply(
+    { id: "item-1", field: "totp", destination: "clipboard", request_id: 7 },
+    "vault-a",
+    "otpauth://totp/Example:lin@example.com?secret=JBSWY3DPEHPK3PXP",
+  );
+  assert.deepEqual(clipboard, {
+    field: "otpauth://totp/Example:lin@example.com?secret=JBSWY3DPEHPK3PXP",
+    item: "item-1",
+    key: "totp",
+    destination: "clipboard",
+    vault_id: "vault-a",
+    request_id: 7,
+  });
+
+  const detail = fieldReadReply(
+    { id: "item-1", field: "password", destination: "detail" },
+    "vault-a",
+    "example-value",
+  );
+  assert.deepEqual(detail, {
+    field: "example-value",
+    item: "item-1",
+    key: "password",
+    destination: "detail",
+    vault_id: "vault-a",
+  });
+  assert.equal("request_id" in detail, false);
 });

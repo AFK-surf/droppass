@@ -1,4 +1,4 @@
-import { openApproval, monitorPorts, attachVault, decodeBase64, encodeBase64, fetchBlob, flushLeaseOutbox as flushLeaseChanges, queueItem, sealLeaseReply, randomHex, requestVault, watchVault, syncVault } from "./vault-sync.mjs";
+import { openApproval, monitorPorts, attachVault, decodeBase64, encodeBase64, fetchBlob, fieldReadReply, flushLeaseOutbox as flushLeaseChanges, queueItem, sealLeaseReply, randomHex, requestVault, watchVault, syncVault } from "./vault-sync.mjs";
 import { createPionRuntime } from "./pion_wasm_rt_web.min.mjs";
 import { claimEncryptedRecord, commitEncryptedRecords, listEncryptedKeys, listEncryptedRecords, openEncryptedStore, readEncryptedRecord } from "./encrypted-store.mjs";
 
@@ -391,7 +391,7 @@ async function readField(db, command) {
     if (!encrypted) throw new Error("Field ciphertext not found");
     value = text.decode(await cryptoRecord({ ...request, operation: "read", blob_ciphertext: encodeBase64(encrypted) }));
   }
-  return { field: value, item: command.id, key: command.field, destination: command.destination };
+  return fieldReadReply(command, session.id, value);
 }
 
 async function exportAttachment(db, command) {

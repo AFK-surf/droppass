@@ -124,9 +124,21 @@ fn item_command(command : vault::AppCommand) -> Option[Array[json::JsonField]] {
       json::field("allow", .JBool(false)),
     ]
     .ReadItemField(id, field, destination) => {
-      let target = match destination { .Clipboard => "clipboard"; .Detail => "detail"; .Editor => "editor" }
-      [json::field("kind", .JStr("read")), json::field("id", .JStr(id)),
-        json::field("field", .JStr(field)), json::field("destination", .JStr(target))]
+      match destination {
+        .Clipboard(request_id) => [
+          json::field("kind", .JStr("read")), json::field("id", .JStr(id)),
+          json::field("field", .JStr(field)), json::field("destination", .JStr("clipboard")),
+          json::field("request_id", .JInt(request_id.to_int64())),
+        ]
+        .Detail => [
+          json::field("kind", .JStr("read")), json::field("id", .JStr(id)),
+          json::field("field", .JStr(field)), json::field("destination", .JStr("detail")),
+        ]
+        .Editor => [
+          json::field("kind", .JStr("read")), json::field("id", .JStr(id)),
+          json::field("field", .JStr(field)), json::field("destination", .JStr("editor")),
+        ]
+      }
     }
     _ => return None
   }
