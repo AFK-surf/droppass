@@ -132,18 +132,44 @@ fn reference_page(root : view::View, page : String, compact : Bool, runtime : Va
     | "provider-github" | "provider-slack" | "provider-aws" | "provider-google-calendar" =>
       vault_content(root, worker, empty, records, activity, inspection, draft_inspection, connections, reveal, fn() { "My Vault" }, fn() { id },
         signals::signal(ItemFilter::All), signals::signal(""), fn() {}, fn() {}, fn() {}, fn() {}, local_sync, runtime=runtime)
-    "import-review-before" | "import-review" => {
+    "import-review-before" | "import-review" | "import-review-overflow" => {
       let status : signals::Signal[ImportStatus] = signals::signal(
         if page == "import-review-before" {
           ImportStatus::Review("example-export.1pux", 1, 2, 4, 1, 1)
+        } else if page == "import-review-overflow" {
+          import_review_status(
+            "3 files", 3, 2, 5, 4,
+            1, 1, 11, 1, 1, 6, 1, 1,
+            [
+              import_skipped_row("chrome-passwords.csv", 5, "empty row"),
+              import_skipped_row("chrome-passwords.csv", 9, "empty row"),
+              import_skipped_row("apple-passwords.csv", 12, "empty row"),
+              import_skipped_row("apple-passwords.csv", 18, "empty row"),
+              import_skipped_row("chrome-passwords.csv", 23, "empty row"),
+            ],
+            [
+              import_diff_item("row:1", "", "Acme Portal", "acme.example", ["Password"], false),
+              import_diff_item("row:4", "", "Cloud Console", "console.example", ["Password", "Authenticator"], true),
+              import_diff_item("row:8", "", "Billing Admin", "billing.example", ["Notes", "Password"], false),
+            ],
+            merge_groups=[
+              import_merge_group("merge:0", "Workspace SSO", "sso.example", "Apple CSV + Chrome CSV", 2, ["Authenticator", "Notes"], true),
+              import_merge_group("merge:3", "Build Registry", "registry.example", "1Password + Apple CSV", 2, ["Attachment: key.pem", "Authenticator"], false),
+              import_merge_group("merge:6", "Staging Dashboard", "staging.example", "Apple CSV + Chrome CSV", 2, ["Notes"], false),
+            ],
+          )
         } else {
           import_review_status(
-            "apple-passwords.csv, chrome-passwords.csv", 2, 0, 4, 3,
-            0, 0, 7, 0, 0, 3, 1, 1,
+            "apple-passwords.csv, chrome-passwords.csv", 2, 0, 4, 4,
+            0, 0, 8, 0, 0, 4, 1, 1,
             [import_skipped_row("chrome-passwords.csv", 5, "empty row")],
             [
               import_diff_item("row:1", "", "Acme Portal", "acme.example", ["Password"], false),
               import_diff_item("row:4", "", "Cloud Console", "console.example", ["Password", "Authenticator"], true),
+            ],
+            merge_groups=[
+              import_merge_group("merge:0", "Workspace SSO", "sso.example", "Apple CSV + Chrome CSV", 2, ["Authenticator", "Notes"], true),
+              import_merge_group("merge:3", "Design Portal", "design.example", "Apple CSV + Chrome CSV", 2, ["Notes"], false),
             ],
           )
         },

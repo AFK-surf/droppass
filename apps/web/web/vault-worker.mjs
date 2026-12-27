@@ -326,6 +326,12 @@ async function previewImport(db, command) {
     const rowId = command.row_id ?? command.source_key ?? "";
     return { import_status: await processImport("select", { row_id: rowId, source_key: command.source_key ?? rowId, selected: Boolean(command.selected) }) };
   }
+  if (command.action === "select-merge") {
+    return { import_status: await processImport("select-merge", { merge_id: command.merge_id ?? "", selected: Boolean(command.selected) }) };
+  }
+  if (command.action === "select-all-merges") {
+    return { import_status: await processImport("select-all-merges", { selected: Boolean(command.selected) }) };
+  }
   const session = currentSession();
   const rows = await listEncryptedRecords(db, [session.id, "items"]);
   const payload = Array.isArray(command.files)

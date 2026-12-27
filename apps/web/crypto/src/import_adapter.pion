@@ -11,6 +11,7 @@ struct BrowserImport {
   mut candidates : service::ImportCandidateIndex
   mut plan : Option[service::ImportPlan]
   selected_recovery : Map[String, Bool]
+  selected_merges : Map[String, Bool]
   batch_created : Map[String, Bool]
   mut index : Int
   mut created : Int
@@ -51,6 +52,20 @@ fn review_reply(review : service::ImportReview) -> Bytes {
       json::field("reason", .JStr(row.reason)),
     ]))
   }
+  let merge_groups : Array[json::JsonValue] = []
+  for group in review.merge_groups {
+    let added : Array[json::JsonValue] = []
+    for label in group.added_fields { added.push(.JStr(label)) }
+    merge_groups.push(.JObj([
+      json::field("merge_id", .JStr(group.merge_id)),
+      json::field("name", .JStr(group.name)),
+      json::field("safe_site", .JStr(group.safe_site)),
+      json::field("source_summary", .JStr(group.source_summary)),
+      import_count("row_count", group.row_count),
+      json::field("added_fields", .JArr(added)),
+      json::field("selected", .JBool(group.selected)),
+    ]))
+  }
   import_reply([
     json::field("kind", .JStr("review")),
     json::field("name", .JStr(review.name)),
@@ -68,6 +83,7 @@ fn review_reply(review : service::ImportReview) -> Bytes {
     import_count("in_trash_count", review.in_trash_count),
     json::field("skipped_invalid", .JArr(skipped_invalid)),
     json::field("differs", .JArr(differs)),
+    json::field("merge_groups", .JArr(merge_groups)),
   ])
 }
 
@@ -104,15 +120,24 @@ fn decode_preview_inputs(request : json::JsonValue) -> Result[Array[service::Imp
   Ok(inputs)
 }
 
+fn current_import_item(job : BrowserImport) -> Option[service::ImportedItem] {
+  if job.index < 0 || job.index >= job.batch.items.length() { return None }
+  match job.plan {
+    Some(plan) => plan.apply_item(job.index, job.batch.items, job.selected_merges)
+    None => None
+  }
+}
+
 fn next_import_item(job : BrowserImport) -> Bytes {
   while job.index < job.batch.items.length() {
-    let item = job.batch.items[job.index]
     let allowed = match job.plan {
-      Some(plan) => plan.should_import(job.index, job.selected_recovery)
+      Some(plan) => plan.should_import(job.index, job.selected_recovery, selected_merges=job.selected_merges)
       None => false
     }
-    if allowed && (item.source_key == "" || job.batch_created.get(item.source_key).is_none()) {
-      break
+    if allowed {
+      if current_import_item(job) is Some(item) && (item.source_key == "" || job.batch_created.get(item.source_key).is_none()) {
+        break
+      }
     }
     job.index += 1
     job.skipped += 1
@@ -123,15 +148,19 @@ fn next_import_item(job : BrowserImport) -> Bytes {
       import_count("failed", job.failed), json::field("first", .JStr(job.first)),
     ])
   }
+  let field_count = match current_import_item(job) {
+    Some(item) => item.fields.length()
+    None => 0
+  }
   import_reply([
-    json::field("kind", .JStr("seal")), import_count("fields", job.batch.items[job.index].fields.length()),
+    json::field("kind", .JStr("seal")), import_count("fields", field_count),
     import_count("position", job.index + 1), import_count("total", job.batch.items.length()),
   ])
 }
 
 fn seal_import_item(job : BrowserImport, keys : core::VaultKeys, request : json::JsonValue) -> Result[Bytes, String] {
   if job.awaiting != "" || job.index >= job.batch.items.length() { return Err("No import item is ready to save") }
-  let item = job.batch.items[job.index]
+  guard current_import_item(job) is Some(item) else { return Err("No import item is ready to save") }
   let identifiers = list(request, "fields")
   let id = text(request, "id")
   if identifiers.length() != item.fields.length() || !service::valid_sync_id(id) { return Err("Invalid import item identifiers") }
@@ -186,7 +215,7 @@ fn browser_import_effect(vault : String, keys : core::VaultKeys, state : Browser
     let candidates = service::index_import_candidates(entries)
     let job = BrowserImport::{
       vault, batch, snapshot, candidates, plan: None,
-      selected_recovery: Map::new(), batch_created: Map::new(),
+      selected_recovery: Map::new(), selected_merges: Map::new(), batch_created: Map::new(),
       index: 0, created: 0, skipped: 0, failed: 0, first: "", awaiting: "",
     }
     if has_entries {
@@ -209,7 +238,7 @@ fn browser_import_effect(vault : String, keys : core::VaultKeys, state : Browser
       }
     }
     let plan = build_browser_plan(job, Map::new())
-    let review = plan.review(job.selected_recovery)
+    let review = plan.review(job.selected_recovery, selected_merges=job.selected_merges)
     job.plan = Some(plan)
     state.jobs.set(owner, job)
     return Ok(review_reply(review))
@@ -236,7 +265,7 @@ fn browser_import_effect(vault : String, keys : core::VaultKeys, state : Browser
         }
       }
       let plan = build_browser_plan(job, blobs_by_item)
-      let review = plan.review(job.selected_recovery)
+      let review = plan.review(job.selected_recovery, selected_merges=job.selected_merges)
       job.plan = Some(plan)
       Ok(review_reply(review))
     }
@@ -246,7 +275,20 @@ fn browser_import_effect(vault : String, keys : core::VaultKeys, state : Browser
       let key = if explicit_row != "" { explicit_row } else { text(request, "source_key") }
       let selected = json::as_bool(property(request, "selected")).unwrap_or(false)
       job.selected_recovery.set(key, selected)
-      Ok(review_reply(plan.review(job.selected_recovery)))
+      Ok(review_reply(plan.review(job.selected_recovery, selected_merges=job.selected_merges)))
+    }
+    "select-merge" => {
+      guard job.plan is Some(plan) else { return Err("Preview the import files first") }
+      let merge_id = text(request, "merge_id")
+      let selected = json::as_bool(property(request, "selected")).unwrap_or(false)
+      job.selected_merges.set(merge_id, selected)
+      Ok(review_reply(plan.review(job.selected_recovery, selected_merges=job.selected_merges)))
+    }
+    "select-all-merges" => {
+      guard job.plan is Some(plan) else { return Err("Preview the import files first") }
+      let selected = json::as_bool(property(request, "selected")).unwrap_or(false)
+      plan.set_all_merges(job.selected_merges, selected)
+      Ok(review_reply(plan.review(job.selected_recovery, selected_merges=job.selected_merges)))
     }
     "begin" => {
       let rows = list(request, "entries")
@@ -278,7 +320,10 @@ fn browser_import_effect(vault : String, keys : core::VaultKeys, state : Browser
       if job.index >= job.batch.items.length() { return Err("No import item is ready to finish") }
       if json::as_bool(property(request, "success")).unwrap_or(false) {
         if job.awaiting == "" { return Err("No sealed import item is awaiting storage") }
-        let source_key = job.batch.items[job.index].source_key
+        let source_key = match current_import_item(job) {
+          Some(item) => item.source_key
+          None => job.batch.items[job.index].source_key
+        }
         if source_key != "" { job.batch_created.set(source_key, true) }
         if job.first == "" { job.first = job.awaiting }
         job.created += 1

@@ -22,6 +22,7 @@ struct PendingNativeImport {
   items : Array[StagedNativeImportItem]
   plan : vault_service::ImportPlan
   selected_recovery : Map[String, Bool]
+  selected_merges : Map[String, Bool]
 }
 
 struct Session {
@@ -77,6 +78,8 @@ pub enum AppCommand {
   PreviewImport(String, DraftValue)
   PreviewImportFiles(ImmArray[(String, DraftValue)])
   SetImportRecovery(String, Bool)
+  SetImportMerge(String, Bool)
+  SetAllImportMerges(Bool)
   ApplyImport
   DiscardImport
   Save(ItemDraft)
@@ -226,17 +229,27 @@ pub fn import_diff_item(
   vault_service::ImportDiffItem::{ row_id, source_key, name, safe_site, diff_fields, selected }
 }
 
+pub fn import_merge_group(
+  merge_id : String, name : String, safe_site : String, source_summary : String,
+  row_count : Int, added_fields : ImmArray[String], selected : Bool,
+) -> vault_service::ImportMergeGroup {
+  vault_service::ImportMergeGroup::{
+    merge_id, name, safe_site, source_summary, row_count, added_fields, selected,
+  }
+}
+
 pub fn import_review_status(
   name : String, file_count : Int, onepassword_count : Int, apple_csv_count : Int, chrome_csv_count : Int,
   accounts : Int, vaults : Int, total_items : Int, archived : Int, attachments : Int,
   new_count : Int, exact_match_count : Int, in_trash_count : Int,
   skipped_invalid : ImmArray[vault_service::ImportSkippedRow],
   differs : ImmArray[vault_service::ImportDiffItem],
+  merge_groups~ : ImmArray[vault_service::ImportMergeGroup] = [],
 ) -> ImportStatus {
   .ReviewPlan(vault_service::ImportReview::{
     name, file_count, onepassword_count, apple_csv_count, chrome_csv_count,
     accounts, vaults, total_items, archived, attachments,
-    new_count, exact_match_count, in_trash_count, skipped_invalid, differs,
+    new_count, exact_match_count, in_trash_count, skipped_invalid, differs, merge_groups,
   })
 }
 
@@ -420,6 +433,38 @@ fn load_native_import_candidates(
   })
 }
 
+fn staged_to_imported_items(staged : Array[StagedNativeImportItem]) -> Array[vault_service::ImportedItem] {
+  let out : Array[vault_service::ImportedItem] = []
+  for item in staged {
+    let fields : Array[vault_service::ImportedField] = []
+    for field in item.draft.fields {
+      let value : vault_service::ImportedValue = match field.value {
+        .Text(text) => .Text(text)
+        .FileBytes(bytes) => .File(bytes.to_bytes())
+        _ => .Text("")
+      }
+      fields.push(vault_service::ImportedField::{ key: field.key, label: field.label, kind: field.kind, value })
+    }
+    out.push(vault_service::ImportedItem::{
+      source_key: item.source_key, name: item.draft.name, url: item.draft.url,
+      auth_method: item.draft.auth_method, tags: item.draft.tags, favorite: item.favorite, fields,
+    })
+  }
+  out
+}
+
+fn imported_item_to_draft(item : vault_service::ImportedItem) -> ItemDraft {
+  let fields : Array[FieldDraft] = []
+  for field in item.fields {
+    let value : DraftValue = match field.value {
+      .Text(text) => .Text(text)
+      .File(bytes) => .FileBytes(bytes.to_imm())
+    }
+    fields.push(FieldDraft::{ key: field.key, kind: field.kind, label: field.label, value })
+  }
+  ItemDraft::{ name: item.name, url: item.url, tags: item.tags, auth_method: item.auth_method, fields: fields.to_imm() }
+}
+
 fn preview_native_import_files(
   world : World, root : String, session : Session, files : Array[(String, DraftValue)],
 ) -> Result[(ImportStatus, vault_service::ImportReview), String] {
@@ -443,22 +488,17 @@ fn preview_native_import_files(
   let (snapshot, candidates) = load_native_import_candidates(world, dir, vault, prepared.items)?
   let plan = vault_service::plan_import_batch(prepared, candidates)
   let selected_recovery : Map[String, Bool] = Map::new()
-  let review = plan.review(selected_recovery)
+  let selected_merges : Map[String, Bool] = Map::new()
+  let review = plan.review(selected_recovery, selected_merges=selected_merges)
   let staged : Array[StagedNativeImportItem] = []
   for item in prepared.items {
-    let fields : Array[FieldDraft] = []
-    for field in item.fields {
-      let value : DraftValue = match field.value {
-        .Text(text) => .Text(text)
-        .File(bytes) => .FileBytes(bytes.to_imm())
-      }
-      fields.push(FieldDraft::{ key: field.key, kind: field.kind, label: field.label, value })
-    }
-    let draft = ItemDraft::{ name: item.name, url: item.url, tags: item.tags, auth_method: item.auth_method, fields: fields.to_imm() }
-    staged.push(StagedNativeImportItem::{ source_key: item.source_key, favorite: item.favorite, draft })
+    staged.push(StagedNativeImportItem::{
+      source_key: item.source_key, favorite: item.favorite, draft: imported_item_to_draft(item),
+    })
   }
   session.pending_import = Some(PendingNativeImport::{
-    vault_id: vault.id, generation: session.runtime.generation, snapshot, items: staged, plan, selected_recovery,
+    vault_id: vault.id, generation: session.runtime.generation, snapshot,
+    items: staged, plan, selected_recovery, selected_merges,
   })
   Ok((
     .Review(prepared.name, prepared.account_count, prepared.vault_count, prepared.items.length(), prepared.archived_count, prepared.items_with_attachments),
@@ -480,9 +520,10 @@ fn apply_native_import(
   if !vault_service::import_snapshot_matches(pending.snapshot, vault.id, current_snapshot) {
     return Err("Vault contents changed since preview. Please preview the archive again.")
   }
-  let items = pending.items
+  let items = staged_to_imported_items(pending.items)
   let plan = pending.plan
   let selected = pending.selected_recovery
+  let selected_merges = pending.selected_merges
   let (created, skipped, failed, first) = with_db(world, dir, fn(db : Ptr) -> Result[(Int, Int, Int, String), String] {
     transaction(db, fn() -> Result[(Int, Int, Int, String), String] {
       let mut created = 0
@@ -492,13 +533,20 @@ fn apply_native_import(
       let batch_created : Map[String, Bool] = Map::new()
       for i in 0..<items.length() {
         emit(.ImportChanged(.Progress(i + 1, items.length())))
-        let item = items[i]
-        if !plan.should_import(i, selected) || (item.source_key != "" && batch_created.get(item.source_key).is_some()) {
+        if !plan.should_import(i, selected, selected_merges=selected_merges) {
+          skipped += 1
+          continue
+        }
+        guard plan.apply_item(i, items, selected_merges) is Some(item) else {
+          skipped += 1
+          continue
+        }
+        if item.source_key != "" && batch_created.get(item.source_key).is_some() {
           skipped += 1
           continue
         }
         let origin = if item.source_key == "" { None } else { Some(item.source_key) }
-        guard prepare_item(world, vault, item.draft, None, origin, item.favorite) is Ok(row) else {
+        guard prepare_item(world, vault, imported_item_to_draft(item), None, origin, item.favorite) is Ok(row) else {
           failed += 1
           continue
         }
@@ -556,7 +604,21 @@ fn apply_command(
       if session.pending_import is Some(pending) && session.runtime.current is Some(vault) &&
         pending.vault_id == vault.id && pending.generation == session.runtime.generation {
         pending.selected_recovery.set(row_id, selected)
-        emit(.ImportChanged(.ReviewPlan(pending.plan.review(pending.selected_recovery))))
+        emit(.ImportChanged(.ReviewPlan(pending.plan.review(pending.selected_recovery, selected_merges=pending.selected_merges))))
+      }
+    }
+    .SetImportMerge(merge_id, selected) => {
+      if session.pending_import is Some(pending) && session.runtime.current is Some(vault) &&
+        pending.vault_id == vault.id && pending.generation == session.runtime.generation {
+        pending.selected_merges.set(merge_id, selected)
+        emit(.ImportChanged(.ReviewPlan(pending.plan.review(pending.selected_recovery, selected_merges=pending.selected_merges))))
+      }
+    }
+    .SetAllImportMerges(selected) => {
+      if session.pending_import is Some(pending) && session.runtime.current is Some(vault) &&
+        pending.vault_id == vault.id && pending.generation == session.runtime.generation {
+        pending.plan.set_all_merges(pending.selected_merges, selected)
+        emit(.ImportChanged(.ReviewPlan(pending.plan.review(pending.selected_recovery, selected_merges=pending.selected_merges))))
       }
     }
     .ApplyImport => match apply_native_import(world, root, session, emit) {

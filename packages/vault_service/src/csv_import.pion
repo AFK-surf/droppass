@@ -38,6 +38,7 @@ pub struct ImportBatch {
   pub archived_count : Int
   pub items_with_attachments : Int
   pub items : Array[ImportedItem]
+  pub item_sources : Array[String]
   pub skipped_invalid : Array[ImportSkippedRow]
 }
 
@@ -441,6 +442,7 @@ pub fn prepare_multi_file_import(files : Array[ImportFileInput]) -> Result[Impor
     return Err("Too many files selected in one batch")
   }
   let all_items : Array[ImportedItem] = []
+  let item_sources : Array[String] = []
   let skipped_invalid : Array[ImportSkippedRow] = []
   let mut onepassword_count = 0
   let mut apple_csv_count = 0
@@ -462,15 +464,21 @@ pub fn prepare_multi_file_import(files : Array[ImportFileInput]) -> Result[Impor
       archived_count += parsed.archived_count
       items_with_attachments += parsed.items_with_attachments
       onepassword_count += parsed.items.length()
-      for item in parsed.items { all_items.push(item) }
+      for item in parsed.items {
+        all_items.push(item)
+        item_sources.push("1Password")
+      }
     } else if lower.ends_with(".csv") {
       let budget = CSV_MAX_BATCH_ROWS - all_items.length()
       let parsed = parse_csv_import_with_budget(safe_name, file.bytes, budget)?
-      match parsed.format {
-        .Apple => apple_csv_count += parsed.items.length()
-        .Chrome => chrome_csv_count += parsed.items.length()
+      let source_label = match parsed.format {
+        .Apple => { apple_csv_count += parsed.items.length(); "Apple CSV" }
+        .Chrome => { chrome_csv_count += parsed.items.length(); "Chrome CSV" }
       }
-      for item in parsed.items { all_items.push(item) }
+      for item in parsed.items {
+        all_items.push(item)
+        item_sources.push(source_label)
+      }
       for row in parsed.skipped_invalid { skipped_invalid.push(row) }
     } else {
       return Err(safe_name + ": unsupported file type (expected .1pux or .csv)")
@@ -487,6 +495,7 @@ pub fn prepare_multi_file_import(files : Array[ImportFileInput]) -> Result[Impor
     archived_count,
     items_with_attachments,
     items: all_items,
+    item_sources,
     skipped_invalid,
   })
 }

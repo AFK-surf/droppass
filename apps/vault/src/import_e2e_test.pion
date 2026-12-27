@@ -409,3 +409,77 @@ test "native multi-file CSV import preserves credentials, whitespace, sensitive 
   }
   debug_assert(verified_apple && verified_chrome_orig && verified_chrome_copy, "all three CSV entries verified")
 }
+
+test "native desktop import supports opt-in complementary merge for dual CSV without silent overwrite" (world : World) {
+  let base_root = match env_get(world, "DROPPASS_IMPORT_E2E_DIR") {
+    Some(path) => path
+    None => env_get(world, "TMPDIR").unwrap_or("/tmp") + "/droppass-import-e2e"
+  }
+  let root = match ipc::ensure_private_dir(world, base_root) { Ok(path) => path; Err(error) => panic(error) }
+  let dir_unchecked = match ipc::ensure_private_dir(world, root + "/import-merge-unchecked") { Ok(path) => path; Err(error) => panic(error) }
+  let dir_merged = match ipc::ensure_private_dir(world, root + "/import-merge-checked") { Ok(path) => path; Err(error) => panic(error) }
+  let password = "Synthetic merge import test password"
+
+  let chrome_csv = "name,url,username,password,note\n" +
+    ",https://merge.example/signin,lin@example.com,\"  merged-pw  \",\n"
+  let apple_csv = "Title,URL,Username,Password,Notes,OTPAuth\n" +
+    "Merge Portal,https://merge.example/login,lin@example.com,\"  merged-pw  \",\"recovery 9999\",otpauth://totp/Merge:lin@example.com?secret=JBSWY3DPEHPK3PXP\n"
+  let files : ImmArray[(String, DraftValue)] = [
+    ("chrome.csv", .FileBytes(chrome_csv.to_bytes().to_imm())),
+    ("apple.csv", .FileBytes(apple_csv.to_bytes().to_imm())),
+  ]
+
+  // 1. Default unchecked imports both rows independently (zero silent drop/merge).
+  let run_unchecked = with_test_app(world, dir_unchecked, fn(worker : ui::Worker[AppCommand, AppEvent], notify : Channel[Unit]) -> Unit {
+    let _ = worker.send(.Create("Merge unchecked vault", password))
+    wait_for_sync_event(notify, worker, "Create unchecked vault", fn(event) { event is .VaultOpened(_, _, _, _, _) })
+    let _ = worker.send(.PreviewImportFiles(files))
+    wait_for_sync_event(notify, worker, "Preview complementary pair unchecked", fn(event) {
+      if event is .ImportChanged(.ReviewPlan(review)) {
+        debug_assert(review.new_count == 2 && review.differs.is_empty(), "two new items and zero differs")
+        debug_assert(review.merge_groups.length() == 1 && !review.merge_groups[0].selected, "one unchecked merge group")
+        true
+      } else { false }
+    })
+    let _ = worker.send(.ApplyImport)
+    wait_for_sync_event(notify, worker, "Apply unchecked complementary pair", fn(event) {
+      event is .ImportChanged(.Complete(2, 0, 0, _))
+    })
+  })
+  if run_unchecked is Err(error) { panic(error) }
+  guard reopen_fixture_vault(world, dir_unchecked, password) is Ok((folder_u, vault_u)) else { panic("reopen unchecked") }
+  guard list_items(world, folder_u, vault_u) is Ok(all_u) else { panic("list unchecked") }
+  debug_assert(all_u.length() == 2, "unchecked creates 2 separate items")
+
+  // 2. Opt in via SetAllImportMerges(true) -> imports 1 combined item, skips 1, preserves all fields.
+  let run_merged = with_test_app(world, dir_merged, fn(worker : ui::Worker[AppCommand, AppEvent], notify : Channel[Unit]) -> Unit {
+    let _ = worker.send(.Create("Merge checked vault", password))
+    wait_for_sync_event(notify, worker, "Create merged vault", fn(event) { event is .VaultOpened(_, _, _, _, _) })
+    let _ = worker.send(.PreviewImportFiles(files))
+    wait_for_sync_event(notify, worker, "Preview complementary pair", fn(event) { event is .ImportChanged(.ReviewPlan(_)) })
+    let _ = worker.send(.SetAllImportMerges(true))
+    wait_for_sync_event(notify, worker, "Select all complementary merges", fn(event) {
+      if event is .ImportChanged(.ReviewPlan(review)) {
+        review.merge_groups.length() == 1 && review.merge_groups[0].selected
+      } else { false }
+    })
+    let _ = worker.send(.ApplyImport)
+    wait_for_sync_event(notify, worker, "Apply merged complementary pair", fn(event) {
+      event is .ImportChanged(.Complete(1, 1, 0, id)) && id != ""
+    })
+  })
+  if run_merged is Err(error) { panic(error) }
+  guard reopen_fixture_vault(world, dir_merged, password) is Ok((folder_m, vault_m)) else { panic("reopen merged") }
+  guard list_items(world, folder_m, vault_m) is Ok(all_m) else { panic("list merged") }
+  debug_assert(all_m.length() == 1, "merged creates exactly 1 item")
+  let entry = all_m[0]
+  debug_assert(entry.name == "Merge Portal", "merged entry uses non-host title")
+  debug_assert(vault_service::one_password_source(entry).is_none(), "CSV merge persists no import_origin")
+  assert_metadata_redacted(entry.fields, ["merged-pw", "recovery 9999", "JBSWY3DPEHPK3PXP"])
+  guard read_field(world, folder_m, vault_m, entry, "password") is Ok(pw) else { panic("missing merged pw") }
+  debug_assert(pw.to_string() == "  merged-pw  ", "merged password whitespace preserved")
+  guard read_field(world, folder_m, vault_m, entry, "notes") is Ok(notes) else { panic("missing merged notes") }
+  debug_assert(notes.to_string() == "recovery 9999", "merged encrypted notes preserved")
+  guard read_field(world, folder_m, vault_m, entry, "authenticator") is Ok(otp) else { panic("missing merged totp") }
+  debug_assert(otp.to_string() == "otpauth://totp/Merge:lin@example.com?secret=JBSWY3DPEHPK3PXP", "merged TOTP preserved")
+}

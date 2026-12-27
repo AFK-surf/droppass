@@ -210,7 +210,7 @@ test("Web Crypto plugin opens encrypted records, plans replay and resets shared 
     assert.deepEqual(review, {
       kind: "review", name: "synthetic.1pux", file_count: 1, onepassword_count: 1, apple_csv_count: 0, chrome_csv_count: 0,
       accounts: 1, vaults: 1, items: 1, archived: 1, attachments: 1,
-      new_count: 1, exact_match_count: 0, in_trash_count: 0, skipped_invalid: [], differs: [],
+      new_count: 1, exact_match_count: 0, in_trash_count: 0, skipped_invalid: [], differs: [], merge_groups: [],
     });
     const step = json("vault_one_password_import", { kind: "begin", owner, entries: [] });
     assert.equal(step.kind, "seal");
@@ -482,6 +482,70 @@ test("Web Crypto plugin opens encrypted records, plans replay and resets shared 
     json("vault_browser_session", { kind: "commit", cloud: false });
     assert.throws(
       () => json("vault_one_password_import", { kind: "begin", owner: 22, entries: storedEntries }),
+      /Choose an import file first/,
+    );
+  });
+
+  await t.test("vault_one_password_import supports opt-in complementary merge, aligned field identifiers, zero plaintext DTO, and lock clear", () => {
+    const chromeCsv = Buffer.from(
+      "name,url,username,password,note\n" +
+      ",https://web-merge.example/signin,lin@example.com,\"  web-merge-pw  \",\n",
+      "utf8",
+    );
+    const appleCsv = Buffer.from(
+      "Title,URL,Username,Password,Notes,OTPAuth\n" +
+      "Web Merge Portal,https://web-merge.example/login,lin@example.com,\"  web-merge-pw  \",\"web-merge-note\",otpauth://totp/WebMerge:lin@example.com?secret=WEBMERGESECRET\n",
+      "utf8",
+    );
+    const files = [
+      { name: "chrome.csv", archive: chromeCsv.toString("base64") },
+      { name: "apple.csv", archive: appleCsv.toString("base64") },
+    ];
+
+    const preview = json("vault_one_password_import", { kind: "preview", owner: 30, files, entries: [] });
+    assert.equal(preview.kind, "review");
+    assert.equal(preview.new_count, 2);
+    assert.deepEqual(preview.differs, []);
+    assert.equal(preview.merge_groups.length, 1);
+    assert.equal(preview.merge_groups[0].selected, false);
+    assert.equal(preview.merge_groups[0].name, "Web Merge Portal");
+    assert.equal(preview.merge_groups[0].safe_site, "web-merge.example");
+    assert.equal(preview.merge_groups[0].source_summary, "Chrome CSV + Apple CSV");
+    assert.equal(preview.merge_groups[0].row_count, 2);
+    assert.ok(preview.merge_groups[0].added_fields.includes("Notes"));
+    assert.ok(preview.merge_groups[0].added_fields.includes("Authenticator"));
+    const previewJson = JSON.stringify(preview);
+    for (const secret of ["web-merge-pw", "web-merge-note", "WEBMERGESECRET", "lin@example.com"]) {
+      assert.equal(previewJson.includes(secret), false, `merge preview DTO leaked ${secret}`);
+    }
+
+    // Bulk opt-in via select-all-merges -> primary row (Chrome, originally 3 fields) now seals 5 merged fields!
+    const selected = json("vault_one_password_import", { kind: "select-all-merges", owner: 30, selected: true });
+    assert.equal(selected.merge_groups[0].selected, true);
+
+    let step = json("vault_one_password_import", { kind: "begin", owner: 30, entries: [] });
+    assert.equal(step.kind, "seal");
+    assert.equal(step.fields, 5, "merged primary row requests identifiers for all 5 combined fields");
+    const id = identifier();
+    const sealed = json("vault_one_password_import", {
+      kind: "seal", owner: 30, id, now: 400, nonce: nonce(),
+      fields: Array.from({ length: step.fields }, () => ({ blob: identifier(), nonce: nonce() })),
+    });
+    assert.equal(sealed.blobs.length, 3, "password, notes, and authenticator are all sealed as encrypted blobs");
+    step = json("vault_one_password_import", { kind: "stored", owner: 30, success: true });
+    assert.equal(step.kind, "complete");
+    assert.equal(step.created, 1);
+    assert.equal(step.skipped, 1);
+    assert.equal(step.failed, 0);
+
+    // Verify lock invalidation clears staged merge preview.
+    json("vault_one_password_import", { kind: "preview", owner: 31, files, entries: [] });
+    wasm.lock_vault();
+    json("vault_one_password_import", { kind: "discard" });
+    invokeWasm(wasm, "unlock_vault", Buffer.concat([length, Buffer.from(vault), bootstrap, password]));
+    json("vault_browser_session", { kind: "commit", cloud: false });
+    assert.throws(
+      () => json("vault_one_password_import", { kind: "begin", owner: 31, entries: [] }),
       /Choose an import file first/,
     );
   });
