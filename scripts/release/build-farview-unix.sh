@@ -30,7 +30,8 @@ mkdir -p "$output"
 output="$(cd "$output" && pwd)"
 
 if [[ ! -x "$toolchain/out/pionc2" ]]; then
-    bash "$root/scripts/bootstrap-pion.sh" "$toolchain"
+    env -u PION_SRC -u PIONC -u PION_QBE -u PION_RT_LIB \
+        bash "$root/scripts/bootstrap-pion.sh" "$toolchain"
 fi
 export PIONC="$toolchain/out/pionc2"
 export PION_SRC="$toolchain"

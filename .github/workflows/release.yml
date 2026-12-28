@@ -27,6 +27,8 @@ env:
     ${{ github.event_name == 'push' && github.ref_type == 'tag'
         && vars.DROPPASS_RELEASE_PUBLIC_KEY_B64
         || inputs.release_public_key }}
+  DROPPASS_ED25519_PUBLIC_KEY_B64: ${{ vars.DROPPASS_ED25519_PUBLIC_KEY_B64 }}
+  PION_NATIVE_REV: 3cffac0134a2669824eec54f591eff14a90b82d2
   PION_REV: 5bb3d4d694ecf9fe916d56c6038f6d979cdd0c50
   INVAR_REV: e07f4e72775a4869ce3dbd0bfa8edf3d83f4585f
   FARVIEW_REV: b402644993246fa723f344e247218daa34a1da4b
@@ -40,6 +42,15 @@ jobs:
       unix: ${{ steps.platforms.outputs.unix }}
       macos: ${{ steps.platforms.outputs.macos }}
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        with:
+          persist-credentials: false
+      - name: Validate unified release credentials
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        env:
+          DROPPASS_ED25519_SIGNING_SEED_B64: ${{ secrets.DROPPASS_ED25519_SIGNING_SEED_B64 }}
+        run: python3 scripts/release/publish_unified.py check-credentials
       - id: platforms
         env:
           MACOS_DEVELOPER_ID_KEYCHAIN_B64_1: ${{ github.ref_type == 'tag' && secrets.MACOS_DEVELOPER_ID_KEYCHAIN_B64_1 || '' }}
@@ -347,7 +358,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - name: Prepare release signer
+      - name: Prepare release tools
         run: |
           python3 scripts/release/distribution.py release-key
           bash scripts/release/fetch-source.sh AFK-surf/pion "$PION_REV" build/pion
@@ -355,6 +366,11 @@ jobs:
           export PION_SRC="$PWD/build/pion"
           export PION_QBE="$PION_SRC/out/qbe" PION_RT_LIB="$PION_SRC/out/libpionrt.a"
           "$PION_SRC/out/pionc2" build --release scripts/release/signer -o build/release-signer
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            bash scripts/release/fetch-source.sh AFK-surf/pion-native "$PION_NATIVE_REV" build/pion-native
+            "$PION_SRC/out/pionc2" build --release build/pion-native/packages/pion_release -o build/pion-release
+            "$PION_SRC/out/pionc2" build --release scripts/release/unified-verifier -o build/droppass-unified-verifier
+          fi
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: release-assets
@@ -437,13 +453,15 @@ jobs:
           name: droppass-signed-dry-run
           path: release-assets/
           if-no-files-found: error
-      - name: Stage unsigned tag assets and signer
+      - name: Stage unsigned tag assets and release tools
         if: github.event_name == 'push' && github.ref_type == 'tag'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: droppass-prepared-tag
           path: |
             build/release-signer
+            build/pion-release
+            build/droppass-unified-verifier
             release-assets/
           retention-days: 1
           if-no-files-found: error
@@ -479,9 +497,40 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-  publish:
+  publish-unified:
     if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: sign-release
+    runs-on: ubuntu-24.04
+    environment: release
+    concurrency:
+      group: droppass-publish-unified
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: droppass-prepared-tag
+          path: prepared/
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: droppass-tag-assets
+          path: release-assets/
+      - name: Publish and verify stable feeds
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DROPPASS_ED25519_SIGNING_SEED_B64: ${{ secrets.DROPPASS_ED25519_SIGNING_SEED_B64 }}
+        run: |
+          chmod 700 prepared/build/pion-release prepared/build/droppass-unified-verifier
+          python3 scripts/release/publish_unified.py publish "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" release-assets \
+            prepared/build/pion-release prepared/build/droppass-unified-verifier
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [sign-release, publish-unified]
     runs-on: ubuntu-24.04
     environment: release
     concurrency:

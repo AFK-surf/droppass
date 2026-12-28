@@ -12,16 +12,27 @@ RELEASE_BASE = "https://github.com/AFK-surf/droppass/releases"
 INSTALL_BASE = "https://raw.githubusercontent.com/AFK-surf/droppass/main"
 
 
-def write_release_key():
-    encoded = os.environ.get("DROPPASS_RELEASE_PUBLIC_KEY_B64", "")
+def canonical_key(encoded, size, name):
     try:
         key = base64.b64decode(encoded, validate=True)
     except ValueError:
-        raise SystemExit("Invalid DROPPASS_RELEASE_PUBLIC_KEY_B64") from None
-    if len(key) != 2592 or base64.b64encode(key).decode() != encoded:
-        raise SystemExit("DROPPASS_RELEASE_PUBLIC_KEY_B64 must be a canonical ML-DSA-87 public key")
+        raise SystemExit(f"Invalid {name}") from None
+    if len(key) != size or base64.b64encode(key).decode() != encoded:
+        raise SystemExit(f"{name} must be canonical Base64 for {size} bytes")
+    return key
+
+
+def write_release_key():
+    legacy = os.environ.get("DROPPASS_RELEASE_PUBLIC_KEY_B64", "")
+    canonical_key(legacy, 2592, "DROPPASS_RELEASE_PUBLIC_KEY_B64")
+    unified = os.environ.get("DROPPASS_ED25519_PUBLIC_KEY_B64", "")
+    if unified or (os.environ.get("GITHUB_EVENT_NAME") == "push" and os.environ.get("GITHUB_REF_TYPE") == "tag"):
+        canonical_key(unified, 32, "DROPPASS_ED25519_PUBLIC_KEY_B64")
     source = Path(__file__).resolve().parents[2] / "packages/core/src/release_key.pion"
-    source.write_text(f'let RELEASE_PUBLIC_KEY_BASE64 : String = "{encoded}"\n')
+    source.write_text(
+        f'let RELEASE_PUBLIC_KEY_BASE64 : String = "{legacy}"\n'
+        f'pub let RELEASE_ED25519_PUBLIC_KEY_BASE64 : String = "{unified}"\n'
+    )
 
 
 def release_version(value):

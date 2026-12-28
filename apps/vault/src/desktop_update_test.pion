@@ -1,3 +1,6 @@
+import "base64"
+import "droppass_core" as core
+import "updater"
 import "crypto"
 import "droppass_local_ipc" as ipc
 import "fetch"
@@ -68,4 +71,152 @@ test "Desktop update verifies the asset digest before publishing the download" (
   })
   tcp_close(world, listener)
   stop.close()
+}
+
+fn unified_fixture(seed : Bytes, target : String, channel : String, file : String, extras : Array[(String, json::JsonValue)],
+  tampered~ : Bool = false,
+) -> String {
+  let fields : Array[(String, json::JsonValue)] = [
+    ("kind", .JStr(target)), ("channel", .JStr(channel)), ("version", .JStr("0.1.10")),
+    ("build", .JInt(1010L)), ("file", .JStr(file)), ("size", .JInt(10L)),
+    ("sha256", .JStr(crypto::sha256_hex("0123456789".to_bytes()))),
+  ]
+  for field in extras { fields.push(field) }
+  guard updater::sign_canonical_payload(seed, updater::json_obj(fields)) is Ok(signed) else {
+    panic("Cannot sign unified fixture")
+  }
+  let signature = if tampered { base64::encode(Bytes::new(64)) } else { signed.signature_b64 }
+  json::stringify(updater::json_obj([
+    ("file", .JStr(file)),
+    ("signed", updater::json_obj([
+      ("key", .JStr(signed.key_id)), ("release", .JStr(signed.release_b64)), ("signature", .JStr(signature)),
+    ])),
+  ]))
+}
+
+fn serve_update_fixture(world : World, listener : Int, route : String, status : Int, body : ImmBytes,
+  user_agent~ : String = "",
+) -> Unit {
+  let poller = match net::poller_new(world) { Ok(value) => value; Err(error) => panic(error) }
+  debug_assert(net::poller_add(world, poller, listener, net::EV_READ), "watch the update fixture")
+  let deadline = clock_monotonic_us() + E2E_BUDGET_MS.to_int64() * 1000L
+  if !codex_callback_wait(world, poller, deadline, -1) { panic("missing update request") }
+  let _ = net::poller_del(world, poller, listener)
+  guard net::tcp_accept_nb_result(world, listener) is .Accepted(client) else { panic("missing update connection") }
+  debug_assert(net::poller_add(world, poller, client, net::EV_READ), "watch the accepted update connection")
+  let input = StringBuilder::new()
+  while !input.to_string().contains("\r\n\r\n") {
+    let remaining = http::MAX_MESSAGE_BYTES - input.length()
+    if remaining <= 0 || !codex_callback_wait(world, poller, deadline, -1) {
+      panic("incomplete update request")
+    }
+    match net::tcp_read_nb_result(world, client, input, remaining) {
+      .Bytes(_) | .WouldBlock => ()
+      _ => panic("update connection closed before sending request headers"),
+    }
+  }
+  net::poller_close(world, poller)
+  let request = input.to_string()
+  let header = "HTTP/1.1 " + status.to_string() + " Fixture\r\nContent-Length: " + body.length().to_string() +
+    "\r\nConnection: close\r\n\r\n"
+  let _ = net::tcp_write_bytes_nb_result(world, client, header.to_bytes().concat(body.to_bytes()), 0)
+  tcp_close(world, client)
+  debug_assert(request.starts_with("GET " + route + " HTTP/1.1\r\n"), "unexpected update request line: " + request.split("\r\n")[0])
+  if user_agent != "" {
+    debug_assert(request.contains("\r\nUser-Agent: " + user_agent + "\r\n"), "send an explicit desktop User-Agent")
+  }
+}
+
+test "Unified desktop update accepts only authenticated stable target assets and does not downgrade on HTTP 200" (world : World) {
+  let seed = "01234567890123456789012345678901".to_bytes()
+  guard crypto::ed25519_public_key(seed) is Ok(key) &&
+    crypto::ed25519_public_key(Bytes::new(32)) is Ok(other) else { panic("fixture key") }
+  let public_key = base64::encode(key)
+  let other_key = base64::encode(other)
+  let filename = "linux-x64-1010-fixture.tar.gz"
+  let valid = unified_fixture(seed, "linux-x64", "stable", filename, [])
+  let delta = updater::json_obj([
+    ("from_build", .JInt(1009L)), ("from_version", .JStr("0.1.9")),
+    ("file", .JStr("patch.bin")), ("size", .JInt(1L)),
+    ("sha256", .JStr(crypto::sha256_hex("x".to_bytes()))),
+  ])
+  let rejects : Array[(String, String)] = [
+    (unified_fixture(seed, "linux-x64", "stable", filename, [], tampered=true), public_key),
+    (valid, other_key),
+    (unified_fixture(seed, "windows-x64", "stable", filename, []), public_key),
+    (unified_fixture(seed, "linux-x64", "beta", filename, []), public_key),
+    (unified_fixture(seed, "linux-x64", "stable", "../" + filename, []), public_key),
+    (unified_fixture(seed, "linux-x64", "stable", "linux-x64-1009-fixture.tar.gz", []), public_key),
+    (unified_fixture(seed, "linux-x64", "stable", filename, [("deltas", .JArr([delta]))]), public_key),
+    (unified_fixture(seed, "linux-x64", "stable", filename, [("revoked_builds", .JArr([.JInt(1010L)]))]), public_key),
+    (valid.replace("\"file\":\"" + filename + "\"", "\"file\":\"different.tar.gz\""), public_key),
+  ]
+  let route = "/download/latest-stable/latest-linux-x64.json"
+  let listener = tcp_listen(world, "127.0.0.1", 0)
+  let base = "http://127.0.0.1:" + tcp_local_port(world, listener).to_string()
+  let valid_body = valid.to_bytes().to_imm()
+  let bodies : Array[ImmBytes] = []
+  for fixture in rejects { bodies.push(fixture.0.to_bytes().to_imm()) }
+  let rejected_bodies = bodies.to_imm()
+  let unexpected_fallback = fn() -> Result[Option[DesktopUpdate], String] { panic("incorrect legacy fallback") }
+  scope(world, fn(tasks : Scope) -> Unit {
+    spawn(tasks, fn() -> Unit {
+      serve_update_fixture(world, listener, route, 200, valid_body, user_agent="droppass-desktop/0.1.9")
+      serve_update_fixture(world, listener, route, 200, valid_body, user_agent="droppass-desktop/0.1.10")
+      for body in rejected_bodies {
+        serve_update_fixture(world, listener, route, 200, body, user_agent="droppass-desktop/0.1.9")
+      }
+      serve_update_fixture(world, listener, route, 503, valid_body, user_agent="droppass-desktop/0.1.9")
+    })
+    let update = check_desktop_update(world, (0L, 1L, 9L), base, "linux", public_key, unexpected_fallback, allow_http=true)
+    guard update is Ok(Some(asset)) else { panic("valid unified update was not offered") }
+    debug_assert(asset.download_url == base + "/download/latest-stable/" + filename, "choose the stable asset URL")
+    debug_assert(check_desktop_update(world, (0L, 1L, 10L), base, "linux", public_key, unexpected_fallback,
+      allow_http=true) is Ok(None), "same version is not an update")
+    for fixture in rejects {
+      let rejection = check_desktop_update(world, (0L, 1L, 9L), base, "linux", fixture.1,
+        unexpected_fallback, allow_http=true)
+      debug_assert(rejection.is_err(), "reject the invalid stable response")
+    }
+    debug_assert(check_desktop_update(world, (0L, 1L, 9L), base, "linux", public_key, unexpected_fallback,
+      allow_http=true).is_err(), "a server error is not a legacy fallback")
+  })
+  tcp_close(world, listener)
+}
+
+test "Unified desktop update uses the ML-DSA legacy feed only for an unconfigured key or HTTP 404" (world : World) {
+  let seed = "01234567890123456789012345678901".to_bytes()
+  guard crypto::ed25519_public_key(seed) is Ok(ed25519) else { panic("fixture key") }
+  let name = "droppass-desktop-linux-x64.tar.gz"
+  let digest = crypto::sha256_hex("0123456789".to_bytes())
+  let manifest = ("{\"version\":\"0.1.10\",\"platforms\":{\"linux-x64\":{\"file\":\"" +
+    name + "\",\"sha256\":\"" + digest + "\",\"size\":10}}}").to_bytes()
+  guard core::sign_dry_run_manifest(manifest, seed, Bytes::new(32)) is Ok((public, signature)) else {
+    panic("Cannot sign ML-DSA fixture")
+  }
+  let body = manifest.to_imm()
+  let signature = signature.to_imm()
+  let listener = tcp_listen(world, "127.0.0.1", 0)
+  let base = "http://127.0.0.1:" + tcp_local_port(world, listener).to_string()
+  let installed = (0L, 1L, 9L)
+  scope(world, fn(tasks : Scope) -> Unit {
+    spawn(tasks, fn() -> Unit {
+      serve_update_fixture(world, listener, "/download/latest-stable/latest-linux-x64.json", 404, "".to_bytes().to_imm(),
+        user_agent="droppass-desktop/0.1.9")
+      for _ in 0..<2 {
+        serve_update_fixture(world, listener, "/latest/download/latest.json", 200, body)
+        serve_update_fixture(world, listener, "/latest/download/latest.json.sig", 200, signature)
+      }
+    })
+    let legacy = fn() {
+      check_legacy_desktop_update(world, installed, base, "linux", allow_http=true,
+        verify=fn(manifest, signed) { core::verify_release_signature(manifest, signed, public) })
+    }
+    for key in [base64::encode(ed25519), ""] {
+      let result = check_desktop_update(world, installed, base, "linux", key, legacy, allow_http=true)
+      guard result is Ok(Some(asset)) else { panic("legacy update was not offered") }
+      debug_assert(asset.download_url == base + "/download/v0.1.10/" + name, "preserve the legacy archive URL")
+    }
+  })
+  tcp_close(world, listener)
 }
