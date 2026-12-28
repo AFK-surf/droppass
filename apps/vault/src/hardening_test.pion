@@ -145,9 +145,8 @@ test "hardening discard only unauthentic remote packets from the current unlocke
   let (id, seed) = match vault_signing_identity(world) { Ok(pair) => pair; Err(error) => panic(error) }
   let vault = match create_vault(world, root, id, seed, "fixture") { Ok(value) => value; Err(error) => panic(error) }
   let answers : Mutex[service::ApprovalInbox[DecisionMailbox]] = Mutex::new(service::ApprovalInbox::new())
-  let runtime : service::VaultSession[UnlockedVault] = service::VaultSession::new()
   let state = Mutex::new(Session::{ answers, catalog: VaultCatalog::{ active: "", vaults: [] },
-    settings: desktop_defaults(), runtime, access: [], capture: None,
+    settings: desktop_defaults(), runtime: service::VaultSession::new(), access: [], capture: None,
     capture_generation: 0L, capture_cancel: -1, pending_import: None, leases: Map::new(), lease_changes: false })
   let (worker, raw) : (ui::Worker[AppCommand, AppEvent], ui::WorkerCtx[AppCommand, AppEvent]) = ui::Worker::pair()
   let events = AppEvents::{ ctx: raw, notify: None }
@@ -163,7 +162,7 @@ test "hardening discard only unauthentic remote packets from the current unlocke
         return Err("offline")
       }
       debug_assert(method == "GET", "no reply to forged ciphertext")
-      Ok(.JObj([json::field("expires", .JInt(unix_seconds() + 120L)), json::field("packet", .JStr("AAAA"))]))
+      Ok(.JObj([json::field("expires", .JInt(unsafe { unix_seconds() } + 120L)), json::field("packet", .JStr("AAAA"))]))
     })
   }
   debug_assert(run(0L, root) is Err("Vault is locked") && deletes.length() == 0, "locked")

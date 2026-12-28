@@ -6,42 +6,48 @@ extern "C" fn c_sql_prepare(db : Ptr, sql : Ptr) -> Ptr = "droppass_sqlite_prepa
 extern "C" fn c_sql_finalize(st : Ptr) -> Int = "sqlite3_finalize"
 extern "C" fn c_sql_text(st : Ptr, index : Int, data : Ptr, size : Int) -> Int = "droppass_sqlite_text"
 extern "C" fn c_sql_blob(st : Ptr, index : Int, data : Ptr, size : Int) -> Int = "droppass_sqlite_blob"
-extern "C" fn c_sql_step(st : Ptr) -> Int = "droppass_sqlite_step"
+extern "C" fn c_sql_step_raw(st : Ptr) -> Int = "droppass_sqlite_step"
 extern "C" fn c_sql_value(st : Ptr, col : Int) -> Ptr = "sqlite3_column_blob"
 extern "C" fn c_sql_size(st : Ptr, col : Int) -> Int = "sqlite3_column_bytes"
 extern "C" fn c_sql_error(db : Ptr) -> Ptr = "sqlite3_errmsg"
 
+// These handles are borrowed only for the duration of with_db and statement.
+struct Database { priv raw : Ptr }
+struct Statement { priv raw : Ptr }
+
+fn step_statement(st : Statement) -> Int { unsafe { c_sql_step_raw(st.raw) } }
+
 fn open_db(world : World, dir : String) -> Result[Ptr, String] {
   let root = match fs::canonicalize(world, dir) { Ok(root) => root; Err(error) => return Err(error.message) }
   let path = root + "/vault.sqlite3"
-  let db = c_sql_open(str_data_ptr(path))
+  let db = unsafe { c_sql_open(str_data_ptr(path)) }
   if ptr_is_null(db) { Err("Could not open the vault database") } else { Ok(db) }
 }
 
-fn db_error(db : Ptr) -> String { "Vault storage: " + cstr_to_str(c_sql_error(db)) }
+fn db_error(db : Database) -> String { "Vault storage: " + unsafe { cstr_to_str(c_sql_error(db.raw)) } }
 
-fn statement[T](db : Ptr, sql : String, run : (Ptr) -> Result[T, String]) -> Result[T, String] {
-  let st = c_sql_prepare(db, str_data_ptr(sql))
+fn statement[T](db : Database, sql : String, run : (Statement) -> Result[T, String]) -> Result[T, String] {
+  let st = unsafe { c_sql_prepare(db.raw, str_data_ptr(sql)) }
   if ptr_is_null(st) { return Err(db_error(db)) }
-  let result = run(st)
-  let _ = c_sql_finalize(st)
+  let result = run(Statement::{ raw: st })
+  let _ = unsafe { c_sql_finalize(st) }
   result
 }
 
-fn control(db : Ptr, sql : String) -> Result[Unit, String] {
-  statement(db, sql, fn(st : Ptr) -> Result[Unit, String] {
-    if c_sql_step(st) == 0 { Ok(()) } else { Err(db_error(db)) }
+fn control(db : Database, sql : String) -> Result[Unit, String] {
+  statement(db, sql, fn(st : Statement) -> Result[Unit, String] {
+    if step_statement(st) == 0 { Ok(()) } else { Err(db_error(db)) }
   })
 }
 
-fn with_db[T](world : World, dir : String, run : (Ptr) -> Result[T, String]) -> Result[T, String] {
+fn with_db[T](world : World, dir : String, run : (Database) -> Result[T, String]) -> Result[T, String] {
   let db = open_db(world, dir)?
-  let result = run(db)
-  release_db(db)
+  let result = run(Database::{ raw: db })
+  unsafe { release_db(db) }
   result
 }
 
-fn transaction[T](db : Ptr, run : () -> Result[T, String]) -> Result[T, String] {
+fn transaction[T](db : Database, run : () -> Result[T, String]) -> Result[T, String] {
   control(db, "BEGIN IMMEDIATE")?
   match run() {
     Ok(value) => {
@@ -60,19 +66,19 @@ fn transaction[T](db : Ptr, run : () -> Result[T, String]) -> Result[T, String] 
   }
 }
 
-fn bind_text(st : Ptr, index : Int, value : String) -> Bool {
-  c_sql_text(st, index, str_data_ptr(value), value.to_bytes().length()) != 0
+fn bind_text(st : Statement, index : Int, value : String) -> Bool {
+  unsafe { c_sql_text(st.raw, index, str_data_ptr(value), value.to_bytes().length()) } != 0
 }
 
-fn record_value(st : Ptr, column : Int) -> Bytes {
-  let data = c_sql_value(st, column)
-  bytes_from_ptr(data, c_sql_size(st, column))
+fn record_value(st : Statement, column : Int) -> Bytes {
+  let data = unsafe { c_sql_value(st.raw, column) }
+  unsafe { bytes_from_ptr(data, c_sql_size(st.raw, column)) }
 }
 
-fn read_record(db : Ptr, collection : String, id : String) -> Result[Option[Bytes], String] {
-  statement(db, "SELECT value FROM records WHERE collection = ? AND id = ?", fn(st : Ptr) -> Result[Option[Bytes], String] {
+fn read_record(db : Database, collection : String, id : String) -> Result[Option[Bytes], String] {
+  statement(db, "SELECT value FROM records WHERE collection = ? AND id = ?", fn(st : Statement) -> Result[Option[Bytes], String] {
     if !bind_text(st, 1, collection) || !bind_text(st, 2, id) { return Err(db_error(db)) }
-    match c_sql_step(st) {
+    match step_statement(st) {
       1 => Ok(Some(record_value(st, 0)))
       0 => Ok(None)
       _ => Err(db_error(db))
@@ -80,12 +86,12 @@ fn read_record(db : Ptr, collection : String, id : String) -> Result[Option[Byte
   })
 }
 
-fn all_records(db : Ptr, collection : String) -> Result[Array[(String, Bytes)], String] {
-  statement(db, "SELECT id, value FROM records WHERE collection = ? ORDER BY id", fn(st : Ptr) -> Result[Array[(String, Bytes)], String] {
+fn all_records(db : Database, collection : String) -> Result[Array[(String, Bytes)], String] {
+  statement(db, "SELECT id, value FROM records WHERE collection = ? ORDER BY id", fn(st : Statement) -> Result[Array[(String, Bytes)], String] {
     if !bind_text(st, 1, collection) { return Err(db_error(db)) }
     let mut result : Array[(String, Bytes)] = []
     while true {
-      match c_sql_step(st) {
+      match step_statement(st) {
         1 => result.push((record_value(st, 0).to_string(), record_value(st, 1)))
         0 => return Ok(result)
         _ => return Err(db_error(db))
@@ -95,47 +101,47 @@ fn all_records(db : Ptr, collection : String) -> Result[Array[(String, Bytes)], 
   })
 }
 
-fn insert_record(db : Ptr, collection : String, id : String, value : Bytes) -> Result[Unit, String] {
+fn insert_record(db : Database, collection : String, id : String, value : Bytes) -> Result[Unit, String] {
   write_record(db, "INSERT INTO records(collection, id, value) VALUES (?, ?, ?)", collection, id, value)
 }
 
-fn replace_record(db : Ptr, collection : String, id : String, value : Bytes) -> Result[Unit, String] {
+fn replace_record(db : Database, collection : String, id : String, value : Bytes) -> Result[Unit, String] {
   write_record(db, "INSERT INTO records(collection, id, value) VALUES (?, ?, ?) ON CONFLICT(collection,id) DO UPDATE SET value=excluded.value", collection, id, value)
 }
 
-fn write_record(db : Ptr, sql : String, collection : String, id : String, value : Bytes) -> Result[Unit, String] {
-  statement(db, sql, fn(st : Ptr) -> Result[Unit, String] {
+fn write_record(db : Database, sql : String, collection : String, id : String, value : Bytes) -> Result[Unit, String] {
+  statement(db, sql, fn(st : Statement) -> Result[Unit, String] {
     if !bind_text(st, 1, collection) || !bind_text(st, 2, id) ||
-    c_sql_blob(st, 3, bytes_data_ptr(value), value.length()) == 0 {
+    unsafe { c_sql_blob(st.raw, 3, bytes_data_ptr(value), value.length()) } == 0 {
       return Err(db_error(db))
     }
-    if c_sql_step(st) != 0 { Err(db_error(db)) } else { Ok(()) }
+    if step_statement(st) != 0 { Err(db_error(db)) } else { Ok(()) }
   })
 }
 
-fn remove_record(db : Ptr, collection : String, id : String) -> Result[Unit, String] {
-  statement(db, "DELETE FROM records WHERE collection = ? AND id = ?", fn(st : Ptr) -> Result[Unit, String] {
+fn remove_record(db : Database, collection : String, id : String) -> Result[Unit, String] {
+  statement(db, "DELETE FROM records WHERE collection = ? AND id = ?", fn(st : Statement) -> Result[Unit, String] {
     if !bind_text(st, 1, collection) || !bind_text(st, 2, id) { return Err(db_error(db)) }
-    if c_sql_step(st) != 0 { Err(db_error(db)) } else { Ok(()) }
+    if step_statement(st) != 0 { Err(db_error(db)) } else { Ok(()) }
   })
 }
 
 
 extern "C" fn c_sql_import_blob(db : Ptr, id : Ptr, id_size : Int, path : Ptr, length : Int64) -> Int = "droppass_sqlite_import_blob"
 
-fn import_encrypted_blob(db : Ptr, id : String, path : String, size : Int64) -> Result[Unit, String] {
-  if c_sql_import_blob(db, str_data_ptr(id), id.length(), str_data_ptr(path), size) == 0 {
+fn import_encrypted_blob(db : Database, id : String, path : String, size : Int64) -> Result[Unit, String] {
+  if unsafe { c_sql_import_blob(db.raw, str_data_ptr(id), id.length(), str_data_ptr(path), size) } == 0 {
     return Err("Could not import the encrypted blob into SQLite")
   }
   remove_record(db, "blobs", id)
 }
 
-fn read_encrypted_blob(db : Ptr, id : String) -> Result[Option[Bytes], String] {
+fn read_encrypted_blob(db : Database, id : String) -> Result[Option[Bytes], String] {
   let local = read_record(db, "blobs", id)?
   if local.is_some() { return Ok(local) }
-  statement(db, "SELECT value FROM streamed_blobs WHERE id = ?", fn(row : Ptr) -> Result[Option[Bytes], String] {
+  statement(db, "SELECT value FROM streamed_blobs WHERE id = ?", fn(row : Statement) -> Result[Option[Bytes], String] {
     if !bind_text(row, 1, id) { return Err(db_error(db)) }
-    match c_sql_step(row) {
+    match step_statement(row) {
       1 => Ok(Some(record_value(row, 0)))
       0 => Ok(None)
       _ => Err(db_error(db))
@@ -143,10 +149,10 @@ fn read_encrypted_blob(db : Ptr, id : String) -> Result[Option[Bytes], String] {
   })
 }
 
-fn remove_encrypted_blob(db : Ptr, id : String) -> Result[Unit, String] {
+fn remove_encrypted_blob(db : Database, id : String) -> Result[Unit, String] {
   remove_record(db, "blobs", id)?
-  statement(db, "DELETE FROM streamed_blobs WHERE id = ?", fn(row : Ptr) -> Result[Unit, String] {
-    if !bind_text(row, 1, id) || c_sql_step(row) != 0 { return Err(db_error(db)) }
+  statement(db, "DELETE FROM streamed_blobs WHERE id = ?", fn(row : Statement) -> Result[Unit, String] {
+    if !bind_text(row, 1, id) || step_statement(row) != 0 { return Err(db_error(db)) }
     Ok(())
   })
 }

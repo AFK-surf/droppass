@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
-  PION_REV: 3ce68b25c38f0c548c39889f92d0801c31f6e098
+  PION_REV: 5bb3d4d694ecf9fe916d56c6038f6d979cdd0c50
 
 jobs:
   ci:
@@ -34,8 +34,17 @@ jobs:
         run: |
           echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Fetch prebuilt Pion
+        id: prebuilt
+        uses: AFK-surf/pion/.github/actions/setup-pion@5bb3d4d694ecf9fe916d56c6038f6d979cdd0c50
+        with:
+          mode: fetch
+          pion-rev: ${{ env.PION_REV }}
+          toolchain-sha256: 428a9840bd0be0da00f9d91b01571ea7d76672285c750c90d9474373797262f5
+          self-test: version
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         id: pion
+        if: steps.prebuilt.outputs.toolchain-hit != 'true'
         with:
           path: |
             .pion/out
@@ -43,14 +52,14 @@ jobs:
             .pion/runtime/pion_rt.h
           key: pion-stdlib-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-${{ hashFiles('scripts/bootstrap-pion.sh') }}
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        if: steps.pion.outputs.cache-hit != 'true'
+        if: steps.prebuilt.outputs.toolchain-hit != 'true' && steps.pion.outputs.cache-hit != 'true'
         with:
           repository: AFK-surf/pion
           ref: ${{ env.PION_REV }}
           path: .pion
           persist-credentials: false
       - name: Bootstrap Pion
-        if: steps.pion.outputs.cache-hit != 'true'
+        if: steps.prebuilt.outputs.toolchain-hit != 'true' && steps.pion.outputs.cache-hit != 'true'
         run: bash scripts/bootstrap-pion.sh .pion
       # Pull requests restore the CAS only; main pushes save it (cache/save below), so a pull
       # request never evicts the default branch's entry.
@@ -63,15 +72,21 @@ jobs:
           key: pion-cas-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-${{ hashFiles('pion.lock', '**/pion.toml', '**/*.pion', '**/*.c') }}
           restore-keys: pion-cas-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-
       - name: Check constants register and configure Pion
+        env:
+          PREBUILT_PIONC: ${{ steps.prebuilt.outputs.pionc }}
         run: |
           python3 scripts/check-constants.py
           {
             echo "PION_CACHE_DIR=$RUNNER_TEMP/droppass-pion-cas"
             echo "PION_GIT_CACHE_DIR=$HOME/.cache/pion/git"
-            echo "PION_SRC=$PWD/.pion"
-            echo "PION_QBE=$PWD/.pion/out/qbe"
-            echo "PION_RT_LIB=$PWD/.pion/out/libpionrt.a"
-            echo "PIONC=$PWD/.pion/out/pionc2"
+            if [ -n "$PREBUILT_PIONC" ]; then
+              echo "PIONC=$PREBUILT_PIONC"
+            else
+              echo "PION_SRC=$PWD/.pion"
+              echo "PION_QBE=$PWD/.pion/out/qbe"
+              echo "PION_RT_LIB=$PWD/.pion/out/libpionrt.a"
+              echo "PIONC=$PWD/.pion/out/pionc2"
+            fi
           } >> "$GITHUB_ENV"
       - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1
         with:

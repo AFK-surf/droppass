@@ -9,7 +9,7 @@ let LEASE_OUTBOX : String = "lease_outbox"
 let LEASE_RETRY_MIN_MS : Int64 = 5000L
 let LEASE_RETRY_MAX_MS : Int64 = 300000L
 
-fn queue_lease_ops(db : Ptr, ops : Array[vault_service::LeaseOp]) -> Result[Unit, String] {
+fn queue_lease_ops(db : Database, ops : Array[vault_service::LeaseOp]) -> Result[Unit, String] {
   for op in ops {
     replace_record(db, LEASE_OUTBOX, vault_service::lease_op_id(op), encode(vault_service::lease_op_value(op))?)?
   }
@@ -17,7 +17,7 @@ fn queue_lease_ops(db : Ptr, ops : Array[vault_service::LeaseOp]) -> Result[Unit
 }
 
 fn queue_lease_deletion(world : World, dir : String, lease : String) -> Result[Unit, String] {
-  with_db(world, dir, fn(db : Ptr) -> Result[Unit, String] { queue_lease_ops(db, [.Delete(lease)]) })
+  with_db(world, dir, fn(db : Database) -> Result[Unit, String] { queue_lease_ops(db, [.Delete(lease)]) })
 }
 
 fn lease_request(op : vault_service::LeaseOp) -> (String, Option[json::JsonValue]) {
@@ -30,6 +30,19 @@ fn lease_request(op : vault_service::LeaseOp) -> (String, Option[json::JsonValue
   }
 }
 
+fn read_lease_outbox(world : World, dir : String) -> Result[Array[(String, Bytes)], String] {
+  with_db(world, dir, fn(db : Database) { all_records(db, LEASE_OUTBOX) })
+}
+
+fn remove_delivered_lease(world : World, dir : String, id : String, raw : Bytes) -> Result[Unit, String] {
+  with_db(world, dir, fn(db : Database) -> Result[Unit, String] {
+    match read_record(db, LEASE_OUTBOX, id)? {
+      Some(current) if current == raw => remove_record(db, LEASE_OUTBOX, id)
+      _ => Ok(()),
+    }
+  })
+}
+
 // Sends queued lease changes outside the session lock. Each change is sent
 // even when an earlier one failed, and leaves the queue only once the
 // service settles it and no newer change for the same lease replaced it
@@ -37,7 +50,7 @@ fn lease_request(op : vault_service::LeaseOp) -> (String, Option[json::JsonValue
 fn flush_lease_outbox(world : World, state : Mutex[Session], target : ActiveSync) -> Result[Unit, String] {
   let pending = state.with_lock(fn(session : Session) -> Result[Array[(String, Bytes)], String] {
     let _ = sync_epoch(session, target)?
-    with_db(world, target.dir, fn(db : Ptr) { all_records(db, LEASE_OUTBOX) })
+    read_lease_outbox(world, target.dir)
   })?
   let mut first : Option[String] = None
   for row in pending {
@@ -61,12 +74,7 @@ fn flush_lease_outbox(world : World, state : Mutex[Session], target : ActiveSync
     }
     if delivered {
       let removed = state.with_lock(fn(session : Session) -> Result[Unit, String] {
-        with_db(world, target.dir, fn(db : Ptr) -> Result[Unit, String] {
-          match read_record(db, LEASE_OUTBOX, id)? {
-            Some(current) if current == raw => remove_record(db, LEASE_OUTBOX, id)
-            _ => Ok(()),
-          }
-        })
+        remove_delivered_lease(world, target.dir, id, raw)
       })
       if removed is Err(error) && first.is_none() { first = Some(error) }
     }
@@ -150,7 +158,7 @@ fn lease_still_current(world : World, dir : String, candidate : LeaseCandidate) 
 }
 
 fn stored_item_record(world : World, dir : String, item : String) -> Result[Option[ImmBytes], String] {
-  with_db(world, dir, fn(db : Ptr) -> Result[Option[ImmBytes], String] {
+  with_db(world, dir, fn(db : Database) -> Result[Option[ImmBytes], String] {
     match read_record(db, "entries", item)? { Some(bytes) => Ok(Some(bytes.to_imm())); None => Ok(None) }
   })
 }

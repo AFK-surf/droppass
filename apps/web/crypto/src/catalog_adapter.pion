@@ -104,8 +104,8 @@ fn browser_vault_entry(id : String, name : String, idle : Int) -> json::JsonValu
 }
 
 pub extern "C" fn vault_browser_catalog(input : Ptr, size : Int) -> Ptr = "vault_browser_catalog" {
-  let body = bytes_from_ptr(input, size).to_string()
-  free_input(input, size)
+  let body = unsafe { bytes_from_ptr(input, size) }.to_string()
+  unsafe { free_input(input, size) }
   guard json::parse(body) is Ok(request) else { return response(Err("Invalid browser vault catalog")) }
   response(browser_catalog_plan(request))
 }

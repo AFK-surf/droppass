@@ -391,7 +391,7 @@ fn open_replacement_vault(
 }
 
 fn native_import_snapshot(world : World, dir : String) -> Result[Map[String, String], String] {
-  with_db(world, dir, fn(db : Ptr) -> Result[Map[String, String], String] {
+  with_db(world, dir, fn(db : Database) -> Result[Map[String, String], String] {
     let digests : Map[String, String] = Map::new()
     for record in all_records(db, "entries")? {
       digests.set(record.0, crypto::sha256_hex(record.1))
@@ -403,7 +403,7 @@ fn native_import_snapshot(world : World, dir : String) -> Result[Map[String, Str
 fn load_native_import_candidates(
   world : World, dir : String, vault : UnlockedVault, items : Array[vault_service::ImportedItem],
 ) -> Result[(vault_service::ImportSnapshot, vault_service::ImportExistingCandidates), String] {
-  with_db(world, dir, fn(db : Ptr) -> Result[(vault_service::ImportSnapshot, vault_service::ImportExistingCandidates), String] {
+  with_db(world, dir, fn(db : Database) -> Result[(vault_service::ImportSnapshot, vault_service::ImportExistingCandidates), String] {
     let digests : Map[String, String] = Map::new()
     let entries : Array[core::SecretEntry] = []
     for record in all_records(db, "entries")? {
@@ -524,7 +524,7 @@ fn apply_native_import(
   let plan = pending.plan
   let selected = pending.selected_recovery
   let selected_merges = pending.selected_merges
-  let (created, skipped, failed, first) = with_db(world, dir, fn(db : Ptr) -> Result[(Int, Int, Int, String), String] {
+  let (created, skipped, failed, first) = with_db(world, dir, fn(db : Database) -> Result[(Int, Int, Int, String), String] {
     transaction(db, fn() -> Result[(Int, Int, Int, String), String] {
       let mut created = 0
       let mut skipped = 0
@@ -659,7 +659,7 @@ fn apply_command(
     .RevokeAgent(agent) => change_grants(world, root, session, emit, .RevokeAgent(agent))?
     .RevokeGrant(id) => change_grants(world, root, session, emit, .RevokeGrant(id))?
     .ExpireGrant(id, choice) => {
-      let now = unix_seconds()
+      let now = unsafe { unix_seconds() }
       if now < 0L { return Err("Could not read the system clock") }
       let deadline = vault_service::approval_expiry_choice(now, choice)?
       change_grants(world, root, session, emit, .SetExpiry(id, deadline))?
@@ -812,7 +812,7 @@ fn change_grants(
 ) -> Result[Unit, String] {
   let vault = match session.runtime.current { Some(vault) => vault; None => return Err("Vault locked") }
   let dir = active_directory(root, session)?
-  let now = unix_seconds()
+  let now = unsafe { unix_seconds() }
   if now < 0L { return Err("Could not read the system clock") }
   let kept = commit_grants(world, dir, vault, session, vault_service::edit_grants(session.access, change), now)?
   emit(.Agents(summarize_agents(kept)))
@@ -909,7 +909,7 @@ fn begin_request(
     [item]
   } else { list_items(world, dir, vault)? }
   session.runtime.touch(clock_monotonic_us())
-  let now = unix_seconds()
+  let now = unsafe { unix_seconds() }
   if now < 0L { return Err("Could not read the system clock") }
   let browse : Option[core::MetadataQuery] = match request.operation { .MetadataList(query) => Some(query); _ => None }
   if browse is Some(query) {
@@ -1010,7 +1010,7 @@ fn complete_request(
   if approval.browse is Some(query) {
     let entries = list_items(world, dir, vault)?
     let pending = approval.pending
-    let now = unix_seconds()
+    let now = unsafe { unix_seconds() }
     if now < 0L { return Err("Could not read the system clock") }
     let grants : Array[core::AuthorizationRecord] = []
     for record in session.access { grants.push(record) }
@@ -1032,7 +1032,7 @@ fn complete_request(
   let granted = vault_service::validate_approval_selection(entries, allowed_ids.to_imm(), approval.pending.requested,
     fields, approval.pending.selection, selected)?
   let result = read_approved(world, dir, vault, granted[0], fields)?
-  let now = unix_seconds()
+  let now = unsafe { unix_seconds() }
   if now < 0L { return Err("Could not read the system clock") }
   let mut grants : Array[core::AuthorizationRecord] = []
   for current in session.access { grants.push(current) }

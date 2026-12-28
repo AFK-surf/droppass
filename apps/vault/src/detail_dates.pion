@@ -20,11 +20,11 @@ fn date_seconds(value : String) -> Option[Int64] {
 
 fn local_date(timestamp : Int64, mode : Int) -> String {
   let capacity = 64
-  let buffer = ptr_alloc(capacity as Int64)
-  let result = if format_local_date(timestamp, mode, buffer, capacity) != 0 {
-    cstr_to_str(buffer)
+  let buffer = unsafe { ptr_alloc(capacity as Int64) }
+  let result = if unsafe { format_local_date(timestamp, mode, buffer, capacity) } != 0 {
+    unsafe { cstr_to_str(buffer) }
   } else { "" }
-  ptr_free(buffer)
+  unsafe { ptr_free(buffer) }
   result
 }
 
@@ -48,7 +48,8 @@ pub struct VaultViewRuntime {
 
 fn desktop_view_runtime() -> VaultViewRuntime {
   VaultViewRuntime::{
-    now_seconds: unix_seconds, now_milliseconds: unix_milliseconds,
+    now_seconds: fn() { unsafe { unix_seconds() } },
+    now_milliseconds: fn() { unsafe { unix_milliseconds() } },
     absolute_date: fn(timestamp, year) { local_date(timestamp, if year { 1 } else { 0 }) },
     month_day: fn(timestamp) { local_date(timestamp, 2) },
     embedded_browser_auth: true, native_oauth_callback: true,

@@ -240,7 +240,7 @@ fn browser_lease(
   }
 }
 
-fn approval_command(input : Ptr, size : Int, reply : Bool) -> Ptr {
+unsafe fn approval_command(input : Ptr, size : Int, reply : Bool) -> Ptr {
   let body = bytes_from_ptr(input, size).to_string()
   free_input(input, size)
   let request = match json::parse(body) { Ok(value) => value; Err(_) => return response(Err("Invalid approval request")) }
@@ -255,11 +255,11 @@ fn approval_command(input : Ptr, size : Int, reply : Bool) -> Ptr {
 }
 
 pub extern "C" fn open_approval(input : Ptr, size : Int) -> Ptr = "open_approval" {
-  approval_command(input, size, false)
+  unsafe { approval_command(input, size, false) }
 }
 
 pub extern "C" fn answer_approval(input : Ptr, size : Int) -> Ptr = "answer_approval" {
-  approval_command(input, size, true)
+  unsafe { approval_command(input, size, true) }
 }
 
 test "hardening metadata preview" {
