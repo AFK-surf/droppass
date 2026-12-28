@@ -40,7 +40,7 @@ pub fn private_data_dir(world : World) -> Result[String, String] {
 }
 
 pub fn ensure_private_dir(world : World, path : String) -> Result[String, String] {
-  if c_private_dir(str_data_ptr(path), path.to_bytes().length()) != 0 {
+  if unsafe { c_private_dir(str_data_ptr(path), path.to_bytes().length()) } != 0 {
     return Err("Could not open the private Droppass directory: " + path)
   }
   match fs::canonicalize(world, path) {
@@ -51,12 +51,12 @@ pub fn ensure_private_dir(world : World, path : String) -> Result[String, String
 
 pub fn is_private_file(world : World, path : String) -> Bool {
   let _ = world
-  c_private_file(str_data_ptr(path), path.to_bytes().length()) == 0
+  unsafe { c_private_file(str_data_ptr(path), path.to_bytes().length()) } == 0
 }
 
 pub fn create_private_file(world : World, path : String, exclusive~ : Bool = false) -> Result[Unit, String] {
   let _ = world
-  if c_create_private_file(str_data_ptr(path), path.to_bytes().length(), if exclusive { 1 } else { 0 }) == 0 {
+  if unsafe { c_create_private_file(str_data_ptr(path), path.to_bytes().length(), if exclusive { 1 } else { 0 }) } == 0 {
     Ok(())
   } else { Err("Could not create or open a private regular file: " + path) }
 }
@@ -64,20 +64,20 @@ pub fn create_private_file(world : World, path : String, exclusive~ : Bool = fal
 pub fn listen_local(world : World, dir : String) -> Result[Listener, String] {
   let _ = world
   let file = dir + "/vault.lock"
-  let lock = c_instance_lock(str_data_ptr(file), file.to_bytes().length())
+  let lock = unsafe { c_instance_lock(str_data_ptr(file), file.to_bytes().length()) }
   if lock < 0 { return Err("Could not acquire the vault instance lock. Another instance may hold it, or the lock file is not private to this user: " + file) }
   let path = socket_path(dir)
-  let socket = c_listen(str_data_ptr(path), path.to_bytes().length())
+  let socket = unsafe { c_listen(str_data_ptr(path), path.to_bytes().length()) }
   if socket < 0 {
-    c_lock_close(lock)
+    unsafe { c_lock_close(lock) }
     return Err("Could not listen on the local socket: " + path)
   }
   let (stop_reader, stop_writer) = match signal_pipe(world) {
     Ok(pair) => pair
     Err(error) => {
-      c_close(socket)
-      c_remove(str_data_ptr(path), path.to_bytes().length())
-      c_lock_close(lock)
+      unsafe { c_close(socket) }
+      unsafe { c_remove(str_data_ptr(path), path.to_bytes().length()) }
+      unsafe { c_lock_close(lock) }
       return Err(error)
     }
   }
@@ -92,39 +92,39 @@ pub fn connect_local(world : World, dir : String) -> Result[Int, String] {
 
 pub fn connect_local_path(world : World, path : String) -> Result[Int, String] {
   let _ = world
-  let fd = c_connect(str_data_ptr(path), path.to_bytes().length())
+  let fd = unsafe { c_connect(str_data_ptr(path), path.to_bytes().length()) }
   if fd < 0 { Err("Could not connect to the local vault") } else { Ok(fd) }
 }
 
 pub fn accept_local(world : World, listener : Listener) -> Option[Int] {
   let _ = world
-  let fd = c_accept(listener.socket, listener.stop_reader)
+  let fd = unsafe { c_accept(listener.socket, listener.stop_reader) }
   if fd < 0 { None } else { Some(fd) }
 }
 
 pub fn stop_local(world : World, listener : Listener) -> Unit {
   let _ = world
-  c_close(listener.stop_writer)
+  unsafe { c_close(listener.stop_writer) }
 }
 
 pub fn close_listener(world : World, listener : Listener) -> Unit {
   let _ = world
-  c_close(listener.stop_reader)
-  c_close(listener.socket)
-  c_remove(str_data_ptr(listener.path), listener.path.to_bytes().length())
-  c_lock_close(listener.lock)
+  unsafe { c_close(listener.stop_reader) }
+  unsafe { c_close(listener.socket) }
+  unsafe { c_remove(str_data_ptr(listener.path), listener.path.to_bytes().length()) }
+  unsafe { c_lock_close(listener.lock) }
 }
 
 pub fn close_peer(world : World, fd : Int) -> Unit {
   let _ = world
-  c_close(fd)
+  unsafe { c_close(fd) }
 }
 
 fn read_exact(fd : Int, stop : Int, size : Int) -> Result[Bytes, String] {
   let data = Bytes::new(size)
   let mut received = 0
   while received < size {
-    let count = c_recv(fd, stop, bytes_data_ptr(data), received, size - received)
+    let count = unsafe { c_recv(fd, stop, bytes_data_ptr(data), received, size - received) }
     if count <= 0 { return Err("Local socket closed while reading") }
     received += count
   }
@@ -163,7 +163,7 @@ pub fn read_frame(world : World, fd : Int, stop : Int = NO_STOP, max_bytes~ : In
 fn write_exact(fd : Int, stop : Int, data : Bytes) -> Result[Unit, String] {
   let mut sent = 0
   while sent < data.length() {
-    let count = c_send(fd, stop, bytes_data_ptr(data), sent, data.length() - sent)
+    let count = unsafe { c_send(fd, stop, bytes_data_ptr(data), sent, data.length() - sent) }
     if count <= 0 { return Err("Local socket closed while writing") }
     sent += count
   }
@@ -185,24 +185,24 @@ pub fn write_frame(world : World, fd : Int, data : Bytes, stop : Int = NO_STOP) 
 
 pub fn signal_pipe(world : World) -> Result[(Int, Int), String] {
   let _ = world
-  let read = ptr_alloc(4L)
-  let write = ptr_alloc(4L)
-  let result = c_stop_pipe(read, write)
-  let reader = if result == 0 { ptr_read_i32(read, 0L) } else { NO_STOP }
-  let writer = if result == 0 { ptr_read_i32(write, 0L) } else { NO_STOP }
-  ptr_free(read)
-  ptr_free(write)
+  let read = unsafe { ptr_alloc(4L) }
+  let write = unsafe { ptr_alloc(4L) }
+  let result = unsafe { c_stop_pipe(read, write) }
+  let reader = if result == 0 { unsafe { ptr_read_i32(read, 0L) } } else { NO_STOP }
+  let writer = if result == 0 { unsafe { ptr_read_i32(write, 0L) } } else { NO_STOP }
+  unsafe { ptr_free(read) }
+  unsafe { ptr_free(write) }
   if result == 0 { Ok((reader, writer)) } else { Err("Could not open a local wake channel") }
 }
 
 pub fn notify(world : World, writer : Int) -> Bool {
   let _ = world
-  c_notify(writer) == 0
+  unsafe { c_notify(writer) } == 0
 }
 
 pub fn wait_for_decision(world : World, peer : Int, stop : Int, reader : Int) -> Bool {
   let _ = world
-  c_wait_for_decision(peer, stop, reader) != 0
+  unsafe { c_wait_for_decision(peer, stop, reader) } != 0
 }
 
 
@@ -210,7 +210,7 @@ extern "C" fn c_peer_pid(fd : Int) -> Int = "droppass_peer_pid"
 
 pub fn peer_pid(world : World, fd : Int) -> Int {
   let _ = world
-  c_peer_pid(fd)
+  unsafe { c_peer_pid(fd) }
 }
 
 test "hardening same user IPC rejects excess length before payload" (world : World) {

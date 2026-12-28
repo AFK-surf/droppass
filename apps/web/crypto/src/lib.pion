@@ -11,7 +11,7 @@ struct BrowserVault {
 }
 
 struct BrowserVaultStaging {
-  mut candidate : Option[BrowserVault]
+  mut candidate : Option[(String, core::VaultKeys, String)]
 }
 
 let staged_vault : Mutex[BrowserVaultStaging] = Mutex::new(BrowserVaultStaging::{ candidate: None })
@@ -34,15 +34,15 @@ fn response(result : Result[Bytes, String]) -> Ptr {
     Err(message) => (0, message.to_bytes())
   }
   let size = payload.length()
-  let pointer = ptr_alloc((8 + size).to_int64())
-  ptr_write_i32(pointer, 0L, status)
-  ptr_write_i32(pointer, 4L, size)
-  bytes_copy_to_ptr(payload, 0, ptr_offset(pointer, 8L), size)
+  let pointer = unsafe { ptr_alloc((8 + size).to_int64()) }
+  unsafe { ptr_write_i32(pointer, 0L, status) }
+  unsafe { ptr_write_i32(pointer, 4L, size) }
+  unsafe { bytes_copy_to_ptr(payload, 0, ptr_offset(pointer, 8L), size) }
   core::zero_bytes(payload)
   pointer
 }
 
-fn free_input(input : Ptr, size : Int) -> Unit {
+unsafe fn free_input(input : Ptr, size : Int) -> Unit {
   for offset in 0 ..< size { ptr_write_u8(input, offset.to_int64(), 0) }
   ptr_free(input)
 }
@@ -70,8 +70,8 @@ fn create(input : Bytes) -> Result[Bytes, String] {
 }
 
 pub extern "C" fn create_vault(input : Ptr, size : Int) -> Ptr = "create_vault" {
-  let bytes = bytes_from_ptr(input, size)
-  free_input(input, size)
+  let bytes = unsafe { bytes_from_ptr(input, size) }
+  unsafe { free_input(input, size) }
   let result = create(bytes)
   core::zero_bytes(bytes)
   response(result)
@@ -82,14 +82,14 @@ fn activate_vault(id : String, keys : core::VaultKeys) -> Result[Bytes, String] 
     Ok(bytes) => bytes
     Err(_) => return Err("Could not derive the vault synchronization credential")
   }
-  let vault = BrowserVault::{ id, keys, bearer: base64::encode(bearer), cloud: false, sync_error: "" }
-  staged_vault.with_lock(fn(staging : BrowserVaultStaging) { staging.candidate = Some(vault) })
+  let candidate = (id, keys, base64::encode(bearer))
+  staged_vault.with_lock(fn(staging : BrowserVaultStaging) { staging.candidate = Some(candidate) })
   let credential = id.to_bytes().concat(bearer)
   core::zero_bytes(bearer)
   Ok(credential)
 }
 
-fn unlock(input : Ptr, size : Int, remote : Bool) -> Ptr {
+unsafe fn unlock(input : Ptr, size : Int, remote : Bool) -> Ptr {
   let id_size = service::ID_RANDOM_BYTES * 2
   let header = 4 + id_size
   if size < header {
@@ -114,11 +114,11 @@ fn unlock(input : Ptr, size : Int, remote : Bool) -> Ptr {
 }
 
 pub extern "C" fn unlock_vault(input : Ptr, size : Int) -> Ptr = "unlock_vault" {
-  unlock(input, size, false)
+  unsafe { unlock(input, size, false) }
 }
 
 pub extern "C" fn connect_vault(input : Ptr, size : Int) -> Ptr = "connect_vault" {
-  unlock(input, size, true)
+  unsafe { unlock(input, size, true) }
 }
 
 pub extern "C" fn discard_staged_vault() -> Unit = "discard_staged_vault" {
@@ -126,6 +126,6 @@ pub extern "C" fn discard_staged_vault() -> Unit = "discard_staged_vault" {
 }
 
 pub extern "C" fn lock_vault() -> Unit = "lock_vault" {
-  discard_staged_vault()
+  unsafe { discard_staged_vault() }
   active_vault.with_lock(fn(session : service::VaultSession[BrowserVault]) { session.clear() })
 }

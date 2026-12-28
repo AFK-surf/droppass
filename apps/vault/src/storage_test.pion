@@ -3,15 +3,15 @@ import "droppass_vault_service" as service
 import "fs"
 import "ui"
 
-fn storage_scalar(db : Ptr, sql : String) -> Result[String, String] {
-  statement(db, sql, fn(row : Ptr) -> Result[String, String] {
-    if c_sql_step(row) != 1 { return Err(db_error(db)) }
+fn storage_scalar(db : Database, sql : String) -> Result[String, String] {
+  statement(db, sql, fn(row : Statement) -> Result[String, String] {
+    if step_statement(row) != 1 { return Err(db_error(db)) }
     Ok(record_value(row, 0).to_string())
   })
 }
 
 fn storage_counts(world : World, root : String) -> Result[String, String] {
-  with_db(world, root, fn(db : Ptr) -> Result[String, String] {
+  with_db(world, root, fn(db : Database) -> Result[String, String] {
     storage_scalar(db, "SELECT (SELECT count(*) FROM records WHERE collection='blobs') || '/' || (SELECT count(*) FROM streamed_blobs) || '/' || (SELECT count(*) FROM records WHERE collection GLOB 'sync_blobs:*')")
   })
 }
@@ -19,7 +19,7 @@ fn storage_counts(world : World, root : String) -> Result[String, String] {
 fn storage_fixture(world : World, root : String) -> Result[Unit, String] {
   guard core::import_vault_keys(Bytes::new(core::VAULT_KEY_BUNDLE_BYTES)) is Ok(keys) else { panic("keys") }
   let vault = UnlockedVault::{ id: random_id(world)?, keys }
-  with_db(world, root, fn(db : Ptr) -> Result[Unit, String] {
+  with_db(world, root, fn(db : Database) -> Result[Unit, String] {
     let mode = storage_scalar(db, "PRAGMA journal_mode")?
     let timeout = storage_scalar(db, "PRAGMA busy_timeout")?
     io_println(world, "journal=" + mode + " busy_timeout=" + timeout)
@@ -27,14 +27,14 @@ fn storage_fixture(world : World, root : String) -> Result[Unit, String] {
     control(db, "CREATE TEMP TABLE reused (i INTEGER)")?
     insert_record(db, "sync", "server", "https://example.com".to_bytes())
   })?
-  with_db(world, root + "/.", fn(db : Ptr) { control(db, "DROP TABLE reused") })?
+  with_db(world, root + "/.", fn(db : Database) { control(db, "DROP TABLE reused") })?
   let draft = ItemDraft::{ name: "fixture", url: "", tags: [], auth_method: None, fields: [
     FieldDraft::{ key: "password", kind: "password", label: "Password", value: .Text("password") },
     FieldDraft::{ key: "file", kind: "file", label: "file", value: .Text("bytes") },
   ] }
   let first = save_item(world, root, vault, draft, None)?
   debug_assert(service::require_active_item(core::SecretEntry::{ ..first, trashed: true }) == Err("Item is in Trash"), "trash")
-  with_db(world, root, fn(db : Ptr) -> Result[Unit, String] {
+  with_db(world, root, fn(db : Database) -> Result[Unit, String] {
     control(db, "INSERT INTO streamed_blobs SELECT id,value FROM records WHERE collection='blobs'")?
     control(db, "DELETE FROM records WHERE collection='blobs'")
   })?
@@ -54,7 +54,7 @@ fn storage_fixture(world : World, root : String) -> Result[Unit, String] {
   debug_assert(reset == "0/0/0", "collect snapshot orphans")
   io_println(world, "blobs/streamed/digests pending=" + before + " ack=" + after + " snapshot=" + reset)
   let live = save_item(world, root, vault, draft, None)?
-  with_db(world, root, fn(db : Ptr) -> Result[Unit, String] {
+  with_db(world, root, fn(db : Database) -> Result[Unit, String] {
     insert_record(db, "entries", "unrelated", "invalid".to_bytes())
   })?
   debug_assert(list_items(world, root, vault) is Err(_), "full scan encounters corrupt sibling")
@@ -78,7 +78,7 @@ test "storage WAL, indexed reads, outbox and snapshot garbage collection" (world
   guard fs::create_temp_dir(world, "", "dp-*") is Ok(root) else { panic("temp") }
   guard fs::canonicalize(world, root) is Ok(root) else { panic("path") }
   let result = storage_fixture(world, root)
-  flush_db()
+  unsafe { flush_db() }
   let _ = fs::remove_all(world, root)
   if result is Err(error) { panic(error) }
 }
@@ -160,7 +160,7 @@ fn lease_record(item : String, fields : Array[String], lease : String) -> core::
 }
 
 fn queued_lease_ops(world : World, root : String) -> Result[Array[String], String] {
-  with_db(world, root, fn(db : Ptr) -> Result[Array[String], String] {
+  with_db(world, root, fn(db : Database) -> Result[Array[String], String] {
     let ids : Array[String] = []
     for row in all_records(db, LEASE_OUTBOX)? { ids.push(row.0) }
     Ok(ids)
@@ -194,7 +194,7 @@ fn lease_storage_fixture(world : World, root : String) -> Result[Unit, String] {
   let queued = queued_lease_ops(world, root)?
   debug_assert(queued.length() == 2 && queued.contains(a) && queued.contains(b), "an edit queues both erasures")
   for record in load_grants(world, root, vault)? { debug_assert(record.lease_id.is_none(), "an edit clears lease IDs") }
-  with_db(world, root, fn(db : Ptr) -> Result[Unit, String] {
+  with_db(world, root, fn(db : Database) -> Result[Unit, String] {
     for id in [a, b] { remove_record(db, LEASE_OUTBOX, id)? }
     Ok(())
   })?
@@ -228,7 +228,7 @@ test "lease erasures commit with item changes and pulled snapshots" (world : Wor
   guard fs::create_temp_dir(world, "", "dp-*") is Ok(root) else { panic("temp") }
   guard fs::canonicalize(world, root) is Ok(root) else { panic("path") }
   let result = lease_storage_fixture(world, root)
-  flush_db()
+  unsafe { flush_db() }
   let _ = fs::remove_all(world, root)
   if result is Err(error) { panic(error) }
 }
@@ -271,14 +271,13 @@ test "queued lease erasures go out when the event stream is refused" (world : Wo
     panic("vault")
   }
   let lease = "0123456789abcdef0123456789abcdef"
-  guard with_db(world, root, fn(db : Ptr) { insert_record(db, "sync", "server", server.to_bytes()) }) is Ok(_) &&
+  guard with_db(world, root, fn(db : Database) { insert_record(db, "sync", "server", server.to_bytes()) }) is Ok(_) &&
     queue_lease_deletion(world, root, lease) is Ok(_) else { panic("fixture") }
-  let runtime : service::VaultSession[UnlockedVault] = service::VaultSession::new()
-  runtime.install(vault, clock_monotonic_us())
   let state = Mutex::new(Session::{ answers: Mutex::new(service::ApprovalInbox::new()),
     catalog: VaultCatalog::{ active: id, vaults: [LocalVault::{ id, name: "fixture", legacy_dir: true }] },
-    settings: desktop_defaults(), runtime, access: [], capture: None, capture_generation: 0L, capture_cancel: -1,
+    settings: desktop_defaults(), runtime: service::VaultSession::new(), access: [], capture: None, capture_generation: 0L, capture_cancel: -1,
     pending_import: None, leases: Map::new(), lease_changes: false })
+  state.with_lock(fn(session : Session) { session.runtime.install(vault, clock_monotonic_us()) })
   let (_worker, raw) : (ui::Worker[AppCommand, AppEvent], ui::WorkerCtx[AppCommand, AppEvent]) = ui::Worker::pair()
   let wake : Channel[Unit] = Channel::new()
   let approvals : Channel[(ActiveSync, String)] = Channel::new()
@@ -315,8 +314,8 @@ test "queued lease erasures go out when the event stream is refused" (world : Wo
     debug_assert(sent is Ok(Some(value)) && value == lease, "the erasure was sent without an event stream")
   })
   tcp_close(world, listener)
-  debug_assert(with_db(world, root, fn(db : Ptr) { all_records(db, LEASE_OUTBOX) }) is Ok(rows) && rows.is_empty(),
+  debug_assert(with_db(world, root, fn(db : Database) { all_records(db, LEASE_OUTBOX) }) is Ok(rows) && rows.is_empty(),
     "the settled erasure left the queue")
-  flush_db()
+  unsafe { flush_db() }
   let _ = fs::remove_all(world, root)
 }

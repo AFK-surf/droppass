@@ -235,6 +235,18 @@ fn exchange_active_sync(
   })
 }
 
+fn pending_sync_blob(world : World, dir : String, item : String, id : String) -> Result[Option[ImmBytes], String] {
+  with_db(world, dir, fn(db : Database) -> Result[Option[ImmBytes], String] {
+    let tombstoned = sync_has_tombstone(db, item)?
+    let record = if tombstoned { None } else { read_encrypted_blob(db, id)? }
+    if !vault_service::sync_requires_blob(record.is_some(), tombstoned)? { return Ok(None) }
+    match record {
+      Some(bytes) => Ok(Some(bytes.to_imm()))
+      None => Err("A pending synchronized blob is missing locally"),
+    }
+  })
+}
+
 fn upload_operation_blobs(
   world : World, state : Mutex[Session], target : ActiveSync, operation : vault_service::SyncOperation,
 ) -> Result[Bool, String] {
@@ -245,15 +257,7 @@ fn upload_operation_blobs(
     if remote_blob_present(world, target.client, item, digest)? { continue }
     let bytes = state.with_lock(fn(session : Session) -> Result[Option[ImmBytes], String] {
       let _ = sync_epoch(session, target)?
-      with_db(world, target.dir, fn(db : Ptr) -> Result[Option[ImmBytes], String] {
-        let tombstoned = sync_has_tombstone(db, item)?
-        let record = if tombstoned { None } else { read_encrypted_blob(db, id)? }
-        if !vault_service::sync_requires_blob(record.is_some(), tombstoned)? { return Ok(None) }
-        match record {
-          Some(bytes) => Ok(Some(bytes.to_imm()))
-          None => Err("A pending synchronized blob is missing locally"),
-        }
-      })
+      pending_sync_blob(world, target.dir, item, id)
     })?
     match bytes {
       Some(ciphertext) => upload_sync_blob(world, target.client, item, digest, ciphertext.to_bytes())?,

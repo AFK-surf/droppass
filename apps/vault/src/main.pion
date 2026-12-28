@@ -44,7 +44,8 @@ fn with_local_app(
   let settings = load_settings(world, dir)?
   let listener = ipc::listen_local(world, dir)?
   let answers : Mutex[vault_service::ApprovalInbox[DecisionMailbox]] = Mutex::new(vault_service::ApprovalInbox::new())
-  let state = Mutex::new(Session::{ answers, catalog, settings, runtime: vault_service::VaultSession::new(), access: [], capture: None, capture_generation: 0L, capture_cancel: -1, pending_import: None, leases: Map::new(), lease_changes: false })
+  let session = Session::{ answers, catalog, settings, runtime: vault_service::VaultSession::new(), access: [], capture: None, capture_generation: 0L, capture_cancel: -1, pending_import: None, leases: Map::new(), lease_changes: false }
+  let state = Mutex::new(move session)
   let vault_pending = Mutex::new(PendingOperation::{ active: false })
   let downloading = Mutex::new(PendingOperation::{ active: false })
   let provider_pending = Mutex::new(PendingOperation::{ active: false })
@@ -57,9 +58,9 @@ fn with_local_app(
   let ctx = AppEvents::{ ctx: raw, notify }
   scope(world, fn(tasks : Scope) -> Unit {
     spawn(tasks, fn() -> Unit {
-      raw.run_loop(fn(command : AppCommand, publish_command : (AppEvent) -> Unit) -> Unit {
+      raw.run_loop_in(tasks, fn(tasks : Scope, command : AppCommand, reply : ui::WorkerReply[AppEvent]) -> Unit {
         // Preserve the command's Invar cause before waking a waiting test host.
-        let emit = fn(event : AppEvent) -> Unit { publish_command(event); ctx.wake() }
+        let emit = fn(event : AppEvent) -> Unit { reply.emit(event); ctx.wake() }
         match command {
           .UnlockTouchId | .ConnectVault(_, _) | .CreateSynced(_) | .EnableSync | .DeleteRemoteVault(_) => {
             if !admit_operation(vault_pending) { emit(.Error("A vault operation is already in progress")); return }
@@ -253,7 +254,7 @@ fn with_local_app(
     wake_sync_stream(world, sync_stream)
     ipc::stop_local(world, listener)
   })
-  flush_db()
+  unsafe { flush_db() }
   ipc::close_listener(world, listener)
   Ok(())
 }

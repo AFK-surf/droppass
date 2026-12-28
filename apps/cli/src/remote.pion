@@ -8,7 +8,9 @@ import "mlkem768"
 import "os"
 import "rand"
 
-extern "C" fn remote_unix_time(ignored : Ptr) -> Int64 = "time"
+extern "C" fn c_remote_unix_time(ignored : Ptr) -> Int64 = "time"
+
+fn remote_unix_time() -> Int64 { unsafe { c_remote_unix_time(ptr_null()) } }
 
 let REMOTE_QUEUE_RETRIES : Int = 3
 let REMOTE_CONNECT_MS : Int = 15000
@@ -150,7 +152,7 @@ fn exchange_remote(world : World, dir : String, target : RemoteTarget, identity 
   // A live lease answers without the approving client being online.
   if answer_from_lease(world, dir, target, identity.seed, agent, request)? is Some(value) { return Ok(value) }
   let vault_share = remote_vault_share(world, target)?
-  let now = remote_unix_time(ptr_null())
+  let now = remote_unix_time()
   if now < 0L { return Err(cli_error("Could not read the system clock")) }
   let expiry = now + (core::REMOTE_APPROVAL_SECONDS as Int64)
   let id = match rand::random_hex(world, 16) { Ok(value) => value; Err(error) => return Err(cli_error(error.message)) }
@@ -220,7 +222,7 @@ fn exchange_remote_once(
     json::field("expires", .JInt(expiry)), json::field("receipt", .JStr(receipt)),
     json::field("packet", .JStr(base64::encode(encrypted))), json::field("lease", .JBool(leasable)),
   ]))
-  submit_remote_request(expiry, fn() { remote_unix_time(ptr_null()) },
+  submit_remote_request(expiry, fn() { remote_unix_time() },
     fn(ms) { sleep_ms(world, ms) },
     fn(budget) { relay_http(world, "PUT", endpoint + "/request", body, total_ms=budget) })?
   let _ = os::stderr_write_str(world, "Waiting for remote approval…\n")
@@ -303,14 +305,14 @@ test "remote queue retries only 429 within the signed deadline" {
 
 fn collect_remote_reply(world : World, endpoint : String, body : String, expiry : Int64) -> Result[(Int, String), CliError] {
   while true {
-    let now = remote_unix_time(ptr_null())
+    let now = remote_unix_time()
     if now < 0L { return Err(cli_error("Could not read the system clock")) }
     let remaining = expiry - now
     if remaining <= 0L { return Err(cli_error("Remote approval expired", code=1)) }
     let budget = (remaining * 1000L).to_int()
     match relay_http(world, "POST", endpoint + "/receive", body, read_ms=budget, total_ms=budget) {
       Ok((502, _)) | Ok((503, _)) | Ok((504, _)) | Err(_) => {
-        let left_ms = (expiry - remote_unix_time(ptr_null())) * 1000L
+        let left_ms = (expiry - remote_unix_time()) * 1000L
         if left_ms > 0L {
           let pause = if left_ms < core::VAULT_RECONNECT_MS { left_ms } else { core::VAULT_RECONNECT_MS }
           sleep_ms(world, pause.to_int())

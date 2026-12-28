@@ -352,7 +352,7 @@ fn reissue_with_past_deadline(
   guard status == 200 && share is Some(k_srv_real) && core::open_cli_lease(real, secrets, k_srv_real) is Ok(payload) else {
     panic("Could not open the stored lease")
   }
-  let now = unix_seconds()
+  let now = unsafe { unix_seconds() }
   guard random_bytes(world, core::LEASE_SECRET_RANDOM_BYTES) is Ok(random) && random_id(world) is Ok(id) &&
     random_bytes(world, core::RECORD_NONCE_BYTES) is Ok(wrap_nonce) else { panic("random") }
   let k_cli = random.slice(0, 32)
@@ -481,10 +481,10 @@ test "remote leases answer a cold CLI while the vault is locked and end with the
     // At the service's deadline a claim erases the half and the CLI drops its copy.
     let _ = worker.send(.Unlock(password))
     wait_for_sync_event(notify, worker, "Unlock the approving vault", fn(event) { event is .VaultOpened(_, _, _, _, _) })
-    let soon = unix_seconds() + 1L
+    let soon = unsafe { unix_seconds() } + 1L
     if sync_request(world, client, "PATCH", "/leases/" + extended.lease_id, Some(.JObj([json::field("expires", .JInt(soon))])))
       is Err(failure) { panic(failure.message) }
-    while unix_seconds() <= soon { pause_ms(200L) }
+    while unsafe { unix_seconds() } <= soon { pause_ms(200L) }
     // The fallback approval reuses the still valid grant without a prompt.
     let (expired_code, expired_out, expired_error) = cli_result(world, cli_start(world, binary, cli, ["get", name, "--json"]),
       "read after the service deadline")

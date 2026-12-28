@@ -192,14 +192,14 @@ fn handle_remote_request(
 }
 
 fn remote_request_live(expiry : UInt64) -> Bool {
-  vault_service::remote_approval_live(expiry, unix_seconds())
+  vault_service::remote_approval_live(expiry, unsafe { unix_seconds() })
 }
 
 fn remember_remote_request(world : World, dir : String, id : String, expiry : UInt64) -> Result[Unit, String] {
-  with_db(world, dir, fn(db : Ptr) -> Result[Unit, String] {
+  with_db(world, dir, fn(db : Database) -> Result[Unit, String] {
     for previous in all_records(db, "remote_receipts")? {
       match decode(previous.1)? {
-        .Unsigned(deadline) => if vault_service::approval_receipt_expired(deadline, unix_seconds()) {
+        .Unsigned(deadline) => if vault_service::approval_receipt_expired(deadline, unsafe { unix_seconds() }) {
           remove_record(db, "remote_receipts", previous.0)?
         }
         _ => return Err("Invalid remote replay receipt"),
@@ -230,7 +230,7 @@ fn wait_for_remote_decision(
     ipc::close_peer(world, writer)
     return Err("Remote approval is no longer current")
   }
-  let seconds = (expiry as Int64) - unix_seconds()
+  let seconds = (expiry as Int64) - unsafe { unix_seconds() }
   let remaining = if seconds > 0L { seconds * 1000L } else { 0L }
   let decision = mailbox.channel.recv_timeout(remaining)
   state.with_lock(fn(session : Session) -> Unit {

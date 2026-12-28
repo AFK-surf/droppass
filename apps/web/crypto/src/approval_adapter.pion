@@ -33,9 +33,9 @@ fn browser_approval_minutes() -> Int {
 }
 
 struct BrowserApproval {
-  payload : json::JsonValue
+  payload : String
   expires : Int64
-  event : json::JsonValue
+  event : String
 }
 
 let browser_approvals : Mutex[service::ApprovalInbox[BrowserApproval]] = Mutex::new(service::ApprovalInbox::new())
@@ -54,7 +54,7 @@ fn approval_inbox_reply(
       let now = service::sync_int(property(request, "now"))?
       let events : Array[json::JsonValue] = []
       for approval in inbox.values() {
-        if approval.expires > now && approval.event is .JObj(_) { events.push(approval.event) }
+        if approval.expires > now && json::parse(approval.event) is Ok(event) && event is .JObj(_) { events.push(event) }
       }
       Ok(.JArr(events))
     }
@@ -74,11 +74,12 @@ fn approval_inbox_reply(
       let now = service::sync_int(property(request, "now"))?
       match inbox.take(id) {
         Some(approval) if approval.expires > now => {
-          let signed = property(approval.payload, "signed")
+          let payload = json::parse(approval.payload).unwrap_or(.JNull)
+          let signed = property(payload, "signed")
           let read_records = json::as_bool(property(request, "allow")).unwrap_or(false) &&
             json::as_bool(property(signed, "read_records")).unwrap_or(false)
           Ok(.JObj([
-            json::field("payload", approval.payload), json::field("read_records", .JBool(read_records)),
+            json::field("payload", payload), json::field("read_records", .JBool(read_records)),
           ]))
         }
         _ => Ok(.JNull),
@@ -90,10 +91,10 @@ fn approval_inbox_reply(
 }
 
 pub extern "C" fn vault_approval_inbox(input : Ptr, size : Int) -> Ptr = "vault_approval_inbox" {
-  let body = bytes_from_ptr(input, size).to_string()
-  free_input(input, size)
-  let request = match json::parse(body) { Ok(value) => value; Err(_) => return response(Err("Invalid approval inbox action")) }
+  let body = unsafe { bytes_from_ptr(input, size) }.to_string()
+  unsafe { free_input(input, size) }
   response(browser_approvals.with_lock(fn(inbox : service::ApprovalInbox[BrowserApproval]) -> Result[Bytes, String] {
+    let request = match json::parse(body) { Ok(value) => value; Err(_) => return Err("Invalid approval inbox action") }
     Ok(json::stringify(approval_inbox_reply(inbox, request)?).to_bytes())
   }))
 }
@@ -149,8 +150,8 @@ fn browser_approval_plan(
 }
 
 pub extern "C" fn plan_browser_approval(input : Ptr, size : Int) -> Ptr = "plan_browser_approval" {
-  let body = bytes_from_ptr(input, size).to_string()
-  free_input(input, size)
+  let body = unsafe { bytes_from_ptr(input, size) }.to_string()
+  unsafe { free_input(input, size) }
   let request = match json::parse(body) { Ok(value) => value; Err(_) => return response(Err("Invalid browser approval request")) }
   response(with_active_vault(fn(vault : String, keys : core::VaultKeys) -> Result[Bytes, String] {
     let dispatch = browser_approval_dispatch(vault, keys, request)?
@@ -191,7 +192,7 @@ fn browser_approval_dispatch(vault : String, keys : core::VaultKeys, request : j
       json::field("selected", .JArr(selected)),
     ]), reuse)
   }
-  let value = BrowserApproval::{ payload, expires, event }
+  let value = BrowserApproval::{ payload: json::stringify(payload), expires, event: json::stringify(event) }
   if !browser_approvals.with_lock(fn(inbox : service::ApprovalInbox[BrowserApproval]) { inbox.offer(id, value) }) {
     return Ok(.JNull)
   }
@@ -287,8 +288,8 @@ fn authorization_decision(
 }
 
 pub extern "C" fn validate_browser_decision(input : Ptr, size : Int) -> Ptr = "validate_browser_decision" {
-  let body = bytes_from_ptr(input, size).to_string()
-  free_input(input, size)
+  let body = unsafe { bytes_from_ptr(input, size) }.to_string()
+  unsafe { free_input(input, size) }
   let request = match json::parse(body) { Ok(value) => value; Err(_) => return response(Err("Invalid browser approval decision")) }
   response(with_active_vault(fn(vault : String, keys : core::VaultKeys) { authorization_decision(vault, keys, request) }))
 }

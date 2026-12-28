@@ -69,14 +69,14 @@ fn create_vault(world : World, dir : String, id : String, signing_seed : Bytes, 
   let nonce = random_bytes(world, core::RECORD_NONCE_BYTES)?
   let (keys, bootstrap) = core::create_bootstrap(id, signing_seed, password, salt, nonce)?
   let vault = UnlockedVault::{ id, keys }
-  with_db(world, dir, fn(db : Ptr) -> Result[UnlockedVault, String] {
+  with_db(world, dir, fn(db : Database) -> Result[UnlockedVault, String] {
     insert_record(db, "vault", "bootstrap", bootstrap)?
     Ok(vault)
   })
 }
 
 fn bootstrap_record(world : World, dir : String) -> Result[Option[Bytes], String] {
-  with_db(world, dir, fn(db : Ptr) -> Result[Option[Bytes], String] {
+  with_db(world, dir, fn(db : Database) -> Result[Option[Bytes], String] {
     read_record(db, "vault", "bootstrap")
   })
 }
@@ -134,7 +134,7 @@ fn save_item(
   import_source~ : Option[String] = None, initial_favorite~ : Bool = false,
 ) -> Result[core::SecretEntry, String] {
   let prepared = prepare_item(world, vault, draft, current, import_source, initial_favorite)?
-  with_db(world, dir, fn(db : Ptr) -> Result[core::SecretEntry, String] {
+  with_db(world, dir, fn(db : Database) -> Result[core::SecretEntry, String] {
     transaction(db, fn() -> Result[core::SecretEntry, String] {
       let saved = store_prepared_item(world, db, vault, prepared)?
       if current is Some(entry) { let _ = forget_leases_in(world, db, vault, [entry.id])? }
@@ -205,7 +205,7 @@ fn prepare_item(
       fields.push(core::Field::{ wire_tail: None, key, label: field.label, kind: field.kind, value, preview })
     }
   }
-  let now = unix_seconds()
+  let now = unsafe { unix_seconds() }
   if now < 0L { return Err("Could not read the system clock") }
   let before = match current {
     Some(entry) => entry
@@ -223,7 +223,7 @@ fn prepare_item(
   Ok(PreparedItem::{ entry, metadata: encode(core::envelope_value(metadata))?, blobs, replacing: current.is_some(), retired })
 }
 
-fn store_prepared_item(world : World, db : Ptr, vault : UnlockedVault, item : PreparedItem) -> Result[core::SecretEntry, String] {
+fn store_prepared_item(world : World, db : Database, vault : UnlockedVault, item : PreparedItem) -> Result[core::SecretEntry, String] {
   let id = item.entry.id
   if item.replacing { replace_record(db, "entries", id, item.metadata)? }
   else { insert_record(db, "entries", id, item.metadata)? }
@@ -252,7 +252,7 @@ pub struct ActivityEvent {
 }
 
 fn append_activity(
-  world : World, db : Ptr, vault : UnlockedVault, item : String, event : ActivityEvent,
+  world : World, db : Database, vault : UnlockedVault, item : String, event : ActivityEvent,
 ) -> Result[Unit, String] {
   let id = random_id(world)?
   let value = core::item_activity_value(core::ItemActivityRecord::{ time: event.time, action: event.action, fields: event.fields })?
@@ -261,7 +261,7 @@ fn append_activity(
 }
 
 fn load_activity(world : World, dir : String, vault : UnlockedVault, item : String) -> Result[ImmArray[ActivityEvent], String] {
-  with_db(world, dir, fn(db : Ptr) -> Result[ImmArray[ActivityEvent], String] {
+  with_db(world, dir, fn(db : Database) -> Result[ImmArray[ActivityEvent], String] {
     let records : Array[core::ItemActivityRecord] = []
     for record in all_records(db, "activity:" + item)? {
       let (id, bytes) = record
@@ -284,7 +284,7 @@ fn decode_entry(vault : UnlockedVault, id : String, bytes : Bytes) -> Result[cor
 }
 
 fn get_item(world : World, dir : String, vault : UnlockedVault, id : String) -> Result[Option[core::SecretEntry], String] {
-  with_db(world, dir, fn(db : Ptr) -> Result[Option[core::SecretEntry], String] {
+  with_db(world, dir, fn(db : Database) -> Result[Option[core::SecretEntry], String] {
     match read_record(db, "entries", id)? {
       Some(bytes) => Ok(Some(decode_entry(vault, id, bytes)?))
       None => Ok(None)
@@ -293,7 +293,7 @@ fn get_item(world : World, dir : String, vault : UnlockedVault, id : String) -> 
 }
 
 fn list_items(world : World, dir : String, vault : UnlockedVault) -> Result[Array[core::SecretEntry], String] {
-  with_db(world, dir, fn(db : Ptr) -> Result[Array[core::SecretEntry], String] {
+  with_db(world, dir, fn(db : Database) -> Result[Array[core::SecretEntry], String] {
     let entries : Array[core::SecretEntry] = []
     for record in all_records(db, "entries")? {
       entries.push(decode_entry(vault, record.0, record.1)?)
@@ -306,12 +306,12 @@ fn update_item(
   world : World, dir : String, vault : UnlockedVault, entry : core::SecretEntry, record_update~ : Bool = false,
   forget_leases~ : Bool = false,
 ) -> Result[Unit, String] {
-  let now = unix_seconds()
+  let now = unsafe { unix_seconds() }
   if now < 0L { return Err("Could not read the system clock") }
   let entry = vault_service::timestamp_item_change(entry, now)
   let metadata = seal(world, vault, .Metadata, entry.id, "", encode(core::entry_value(entry))?)?
   let bytes = encode(core::envelope_value(metadata))?
-  with_db(world, dir, fn(db : Ptr) -> Result[Unit, String] {
+  with_db(world, dir, fn(db : Database) -> Result[Unit, String] {
     transaction(db, fn() -> Result[Unit, String] {
       replace_record(db, "entries", entry.id, bytes)?
       if record_update {
@@ -325,7 +325,7 @@ fn update_item(
 
 fn delete_item(world : World, dir : String, vault : UnlockedVault, entry : core::SecretEntry) -> Result[Unit, String] {
   vault_service::require_trashed_item(entry)?
-  with_db(world, dir, fn(db : Ptr) -> Result[Unit, String] {
+  with_db(world, dir, fn(db : Database) -> Result[Unit, String] {
     transaction(db, fn() -> Result[Unit, String] {
       let _ = forget_leases_in(world, db, vault, [entry.id])?
       if sync_association(db)?.is_some() {
@@ -351,7 +351,7 @@ fn read_field(
 ) -> Result[Bytes, String] {
   match vault_service::item_field(entry, field)?.value {
     .Inline(_) => Err("Requested field is not a blob")
-    .BlobReference(blob) => with_db(world, dir, fn(db : Ptr) -> Result[Bytes, String] {
+    .BlobReference(blob) => with_db(world, dir, fn(db : Database) -> Result[Bytes, String] {
       match read_encrypted_blob(db, blob)? {
         Some(bytes) => open_envelope(vault, .Blob, entry.id, blob, bytes)
         None => Err("Encrypted field is missing")
@@ -361,10 +361,10 @@ fn read_field(
 }
 
 fn load_grants(world : World, dir : String, vault : UnlockedVault) -> Result[Array[core::AuthorizationRecord], String] {
-  with_db(world, dir, fn(db : Ptr) { read_grants_in(db, vault) })
+  with_db(world, dir, fn(db : Database) { read_grants_in(db, vault) })
 }
 
-fn read_grants_in(db : Ptr, vault : UnlockedVault) -> Result[Array[core::AuthorizationRecord], String] {
+fn read_grants_in(db : Database, vault : UnlockedVault) -> Result[Array[core::AuthorizationRecord], String] {
   let bytes = match read_record(db, "local", "grants")? {
     Some(record) => record
     None => return Ok([])
@@ -379,7 +379,7 @@ fn read_grants_in(db : Ptr, vault : UnlockedVault) -> Result[Array[core::Authori
 // Ends, inside the caller's transaction, every lease that answers for an
 // item whose content changed, so the change and the pending erasure of its
 // server halves commit together. Returns whether the stored grants changed.
-fn forget_leases_in(world : World, db : Ptr, vault : UnlockedVault, items : Array[String]) -> Result[Bool, String] {
+fn forget_leases_in(world : World, db : Database, vault : UnlockedVault, items : Array[String]) -> Result[Bool, String] {
   if items.is_empty() { return Ok(false) }
   let mut records = read_grants_in(db, vault)?
   let ops : Array[vault_service::LeaseOp] = []
@@ -403,7 +403,7 @@ fn save_grants(
 ) -> Result[Unit, String] {
   let record = seal(world, vault, .Grant, "", "grants", encode(core::authorization_records_value(grants))?)?
   let bytes = encode(core::envelope_value(record))?
-  with_db(world, dir, fn(db : Ptr) -> Result[Unit, String] {
+  with_db(world, dir, fn(db : Database) -> Result[Unit, String] {
     transaction(db, fn() -> Result[Unit, String] {
       queue_lease_ops(db, leases)?
       replace_record(db, "local", "grants", bytes)?

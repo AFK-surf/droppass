@@ -11,7 +11,7 @@ struct LocalVault {
 
 struct VaultCatalog {
   active : String
-  vaults : Array[LocalVault]
+  vaults : ImmArray[LocalVault]
 }
 
 fn valid_local_id(id : String) -> Bool {
@@ -69,9 +69,9 @@ fn load_catalog(world : World, root : String) -> Result[VaultCatalog, String] {
       _ => return Err("Invalid vault catalog entry")
     }
   }
-  let result = VaultCatalog::{ active, vaults }
+  let result = VaultCatalog::{ active, vaults: vaults.to_imm() }
   if lookup_vault(result, active).is_some() { return Ok(result) }
-  Ok(VaultCatalog::{ active: first_vault(vaults), vaults })
+  Ok(VaultCatalog::{ ..result, active: first_vault(vaults) })
 }
 
 fn first_vault(vaults : Array[LocalVault]) -> String {
@@ -85,13 +85,13 @@ fn rename_local_vault(world : World, root : String, catalog : VaultCatalog, name
   for item in catalog.vaults {
     vaults.push(if item.id == catalog.active { LocalVault::{ ..item, name: label } } else { item })
   }
-  let next = VaultCatalog::{ active: catalog.active, vaults }
+  let next = VaultCatalog::{ active: catalog.active, vaults: vaults.to_imm() }
   save_catalog(world, root, next)?
   Ok(next)
 }
 
 fn remove_vault_files(world : World, dir : String) -> Result[Unit, String] {
-  flush_db()
+  unsafe { flush_db() }
   for suffix in ["", "-wal", "-shm"] {
     match fs::remove_file(world, dir + "/vault.sqlite3" + suffix) {
       Ok(_) => ()
@@ -114,7 +114,7 @@ fn remove_local_vault(world : World, root : String, catalog : VaultCatalog, conf
   forget_touch_id(world, selected.id)
   let mut vaults : Array[LocalVault] = []
   for row in catalog.vaults { if row.id != selected.id { vaults.push(row) } }
-  Ok(VaultCatalog::{ active: first_vault(vaults), vaults })
+  Ok(VaultCatalog::{ active: first_vault(vaults), vaults: vaults.to_imm() })
 }
 
 fn save_catalog(world : World, root : String, catalog : VaultCatalog) -> Result[Unit, String] {
@@ -148,7 +148,7 @@ fn add_vault_descriptor(
   let mut vaults : Array[LocalVault] = []
   for row in catalog.vaults { vaults.push(row) }
   vaults.push(descriptor)
-  let next = VaultCatalog::{ active: descriptor.id, vaults }
+  let next = VaultCatalog::{ active: descriptor.id, vaults: vaults.to_imm() }
   save_catalog(world, root, next)?
   Ok(next)
 }

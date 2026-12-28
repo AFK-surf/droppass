@@ -3,10 +3,10 @@ import "json"
 
 fn commit_browser_vault(session : service::VaultSession[BrowserVault], request : json::JsonValue) -> Result[Unit, String] {
   staged_vault.with_lock(fn(staging : BrowserVaultStaging) -> Result[Unit, String] {
-    guard staging.candidate is Some(vault) else { return Err("No vault is ready to install") }
+    guard staging.candidate is Some((id, keys, bearer)) else { return Err("No vault is ready to install") }
     staging.candidate = None
-    vault.cloud = json::as_bool(property(request, "cloud")).unwrap_or(false)
-    session.install(vault, 0L)
+    let cloud = json::as_bool(property(request, "cloud")).unwrap_or(false)
+    session.install(BrowserVault::{ id, keys, bearer, cloud, sync_error: "" }, 0L)
     Ok(())
   })
 }
@@ -42,8 +42,8 @@ fn browser_session(session : service::VaultSession[BrowserVault], request : json
 }
 
 pub extern "C" fn vault_browser_session(input : Ptr, size : Int) -> Ptr = "vault_browser_session" {
-  let body = bytes_from_ptr(input, size).to_string()
-  free_input(input, size)
+  let body = unsafe { bytes_from_ptr(input, size) }.to_string()
+  unsafe { free_input(input, size) }
   let request = match json::parse(body) {
     Ok(value) => value
     Err(_) => return response(Err("Invalid browser session event")),
@@ -73,8 +73,8 @@ fn browser_setup_plan(request : json::JsonValue) -> Result[Bytes, String] {
 }
 
 pub extern "C" fn vault_setup_plan(input : Ptr, size : Int) -> Ptr = "vault_setup_plan" {
-  let body = bytes_from_ptr(input, size).to_string()
-  free_input(input, size)
+  let body = unsafe { bytes_from_ptr(input, size) }.to_string()
+  unsafe { free_input(input, size) }
   let request = match json::parse(body) {
     Ok(value) => value
     Err(_) => return response(Err("Invalid vault setup command")),
@@ -119,8 +119,8 @@ fn browser_command_effect(session : service::VaultSession[BrowserVault], request
 }
 
 pub extern "C" fn vault_command_effect(input : Ptr, size : Int) -> Ptr = "vault_command_effect" {
-  let body = bytes_from_ptr(input, size).to_string()
-  free_input(input, size)
+  let body = unsafe { bytes_from_ptr(input, size) }.to_string()
+  unsafe { free_input(input, size) }
   let request = match json::parse(body) {
     Ok(value) => value
     Err(_) => return response(Err("Invalid browser vault command")),

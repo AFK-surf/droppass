@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build and stage the pinned Farview app/host pair with the shared compiler.
+# Build and stage the pinned Farview app/host pair with Farview’s pinned compiler.
 set -euo pipefail
 source_dir="$(cd "${1:?pass the pinned Farview checkout}" && pwd)"
 toolchain="$(cd "${2:?pass the pinned Farview Pion checkout}" && pwd)"

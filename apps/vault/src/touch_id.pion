@@ -9,12 +9,12 @@ extern "C" fn c_touch_forget(id : Ptr) -> Unit = "droppass_touch_forget"
 
 fn forget_touch_id(world : World, id : String) -> Unit {
   let _ = world
-  c_touch_forget(str_data_ptr(id))
+  unsafe { c_touch_forget(str_data_ptr(id)) }
 }
 
 fn touch_id_available(world : World, id : String) -> Bool {
   let _ = world
-  id != "" && c_touch_available(str_data_ptr(id)) != 0
+  id != "" && unsafe { c_touch_available(str_data_ptr(id)) } != 0
 }
 
 fn wipe_key_bundle(data : Bytes) -> Unit {
@@ -22,9 +22,9 @@ fn wipe_key_bundle(data : Bytes) -> Unit {
 }
 
 fn cache_touch_id(world : World, vault : UnlockedVault) -> Unit {
-  if c_touch_capable() == 0 || touch_id_available(world, vault.id) { return }
+  if unsafe { c_touch_capable() } == 0 || touch_id_available(world, vault.id) { return }
   let data = core::export_vault_keys(vault.keys)
-  let _ = c_touch_save(str_data_ptr(vault.id), bytes_data_ptr(data), data.length())
+  let _ = unsafe { c_touch_save(str_data_ptr(vault.id), bytes_data_ptr(data), data.length()) }
   wipe_key_bundle(data)
 }
 
@@ -41,7 +41,7 @@ fn unlock_touch_id(world : World, dir : String, id : String) -> Result[UnlockedV
     _ => return Err("Invalid vault bootstrap")
   }
   let data = Bytes::new(core::VAULT_KEY_BUNDLE_BYTES)
-  if c_touch_read(str_data_ptr(id), bytes_data_ptr(data), data.length()) == 0 {
+  if unsafe { c_touch_read(str_data_ptr(id), bytes_data_ptr(data), data.length()) } == 0 {
     return Err("Touch ID could not unlock this vault. Use your master password to try again.")
   }
   let result = core::import_vault_keys(data)
