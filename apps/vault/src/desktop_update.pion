@@ -6,6 +6,7 @@ import "fs"
 import "json"
 import "os"
 import "proc"
+import "updater"
 
 let DESKTOP_UPDATE_INTERVAL_MS : Int64 = 21600000L
 
@@ -13,7 +14,7 @@ let DESKTOP_UPDATE_INTERVAL_MS : Int64 = 21600000L
 pub struct DesktopUpdate {
   pub version : String
   pub file : String
-  pub download_base : String
+  pub download_url : String
   pub bytes : Int64
   pub digest : String
 }
@@ -86,7 +87,7 @@ fn desktop_release_candidate(
     let digest = provider_json_string(asset, "sha256").unwrap_or("")
     if provider_json_string(asset, "file") == Some(file) && valid_desktop_update_digest(digest) &&
       json::obj_get(asset, "size") is Some(.JInt(bytes)) && bytes > 0L {
-      return Ok(Some(DesktopUpdate::{ version, file, download_base: base, bytes, digest }))
+      return Ok(Some(DesktopUpdate::{ version, file, download_url: base + "/download/v" + version + "/" + file, bytes, digest }))
     }
     return Err("Invalid Droppass update asset")
   }
@@ -109,24 +110,27 @@ fn desktop_update_request(url : String) -> fetch::Request {
   req
 }
 
-fn check_desktop_update(
-  world : World, installed : (Int64, Int64, Int64), base : String,
+fn check_legacy_desktop_update(
+  world : World, installed : (Int64, Int64, Int64), base : String, platform : String,
+  verify~ : (Bytes, Bytes) -> Bool = core::verify_release_manifest, allow_http~ : Bool = false,
 ) -> Result[Option[DesktopUpdate], String] {
   let req = desktop_update_request(base + "/latest/download/latest.json")
+  if allow_http { fetch::allow_http(req) }
   req.timeout_ms = SYNC_HTTP_TIMEOUT_MS
   req.max_body_bytes = core::RELEASE_MANIFEST_MAX_BYTES
   match fetch::send(world, req) {
     Ok(response) if response.status == 404 => Ok(None),
     Ok(response) if response.status == 200 => {
       let signature_request = desktop_update_request(base + "/latest/download/latest.json.sig")
+      if allow_http { fetch::allow_http(signature_request) }
       signature_request.timeout_ms = SYNC_HTTP_TIMEOUT_MS
       signature_request.max_body_bytes = core::RELEASE_SIGNATURE_BYTES.to_int64()
       guard fetch::send(world, signature_request) is Ok(signature) && signature.status == 200 &&
-        core::verify_release_manifest(response.body, signature.body) else {
+        verify(response.body, signature.body) else {
         return Err("Droppass release signature did not verify")
       }
       match json::parse(response.body.to_string()) {
-        Ok(value) => desktop_release_candidate(value, os::os_name(), installed, base)
+        Ok(value) => desktop_release_candidate(value, platform, installed, base)
         Err(_) => Err("Invalid release metadata"),
       }
     }
@@ -134,10 +138,67 @@ fn check_desktop_update(
   }
 }
 
+fn unified_desktop_update(
+  body : String, ring : updater::KeyRing, target : String, installed : (Int64, Int64, Int64), directory : String,
+) -> Result[Option[DesktopUpdate], String] {
+  let (release, outer_file) = match updater::verify_desktop_manifest(body, ring) {
+    Ok(verified) => verified
+    Err(_) => return Err("Droppass unified release signature or metadata did not verify"),
+  }
+  if release.channel != "stable" || release.kind != target || outer_file != release.file ||
+    !updater::is_safe_filename(release.file) || release.build <= 0L ||
+    !release.file.starts_with(target + "-" + release.build.to_string() + "-") ||
+    !release.deltas.is_empty() || updater::is_desktop_version_revoked(release, release.version, release.build) {
+    return Err("Invalid Droppass unified update asset")
+  }
+  let next = match desktop_release_version(release.version) {
+    Some(version) => version
+    None => return Err("Invalid unified release version"),
+  }
+  if !desktop_release_is_newer(next, installed) { return Ok(None) }
+  Ok(Some(DesktopUpdate::{
+    version: release.version, file: release.file, download_url: directory + "/" + release.file,
+    bytes: release.size, digest: release.sha256,
+  }))
+}
+
+fn check_desktop_update(
+  world : World, installed : (Int64, Int64, Int64), base : String, platform : String,
+  public_key : String, legacy : () -> Result[Option[DesktopUpdate], String],
+  allow_http~ : Bool = false,
+) -> Result[Option[DesktopUpdate], String] {
+  if public_key == "" { return legacy() }
+  let ring = match updater::KeyRing::from_base64_keys([public_key]) {
+    Ok(ring) => ring
+    Err(_) => return Err("Invalid Droppass unified release public key"),
+  }
+  let installed_version = installed.0.to_string() + "." + installed.1.to_string() + "." + installed.2.to_string()
+  let (target, _) = match desktop_release_platform(platform, installed_version) {
+    Some(target) => target
+    None => return Ok(None),
+  }
+  let directory = base + "/download/latest-stable"
+  let req = desktop_update_request(directory + "/latest-" + target + ".json")
+  if allow_http { fetch::allow_http(req) }
+  req.timeout_ms = SYNC_HTTP_TIMEOUT_MS
+  req.max_body_bytes = core::RELEASE_MANIFEST_MAX_BYTES
+  if fetch::set_header(req, "User-Agent", "droppass-desktop/" + installed_version).is_err() {
+    return Err("Could not configure the Droppass update request")
+  }
+  match fetch::send(world, req) {
+    Ok(response) if response.status == 404 => legacy()
+    Ok(response) if response.status == 200 => unified_desktop_update(response.body.to_string(), ring, target, installed, directory)
+    _ => Err("Could not check the Droppass unified update channel"),
+  }
+}
+
 fn run_desktop_update_checks(world : World, stop : Channel[Unit], emit : (AppEvent) -> Unit) -> Unit {
   let (installed, base) = match desktop_installed_release(world) { Some(value) => value; None => return }
   while true {
-    if check_desktop_update(world, installed, base) is Ok(Some(update)) { emit(.UpdateAvailable(update)) }
+    let platform = os::os_name()
+    let update = check_desktop_update(world, installed, base, platform, core::RELEASE_ED25519_PUBLIC_KEY_BASE64,
+      fn() { check_legacy_desktop_update(world, installed, base, platform) })
+    if update is Ok(Some(update)) { emit(.UpdateAvailable(update)) }
     match stop.recv_timeout(DESKTOP_UPDATE_INTERVAL_MS) {
       Ok(None) => return
       _ => ()
@@ -148,7 +209,7 @@ fn run_desktop_update_checks(world : World, stop : Channel[Unit], emit : (AppEve
 fn stage_desktop_update(
   world : World, root : String, update : DesktopUpdate, stop : Channel[Unit],
 ) -> Result[String, String] {
-  let req = desktop_update_request(update.download_base + "/download/v" + update.version + "/" + update.file)
+  let req = desktop_update_request(update.download_url)
   save_desktop_update(world, root, update, stop, req)
 }
 

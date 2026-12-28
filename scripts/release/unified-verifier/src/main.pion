@@ -1,0 +1,49 @@
+import "base64"
+import "fs"
+import "json"
+import "updater"
+
+fn verify(world : World, key : String, target : String, path : String) -> Result[String, String] {
+  guard fs::read_file(world, path) is Ok(bytes) else { return Err("Cannot read unified manifest") }
+  let ring = match updater::KeyRing::from_base64_keys([key]) {
+    Ok(value) => value
+    Err(error) => return Err(error.to_string()),
+  }
+  let (release, outer_file) = match updater::verify_desktop_manifest(bytes.to_string(), ring) {
+    Ok(value) => value
+    Err(error) => return Err(error.to_string()),
+  }
+  let root = updater::parse_strict_json_bytes(bytes)?
+  let envelope = updater::json_get(root, "signed").unwrap_or(.JNull)
+  guard base64::decode(updater::json_get_str(envelope, "release").unwrap_or("")) is Ok(payload_bytes) else {
+    return Err("Cannot read signed release")
+  }
+  let payload = updater::parse_strict_json_bytes(payload_bytes)?
+  for key in ["expires", "expires_at"] {
+    if updater::json_get(root, key).is_some() || updater::json_get(payload, key).is_some() {
+      return Err("Unified release must not expire")
+    }
+  }
+  if release.channel != "stable" || release.kind != target || outer_file != release.file ||
+    !updater::is_safe_filename(release.file) || release.build <= 0L ||
+    !release.file.starts_with(target + "-" + release.build.to_string() + "-") ||
+    !release.deltas.is_empty() || updater::is_desktop_version_revoked(release, release.version, release.build) {
+    return Err("Invalid unified release asset")
+  }
+  Ok(json::stringify(updater::json_obj([
+    ("version", .JStr(release.version)), ("build", .JInt(release.build)),
+    ("file", .JStr(release.file)), ("sha256", .JStr(release.sha256)), ("size", .JInt(release.size)),
+  ])))
+}
+
+pub fn main(world : World) -> Int {
+  let args = args_get(world)
+  if args.length() != 4 {
+    io_eprintln(world, "Usage: droppass-unified-verifier <public-key> <target> <manifest>")
+    return 1
+  }
+  match verify(world, args[1], args[2], args[3]) {
+    Ok(value) => { io_println(world, value); 0 }
+    Err(error) => { io_eprintln(world, error); 1 }
+  }
+}
