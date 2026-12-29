@@ -7,8 +7,17 @@ import "json"
 import "os"
 import "proc"
 import "updater"
+import "zip"
+
+extern "C" fn c_is_executable(path : Ptr, path_len : Int) -> Int = "droppass_is_executable"
+extern "C" fn c_atomic_exchange(a : Ptr, a_len : Int, b : Ptr, b_len : Int) -> Int = "droppass_atomic_exchange"
+extern "C" fn c_windows_replace_file(
+  target : Ptr, target_len : Int, replacement : Ptr, replacement_len : Int, backup : Ptr, backup_len : Int,
+) -> Int = "droppass_windows_replace_file"
 
 let DESKTOP_UPDATE_INTERVAL_MS : Int64 = 21600000L
+let DESKTOP_MACOS_TEAM_ID : String = "D9AAN3VJK8"
+let DESKTOP_MACOS_BUNDLE_ID : String = "ai.droppass.vault"
 
 #derive(Eq)
 pub struct DesktopUpdate {
@@ -17,6 +26,53 @@ pub struct DesktopUpdate {
   pub download_url : String
   pub bytes : Int64
   pub digest : String
+}
+
+#derive(Eq)
+struct StagedFileDigest {
+  path : String
+  kind : String
+  value : String
+}
+
+struct PendingDesktopUpdate {
+  version : String
+  platform : String
+  target_dir : String
+  staged_dir : String
+  archive_sha256 : String
+  files : Array[StagedFileDigest]
+}
+
+struct CleanupEntry {
+  path : String
+  parent : String
+}
+
+struct CleanupBatch {
+  run_id : String
+  target_dir : String
+  target_version : String
+  entries : Array[CleanupEntry]
+}
+
+enum SwapStep {
+  Exchanged(String, String)
+  Replaced(String, Option[String], Bool)
+}
+
+struct SwapPlan {
+  run_id : String
+  steps : Array[SwapStep]
+  cleanup_entries : Array[CleanupEntry]
+  temp_dirs : Array[String]
+  backup_desc : String
+}
+
+enum StartupUpdateOutcome {
+  Continue
+  Relaunched
+  ContinueWithListener(ipc::Listener)
 }
 
 fn desktop_release_version(value : String) -> Option[(Int64, Int64, Int64)] {
@@ -42,6 +98,54 @@ fn desktop_release_is_newer(candidate : (Int64, Int64, Int64), installed : (Int6
   if candidate.0 != installed.0 { return candidate.0 > installed.0 }
   if candidate.1 != installed.1 { return candidate.1 > installed.1 }
   candidate.2 > installed.2
+}
+
+fn normalize_update_path(path : String) -> String {
+  let mut norm = path.replace("\\", "/")
+  while norm.length() > 1 && norm.ends_with("/") {
+    if norm.length() == 3 && norm.slice(1, 3) == ":/" { break }
+    norm = norm.slice(0, norm.length() - 1)
+  }
+  norm
+}
+
+fn parent_dir_path(path : String) -> Option[String] {
+  let norm = normalize_update_path(path)
+  let parts = norm.split("/")
+  if parts.length() < 2 { return None }
+  let prefix = norm.slice(0, norm.length() - parts[parts.length() - 1].length())
+  if prefix == "" { None } else { Some(normalize_update_path(prefix)) }
+}
+
+fn desktop_target_dir_for_exe(platform : String, exe_path : String) -> Result[String, String] {
+  guard parent_dir_path(exe_path) is Some(exe_dir) else { return Err("Could not determine the Droppass install directory") }
+  if platform != "macos" { return Ok(exe_dir) }
+  if !exe_dir.ends_with("/Contents/MacOS") { return Err("Droppass is not running from a macOS application bundle") }
+  let app_dir = exe_dir.slice(0, exe_dir.length() - "/Contents/MacOS".length())
+  if app_dir.ends_with(".app") { Ok(app_dir) } else { Err("Droppass bundle path does not end with .app") }
+}
+
+fn desktop_release_json_path(platform : String, target_dir : String) -> String {
+  if platform == "macos" { target_dir + "/Contents/Resources/DROPPASS_RELEASE.json" }
+  else { target_dir + "/DROPPASS_RELEASE.json" }
+}
+
+fn desktop_executable_path(platform : String, target_dir : String) -> String {
+  match platform {
+    "macos" => target_dir + "/Contents/MacOS/droppass-vault",
+    "windows" => target_dir + "/droppass-vault.exe",
+    _ => target_dir + "/droppass-vault",
+  }
+}
+
+fn read_release_version_file(world : World, path : String) -> Result[(String, (Int64, Int64, Int64)), String] {
+  guard fs::read_file(world, path) is Ok(bytes) else { return Err("Missing DROPPASS_RELEASE.json") }
+  guard json::parse(bytes.to_string()) is Ok(config) else { return Err("Invalid DROPPASS_RELEASE.json") }
+  let version = provider_json_string(config, "version").unwrap_or("")
+  match desktop_release_version(version) {
+    Some(parsed) => Ok((version, parsed))
+    None => Err("Invalid release version in DROPPASS_RELEASE.json")
+  }
 }
 
 fn desktop_installed_release(world : World) -> Option[((Int64, Int64, Int64), String)] {
@@ -206,13 +310,6 @@ fn run_desktop_update_checks(world : World, stop : Channel[Unit], emit : (AppEve
   }
 }
 
-fn stage_desktop_update(
-  world : World, root : String, update : DesktopUpdate, stop : Channel[Unit],
-) -> Result[String, String] {
-  let req = desktop_update_request(update.download_url)
-  save_desktop_update(world, root, update, stop, req)
-}
-
 fn save_desktop_update(
   world : World, root : String, update : DesktopUpdate, stop : Channel[Unit], req : fetch::Request,
 ) -> Result[String, String] {
@@ -251,17 +348,968 @@ fn save_desktop_update(
   }
 }
 
-fn reveal_desktop_update(world : World, root : String, path : String) -> Result[Unit, String] {
-  let directory = root + "/updates"
-  if !path.starts_with(directory + "/") { return Err("Invalid update location") }
-  let command : Array[String] = match os::os_name() {
-    "macos" => ["/usr/bin/open", "-R", path],
-    "linux" => ["xdg-open", directory],
-    "windows" => ["explorer.exe", directory.replace("/", "\\")],
-    _ => return Err("The file manager is unavailable on this platform"),
+fn run_cmd_ok(world : World, argv : Array[String], err : String) -> Result[String, String] {
+  match proc::output(world, argv, proc::spawn_options(), proc::output_options()) {
+    Ok(out) if out.status.code() == Some(0) => Ok(out.stdout.to_string())
+    _ => Err(err)
   }
-  match proc::spawn_detached(world, command, proc::spawn_options()) {
+}
+
+fn ensure_dir_all(world : World, path : String) -> Result[Unit, String] {
+  let norm = normalize_update_path(path)
+  if fs::stat(world, norm) is Ok(meta) {
+    return if meta.kind is .Dir { Ok(()) } else { Err("Expected directory: " + norm) }
+  }
+  if parent_dir_path(norm) is Some(parent) && parent != norm { ensure_dir_all(world, parent)? }
+  match fs::create_dir(world, norm) {
     Ok(_) => Ok(())
-    Err(_) => Err("Could not open the update folder"),
+    Err(e) => if fs::stat(world, norm) is Ok(meta) && meta.kind is .Dir { Ok(()) } else { Err(e.message) }
+  }
+}
+
+fn copy_regular_file(world : World, src : String, dst : String) -> Result[Unit, String] {
+  guard fs::lstat(world, src) is Ok(meta) && meta.kind is .File else { return Err("Expected regular file: " + src) }
+  let input = match fs::open_read_nofollow(world, src) { Ok(f) => f; Err(e) => return Err(e.message) }
+  let output = match fs::create_new(world, dst) { Ok(f) => f; Err(e) => { let _ = fs::close(world, input); return Err(e.message) } }
+  let mut failed : Option[String] = None
+  while true {
+    match fs::read(world, input, fs::CHUNK) {
+      Ok(.Eof) => break
+      Ok(.Data(chunk)) => if fs::write_all(world, output, chunk) is Err(e) { failed = Some(e.message); break }
+      Err(e) => { failed = Some(e.message); break }
+    }
+  }
+  if failed.is_none() && os::os_name() != "windows" && meta.mode != 0 {
+    if fs::file_set_permissions(world, output, meta.mode & 0x1FF) is Err(e) { failed = Some(e.message) }
+  }
+  let closed = fs::close(world, output)
+  let _ = fs::close(world, input)
+  if failed is Some(err) { let _ = fs::remove_file(world, dst); return Err(err) }
+  match closed { Ok(_) => Ok(()); Err(e) => { let _ = fs::remove_file(world, dst); Err(e.message) } }
+}
+
+fn sha256_file_nofollow(world : World, path : String) -> Result[String, String] {
+  let input = match fs::open_read_nofollow(world, path) { Ok(f) => f; Err(e) => return Err(e.message) }
+  let hash = crypto::Sha256::new()
+  let mut failed : Option[String] = None
+  while true {
+    match fs::read(world, input, fs::CHUNK) {
+      Ok(.Eof) => break
+      Ok(.Data(chunk)) => hash.update(chunk)
+      Err(e) => { failed = Some(e.message); break }
+    }
+  }
+  let _ = fs::close(world, input)
+  match failed { Some(err) => Err(err); None => Ok(hash.finalize_hex()) }
+}
+
+fn copy_dir_tree(world : World, src : String, dst : String) -> Result[Unit, String] {
+  ensure_dir_all(world, dst)?
+  let entries = match fs::read_dir(world, src) { Ok(e) => e; Err(e) => return Err(e.message) }
+  for entry in entries {
+    let (from, to) = (src + "/" + entry.name, dst + "/" + entry.name)
+    match fs::lstat(world, from) {
+      Ok(meta) if meta.kind is .Dir => copy_dir_tree(world, from, to)?
+      Ok(meta) if meta.kind is .File => copy_regular_file(world, from, to)?
+      Ok(_) => return Err("Unsupported entry in update payload: " + entry.name)
+      Err(e) => return Err(e.message)
+    }
+  }
+  Ok(())
+}
+
+fn copy_macos_bundle(world : World, src : String, dst : String) -> Result[Unit, String] {
+  if os::os_name() == "macos" {
+    let _ = run_cmd_ok(world, ["/usr/bin/ditto", src, dst], "Could not copy Droppass.app bundle")?
+    return Ok(())
+  }
+  copy_dir_tree(world, src, dst)
+}
+
+fn collect_manifest_walk(
+  world : World, dir : String, rel_prefix : String, root_canon : String, allow_symlinks : Bool,
+  out : Array[StagedFileDigest],
+) -> Result[Unit, String] {
+  let entries = match fs::read_dir(world, dir) { Ok(e) => e; Err(e) => return Err(e.message) }
+  for entry in entries {
+    let path = dir + "/" + entry.name
+    let rel = if rel_prefix == "" { entry.name } else { rel_prefix + "/" + entry.name }
+    let meta = match fs::lstat(world, path) { Ok(m) => m; Err(e) => return Err(e.message) }
+    match meta.kind {
+      .File => out.push(StagedFileDigest::{ path: rel, kind: "file", value: sha256_file_nofollow(world, path)? })
+      .Dir => collect_manifest_walk(world, path, rel, root_canon, allow_symlinks, out)?
+      .Symlink => {
+        if !allow_symlinks { return Err("Update archive contains an unsupported symlink: " + entry.name) }
+        guard fs::canonicalize_existing(world, path) is Ok(canon) else { return Err("Update bundle contains a broken symlink: " + entry.name) }
+        let target = normalize_update_path(canon)
+        let rel_target = if target == root_canon { "." }
+          else if target.starts_with(root_canon + "/") { target.slice(root_canon.length() + 1, target.length()) }
+          else { return Err("Update bundle contains an escaping symlink: " + entry.name) }
+        out.push(StagedFileDigest::{ path: rel, kind: "symlink", value: rel_target })
+      }
+      .Other => return Err("Update archive contains an unsupported special file: " + entry.name)
+    }
+  }
+  Ok(())
+}
+
+fn sort_staged_manifest(items : Array[StagedFileDigest]) -> Unit {
+  let mut i = 1
+  while i < items.length() {
+    let key = items[i]
+    let mut j = i - 1
+    while j >= 0 && items[j].path > key.path {
+      items[j + 1] = items[j]
+      j -= 1
+    }
+    items[j + 1] = key
+    i += 1
+  }
+}
+
+fn collect_staged_manifest(world : World, root_dir : String, allow_symlinks : Bool) -> Result[Array[StagedFileDigest], String] {
+  let root_canon = match fs::canonicalize_existing(world, root_dir) {
+    Ok(canon) => normalize_update_path(canon)
+    Err(e) => return Err(e.message)
+  }
+  let out : Array[StagedFileDigest] = []
+  collect_manifest_walk(world, root_canon, "", root_canon, allow_symlinks, out)?
+  if out.is_empty() { return Err("Staged update payload is empty") }
+  sort_staged_manifest(out)
+  Ok(out)
+}
+
+fn verify_staged_manifest(
+  world : World, staged_dir : String, expected : Array[StagedFileDigest], allow_symlinks : Bool,
+) -> Result[Unit, String] {
+  let actual = collect_staged_manifest(world, staged_dir, allow_symlinks)?
+  if actual.length() != expected.length() { return Err("Staged update file set changed") }
+  for i in 0..<actual.length() {
+    if actual[i] != expected[i] { return Err("Staged update integrity check failed for " + expected[i].path) }
+  }
+  Ok(())
+}
+
+fn validate_tree_no_escape(world : World, root_dir : String, allow_symlinks : Bool) -> Result[Unit, String] {
+  let _ = collect_staged_manifest(world, root_dir, allow_symlinks)?
+  Ok(())
+}
+
+fn plist_string_value(xml : String, key : String) -> Option[String] {
+  let needle = "<key>" + key + "</key>"
+  let pos = xml.index_of(needle)
+  if pos < 0 { return None }
+  let rest = xml.slice(pos + needle.length(), xml.length()).trim()
+  if !rest.starts_with("<string>") { return None }
+  let body = rest.slice("<string>".length(), rest.length())
+  let end = body.index_of("</string>")
+  if end < 0 { None } else { Some(body.slice(0, end)) }
+}
+
+fn verify_macos_info_plist(world : World, app_path : String, expected_version : String) -> Result[Unit, String] {
+  guard fs::read_file(world, app_path + "/Contents/Info.plist") is Ok(bytes) else { return Err("Missing Info.plist in Droppass.app") }
+  let raw = bytes.to_string()
+  let base_version = expected_version.split("-")[0]
+  if desktop_release_version(base_version).is_none() { return Err("Invalid expected macOS bundle version") }
+  if plist_string_value(raw, "CFBundleIdentifier") != Some(DESKTOP_MACOS_BUNDLE_ID) {
+    return Err("Droppass.app bundle identifier mismatch")
+  }
+  if plist_string_value(raw, "CFBundleVersion") != Some(base_version) ||
+    plist_string_value(raw, "CFBundleShortVersionString") != Some(base_version) {
+    return Err("Droppass.app Info.plist version mismatch")
+  }
+  Ok(())
+}
+
+fn verify_macos_app_bundle(world : World, app_path : String, expected_version : String) -> Result[Unit, String] {
+  verify_macos_info_plist(world, app_path, expected_version)?
+  let req = "anchor apple generic and identifier \"" + DESKTOP_MACOS_BUNDLE_ID +
+    "\" and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = \"" +
+    DESKTOP_MACOS_TEAM_ID + "\""
+  let _ = run_cmd_ok(world, ["/usr/bin/codesign", "--verify", "--deep", "--strict", "-R=" + req, app_path],
+    "Droppass.app code signature verification failed")?
+  Ok(())
+}
+
+fn is_safe_tar_entry_path(name : String) -> Bool {
+  if name == "" || name.starts_with("/") || name.starts_with("\\") || name.contains("\\") { return false }
+  let bytes = name.to_bytes()
+  for i in 0..<bytes.length() {
+    let c = bytes[i].to_int()
+    if c < 32 || c == 127 { return false }
+  }
+  for seg in name.split("/") { if seg == ".." { return false } }
+  true
+}
+
+fn extract_tar_gz_archive(world : World, archive_path : String, extract_dir : String) -> Result[Unit, String] {
+  let listed = run_cmd_ok(world, ["tar", "-tzf", archive_path], "Could not inspect update tar.gz archive")?
+  let mut count = 0
+  for raw_line in listed.split("\n") {
+    let line = raw_line.replace("\r", "")
+    if line == "" { continue }
+    if !is_safe_tar_entry_path(line) { return Err("Rejected unsafe path in update archive: " + line) }
+    count += 1
+  }
+  if count == 0 { return Err("Update archive is empty") }
+  let verbose = run_cmd_ok(world, ["tar", "-tvzf", archive_path], "Could not inspect update tar.gz entry types")?
+  for raw_line in verbose.split("\n") {
+    let line = raw_line.replace("\r", "")
+    if line != "" && !line.starts_with("-") && !line.starts_with("d") {
+      return Err("Rejected unsupported file type in update archive")
+    }
+  }
+  let _ = run_cmd_ok(world, ["tar", "-xzf", archive_path, "--no-same-owner", "-C", extract_dir],
+    "Could not extract update tar.gz archive")?
+  Ok(())
+}
+
+fn extract_zip_archive(world : World, archive_path : String, extract_dir : String) -> Result[Unit, String] {
+  guard fs::stat(world, archive_path) is Ok(meta) && meta.kind is .File else { return Err("Update zip archive is missing") }
+  let file = match fs::open_read(world, archive_path) { Ok(f) => f; Err(e) => return Err(e.message) }
+  let read_at = fn(offset : Int64, length : Int) -> Result[Bytes, String] {
+    let buf = Bytes::new(length)
+    let mut got = 0
+    while got < length {
+      let chunk = Bytes::new(length - got)
+      match fs::read_at(world, file, offset + got.to_int64(), chunk) {
+        Ok(0) => break
+        Ok(n) => { chunk.blit_to(buf, 0, got, n); got += n }
+        Err(e) => return Err(e.message),
+      }
+    }
+    Ok(if got == length { buf } else { buf.slice(0, got) })
+  }
+  let result = match zip::ZipStreamReader::open(meta.size, read_at) {
+    Err(err) => Err("Invalid update zip archive: " + err.to_string())
+    Ok(reader) => {
+      let entries = reader.entries()
+      let mut status : Result[Unit, String] = if entries.is_empty() { Err("Update zip archive is empty") } else { Ok(()) }
+      for i in 0..<entries.length() {
+        if status.is_err() { break }
+        let entry = entries[i]
+        if entry.is_symlink() { status = Err("Rejected symlink in update zip archive: " + entry.name); break }
+        let rel = match zip::clean_extract_path(entry.name) {
+          Ok(clean) => clean
+          Err(err) => { status = Err("Rejected unsafe path in update zip: " + err.to_string()); break }
+        }
+        let dest = extract_dir + "/" + rel
+        if entry.is_dir() {
+          if ensure_dir_all(world, dest) is Err(msg) { status = Err(msg) }
+          continue
+        }
+        if parent_dir_path(dest) is Some(parent) && ensure_dir_all(world, parent) is Err(msg) { status = Err(msg); break }
+        let out = match fs::create_new(world, dest) { Ok(f) => f; Err(e) => { status = Err(e.message); break } }
+        let wres = reader.read_entry_stream(i, fn(chunk : Bytes) -> Result[Unit, String] {
+          match fs::write_all(world, out, chunk) { Ok(_) => Ok(()); Err(e) => Err(e.message) }
+        })
+        let cres = fs::close(world, out)
+        match (wres, cres) {
+          (Ok(_), Ok(_)) => ()
+          (Err(err), _) => status = Err("Could not decompress update zip entry: " + err.to_string())
+          (_, Err(e)) => status = Err(e.message),
+        }
+      }
+      status
+    }
+  }
+  let _ = fs::close(world, file)
+  result
+}
+
+fn extract_macos_dmg_archive(world : World, root : String, archive_path : String, extract_dir : String) -> Result[Unit, String] {
+  let mount_dir = ipc::ensure_private_dir(world, root + "/updates/mnt-" + random_id(world)?)?
+  if run_cmd_ok(world, ["/usr/bin/hdiutil", "attach", "-readonly", "-nobrowse", "-noautoopen", "-mountpoint", mount_dir, archive_path],
+    "Could not mount Droppass update disk image") is Err(err) {
+    let _ = fs::remove_all(world, mount_dir)
+    return Err(err)
+  }
+  let mounted_app = mount_dir + "/Droppass.app"
+  let copy_res = match fs::lstat(world, mounted_app) {
+    Ok(meta) if meta.kind is .Dir => match validate_tree_no_escape(world, mounted_app, true) {
+      Ok(_) => copy_macos_bundle(world, mounted_app, extract_dir + "/Droppass.app")
+      Err(err) => Err(err)
+    }
+    _ => Err("Droppass.app was not found in the update disk image")
+  }
+  let detached = run_cmd_ok(world, ["/usr/bin/hdiutil", "detach", mount_dir], "detach").is_ok() ||
+    run_cmd_ok(world, ["/usr/bin/hdiutil", "detach", "-force", mount_dir], "force detach").is_ok()
+  if detached {
+    let _ = fs::remove_all(world, mount_dir)
+    return copy_res
+  }
+  match copy_res {
+    Err(err) => Err(err)
+    Ok(_) => Err("Could not detach Droppass update disk image")
+  }
+}
+
+fn locate_payload_root(world : World, platform : String, extract_dir : String) -> Result[String, String] {
+  if platform == "macos" {
+    let app = extract_dir + "/Droppass.app"
+    return if fs::lstat(world, app) is Ok(m) && m.kind is .Dir { Ok(app) } else { Err("Staged update is missing Droppass.app") }
+  }
+  if fs::lstat(world, extract_dir + "/DROPPASS_RELEASE.json") is Ok(m) && m.kind is .File { return Ok(extract_dir) }
+  let entries = match fs::read_dir(world, extract_dir) { Ok(e) => e; Err(e) => return Err(e.message) }
+  if entries.length() == 1 {
+    let candidate = extract_dir + "/" + entries[0].name
+    if fs::lstat(world, candidate) is Ok(m) && m.kind is .Dir { return Ok(candidate) }
+  }
+  Err("Unexpected update archive layout")
+}
+
+fn check_regular_executable(world : World, path : String, require_exec : Bool, label : String) -> Result[Unit, String] {
+  guard fs::lstat(world, path) is Ok(meta) && meta.kind is .File else { return Err("Update payload is missing " + label) }
+  if require_exec && unsafe { c_is_executable(str_data_ptr(path), path.to_bytes().length()) } == 0 {
+    return Err("Update payload binary is not executable: " + label)
+  }
+  Ok(())
+}
+
+fn verify_staged_payload(
+  world : World, platform : String, payload_dir : String, expected_version : String,
+  installed_version : (Int64, Int64, Int64),
+  verify_macos_app~ : (World, String, String) -> Result[Unit, String] = verify_macos_app_bundle,
+) -> Result[Unit, String] {
+  validate_tree_no_escape(world, payload_dir, platform == "macos")?
+  let require_exec = platform != "windows"
+  check_regular_executable(world, desktop_executable_path(platform, payload_dir), require_exec, "the Droppass executable")?
+  let fv = if platform == "macos" { payload_dir + "/Contents/Resources/farview" } else { payload_dir + "/farview" }
+  guard fs::lstat(world, fv) is Ok(fm) && fm.kind is .Dir else { return Err("Update payload is missing the farview directory") }
+  if require_exec {
+    check_regular_executable(world, fv + "/pion-host", true, "farview/pion-host")?
+    check_regular_executable(world, fv + "/pion-app", true, "farview/pion-app")?
+  } else {
+    check_regular_executable(world, fv + "/pion-host.exe", false, "farview/pion-host.exe")?
+    check_regular_executable(world, fv + "/pion-app.exe", false, "farview/pion-app.exe")?
+  }
+  let (release_version, parsed_version) = read_release_version_file(world, desktop_release_json_path(platform, payload_dir))?
+  if release_version != expected_version { return Err("Update payload version does not match release metadata") }
+  if !desktop_release_is_newer(parsed_version, installed_version) { return Err("Update payload is not newer than the installed version") }
+  if platform == "macos" { verify_macos_app(world, payload_dir, expected_version)? }
+  Ok(())
+}
+
+fn pending_update_path(root : String) -> String { root + "/updates/pending.json" }
+fn cleanup_manifest_path(root : String) -> String { root + "/updates/cleanup.json" }
+
+fn canonical_direct_staged_dir(world : World, root : String, staged_dir : String) -> Option[String] {
+  guard fs::canonicalize_existing(world, root + "/updates/staged") is Ok(raw_root) else { return None }
+  guard fs::canonicalize_existing(world, staged_dir) is Ok(raw_staged) else { return None }
+  let canon_root = normalize_update_path(raw_root)
+  let canon_staged = normalize_update_path(raw_staged)
+  match parent_dir_path(canon_staged) {
+    Some(parent) if parent == canon_root => Some(canon_staged)
+    _ => None
+  }
+}
+
+fn read_pending_update(world : World, root : String) -> Option[PendingDesktopUpdate] {
+  guard fs::read_file(world, pending_update_path(root)) is Ok(bytes) && json::parse(bytes.to_string()) is Ok(v) else { return None }
+  let version = provider_json_string(v, "version").unwrap_or("")
+  let platform = provider_json_string(v, "platform").unwrap_or("")
+  let target_dir = provider_json_string(v, "target_dir").unwrap_or("")
+  let staged_dir = provider_json_string(v, "staged_dir").unwrap_or("")
+  let archive_sha256 = provider_json_string(v, "archive_sha256").unwrap_or("")
+  if version == "" || platform == "" || target_dir == "" || staged_dir == "" || !valid_desktop_update_digest(archive_sha256) {
+    return None
+  }
+  guard json::obj_get(v, "files") is Some(.JArr(items)) && !items.is_empty() else { return None }
+  let files : Array[StagedFileDigest] = []
+  for item in items {
+    let path = provider_json_string(item, "path").unwrap_or("")
+    let kind = provider_json_string(item, "kind").unwrap_or("")
+    let value = provider_json_string(item, "value").unwrap_or("")
+    if path == "" || value == "" { return None }
+    if kind == "file" {
+      if !valid_desktop_update_digest(value) { return None }
+    } else if kind != "symlink" {
+      return None
+    }
+    files.push(StagedFileDigest::{ path, kind, value })
+  }
+  Some(PendingDesktopUpdate::{ version, platform, target_dir, staged_dir, archive_sha256, files })
+}
+
+fn write_pending_update(world : World, root : String, pending : PendingDesktopUpdate) -> Result[Unit, String] {
+  let _ = ipc::ensure_private_dir(world, root + "/updates")?
+  let file_objs : Array[json::JsonValue] = []
+  for item in pending.files {
+    file_objs.push(updater::json_obj([
+      ("path", .JStr(item.path)), ("kind", .JStr(item.kind)), ("value", .JStr(item.value)),
+    ]))
+  }
+  let encoded = json::stringify(updater::json_obj([
+    ("version", .JStr(pending.version)), ("platform", .JStr(pending.platform)),
+    ("target_dir", .JStr(pending.target_dir)), ("staged_dir", .JStr(pending.staged_dir)),
+    ("archive_sha256", .JStr(pending.archive_sha256)), ("files", .JArr(file_objs)),
+  ]))
+  match fs::write_atomic(world, pending_update_path(root), encoded.to_bytes()) { Ok(_) => Ok(()); Err(e) => Err(e.message) }
+}
+
+fn clear_pending_update(world : World, root : String) -> Unit {
+  let _ = fs::remove_file(world, pending_update_path(root))
+  let _ = fs::remove_all(world, root + "/updates/staged")
+}
+
+fn is_controlled_backup_name(platform : String, run_id : String, name : String) -> Bool {
+  if run_id == "" || name == "" || name == "." || name == ".." || name.contains("/") || name.contains("\\") { return false }
+  match platform {
+    "macos" => name == ".Droppass.app.new-" + run_id || name == ".Droppass.app.old-" + run_id,
+    "linux" => name == ".farview.new-" + run_id || name == ".farview.old-" + run_id || name == ".droppass-update-backup-" + run_id,
+    "windows" => {
+      let suffix = ".old-" + run_id
+      name == ".farview.old-" + run_id || (name.starts_with(".") && name.ends_with(suffix) && name.length() > suffix.length() + 1)
+    }
+    _ => false,
+  }
+}
+
+fn path_basename(path : String) -> String {
+  let norm = normalize_update_path(path)
+  let parts = norm.split("/")
+  if parts.is_empty() { "" } else { parts[parts.length() - 1] }
+}
+
+fn read_cleanup_manifest(world : World, root : String) -> Option[Array[CleanupBatch]] {
+  guard fs::read_file(world, cleanup_manifest_path(root)) is Ok(bytes) && json::parse(bytes.to_string()) is Ok(.JArr(items)) else {
+    return None
+  }
+  let batches : Array[CleanupBatch] = []
+  for item in items {
+    let run_id = provider_json_string(item, "run_id").unwrap_or("")
+    let target_dir = provider_json_string(item, "target_dir").unwrap_or("")
+    let target_version = provider_json_string(item, "target_version").unwrap_or("")
+    guard run_id != "" && target_dir != "" && target_version != "" && json::obj_get(item, "entries") is Some(.JArr(raw_entries)) else {
+      continue
+    }
+    let entries : Array[CleanupEntry] = []
+    for raw in raw_entries {
+      let path = provider_json_string(raw, "path").unwrap_or("")
+      let parent = provider_json_string(raw, "parent").unwrap_or("")
+      if path != "" && parent != "" {
+        entries.push(CleanupEntry::{ path: normalize_update_path(path), parent: normalize_update_path(parent) })
+      }
+    }
+    if !entries.is_empty() {
+      batches.push(CleanupBatch::{ run_id, target_dir: normalize_update_path(target_dir), target_version, entries })
+    }
+  }
+  Some(batches)
+}
+
+fn write_cleanup_manifest(world : World, root : String, batches : Array[CleanupBatch]) -> Result[Unit, String] {
+  if batches.is_empty() {
+    let _ = fs::remove_file(world, cleanup_manifest_path(root))
+    return Ok(())
+  }
+  let _ = ipc::ensure_private_dir(world, root + "/updates")?
+  let batch_objs : Array[json::JsonValue] = []
+  for batch in batches {
+    let entry_objs : Array[json::JsonValue] = []
+    for entry in batch.entries {
+      entry_objs.push(updater::json_obj([("path", .JStr(entry.path)), ("parent", .JStr(entry.parent))]))
+    }
+    batch_objs.push(updater::json_obj([
+      ("run_id", .JStr(batch.run_id)),
+      ("target_dir", .JStr(batch.target_dir)),
+      ("target_version", .JStr(batch.target_version)),
+      ("entries", .JArr(entry_objs)),
+    ]))
+  }
+  match fs::write_atomic(world, cleanup_manifest_path(root), json::stringify(.JArr(batch_objs)).to_bytes()) {
+    Ok(_) => Ok(())
+    Err(e) => Err(e.message)
+  }
+}
+
+fn record_cleanup_batch(world : World, root : String, batch : CleanupBatch) -> Result[Unit, String] {
+  if batch.entries.is_empty() { return Ok(()) }
+  let merged : Array[CleanupBatch] = []
+  if read_cleanup_manifest(world, root) is Some(existing) {
+    for item in existing { if item.run_id != batch.run_id { merged.push(item) } }
+  }
+  merged.push(batch)
+  write_cleanup_manifest(world, root, merged)
+}
+
+fn remove_cleanup_batch(world : World, root : String, run_id : String) -> Unit {
+  guard read_cleanup_manifest(world, root) is Some(existing) else { return }
+  let kept : Array[CleanupBatch] = []
+  for item in existing { if item.run_id != run_id { kept.push(item) } }
+  let _ = write_cleanup_manifest(world, root, kept)
+}
+
+fn process_cleanup_manifest(
+  world : World, root : String, platform : String, current_target_dir : String,
+  installed_version : (Int64, Int64, Int64), handoff_token : String,
+) -> Unit {
+  if handoff_token == "" || fs::lstat(world, cleanup_manifest_path(root)).is_err() { return }
+  let batches = match read_cleanup_manifest(world, root) {
+    Some(list) => list
+    None => return
+  }
+  let norm_target = normalize_update_path(current_target_dir)
+  let expected_parent = if platform == "macos" {
+    match parent_dir_path(norm_target) { Some(p) => p; None => return }
+  } else { norm_target }
+  guard fs::canonicalize_existing(world, expected_parent) is Ok(raw_expected_parent) else { return }
+  let canon_expected_parent = normalize_update_path(raw_expected_parent)
+  let remaining_batches : Array[CleanupBatch] = []
+  for batch in batches {
+    let matches_batch = batch.run_id == handoff_token &&
+      normalize_update_path(batch.target_dir) == norm_target &&
+      desktop_release_version(batch.target_version) == Some(installed_version)
+    if !matches_batch {
+      remaining_batches.push(batch)
+      continue
+    }
+    let remaining_entries : Array[CleanupEntry] = []
+    for entry in batch.entries {
+      let norm_path = normalize_update_path(entry.path)
+      let norm_parent = normalize_update_path(entry.parent)
+      if parent_dir_path(norm_path) != Some(norm_parent) || !is_controlled_backup_name(platform, batch.run_id, path_basename(norm_path)) {
+        continue
+      }
+      guard fs::canonicalize_existing(world, norm_parent) is Ok(raw_parent) &&
+        normalize_update_path(raw_parent) == canon_expected_parent else { continue }
+      if fs::lstat(world, norm_path).is_err() { continue }
+      if fs::remove_all(world, norm_path).is_err() { remaining_entries.push(entry) }
+    }
+    if !remaining_entries.is_empty() {
+      remaining_batches.push(CleanupBatch::{ ..batch, entries: remaining_entries })
+    }
+  }
+  let _ = write_cleanup_manifest(world, root, remaining_batches)
+}
+
+fn stage_desktop_update(world : World, root : String, update : DesktopUpdate, stop : Channel[Unit]) -> Result[String, String] {
+  let platform = os::os_name()
+  let exe = match os::current_exe(world) { Ok(p) => p; Err(e) => return Err(e.message) }
+  let target_dir = desktop_target_dir_for_exe(platform, exe)?
+  let (_, installed) = read_release_version_file(world, desktop_release_json_path(platform, target_dir))?
+  stage_desktop_update_with(world, root, update, stop, desktop_update_request(update.download_url), platform, target_dir, installed)
+}
+
+fn stage_desktop_update_with(
+  world : World, root : String, update : DesktopUpdate, stop : Channel[Unit], req : fetch::Request,
+  platform : String, target_dir : String, installed : (Int64, Int64, Int64),
+  verify_macos_app~ : (World, String, String) -> Result[Unit, String] = verify_macos_app_bundle,
+) -> Result[String, String] {
+  let norm_target = normalize_update_path(target_dir)
+  if read_pending_update(world, root) is Some(existing) &&
+    existing.version == update.version && existing.archive_sha256 == update.digest &&
+    existing.platform == platform && existing.target_dir == norm_target &&
+    canonical_direct_staged_dir(world, root, existing.staged_dir) is Some(canon_staged) &&
+    verify_staged_payload(world, platform, canon_staged, update.version, installed, verify_macos_app~).is_ok() &&
+    verify_staged_manifest(world, canon_staged, existing.files, platform == "macos").is_ok() {
+    return Ok(update.version)
+  }
+  let archive_path = save_desktop_update(world, root, update, stop, req)?
+  let work_dir = match ipc::ensure_private_dir(world, root + "/updates/work-" + random_id(world)?) {
+    Ok(dir) => dir
+    Err(err) => { let _ = fs::remove_file(world, archive_path); return Err(err) }
+  }
+  let extract_res = match platform {
+    "linux" => extract_tar_gz_archive(world, archive_path, work_dir)
+    "windows" => extract_zip_archive(world, archive_path, work_dir)
+    "macos" => extract_macos_dmg_archive(world, root, archive_path, work_dir)
+    _ => Err("Automatic desktop updates are unsupported on this platform")
+  }
+  let _ = fs::remove_file(world, archive_path)
+  if extract_res is Err(err) { let _ = fs::remove_all(world, work_dir); return Err(err) }
+  let payload_root = match locate_payload_root(world, platform, work_dir) {
+    Ok(path) => path
+    Err(err) => { let _ = fs::remove_all(world, work_dir); return Err(err) }
+  }
+  if verify_staged_payload(world, platform, payload_root, update.version, installed, verify_macos_app~) is Err(err) {
+    let _ = fs::remove_all(world, work_dir)
+    return Err(err)
+  }
+  let files = match collect_staged_manifest(world, payload_root, platform == "macos") {
+    Ok(manifest) => manifest
+    Err(err) => { let _ = fs::remove_all(world, work_dir); return Err(err) }
+  }
+  let staged_root = match ipc::ensure_private_dir(world, root + "/updates/staged") {
+    Ok(dir) => dir
+    Err(err) => { let _ = fs::remove_all(world, work_dir); return Err(err) }
+  }
+  let staged_name = update.version + "-" + random_id(world)?
+  let staged_dir = staged_root + "/" + staged_name
+  if fs::rename(world, payload_root, staged_dir) is Err(e) { let _ = fs::remove_all(world, work_dir); return Err(e.message) }
+  let _ = fs::remove_all(world, work_dir)
+  let pending = PendingDesktopUpdate::{
+    version: update.version, platform, target_dir: norm_target,
+    staged_dir: normalize_update_path(staged_dir), archive_sha256: update.digest, files,
+  }
+  if write_pending_update(world, root, pending) is Err(err) {
+    let _ = fs::remove_all(world, staged_dir)
+    return Err(err)
+  }
+  if fs::read_dir(world, staged_root) is Ok(siblings) {
+    for sibling in siblings {
+      if sibling.name != staged_name { let _ = fs::remove_all(world, staged_root + "/" + sibling.name) }
+    }
+  }
+  Ok(update.version)
+}
+
+fn atomic_exchange_paths(a : String, b : String) -> Int {
+  unsafe { c_atomic_exchange(str_data_ptr(a), a.to_bytes().length(), str_data_ptr(b), b.to_bytes().length()) }
+}
+
+fn windows_replace_file_path(target : String, replacement : String, backup : String) -> Int {
+  unsafe {
+    c_windows_replace_file(
+      str_data_ptr(target), target.to_bytes().length(),
+      str_data_ptr(replacement), replacement.to_bytes().length(),
+      str_data_ptr(backup), backup.to_bytes().length(),
+    )
+  }
+}
+
+fn rollback_swap(
+  world : World, plan : SwapPlan, is_windows : Bool,
+  win_replace : (String, String, String) -> Int,
+) -> Result[Unit, String] {
+  let mut i = plan.steps.length() - 1
+  while i >= 0 {
+    match plan.steps[i] {
+      .Exchanged(dst, bak) => {
+        let rc = atomic_exchange_paths(bak, dst)
+        if rc == 0 {
+          let _ = fs::remove_all(world, bak)
+        } else if rc == 1 {
+          let aborted = dst + ".aborted"
+          if fs::rename(world, dst, aborted) is Err(e) {
+            return Err("Update rollback failed; backup preserved at " + plan.backup_desc + " (" + e.message + ")")
+          }
+          if fs::rename(world, bak, dst) is Err(e) {
+            return Err("Update rollback failed; backup preserved at " + plan.backup_desc + " (" + e.message + ")")
+          }
+          let _ = fs::remove_all(world, aborted)
+        } else {
+          return Err("Update rollback failed; backup preserved at " + plan.backup_desc)
+        }
+      }
+      .Replaced(dst, Some(bak), is_dir) => {
+        if is_windows && !is_dir {
+          let rc = win_replace(dst, bak, "")
+          if rc < 0 {
+            let recovered = fs::lstat(world, dst).is_err() && fs::lstat(world, bak).is_ok() &&
+              fs::rename(world, bak, dst).is_ok() && fs::lstat(world, dst).is_ok()
+            if !recovered {
+              return Err("Update rollback failed (code " + (-rc).to_string() + "); backup preserved at " + plan.backup_desc)
+            }
+          } else if rc == 1 {
+            if fs::lstat(world, dst).is_ok() && fs::remove_file(world, dst) is Err(e) {
+              return Err("Update rollback failed; backup preserved at " + plan.backup_desc + " (" + e.message + ")")
+            }
+            if fs::rename(world, bak, dst) is Err(e) {
+              return Err("Update rollback failed; backup preserved at " + plan.backup_desc + " (" + e.message + ")")
+            }
+          }
+        } else if !is_dir {
+          if fs::rename(world, bak, dst) is Err(e) {
+            return Err("Update rollback failed; backup preserved at " + plan.backup_desc + " (" + e.message + ")")
+          }
+        } else {
+          let aborted = dst + ".aborted"
+          let moved_dst = if fs::lstat(world, dst).is_ok() {
+            match fs::rename(world, dst, aborted) {
+              Ok(_) => true
+              Err(e) => return Err("Update rollback failed; backup preserved at " + plan.backup_desc + " (" + e.message + ")"),
+            }
+          } else { false }
+          if fs::rename(world, bak, dst) is Err(e) {
+            return Err("Update rollback failed; backup preserved at " + plan.backup_desc + " (" + e.message + ")")
+          }
+          if moved_dst { let _ = fs::remove_all(world, aborted) }
+        }
+      }
+      .Replaced(dst, None, _) => {
+        if fs::lstat(world, dst).is_ok() && fs::remove_all(world, dst) is Err(e) {
+          return Err("Update rollback failed; backup preserved at " + plan.backup_desc + " (" + e.message + ")")
+        }
+      }
+    }
+    i -= 1
+  }
+  for p in plan.temp_dirs { let _ = fs::remove_all(world, p) }
+  Ok(())
+}
+
+fn apply_macos_update_plan(
+  world : World, staged_dir : String, target_dir : String, after_step : (Int, String) -> Result[Unit, String],
+) -> Result[SwapPlan, (String, Bool)] {
+  guard parent_dir_path(target_dir) is Some(parent) else { return Err(("Could not locate parent directory of Droppass.app", false)) }
+  let run_id = match random_id(world) { Ok(id) => id; Err(e) => return Err((e, false)) }
+  let new_app = parent + "/.Droppass.app.new-" + run_id
+  if copy_macos_bundle(world, staged_dir, new_app) is Err(err) {
+    let _ = fs::remove_all(world, new_app)
+    return Err((err, false))
+  }
+  let steps : Array[SwapStep] = []
+  let cleanup_entries : Array[CleanupEntry] = []
+  let rc = atomic_exchange_paths(new_app, target_dir)
+  let backup_path = if rc == 0 {
+    steps.push(.Exchanged(target_dir, new_app))
+    cleanup_entries.push(CleanupEntry::{ path: new_app, parent })
+    new_app
+  } else if rc == 1 {
+    let old_app = parent + "/.Droppass.app.old-" + run_id
+    if fs::rename(world, target_dir, old_app) is Err(e) {
+      let _ = fs::remove_all(world, new_app)
+      return Err((e.message, false))
+    }
+    if fs::rename(world, new_app, target_dir) is Err(e) {
+      if fs::rename(world, old_app, target_dir) is Err(rb) {
+        return Err(("Update rollback failed; backup preserved at " + old_app + " (" + rb.message + ")", true))
+      }
+      let _ = fs::remove_all(world, new_app)
+      return Err((e.message, false))
+    }
+    steps.push(.Replaced(target_dir, Some(old_app), true))
+    cleanup_entries.push(CleanupEntry::{ path: old_app, parent })
+    old_app
+  } else {
+    let _ = fs::remove_all(world, new_app)
+    return Err(("Could not atomically swap Droppass.app", false))
+  }
+  let plan = SwapPlan::{ run_id, steps, cleanup_entries, temp_dirs: [], backup_desc: backup_path }
+  if after_step(0, target_dir) is Err(err) {
+    return match rollback_swap(world, plan, false, windows_replace_file_path) {
+      Ok(_) => Err((err, false))
+      Err(fatal) => Err((fatal, true))
+    }
+  }
+  Ok(plan)
+}
+
+fn apply_dir_update_plan(
+  world : World, staged_dir : String, target_dir : String, is_windows : Bool,
+  after_step : (Int, String) -> Result[Unit, String],
+  win_replace : (String, String, String) -> Int,
+) -> Result[SwapPlan, (String, Bool)] {
+  let run_id = match random_id(world) { Ok(id) => id; Err(e) => return Err((e, false)) }
+  let stage_dir = target_dir + "/.droppass-update-stage-" + run_id
+  let backup_dir = target_dir + "/.droppass-update-backup-" + run_id
+  let fv_dst = target_dir + "/farview"
+  let fv_new = target_dir + "/.farview.new-" + run_id
+  let fv_old = target_dir + "/.farview.old-" + run_id
+  if copy_dir_tree(world, staged_dir, stage_dir) is Err(err) {
+    let _ = fs::remove_all(world, stage_dir)
+    return Err((err, false))
+  }
+  let entries = match fs::read_dir(world, stage_dir) {
+    Ok(e) => e
+    Err(e) => { let _ = fs::remove_all(world, stage_dir); return Err((e.message, false)) }
+  }
+  let files : Array[String] = []
+  let mut has_release = false
+  for entry in entries {
+    if entry.name == "farview" { continue }
+    if entry.name == "DROPPASS_RELEASE.json" { has_release = true; continue }
+    files.push(entry.name)
+  }
+  if has_release { files.push("DROPPASS_RELEASE.json") }
+  if !is_windows && ensure_dir_all(world, backup_dir) is Err(err) {
+    let _ = fs::remove_all(world, stage_dir)
+    return Err((err, false))
+  }
+
+  let steps : Array[SwapStep] = []
+  let cleanup_entries : Array[CleanupEntry] = []
+  let temp_dirs : Array[String] = [fv_new, stage_dir]
+  if !is_windows { temp_dirs.push(backup_dir) }
+  let mut fv_bak_path : Option[String] = None
+  let mut step_idx = 0
+  let mut failed : Option[String] = None
+  let mut fatal_err : Option[String] = None
+
+  if fs::rename(world, stage_dir + "/farview", fv_new) is Err(e) {
+    failed = Some(e.message)
+  } else if fs::lstat(world, fv_dst).is_ok() {
+    let rc = if is_windows { 1 } else { atomic_exchange_paths(fv_new, fv_dst) }
+    if rc == 0 {
+      steps.push(.Exchanged(fv_dst, fv_new))
+      cleanup_entries.push(CleanupEntry::{ path: fv_new, parent: target_dir })
+      fv_bak_path = Some(fv_new)
+    } else if rc == 1 {
+      if fs::rename(world, fv_dst, fv_old) is Err(e) {
+        failed = Some(e.message)
+      } else if fs::rename(world, fv_new, fv_dst) is Err(e) {
+        if fs::rename(world, fv_old, fv_dst) is Err(rb) {
+          fatal_err = Some("Update rollback failed; backup preserved at " + fv_old + " (" + rb.message + ")")
+        } else { failed = Some(e.message) }
+      } else {
+        steps.push(.Replaced(fv_dst, Some(fv_old), true))
+        cleanup_entries.push(CleanupEntry::{ path: fv_old, parent: target_dir })
+        fv_bak_path = Some(fv_old)
+      }
+    } else {
+      failed = Some("Could not atomically swap farview directory")
+    }
+  } else if fs::rename(world, fv_new, fv_dst) is Err(e) {
+    failed = Some(e.message)
+  } else {
+    steps.push(.Replaced(fv_dst, None, true))
+  }
+  if failed.is_none() && fatal_err.is_none() {
+    if after_step(step_idx, fv_dst) is Err(err) { failed = Some(err) }
+    step_idx += 1
+  }
+
+  if failed.is_none() && fatal_err.is_none() {
+    for name in files {
+      let (src, dst) = (stage_dir + "/" + name, target_dir + "/" + name)
+      if fs::lstat(world, dst).is_ok() {
+        if is_windows {
+          let old = target_dir + "/." + name + ".old-" + run_id
+          let rc = win_replace(dst, src, old)
+          if rc == 0 {
+            steps.push(.Replaced(dst, Some(old), false))
+            cleanup_entries.push(CleanupEntry::{ path: old, parent: target_dir })
+          } else if rc == 1 {
+            if fs::rename(world, dst, old) is Err(e) { failed = Some(e.message); break }
+            if fs::rename(world, src, dst) is Err(e) {
+              if fs::rename(world, old, dst) is Err(rb) {
+                fatal_err = Some("Update rollback failed; backup preserved at " + old + " (" + rb.message + ")")
+              } else { failed = Some(e.message) }
+              break
+            }
+            steps.push(.Replaced(dst, Some(old), false))
+            cleanup_entries.push(CleanupEntry::{ path: old, parent: target_dir })
+          } else {
+            let dst_ok = fs::lstat(world, dst).is_ok()
+            let old_ok = fs::lstat(world, old).is_ok()
+            if !dst_ok && old_ok {
+              if fs::rename(world, old, dst) is Err(rb) || fs::lstat(world, dst).is_err() {
+                fatal_err = Some("Windows ReplaceFileW failed (code " + (-rc).to_string() + ") and rollback failed; backup preserved at " + old)
+              } else {
+                failed = Some("Windows ReplaceFileW failed (code " + (-rc).to_string() + ") for " + name)
+              }
+            } else if !dst_ok {
+              fatal_err = Some("Windows ReplaceFileW failed (code " + (-rc).to_string() + ") leaving " + dst + " missing with no backup")
+            } else {
+              failed = Some("Windows ReplaceFileW failed (code " + (-rc).to_string() + ") for " + name)
+            }
+            break
+          }
+        } else {
+          let old = backup_dir + "/" + name
+          if copy_regular_file(world, dst, old) is Err(err) { failed = Some(err); break }
+          if fs::rename(world, src, dst) is Err(e) { failed = Some(e.message); break }
+          steps.push(.Replaced(dst, Some(old), false))
+        }
+      } else {
+        if fs::rename(world, src, dst) is Err(e) { failed = Some(e.message); break }
+        steps.push(.Replaced(dst, None, false))
+      }
+      if after_step(step_idx, dst) is Err(err) { failed = Some(err); break }
+      step_idx += 1
+    }
+  }
+
+  let backup_desc = if is_windows {
+    target_dir
+  } else {
+    match fv_bak_path { Some(fv_path) => backup_dir + " and " + fv_path; None => backup_dir }
+  }
+  let plan = SwapPlan::{ run_id, steps, cleanup_entries, temp_dirs, backup_desc }
+  if fatal_err is Some(fatal) { return Err((fatal, true)) }
+  if failed is Some(err) {
+    return match rollback_swap(world, plan, is_windows, win_replace) {
+      Ok(_) => Err((err, false))
+      Err(fatal) => Err((fatal, true))
+    }
+  }
+  let _ = fs::remove_all(world, stage_dir)
+  if !is_windows { cleanup_entries.push(CleanupEntry::{ path: backup_dir, parent: target_dir }) }
+  Ok(SwapPlan::{ run_id, steps, cleanup_entries, temp_dirs: [backup_dir], backup_desc })
+}
+
+fn default_relaunch_desktop(world : World, platform : String, exe_path : String, handoff_token : String) -> Result[Unit, String] {
+  let opts = proc::spawn_options()
+  opts.env_set.set("DROPPASS_UPDATE_HANDOFF", handoff_token)
+  if platform == "windows" {
+    match proc::spawn_detached(world, [exe_path], opts) { Ok(_) => Ok(()); Err(e) => Err(e.message) }
+  } else {
+    match proc::exec_replace(world, [exe_path], opts) { Ok(_) => Ok(()); Err(e) => Err(e.message) }
+  }
+}
+
+fn apply_pending_desktop_update_on_startup(
+  world : World, root : String, release_listener : () -> Unit,
+) -> Result[StartupUpdateOutcome, String] {
+  let platform = os::os_name()
+  guard os::current_exe(world) is Ok(exe) && desktop_target_dir_for_exe(platform, exe) is Ok(target_dir) else { return Ok(.Continue) }
+  guard read_release_version_file(world, desktop_release_json_path(platform, target_dir)) is Ok((_, installed)) else { return Ok(.Continue) }
+  apply_pending_desktop_update_with(world, root, platform, target_dir, installed, release_listener)
+}
+
+fn apply_pending_desktop_update_with(
+  world : World, root : String, platform : String, target_dir : String,
+  installed : (Int64, Int64, Int64), release_listener : () -> Unit,
+  handoff_token~ : String = env_get(world, "DROPPASS_UPDATE_HANDOFF").unwrap_or(""),
+  reacquire_listener~ : () -> Result[ipc::Listener, String] = fn() { ipc::listen_local(world, root) },
+  after_step~ : (Int, String) -> Result[Unit, String] = fn(_, _) { Ok(()) },
+  win_replace~ : (String, String, String) -> Int = windows_replace_file_path,
+  verify_macos_app~ : (World, String, String) -> Result[Unit, String] = verify_macos_app_bundle,
+  relaunch~ : (World, String, String, String) -> Result[Unit, String] = default_relaunch_desktop,
+) -> Result[StartupUpdateOutcome, String] {
+  let norm_target = normalize_update_path(target_dir)
+  process_cleanup_manifest(world, root, platform, norm_target, installed, handoff_token)
+  if fs::lstat(world, pending_update_path(root)).is_err() { return Ok(.Continue) }
+  guard read_pending_update(world, root) is Some(pending) else { clear_pending_update(world, root); return Ok(.Continue) }
+  let newer = match desktop_release_version(pending.version) {
+    Some(ver) => desktop_release_is_newer(ver, installed)
+    None => false
+  }
+  guard pending.platform == platform && pending.target_dir == norm_target && newer &&
+    canonical_direct_staged_dir(world, root, pending.staged_dir) is Some(canon_staged) &&
+    verify_staged_payload(world, platform, canon_staged, pending.version, installed, verify_macos_app~).is_ok() &&
+    verify_staged_manifest(world, canon_staged, pending.files, platform == "macos").is_ok() else {
+    clear_pending_update(world, root)
+    return Ok(.Continue)
+  }
+  let swap_res = match platform {
+    "macos" => apply_macos_update_plan(world, canon_staged, norm_target, after_step)
+    "linux" => apply_dir_update_plan(world, canon_staged, norm_target, false, after_step, win_replace)
+    "windows" => apply_dir_update_plan(world, canon_staged, norm_target, true, after_step, win_replace)
+    _ => Err(("Unsupported platform", false))
+  }
+  let plan = match swap_res {
+    Ok(plan) => plan
+    Err((fatal, true)) => return Err(fatal)
+    Err((_, false)) => { clear_pending_update(world, root); return Ok(.Continue) }
+  }
+  let batch = CleanupBatch::{
+    run_id: plan.run_id, target_dir: norm_target, target_version: pending.version, entries: plan.cleanup_entries,
+  }
+  if record_cleanup_batch(world, root, batch) is Err(_) {
+    return match rollback_swap(world, plan, platform == "windows", win_replace) {
+      Ok(_) => { clear_pending_update(world, root); Ok(.Continue) }
+      Err(fatal) => Err(fatal)
+    }
+  }
+  clear_pending_update(world, root)
+  release_listener()
+  match relaunch(world, platform, desktop_executable_path(platform, norm_target), plan.run_id) {
+    Ok(_) => Ok(.Relaunched)
+    Err(_) => match reacquire_listener() {
+      Err(lock_err) => Err("Droppass relaunch failed and another instance holds the singleton lock: " + lock_err)
+      Ok(new_listener) => match rollback_swap(world, plan, platform == "windows", win_replace) {
+        Ok(_) => {
+          remove_cleanup_batch(world, root, plan.run_id)
+          Ok(.ContinueWithListener(new_listener))
+        }
+        Err(fatal) => {
+          remove_cleanup_batch(world, root, plan.run_id)
+          ipc::close_listener(world, new_listener)
+          Err(fatal)
+        }
+      }
+    }
   }
 }
