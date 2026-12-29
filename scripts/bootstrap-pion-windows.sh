@@ -17,12 +17,16 @@ gcc "$tmp/seed.o" "$out/libpionrt_simd.a" "$out/libpionrt_cli.a" \
     -lm -lws2_32 -Wl,--stack,16777216 -o "$tmp/seed.exe"
 
 # Require a self-hosting fixed point, with independent caches for each stage.
+# Compile stage1 with the checked-in seed first so the comparison is between two
+# builds emitted by the pinned compiler source (stage2 vs stage3).
 export PION_RT_LIB="$out/libpionrt_cli.a"
-PION_NO_PROVENANCE=1 PION_CACHE_DIR="$tmp/cas3" "$tmp/seed.exe" build \
-    --emit-ssa "$tmp/stage3.ssa" -o "$tmp/stage3.exe" compiler/src/core compiler/src/cli
-PION_NO_PROVENANCE=1 PION_CACHE_DIR="$tmp/cas4" "$tmp/stage3.exe" build \
-    --emit-ssa "$tmp/stage4.ssa" -o "$out/pionc_win.exe" compiler/src/core compiler/src/cli
-cmp "$tmp/stage3.ssa" "$tmp/stage4.ssa"
+PION_NO_PROVENANCE=1 PION_CACHE_DIR="$tmp/cas1" "$tmp/seed.exe" build \
+    -o "$tmp/stage1.exe" compiler/src/core compiler/src/cli
+PION_NO_PROVENANCE=1 PION_CACHE_DIR="$tmp/cas2" "$tmp/stage1.exe" build \
+    --emit-ssa "$tmp/stage2.ssa" -o "$tmp/stage2.exe" compiler/src/core compiler/src/cli
+PION_NO_PROVENANCE=1 PION_CACHE_DIR="$tmp/cas3" "$tmp/stage2.exe" build \
+    --emit-ssa "$tmp/stage3.ssa" -o "$out/pionc_win.exe" compiler/src/core compiler/src/cli
+cmp "$tmp/stage2.ssa" "$tmp/stage3.ssa"
 export PION_RT_LIB="$out/libpionrt.a"
 export PION_CACHE_DIR="$tmp/smoke"
 "$out/pionc_win.exe" --version
