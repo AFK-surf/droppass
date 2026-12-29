@@ -99,9 +99,9 @@ class PublishUnifiedTest(unittest.TestCase):
             outer["signed"]["signature"] = base64.b64encode(bytes(64)).decode()
         return json.dumps(outer).encode()
 
-    def publish(self):
+    def publish(self, **kwargs):
         release.publish("example/droppass", self.version, self.assets, Path("pion-release"),
-                        self.verifier, environment=self.environment, public_base=self.base)
+                        self.verifier, environment=self.environment, public_base=self.base, **kwargs)
 
     def test_probe_headers_and_http_error_preview(self):
         self.responses["/failure"] = (503, b"x" * 160 + b"private-tail")
@@ -180,6 +180,7 @@ class PublishUnifiedTest(unittest.TestCase):
 
     def test_failed_public_readback_stops_before_the_next_platform(self):
         run = subprocess.run
+        sleeps = []
 
         def dispatch(command, **kwargs):
             if command[0] == "pion-release":
@@ -188,10 +189,159 @@ class PublishUnifiedTest(unittest.TestCase):
             return run(command, **kwargs)
 
         with patch.object(release, "ensure_release"), patch.object(release.subprocess, "run", dispatch):
-            with self.assertRaisesRegex(SystemExit, "public manifest does not match"):
-                self.publish()
+            with self.assertRaisesRegex(SystemExit, r"still unavailable \(HTTP 404\)"):
+                self.publish(retry_delays=(1.0, 2.0), sleep=sleeps.append)
+        self.assertEqual(sleeps, [1.0, 2.0])
         self.assertEqual([entry[0] for entry in self.requests],
-                         ["/latest-linux-x64.json", "/latest-windows-x64.json", "/latest-linux-x64.json"])
+                         ["/latest-linux-x64.json", "/latest-windows-x64.json",
+                          "/latest-linux-x64.json", "/latest-linux-x64.json", "/latest-linux-x64.json"])
+
+    def test_transient_404_readback_retries_until_expected_manifest(self):
+        run = subprocess.run
+        sleeps = []
+        signed = {target: self.signed_feed(target) for target in self.archives}
+        linux_readbacks = [(404, b""), (404, b""), (200, signed["linux-x64"])]
+        original_read = release.read_public_manifest
+
+        def read_with_transient_404(url):
+            if url.endswith("/latest-linux-x64.json") and linux_readbacks:
+                status, body = linux_readbacks.pop(0)
+                self.responses["/latest-linux-x64.json"] = (status, body)
+            return original_read(url)
+
+        def dispatch(command, **kwargs):
+            if command[0] != "pion-release":
+                return run(command, **kwargs)
+            target = "-".join(command[3:5])
+            if target != "linux-x64":
+                self.responses[f"/latest-{target}.json"] = (200, signed[target])
+            return subprocess.CompletedProcess(command, 0)
+
+        # Preserve initial 404 probe for linux-x64 before switching to post-publish sequence.
+        self.responses["/latest-linux-x64.json"] = (404, b"")
+        with patch.object(release, "ensure_release"), patch.object(release.subprocess, "run", dispatch):
+            linux_probe_seen = False
+
+            def read_after_probe(url):
+                nonlocal linux_probe_seen
+                if url.endswith("/latest-linux-x64.json"):
+                    if not linux_probe_seen:
+                        linux_probe_seen = True
+                        return original_read(url)
+                    return read_with_transient_404(url)
+                return original_read(url)
+
+            with patch.object(release, "read_public_manifest", read_after_probe):
+                self.publish(retry_delays=(1.0, 2.0, 4.0), sleep=sleeps.append)
+        self.assertEqual(sleeps, [1.0, 2.0])
+        self.assertEqual(linux_readbacks, [])
+
+    def test_transient_stale_build_readback_retries_until_expected_manifest(self):
+        stale = self.signed_feed("linux-x64", changes={
+            "build": 1009, "version": "0.1.9", "file": "linux-x64-1009-old.tar.gz",
+        })
+        expected_feed = self.signed_feed("linux-x64")
+        windows_feed = self.signed_feed("windows-x64")
+        self.responses["/latest-linux-x64.json"] = (200, stale)
+        self.responses["/latest-windows-x64.json"] = (200, windows_feed)
+        post_publish = [stale, expected_feed]
+        sleeps = []
+        run = subprocess.run
+        original_read = release.read_public_manifest
+        linux_probe_seen = False
+
+        def read_after_probe(url):
+            nonlocal linux_probe_seen
+            if url.endswith("/latest-linux-x64.json"):
+                if not linux_probe_seen:
+                    linux_probe_seen = True
+                    return original_read(url)
+                self.responses["/latest-linux-x64.json"] = (200, post_publish.pop(0))
+            return original_read(url)
+
+        def dispatch(command, **kwargs):
+            if command[0] == "pion-release":
+                self.assertEqual(command[3:5], ["linux", "x64"])
+                return subprocess.CompletedProcess(command, 0)
+            return run(command, **kwargs)
+
+        with patch.object(release, "ensure_release"), \
+             patch.object(release.subprocess, "run", dispatch), \
+             patch.object(release, "read_public_manifest", read_after_probe):
+            self.publish(retry_delays=(1.0, 2.0), sleep=sleeps.append)
+        self.assertEqual(sleeps, [1.0])
+        self.assertEqual(post_publish, [])
+
+    def test_persistent_stale_build_readback_exhausts_retries(self):
+        stale = self.signed_feed("linux-x64", changes={
+            "build": 1009, "version": "0.1.9", "file": "linux-x64-1009-old.tar.gz",
+        })
+        self.responses["/latest-linux-x64.json"] = (200, stale)
+        sleeps = []
+        run = subprocess.run
+
+        def dispatch(command, **kwargs):
+            if command[0] == "pion-release":
+                return subprocess.CompletedProcess(command, 0)
+            return run(command, **kwargs)
+
+        with patch.object(release, "ensure_release"), patch.object(release.subprocess, "run", dispatch):
+            with self.assertRaisesRegex(SystemExit, r"still serving stale build 1009, expected 1010"):
+                self.publish(retry_delays=(1.0, 2.0), sleep=sleeps.append)
+        self.assertEqual(sleeps, [1.0, 2.0])
+
+    def test_readback_conflict_and_verification_failure_do_not_retry(self):
+        cases = [
+            (
+                "same-build-sha256-mismatch",
+                self.signed_feed("linux-x64", changes={"sha256": "0" * 64}),
+                r"does not match published build 1010",
+            ),
+            (
+                "newer-build-conflict",
+                self.signed_feed("linux-x64", changes={
+                    "build": 1011, "version": "0.1.11", "file": "linux-x64-1011-new.tar.gz",
+                }),
+                r"newer build 1011, expected 1010",
+            ),
+            (
+                "tampered-signature",
+                self.signed_feed("linux-x64", tampered=True),
+                r"failed verification",
+            ),
+        ]
+        run = subprocess.run
+
+        def dispatch(command, **kwargs):
+            if command[0] == "pion-release":
+                return subprocess.CompletedProcess(command, 0)
+            return run(command, **kwargs)
+
+        for name, bad_feed, pattern in cases:
+            with self.subTest(case=name):
+                self.requests.clear()
+                self.responses = {"/latest-windows-x64.json": (200, self.signed_feed("windows-x64"))}
+                sleeps = []
+                original_read = release.read_public_manifest
+                linux_probe_seen = False
+
+                def read_after_probe(url):
+                    nonlocal linux_probe_seen
+                    if url.endswith("/latest-linux-x64.json"):
+                        if not linux_probe_seen:
+                            linux_probe_seen = True
+                            return original_read(url)
+                        self.responses["/latest-linux-x64.json"] = (200, bad_feed)
+                    return original_read(url)
+
+                with patch.object(release, "ensure_release"), \
+                     patch.object(release.subprocess, "run", dispatch), \
+                     patch.object(release, "read_public_manifest", read_after_probe):
+                    with self.assertRaisesRegex(SystemExit, pattern):
+                        self.publish(retry_delays=(1.0, 2.0), sleep=sleeps.append)
+                self.assertEqual(sleeps, [])
+                self.assertEqual([entry[0] for entry in self.requests],
+                                 ["/latest-linux-x64.json", "/latest-windows-x64.json", "/latest-linux-x64.json"])
 
     def test_build_encoding_and_legacy_publish_gate(self):
         self.assertEqual(release.release_build("1.2.3"), 1002003)

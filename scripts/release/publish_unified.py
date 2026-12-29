@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -21,6 +22,7 @@ RELEASE_TAG = "latest-stable"
 MANIFEST_MAX_BYTES = 65536
 REQUEST_TIMEOUT = 15
 ERROR_BODY_BYTES = 160
+READBACK_RETRY_DELAYS = (1.0, 2.0, 4.0, 8.0, 15.0)
 
 # RFC 8410 PKCS#8 wraps the raw seed before handing it to Node's Ed25519 library.
 DERIVE_PUBLIC_KEY = """
@@ -134,7 +136,43 @@ def ensure_release(repository, environment):
     ], check=True, env=environment)
 
 
-def publish(repository, version, assets, publisher, verifier, *, environment, public_base=None):
+def verify_published_manifest(
+    verifier, public, target, url, expected, scratch, environment,
+    *, retry_delays=READBACK_RETRY_DELAYS, sleep=time.sleep,
+):
+    delays = tuple(retry_delays)
+    for attempt in range(len(delays) + 1):
+        body = read_public_manifest(url)
+        if body is None:
+            if attempt < len(delays):
+                sleep(delays[attempt])
+                continue
+            raise SystemExit(
+                f"{url}: public manifest still unavailable (HTTP 404) after {len(delays) + 1} attempts"
+            )
+        live = verified_manifest(verifier, public, target, url, body, scratch, environment)
+        if live["build"] < expected["build"]:
+            if attempt < len(delays):
+                sleep(delays[attempt])
+                continue
+            raise SystemExit(
+                f"{url}: public manifest still serving stale build {live['build']}, "
+                f"expected {expected['build']} after {len(delays) + 1} attempts"
+            )
+        if live["build"] > expected["build"]:
+            raise SystemExit(
+                f"{url}: public manifest has newer build {live['build']}, "
+                f"expected {expected['build']}"
+            )
+        if live != expected:
+            raise SystemExit(
+                f"{url}: public manifest does not match published build {expected['build']}"
+            )
+        return live
+
+
+def publish(repository, version, assets, publisher, verifier, *, environment, public_base=None,
+            retry_delays=READBACK_RETRY_DELAYS, sleep=time.sleep):
     public, seed = credentials(environment, required=True)
     safe_environment = without_seed(environment)
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
@@ -190,9 +228,10 @@ def publish(repository, version, assets, publisher, verifier, *, environment, pu
             if action == "initial":
                 command.append("--initial")
             subprocess.run(command, check=True, env={**safe_environment, PION_SEED: seed})
-            body = read_public_manifest(url)
-            if body is None or verified_manifest(verifier, public, target, url, body, scratch, safe_environment) != expected:
-                raise SystemExit(f"{url}: public manifest does not match the published build")
+            verify_published_manifest(
+                verifier, public, target, url, expected, scratch, safe_environment,
+                retry_delays=retry_delays, sleep=sleep,
+            )
             print(f"{target}: published and verified build {build}")
 
 
