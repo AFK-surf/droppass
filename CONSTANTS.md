@@ -273,7 +273,7 @@ register. Repeated uses of the same setting in one file share a row.
 | `.github/workflows/windows-validation.yml` | `actions/cache/restore 0057852bfaa89a56745cba8c7296529d2fc39830` | Restore the pinned compiler independent of the integration result. |
 | `.github/workflows/windows-validation.yml` | `actions/cache/save 0057852bfaa89a56745cba8c7296529d2fc39830` | Cache the completed bootstrap before native integration. |
 | `.github/workflows/windows-validation.yml` | `msys2/setup-msys2 3c51bf698df1e37b2261f53cb67797b97761185c` | Same UCRT64 environment action as the pinned Pion compiler's Windows bootstrap. |
-| `.github/workflows/release.yml` | `PION_NATIVE_REV 643d027b190a3d4a780f11c1b3368512f9946284` | Build the pinned pion-release CLI for stable Ed25519 feeds. |
+| `.github/workflows/release.yml` | `PION_NATIVE_REV 2e27f904886ad2a6556d3ee5471c7ad0294cc1b9` | Build the pinned pion-release CLI for stable Ed25519 feeds. |
 | `pion.toml` | `rev 5fbb0c19da9312bc5f6473d4d3c5a217227a2cd0` | Pin updater v0.3.9 and the matching crypto revision needed by its portable verifier. |
 | `scripts/release/publish_unified.py` | `MANIFEST_MAX_BYTES 65536` | Apply the desktop manifest size limit to public feed reads before verifying the signature. |
 | `scripts/release/publish_unified.py` | `REQUEST_TIMEOUT 15` | Bound a public stable feed read before advancing release publication. |
