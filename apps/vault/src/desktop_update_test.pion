@@ -8,6 +8,9 @@ import "fs"
 import "http"
 import "json"
 import "net"
+import "os"
+import "proc"
+import "zip"
 
 fn update_test_reply(world : World, listener : Int, bytes : String) -> Unit {
   let poller = match net::poller_new(world) { Ok(poller) => poller; Err(error) => panic(error) }
@@ -219,4 +222,752 @@ test "Unified desktop update uses the ML-DSA legacy feed only for an unconfigure
     }
   })
   tcp_close(world, listener)
+}
+
+
+fn make_test_release_json(version : String) -> Bytes {
+  ("{\"version\":\"" + version + "\",\"downloadBase\":\"https://github.com/AFK-surf/droppass/releases\"}").to_bytes()
+}
+
+fn write_test_exec(world : World, path : String, body : String) -> Unit {
+  debug_assert(fs::write_file(world, path, body.to_bytes()) is Ok(_), "write test file: " + path)
+  if os::os_name() != "windows" {
+    let _ = proc::output(world, ["chmod", "755", path], proc::spawn_options(), proc::output_options())
+  }
+}
+
+fn make_test_install_dir(world : World, root : String, platform : String, version : String, marker : String) -> String {
+  let target = root + "/install"
+  debug_assert(ensure_dir_all(world, target + "/farview") is Ok(_), "create install farview dir")
+  let exe = if platform == "windows" { "droppass-vault.exe" } else { "droppass-vault" }
+  write_test_exec(world, target + "/" + exe, "bin-" + marker)
+  debug_assert(fs::write_file(world, target + "/DROPPASS_RELEASE.json", make_test_release_json(version)) is Ok(_), "write install release json")
+  if platform == "windows" {
+    debug_assert(fs::write_file(world, target + "/farview/pion-host.exe", ("fv-host-" + marker).to_bytes()) is Ok(_), "write win farview host")
+    debug_assert(fs::write_file(world, target + "/farview/pion-app.exe", ("fv-app-" + marker).to_bytes()) is Ok(_), "write win farview app")
+  } else {
+    write_test_exec(world, target + "/farview/pion-host", "fv-host-" + marker)
+    write_test_exec(world, target + "/farview/pion-app", "fv-app-" + marker)
+  }
+  target
+}
+
+fn make_linux_tar_gz(world : World, root : String, version : String, marker : String) -> Bytes {
+  let src = root + "/pkg-" + version
+  let top = src + "/droppass-desktop-linux-x64"
+  debug_assert(ensure_dir_all(world, top + "/farview") is Ok(_), "create tar src")
+  write_test_exec(world, top + "/droppass-vault", "bin-" + marker)
+  debug_assert(fs::write_file(world, top + "/DROPPASS_RELEASE.json", make_test_release_json(version)) is Ok(_), "write tar release")
+  write_test_exec(world, top + "/farview/pion-host", "fv-host-" + marker)
+  write_test_exec(world, top + "/farview/pion-app", "fv-app-" + marker)
+  let tar_path = root + "/droppass-" + version + ".tar.gz"
+  guard proc::output(world, ["tar", "-czf", tar_path, "-C", src, "droppass-desktop-linux-x64"],
+    proc::spawn_options(), proc::output_options()) is Ok(out) && out.status.code() == Some(0) else {
+    panic("could not build test tar.gz")
+  }
+  guard fs::read_file(world, tar_path) is Ok(bytes) else { panic("could not read test tar.gz") }
+  let _ = fs::remove_all(world, src)
+  let _ = fs::remove_file(world, tar_path)
+  bytes
+}
+
+fn make_windows_deflate_zip(version : String, marker : String) -> Bytes {
+  let writer = zip::ZipWriter::new()
+  let opts = zip::WriteOptions::deflated(6)
+  let prefix = "droppass-desktop-windows-x64/"
+  let payload_bin = ("win-bin-" + marker + "-deflate-payload-01234567890123456789").to_bytes()
+  let payload_dll = ("win-dll-" + marker + "-aaaaaaaaaaaaaaaaaaaaaaaaaaaa").to_bytes()
+  let payload_fv = ("win-farview-" + marker + "-bbbbbbbbbbbbbbbbbbbbbbbb").to_bytes()
+  debug_assert(writer.add_dir(prefix) is Ok(_), "zip dir")
+  debug_assert(writer.add_dir(prefix + "farview/") is Ok(_), "zip farview dir")
+  debug_assert(writer.add_file_with_options(prefix + "droppass-vault.exe", payload_bin, opts) is Ok(_), "zip exe")
+  debug_assert(writer.add_file_with_options(prefix + "libsqlite3-0.dll", payload_dll, opts) is Ok(_), "zip dll")
+  debug_assert(writer.add_file_with_options(prefix + "DROPPASS_RELEASE.json", make_test_release_json(version), opts) is Ok(_), "zip release")
+  debug_assert(writer.add_file_with_options(prefix + "farview/pion-host.exe", payload_fv, opts) is Ok(_), "zip farview host")
+  debug_assert(writer.add_file_with_options(prefix + "farview/pion-app.exe", payload_fv, opts) is Ok(_), "zip farview app")
+  guard writer.finish() is Ok(bytes) else { panic("could not finish windows zip") }
+  bytes
+}
+
+fn make_macos_bundle(world : World, app_dir : String, bundle_id : String, plist_version : String, release_version : String, marker : String) -> Unit {
+  debug_assert(ensure_dir_all(world, app_dir + "/Contents/MacOS") is Ok(_), "macos bin dir")
+  debug_assert(ensure_dir_all(world, app_dir + "/Contents/Resources/farview") is Ok(_), "macos farview dir")
+  let plist = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\n" +
+    "<key>CFBundleIdentifier</key><string>" + bundle_id + "</string>\n" +
+    "<key>CFBundleShortVersionString</key><string>" + plist_version + "</string>\n" +
+    "<key>CFBundleVersion</key><string>" + plist_version + "</string>\n" +
+    "</dict></plist>\n"
+  debug_assert(fs::write_file(world, app_dir + "/Contents/Info.plist", plist.to_bytes()) is Ok(_), "write plist")
+  write_test_exec(world, app_dir + "/Contents/MacOS/droppass-vault", "mac-" + marker)
+  debug_assert(fs::write_file(world, app_dir + "/Contents/Resources/DROPPASS_RELEASE.json", make_test_release_json(release_version)) is Ok(_), "write mac release")
+  write_test_exec(world, app_dir + "/Contents/Resources/farview/pion-host", "mac-fv-host-" + marker)
+  write_test_exec(world, app_dir + "/Contents/Resources/farview/pion-app", "mac-fv-app-" + marker)
+}
+
+fn make_staged_linux_pending(
+  world : World, data_dir : String, install_dir : String, version : String, marker : String,
+) -> String {
+  let _ = match ipc::ensure_private_dir(world, data_dir + "/updates") { Ok(d) => d; Err(e) => panic(e) }
+  let staged_root = match ipc::ensure_private_dir(world, data_dir + "/updates/staged") { Ok(d) => d; Err(e) => panic(e) }
+  let staged_dir = staged_root + "/" + version + "-fixture"
+  debug_assert(ensure_dir_all(world, staged_dir + "/farview") is Ok(_), "staged farview")
+  write_test_exec(world, staged_dir + "/droppass-vault", "bin-" + marker)
+  debug_assert(fs::write_file(world, staged_dir + "/DROPPASS_RELEASE.json", make_test_release_json(version)) is Ok(_), "staged rel")
+  write_test_exec(world, staged_dir + "/farview/pion-host", "fv-host-" + marker)
+  write_test_exec(world, staged_dir + "/farview/pion-app", "fv-app-" + marker)
+  guard collect_staged_manifest(world, staged_dir, false) is Ok(files) else { panic("collect staged manifest") }
+  let pending = PendingDesktopUpdate::{
+    version, platform: "linux", target_dir: normalize_update_path(install_dir),
+    staged_dir: normalize_update_path(staged_dir), archive_sha256: crypto::sha256_hex(("fixture-" + version).to_bytes()),
+    files,
+  }
+  debug_assert(write_pending_update(world, data_dir, pending) is Ok(_), "write pending")
+  staged_dir
+}
+
+test "Desktop update stages tar.gz, reuses idempotent stage, and applies on next startup" (world : World) {
+  if os::os_name() == "windows" { return }
+  guard fs::create_temp_dir(world, "", "dp-upd-*") is Ok(root) else { panic("temp root") }
+  let data_dir = match ipc::ensure_private_dir(world, root + "/data") { Ok(d) => d; Err(e) => panic(e) }
+  let install_dir = make_test_install_dir(world, root, "linux", "0.1.9", "old")
+  let archive = make_linux_tar_gz(world, root, "0.1.10", "new")
+  let digest = crypto::sha256_hex(archive)
+  let file = "droppass-desktop-linux-x64.tar.gz"
+  let listener = tcp_listen(world, "127.0.0.1", 0)
+  let port = tcp_local_port(world, listener)
+  let url = "http://127.0.0.1:" + port.to_string() + "/" + file
+  let update = DesktopUpdate::{ version: "0.1.10", file, download_url: url, bytes: archive.length().to_int64(), digest }
+  let stop : Channel[Unit] = Channel::new()
+  let body = archive.to_imm()
+  scope(world, fn(tasks : Scope) -> Unit {
+    spawn(tasks, fn() -> Unit {
+      serve_update_fixture(world, listener, "/" + file, 200, body)
+    })
+    let req1 = desktop_update_request(url)
+    fetch::allow_http(req1)
+    let staged1 = stage_desktop_update_with(world, data_dir, update, stop, req1, "linux", install_dir, (0L, 1L, 9L))
+    debug_assert(staged1 == Ok("0.1.10"), "stage tar.gz should succeed")
+    debug_assert(fs::lstat(world, data_dir + "/updates/" + file).is_err(), "downloaded archive should be cleaned after staging")
+    let req2 = desktop_update_request("http://127.0.0.1:1/unreachable")
+    fetch::allow_http(req2)
+    let staged2 = stage_desktop_update_with(world, data_dir, update, stop, req2, "linux", install_dir, (0L, 1L, 9L))
+    debug_assert(staged2 == Ok("0.1.10"), "idempotent stage should reuse verified payload")
+  })
+  tcp_close(world, listener)
+  stop.close()
+
+  let mut released = false
+  let mut relaunched = ""
+  let mut handoff = ""
+  let applied = apply_pending_desktop_update_with(
+    world, data_dir, "linux", install_dir, (0L, 1L, 9L),
+    fn() { released = true },
+    relaunch=fn(_, _, exe, token) { relaunched = exe; handoff = token; Ok(()) },
+  )
+  debug_assert(applied is Ok(.Relaunched), "startup apply should succeed")
+  debug_assert(released, "listener must be released before relaunch")
+  debug_assert(handoff != "", "relaunch receives non-empty handoff token")
+  debug_assert(relaunched == normalize_update_path(install_dir) + "/droppass-vault", "relaunch new binary path")
+  guard fs::read_file(world, install_dir + "/droppass-vault") is Ok(bin) else { panic("read new bin") }
+  guard fs::read_file(world, install_dir + "/farview/pion-host") is Ok(fv) else { panic("read new farview") }
+  debug_assert(bin.to_string() == "bin-new" && fv.to_string() == "fv-host-new", "new files must be in place")
+  debug_assert(fs::lstat(world, pending_update_path(data_dir)).is_err(), "pending.json must be removed after apply")
+  debug_assert(fs::lstat(world, data_dir + "/updates/staged").is_err(), "staged dir must be removed after apply")
+  debug_assert(fs::lstat(world, cleanup_manifest_path(data_dir)).is_ok(), "cleanup.json recorded for new process")
+  // Next startup with matching handoff token cleans registered backup paths and removes cleanup.json.
+  let next_start = apply_pending_desktop_update_with(
+    world, data_dir, "linux", install_dir, (0L, 1L, 10L), fn() {},
+    handoff_token=handoff,
+    relaunch=fn(_, _, _, _) { panic("must not relaunch without pending update") },
+  )
+  debug_assert(next_start is Ok(.Continue), "next startup continues normally")
+  debug_assert(fs::lstat(world, cleanup_manifest_path(data_dir)).is_err(), "cleanup.json removed after backups cleaned")
+  let _ = fs::remove_all(world, root)
+}
+
+test "Desktop update extracts method-8 DEFLATE Windows zip and rejects traversal or symlink entries" (world : World) {
+  guard fs::create_temp_dir(world, "", "dp-zip-*") is Ok(root) else { panic("temp root") }
+  let data_dir = match ipc::ensure_private_dir(world, root + "/data") { Ok(d) => d; Err(e) => panic(e) }
+  let install_dir = make_test_install_dir(world, root, "windows", "0.1.9", "old")
+  let archive = make_windows_deflate_zip("0.1.10", "v10")
+  let digest = crypto::sha256_hex(archive)
+  let file = "droppass-desktop-windows-x64.zip"
+  let listener = tcp_listen(world, "127.0.0.1", 0)
+  let port = tcp_local_port(world, listener)
+  let url = "http://127.0.0.1:" + port.to_string() + "/" + file
+  let update = DesktopUpdate::{ version: "0.1.10", file, download_url: url, bytes: archive.length().to_int64(), digest }
+  let stop : Channel[Unit] = Channel::new()
+  let body = archive.to_imm()
+  scope(world, fn(tasks : Scope) -> Unit {
+    spawn(tasks, fn() -> Unit {
+      serve_update_fixture(world, listener, "/" + file, 200, body)
+    })
+    let req = desktop_update_request(url)
+    fetch::allow_http(req)
+    let staged = stage_desktop_update_with(world, data_dir, update, stop, req, "windows", install_dir, (0L, 1L, 9L))
+    debug_assert(staged == Ok("0.1.10"), "DEFLATE windows zip should stage")
+  })
+  tcp_close(world, listener)
+  stop.close()
+
+  let mut relaunched = ""
+  let mut win_handoff = ""
+  let applied = apply_pending_desktop_update_with(
+    world, data_dir, "windows", install_dir, (0L, 1L, 9L),
+    fn() {},
+    relaunch=fn(_, _, exe, token) { relaunched = exe; win_handoff = token; Ok(()) },
+  )
+  debug_assert(applied is Ok(.Relaunched), "windows startup apply should succeed")
+  debug_assert(relaunched == normalize_update_path(install_dir) + "/droppass-vault.exe", "relaunch windows exe")
+  guard fs::read_file(world, install_dir + "/droppass-vault.exe") is Ok(bin) else { panic("new win exe") }
+  guard fs::read_file(world, install_dir + "/libsqlite3-0.dll") is Ok(dll) else { panic("new win dll") }
+  debug_assert(bin.to_string().starts_with("win-bin-v10"), "new windows binary applied")
+  debug_assert(dll.to_string().starts_with("win-dll-v10"), "new windows dll applied")
+  guard read_cleanup_manifest(world, data_dir) is Some(batches) && batches.length() == 1 && !batches[0].entries.is_empty() else {
+    panic("windows backups must be recorded in cleanup.json")
+  }
+  let cleanup_items = batches[0].entries
+  let mut backup_exists = false
+  for item in cleanup_items {
+    if fs::lstat(world, item.path).is_ok() { backup_exists = true }
+  }
+  debug_assert(backup_exists, "recorded backup exists before next startup")
+
+  // Next startup with matching handoff token cleans up recorded backups via cleanup.json.
+  let next_start = apply_pending_desktop_update_with(
+    world, data_dir, "windows", install_dir, (0L, 1L, 10L), fn() {},
+    handoff_token=win_handoff,
+    relaunch=fn(_, _, _, _) { panic("must not relaunch on same version") },
+  )
+  debug_assert(next_start is Ok(.Continue), "same version should continue")
+  for item in cleanup_items {
+    debug_assert(fs::lstat(world, item.path).is_err(), "recorded backup cleaned on next startup")
+  }
+  debug_assert(fs::lstat(world, cleanup_manifest_path(data_dir)).is_err(), "cleanup.json removed once empty")
+
+  // Zip with traversal entry must be rejected.
+  let bad_traversal = zip::ZipWriter::new()
+  debug_assert(bad_traversal.add_file("../evil.txt", "bad".to_bytes()) is Ok(_), "add traversal")
+  guard bad_traversal.finish() is Ok(bad_bytes) else { panic("finish bad traversal zip") }
+  let bad_path = root + "/bad-traversal.zip"
+  debug_assert(fs::write_file(world, bad_path, bad_bytes) is Ok(_), "write bad traversal zip")
+  let bad_out = root + "/bad-out-1"
+  debug_assert(ensure_dir_all(world, bad_out) is Ok(_), "bad out 1")
+  debug_assert(extract_zip_archive(world, bad_path, bad_out).is_err(), "traversal zip must be rejected")
+
+  // Zip with symlink entry must be rejected.
+  let bad_sym = zip::ZipWriter::new()
+  debug_assert(bad_sym.add_symlink("droppass-desktop-windows-x64/link", "/etc/passwd") is Ok(_), "add symlink")
+  guard bad_sym.finish() is Ok(sym_bytes) else { panic("finish bad symlink zip") }
+  let sym_path = root + "/bad-sym.zip"
+  debug_assert(fs::write_file(world, sym_path, sym_bytes) is Ok(_), "write bad symlink zip")
+  let bad_out2 = root + "/bad-out-2"
+  debug_assert(ensure_dir_all(world, bad_out2) is Ok(_), "bad out 2")
+  debug_assert(extract_zip_archive(world, sym_path, bad_out2).is_err(), "symlink zip must be rejected")
+  let _ = fs::remove_all(world, root)
+}
+
+test "Desktop update enforces macOS bundle identity, signature verification, and escaping symlink rejection" (world : World) {
+  if os::os_name() == "windows" { return }
+  guard fs::create_temp_dir(world, "", "dp-mac-*") is Ok(root) else { panic("temp root") }
+  let app = root + "/Droppass.app"
+  make_macos_bundle(world, app, DESKTOP_MACOS_BUNDLE_ID, "0.1.10", "0.1.10", "v10")
+
+  let ok_res = verify_staged_payload(
+    world, "macos", app, "0.1.10", (0L, 1L, 9L),
+    verify_macos_app=fn(w, p, v) { verify_macos_info_plist(w, p, v) },
+  )
+  debug_assert(ok_res is Ok(_), "valid macOS bundle should pass")
+
+  let wrong_team = verify_staged_payload(
+    world, "macos", app, "0.1.10", (0L, 1L, 9L),
+    verify_macos_app=fn(_, _, _) { Err("Team ID mismatch: expected D9AAN3VJK8") },
+  )
+  debug_assert(wrong_team.is_err(), "wrong Team ID must be rejected")
+
+  let unsigned = verify_staged_payload(
+    world, "macos", app, "0.1.10", (0L, 1L, 9L),
+    verify_macos_app=fn(_, _, _) { Err("code object is not signed at all") },
+  )
+  debug_assert(unsigned.is_err(), "unsigned app must be rejected")
+
+  let bad_bundle = root + "/BadBundle.app"
+  make_macos_bundle(world, bad_bundle, "com.evil.droppass", "0.1.10", "0.1.10", "bad")
+  debug_assert(verify_macos_info_plist(world, bad_bundle, "0.1.10").is_err(), "wrong bundle id rejected")
+
+  let escape_app = root + "/Escape.app"
+  make_macos_bundle(world, escape_app, DESKTOP_MACOS_BUNDLE_ID, "0.1.10", "0.1.10", "esc")
+  debug_assert(fs::symlink(world, root, escape_app + "/Contents/Resources/escape") is Ok(_), "create escape symlink")
+  debug_assert(
+    verify_staged_payload(world, "macos", escape_app, "0.1.10", (0L, 1L, 9L),
+      verify_macos_app=fn(w, p, v) { verify_macos_info_plist(w, p, v) }).is_err(),
+    "escaping symlink inside Droppass.app must be rejected",
+  )
+
+  // Startup apply atomically swaps Droppass.app, records backup in cleanup.json, and next launch with handoff cleans it.
+  let data_dir = match ipc::ensure_private_dir(world, root + "/data") { Ok(d) => d; Err(e) => panic(e) }
+  let _ = match ipc::ensure_private_dir(world, data_dir + "/updates") { Ok(d) => d; Err(e) => panic(e) }
+  let staged_root = match ipc::ensure_private_dir(world, data_dir + "/updates/staged") { Ok(d) => d; Err(e) => panic(e) }
+  let installed_app = root + "/Applications/Droppass.app"
+  make_macos_bundle(world, installed_app, DESKTOP_MACOS_BUNDLE_ID, "0.1.9", "0.1.9", "v9")
+  let staged_app = staged_root + "/0.1.10-mac"
+  make_macos_bundle(world, staged_app, DESKTOP_MACOS_BUNDLE_ID, "0.1.10", "0.1.10", "v10")
+  guard collect_staged_manifest(world, staged_app, true) is Ok(mac_files) else { panic("collect mac manifest") }
+  let pending = PendingDesktopUpdate::{
+    version: "0.1.10", platform: "macos", target_dir: normalize_update_path(installed_app),
+    staged_dir: normalize_update_path(staged_app), archive_sha256: crypto::sha256_hex("mac-dmg".to_bytes()),
+    files: mac_files,
+  }
+  debug_assert(write_pending_update(world, data_dir, pending) is Ok(_), "write macOS pending")
+  let mut mac_relaunched = ""
+  let mut mac_handoff = ""
+  let mac_applied = apply_pending_desktop_update_with(
+    world, data_dir, "macos", installed_app, (0L, 1L, 9L), fn() {},
+    verify_macos_app=fn(w, p, v) { verify_macos_info_plist(w, p, v) },
+    relaunch=fn(_, _, exe, token) { mac_relaunched = exe; mac_handoff = token; Ok(()) },
+  )
+  debug_assert(mac_applied is Ok(.Relaunched), "macOS startup apply should succeed")
+  debug_assert(mac_relaunched == normalize_update_path(installed_app) + "/Contents/MacOS/droppass-vault", "relaunch macOS binary")
+  guard fs::read_file(world, installed_app + "/Contents/MacOS/droppass-vault") is Ok(mac_bin) else { panic("read new mac bin") }
+  debug_assert(mac_bin.to_string() == "mac-v10", "new Droppass.app binary in place")
+  guard read_cleanup_manifest(world, data_dir) is Some(mac_batches) && mac_batches.length() == 1 && mac_batches[0].entries.length() == 1 else {
+    panic("macOS backup must be recorded in cleanup.json until next startup")
+  }
+  let mac_bak = mac_batches[0].entries[0].path
+  debug_assert(fs::lstat(world, mac_bak).is_ok(), "macOS backup preserved before next launch")
+  let next_mac = apply_pending_desktop_update_with(
+    world, data_dir, "macos", installed_app, (0L, 1L, 10L), fn() {},
+    handoff_token=mac_handoff,
+    verify_macos_app=fn(w, p, v) { verify_macos_info_plist(w, p, v) },
+    relaunch=fn(_, _, _, _) { panic("must not relaunch on same mac version") },
+  )
+  debug_assert(next_mac is Ok(.Continue), "next macOS startup continues")
+  debug_assert(fs::lstat(world, mac_bak).is_err(), "macOS backup cleaned on next startup")
+  let _ = fs::remove_all(world, root)
+}
+
+test "Desktop update preserves unowned .old files and directories across normal and update startups" (world : World) {
+  if os::os_name() == "windows" { return }
+  guard fs::create_temp_dir(world, "", "dp-old-*") is Ok(root) else { panic("temp root") }
+  let data_dir = match ipc::ensure_private_dir(world, root + "/data") { Ok(d) => d; Err(e) => panic(e) }
+  let install_dir = make_test_install_dir(world, root, "linux", "0.1.9", "orig")
+  debug_assert(fs::write_file(world, install_dir + "/notes.old", "keep-notes".to_bytes()) is Ok(_), "write notes.old")
+  debug_assert(ensure_dir_all(world, install_dir + "/archive.old") is Ok(_), "mkdir archive.old")
+  debug_assert(fs::write_file(world, install_dir + "/archive.old/data.txt", "keep-archive".to_bytes()) is Ok(_), "write archive.old file")
+
+  let normal = apply_pending_desktop_update_with(
+    world, data_dir, "linux", install_dir, (0L, 1L, 9L), fn() {},
+    relaunch=fn(_, _, _, _) { panic("no relaunch") },
+  )
+  debug_assert(normal is Ok(.Continue), "normal startup continues")
+  debug_assert(fs::read_file(world, install_dir + "/notes.old") == Ok("keep-notes".to_bytes()), "notes.old preserved on normal startup")
+  debug_assert(fs::read_file(world, install_dir + "/archive.old/data.txt") == Ok("keep-archive".to_bytes()), "archive.old preserved on normal startup")
+
+  let _ = make_staged_linux_pending(world, data_dir, install_dir, "0.1.10", "v10")
+  let mut token = ""
+  let applied = apply_pending_desktop_update_with(
+    world, data_dir, "linux", install_dir, (0L, 1L, 9L), fn() {},
+    relaunch=fn(_, _, _, t) { token = t; Ok(()) },
+  )
+  debug_assert(applied is Ok(.Relaunched), "update applied")
+  let post = apply_pending_desktop_update_with(
+    world, data_dir, "linux", install_dir, (0L, 1L, 10L), fn() {},
+    handoff_token=token,
+    relaunch=fn(_, _, _, _) { panic("no relaunch") },
+  )
+  debug_assert(post is Ok(.Continue), "post-update startup continues")
+  debug_assert(fs::read_file(world, install_dir + "/notes.old") == Ok("keep-notes".to_bytes()), "notes.old preserved after update")
+  debug_assert(fs::read_file(world, install_dir + "/archive.old/data.txt") == Ok("keep-archive".to_bytes()), "archive.old preserved after update")
+  let _ = fs::remove_all(world, root)
+}
+
+test "Desktop update rolls back cleanly on read-only install directory and degrades to current version" (world : World) {
+  if os::os_name() == "windows" { return }
+  guard fs::create_temp_dir(world, "", "dp-ro-*") is Ok(root) else { panic("temp root") }
+  let data_dir = match ipc::ensure_private_dir(world, root + "/data") { Ok(d) => d; Err(e) => panic(e) }
+  let install_dir = make_test_install_dir(world, root, "linux", "0.1.9", "orig")
+  let _ = make_staged_linux_pending(world, data_dir, install_dir, "0.1.10", "new")
+
+  guard proc::output(world, ["chmod", "555", install_dir], proc::spawn_options(), proc::output_options()) is Ok(ch) &&
+    ch.status.code() == Some(0) else { panic("chmod 555") }
+  let applied = apply_pending_desktop_update_with(
+    world, data_dir, "linux", install_dir, (0L, 1L, 9L), fn() {},
+    relaunch=fn(_, _, _, _) { panic("must not relaunch on failed swap") },
+  )
+  let _ = proc::output(world, ["chmod", "755", install_dir], proc::spawn_options(), proc::output_options())
+  debug_assert(applied is Ok(.Continue), "read-only install dir must degrade to normal startup")
+  debug_assert(fs::lstat(world, pending_update_path(data_dir)).is_err(), "failed pending.json cleared to avoid loop")
+  guard fs::read_file(world, install_dir + "/droppass-vault") is Ok(bin) else { panic("orig bin preserved") }
+  debug_assert(bin.to_string() == "bin-orig", "original binary intact after failed apply")
+  let _ = fs::remove_all(world, root)
+}
+
+test "Desktop update mid-swap failure verifies checked rollback and preserves backup on fatal rollback failure" (world : World) {
+  if os::os_name() == "windows" { return }
+  guard fs::create_temp_dir(world, "", "dp-mid-*") is Ok(root) else { panic("temp root") }
+  let data_dir = match ipc::ensure_private_dir(world, root + "/data") { Ok(d) => d; Err(e) => panic(e) }
+  let install_dir = make_test_install_dir(world, root, "linux", "0.1.9", "orig")
+  let _ = make_staged_linux_pending(world, data_dir, install_dir, "0.1.10", "new")
+
+  let res_a = apply_pending_desktop_update_with(
+    world, data_dir, "linux", install_dir, (0L, 1L, 9L), fn() {},
+    after_step=fn(step, _) { if step == 0 { Err("injected mid-swap fault") } else { Ok(()) } },
+    relaunch=fn(_, _, _, _) { panic("must not relaunch on mid-swap fault") },
+  )
+  debug_assert(res_a is Ok(.Continue), "checked rollback success degrades to current version")
+  debug_assert(fs::read_file(world, install_dir + "/droppass-vault") == Ok("bin-orig".to_bytes()), "orig bin intact")
+  debug_assert(fs::read_file(world, install_dir + "/farview/pion-host") == Ok("fv-host-orig".to_bytes()), "orig farview restored")
+  debug_assert(fs::lstat(world, pending_update_path(data_dir)).is_err(), "pending.json cleared after clean rollback")
+
+  let _ = make_staged_linux_pending(world, data_dir, install_dir, "0.1.10", "new2")
+  let res_b = apply_pending_desktop_update_with(
+    world, data_dir, "linux", install_dir, (0L, 1L, 9L), fn() {},
+    after_step=fn(step, _) {
+      if step == 0 {
+        let _ = proc::output(world, ["chmod", "555", install_dir], proc::spawn_options(), proc::output_options())
+        Err("injected fault with locked rollback")
+      } else { Ok(()) }
+    },
+    relaunch=fn(_, _, _, _) { panic("must not relaunch on fatal rollback failure") },
+  )
+  let _ = proc::output(world, ["chmod", "755", install_dir], proc::spawn_options(), proc::output_options())
+  match res_b {
+    Err(msg) => debug_assert(msg.contains("rollback failed") && msg.contains(".farview."), "fatal rollback error names farview backup")
+    _ => panic("rollback failure must return fatal Err"),
+  }
+  let mut found_backup = false
+  if fs::read_dir(world, install_dir) is Ok(entries) {
+    for entry in entries {
+      if entry.name.starts_with(".farview.new-") || entry.name.starts_with(".farview.old-") {
+        if fs::read_file(world, install_dir + "/" + entry.name + "/pion-host") == Ok("fv-host-orig".to_bytes()) {
+          found_backup = true
+        }
+      }
+    }
+  }
+  debug_assert(found_backup, "original farview backup must be preserved when rollback fails")
+  let _ = fs::remove_all(world, root)
+}
+
+test "Desktop update rolls back and re-acquires singleton lock when relaunch fails" (world : World) {
+  if os::os_name() == "windows" { return }
+  guard fs::create_temp_dir(world, "", "dp-rel-*") is Ok(root) else { panic("temp root") }
+  let data_dir = match ipc::ensure_private_dir(world, root + "/data") { Ok(d) => d; Err(e) => panic(e) }
+  let install_dir = make_test_install_dir(world, root, "linux", "0.1.9", "orig")
+  let _ = make_staged_linux_pending(world, data_dir, install_dir, "0.1.10", "new")
+
+  guard ipc::listen_local(world, data_dir) is Ok(first_listener) else { panic("acquire initial lock") }
+  let mut closed = false
+  let release_listener = fn() -> Unit {
+    if !closed { closed = true; ipc::close_listener(world, first_listener) }
+  }
+  let outcome = apply_pending_desktop_update_with(
+    world, data_dir, "linux", install_dir, (0L, 1L, 9L), release_listener,
+    relaunch=fn(_, _, _, _) { Err("exec failed") },
+  )
+  match outcome {
+    Ok(.ContinueWithListener(reacquired)) => {
+      debug_assert(closed, "initial listener was released before relaunch")
+      debug_assert(ipc::listen_local(world, data_dir).is_err(), "re-acquired listener holds singleton lock")
+      debug_assert(fs::read_file(world, install_dir + "/droppass-vault") == Ok("bin-orig".to_bytes()), "original binary rolled back")
+      guard fs::lstat(world, install_dir + "/droppass-vault") is Ok(bin_meta) && (bin_meta.mode & 0x49) != 0 else {
+        panic("rolled-back binary must retain executable permission bit")
+      }
+      debug_assert(fs::read_file(world, install_dir + "/farview/pion-host") == Ok("fv-host-orig".to_bytes()), "original farview rolled back")
+      debug_assert(fs::lstat(world, cleanup_manifest_path(data_dir)).is_err(), "cleanup.json cleared after relaunch rollback")
+      debug_assert(fs::lstat(world, pending_update_path(data_dir)).is_err(), "pending.json cleared after relaunch rollback")
+      ipc::close_listener(world, reacquired)
+    }
+    _ => { release_listener(); panic("relaunch failure must roll back and return ContinueWithListener") }
+  }
+  let _ = fs::remove_all(world, root)
+}
+
+test "Desktop update handoff window blocks second instance from deleting backups and blocks rollback when lock is held" (world : World) {
+  if os::os_name() == "windows" { return }
+  guard fs::create_temp_dir(world, "", "dp-ho-*") is Ok(root) else { panic("temp root") }
+  let data_dir = match ipc::ensure_private_dir(world, root + "/data") { Ok(d) => d; Err(e) => panic(e) }
+  let install_dir = make_test_install_dir(world, root, "linux", "0.1.9", "orig")
+
+  // Case 1: second instance starts & exits (without handoff_token) between release_listener and relaunch Err.
+  let _ = make_staged_linux_pending(world, data_dir, install_dir, "0.1.10", "new1")
+  guard ipc::listen_local(world, data_dir) is Ok(l1) else { panic("lock 1") }
+  let mut l1_closed = false
+  let rel1 = fn() { if !l1_closed { l1_closed = true; ipc::close_listener(world, l1) } }
+  let out1 = apply_pending_desktop_update_with(
+    world, data_dir, "linux", install_dir, (0L, 1L, 9L), rel1,
+    relaunch=fn(_, _, _, _) {
+      // Simulate second instance starting without DROPPASS_UPDATE_HANDOFF and exiting.
+      guard ipc::listen_local(world, data_dir) is Ok(second) else { panic("second acquires lock in handoff") }
+      let sec_res = apply_pending_desktop_update_with(
+        world, data_dir, "linux", install_dir, (0L, 1L, 10L), fn() {},
+        handoff_token="",
+        relaunch=fn(_, _, _, _) { panic("second must not relaunch") },
+      )
+      debug_assert(sec_res is Ok(.Continue), "second instance continues")
+      ipc::close_listener(world, second)
+      // Verify second instance did NOT delete cleanup.json or rollback backups.
+      guard read_cleanup_manifest(world, data_dir) is Some(batches) && batches.length() == 1 else {
+        panic("second instance must not remove unconfirmed cleanup.json")
+      }
+      for entry in batches[0].entries {
+        debug_assert(fs::lstat(world, entry.path).is_ok(), "second instance must not delete rollback backup")
+      }
+      Err("exec failed after second exited")
+    },
+  )
+  match out1 {
+    Ok(.ContinueWithListener(reacq)) => {
+      debug_assert(fs::read_file(world, install_dir + "/droppass-vault") == Ok("bin-orig".to_bytes()), "primary rolled back after second exited")
+      debug_assert(fs::lstat(world, cleanup_manifest_path(data_dir)).is_err(), "cleanup.json cleared after rollback")
+      ipc::close_listener(world, reacq)
+    }
+    _ => { rel1(); panic("primary should reacquire lock and roll back") }
+  }
+
+  // Case 2: second instance acquires and HOLDS the singleton lock when relaunch returns Err -> primary must NOT roll back!
+  let _ = make_staged_linux_pending(world, data_dir, install_dir, "0.1.10", "new2")
+  guard ipc::listen_local(world, data_dir) is Ok(l2) else { panic("lock 2") }
+  let mut l2_closed = false
+  let rel2 = fn() { if !l2_closed { l2_closed = true; ipc::close_listener(world, l2) } }
+  let mut held_by_second : Option[ipc::Listener] = None
+  let out2 = apply_pending_desktop_update_with(
+    world, data_dir, "linux", install_dir, (0L, 1L, 9L), rel2,
+    relaunch=fn(_, _, _, _) {
+      guard ipc::listen_local(world, data_dir) is Ok(second) else { panic("second acquires lock") }
+      held_by_second = Some(second)
+      Err("exec failed while second holds lock")
+    },
+  )
+  debug_assert(out2.is_err(), "primary must fail when reacquire_listener fails")
+  debug_assert(fs::read_file(world, install_dir + "/droppass-vault") == Ok("bin-new2".to_bytes()), "primary must not touch install dir while second holds lock")
+  if held_by_second is Some(sec) { ipc::close_listener(world, sec) }
+  rel2()
+  let _ = fs::remove_all(world, root)
+}
+
+test "Desktop update cleanup manifest requires exact handoff token, target_dir, installed version, and controlled name" (world : World) {
+  if os::os_name() == "windows" { return }
+  guard fs::create_temp_dir(world, "", "dp-cln-*") is Ok(root) else { panic("temp root") }
+  let data_dir = match ipc::ensure_private_dir(world, root + "/data") { Ok(d) => d; Err(e) => panic(e) }
+  let install_dir = make_test_install_dir(world, root, "linux", "0.1.9", "orig")
+  let other_dir = root + "/other-install"
+  debug_assert(ensure_dir_all(world, other_dir) is Ok(_), "create other dir")
+  let _ = make_staged_linux_pending(world, data_dir, install_dir, "0.1.10", "v10")
+
+  let mut good_token = ""
+  let applied = apply_pending_desktop_update_with(
+    world, data_dir, "linux", install_dir, (0L, 1L, 9L), fn() {},
+    relaunch=fn(_, _, _, t) { good_token = t; Ok(()) },
+  )
+  debug_assert(applied is Ok(.Relaunched), "applied")
+  guard read_cleanup_manifest(world, data_dir) is Some(batches) && batches.length() == 1 else { panic("batch recorded") }
+  let bak_path = batches[0].entries[0].path
+  debug_assert(fs::lstat(world, bak_path).is_ok(), "backup exists")
+
+  // Wrong token must NOT delete backup.
+  process_cleanup_manifest(world, data_dir, "linux", install_dir, (0L, 1L, 10L), "wrong-token")
+  debug_assert(fs::lstat(world, bak_path).is_ok(), "wrong token preserves backup")
+  // Wrong target_dir must NOT delete backup.
+  process_cleanup_manifest(world, data_dir, "linux", other_dir, (0L, 1L, 10L), good_token)
+  debug_assert(fs::lstat(world, bak_path).is_ok(), "wrong target_dir preserves backup")
+  // Wrong installed version must NOT delete backup.
+  process_cleanup_manifest(world, data_dir, "linux", install_dir, (0L, 1L, 9L), good_token)
+  debug_assert(fs::lstat(world, bak_path).is_ok(), "wrong installed version preserves backup")
+
+  // Same matching batch with 3 adversarial entries: wrong run_id suffix, uncontrolled name, and wrong parent.
+  let other_run_bak = install_dir + "/.farview.new-other-run"
+  let user_notes = install_dir + "/notes.old"
+  let wrong_parent_bak = other_dir + "/.farview.new-" + good_token
+  debug_assert(fs::write_file(world, other_run_bak, "other-run".to_bytes()) is Ok(_), "write other run backup")
+  debug_assert(fs::write_file(world, user_notes, "user-notes".to_bytes()) is Ok(_), "write user notes.old")
+  debug_assert(fs::write_file(world, wrong_parent_bak, "wrong-parent".to_bytes()) is Ok(_), "write wrong parent backup")
+  let augmented : Array[CleanupEntry] = []
+  for e in batches[0].entries { augmented.push(e) }
+  augmented.push(CleanupEntry::{ path: normalize_update_path(other_run_bak), parent: normalize_update_path(install_dir) })
+  augmented.push(CleanupEntry::{ path: normalize_update_path(user_notes), parent: normalize_update_path(install_dir) })
+  augmented.push(CleanupEntry::{ path: normalize_update_path(wrong_parent_bak), parent: normalize_update_path(other_dir) })
+  debug_assert(record_cleanup_batch(world, data_dir, CleanupBatch::{ ..batches[0], entries: augmented }) is Ok(_), "write augmented batch")
+
+  // Exact match cleans ONLY real batch backups; all 3 adversarial entries must remain untouched.
+  process_cleanup_manifest(world, data_dir, "linux", install_dir, (0L, 1L, 10L), good_token)
+  debug_assert(fs::lstat(world, bak_path).is_err(), "exact match cleans real backup")
+  debug_assert(fs::read_file(world, other_run_bak) == Ok("other-run".to_bytes()), "different run_id backup preserved")
+  debug_assert(fs::read_file(world, user_notes) == Ok("user-notes".to_bytes()), "uncontrolled notes.old preserved")
+  debug_assert(fs::read_file(world, wrong_parent_bak) == Ok("wrong-parent".to_bytes()), "wrong parent backup preserved")
+  debug_assert(fs::lstat(world, cleanup_manifest_path(data_dir)).is_err(), "cleanup.json removed")
+  let _ = fs::remove_all(world, root)
+}
+
+test "Desktop update handles Windows ReplaceFileW -1177 recovery, fatal missing target, and -1176 rollback failure" (world : World) {
+  guard fs::create_temp_dir(world, "", "dp-winrf-*") is Ok(root) else { panic("temp root") }
+  let data_dir = match ipc::ensure_private_dir(world, root + "/data") { Ok(d) => d; Err(e) => panic(e) }
+  let install_dir = make_test_install_dir(world, root, "windows", "0.1.9", "orig")
+  let make_win_pending = fn(marker : String) -> Unit {
+    let _ = match ipc::ensure_private_dir(world, data_dir + "/updates") { Ok(d) => d; Err(e) => panic(e) }
+    let staged_root = match ipc::ensure_private_dir(world, data_dir + "/updates/staged") { Ok(d) => d; Err(e) => panic(e) }
+    let staged_dir = staged_root + "/0.1.10-" + marker
+    debug_assert(ensure_dir_all(world, staged_dir + "/farview") is Ok(_), "win staged farview")
+    debug_assert(fs::write_file(world, staged_dir + "/droppass-vault.exe", ("bin-" + marker).to_bytes()) is Ok(_), "win staged exe")
+    debug_assert(fs::write_file(world, staged_dir + "/DROPPASS_RELEASE.json", make_test_release_json("0.1.10")) is Ok(_), "win staged rel")
+    debug_assert(fs::write_file(world, staged_dir + "/farview/pion-host.exe", ("fv-host-" + marker).to_bytes()) is Ok(_), "win staged host")
+    debug_assert(fs::write_file(world, staged_dir + "/farview/pion-app.exe", ("fv-app-" + marker).to_bytes()) is Ok(_), "win staged app")
+    guard collect_staged_manifest(world, staged_dir, false) is Ok(files) else { panic("win manifest") }
+    let pending = PendingDesktopUpdate::{
+      version: "0.1.10", platform: "windows", target_dir: normalize_update_path(install_dir),
+      staged_dir: normalize_update_path(staged_dir), archive_sha256: crypto::sha256_hex(("win-" + marker).to_bytes()),
+      files,
+    }
+    debug_assert(write_pending_update(world, data_dir, pending) is Ok(_), "write win pending")
+  }
+
+  // Case A: -1177 where target was moved to backup and replacement failed -> recovers old->target and unwinds farview!
+  make_win_pending("r1")
+  let res_a = apply_pending_desktop_update_with(
+    world, data_dir, "windows", install_dir, (0L, 1L, 9L), fn() {},
+    win_replace=fn(dst, _src, old) {
+      if old != "" && dst.ends_with("droppass-vault.exe") {
+        let _ = fs::rename(world, dst, old)
+        -1177
+      } else { 1 }
+    },
+    relaunch=fn(_, _, _, _) { panic("no relaunch on -1177") },
+  )
+  debug_assert(res_a is Ok(.Continue), "recoverable -1177 restores target and degrades cleanly")
+  debug_assert(fs::read_file(world, install_dir + "/droppass-vault.exe") == Ok("bin-orig".to_bytes()), "exe restored after -1177")
+  debug_assert(fs::read_file(world, install_dir + "/farview/pion-host.exe") == Ok("fv-host-orig".to_bytes()), "farview rolled back after -1177")
+
+  // Case B: -1177 where target is missing AND backup is missing -> fatal Err, pending.json NOT cleared!
+  make_win_pending("r2")
+  let res_b = apply_pending_desktop_update_with(
+    world, data_dir, "windows", install_dir, (0L, 1L, 9L), fn() {},
+    win_replace=fn(dst, _src, old) {
+      if old != "" && dst.ends_with("droppass-vault.exe") {
+        let _ = fs::remove_file(world, dst)
+        -1177
+      } else { 1 }
+    },
+    relaunch=fn(_, _, _, _) { panic("no relaunch on fatal -1177") },
+  )
+  debug_assert(res_b.is_err(), "unrecoverable -1177 must return fatal Err")
+  debug_assert(fs::lstat(world, pending_update_path(data_dir)).is_ok(), "pending.json preserved on fatal error")
+  // Restore install_dir exe for Case C.
+  debug_assert(fs::write_file(world, install_dir + "/droppass-vault.exe", "bin-orig".to_bytes()) is Ok(_), "restore exe for Case C")
+  debug_assert(fs::write_file(world, install_dir + "/farview/pion-host.exe", "fv-host-orig".to_bytes()) is Ok(_), "restore farview for Case C")
+
+  // Case C: -1176 during rollback (after relaunch fails) -> returns fatal Err and preserves backup!
+  make_win_pending("r3")
+  let res_c = apply_pending_desktop_update_with(
+    world, data_dir, "windows", install_dir, (0L, 1L, 9L), fn() {},
+    win_replace=fn(dst, src, old) {
+      if old != "" {
+        let _ = fs::rename(world, dst, old)
+        let _ = fs::rename(world, src, dst)
+        0
+      } else {
+        // Rollback call (backup == ""): simulate -1176 where target stays new and backup stays intact!
+        -1176
+      }
+    },
+    relaunch=fn(_, _, _, _) { Err("spawn failed") },
+  )
+  match res_c {
+    Err(msg) => debug_assert(msg.contains("1176") && msg.contains("rollback failed"), "fatal -1176 rollback error")
+    _ => panic("-1176 rollback failure must return fatal Err"),
+  }
+  let mut found_win_bak = false
+  if fs::read_dir(world, install_dir) is Ok(entries) {
+    for entry in entries {
+      if entry.name.starts_with(".droppass-vault.exe.old-") {
+        if fs::read_file(world, install_dir + "/" + entry.name) == Ok("bin-orig".to_bytes()) { found_win_bak = true }
+      }
+    }
+  }
+  debug_assert(found_win_bak, "Windows exe backup must be preserved on -1176 rollback failure")
+
+  // Case D: real Microsoft -1176 reverse recovery during rollback (DROPPASS_RELEASE.json rolls back normally;
+  // droppass-vault.exe target is removed while bak remains intact and win_replace returns -1176 -> recovers cleanly!).
+  let install_dir_d = root + "/install-d"
+  debug_assert(ensure_dir_all(world, install_dir_d + "/farview") is Ok(_), "create install-d farview")
+  debug_assert(fs::write_file(world, install_dir_d + "/droppass-vault.exe", "bin-orig-d".to_bytes()) is Ok(_), "write install-d exe")
+  debug_assert(fs::write_file(world, install_dir_d + "/DROPPASS_RELEASE.json", make_test_release_json("0.1.9")) is Ok(_), "write install-d rel")
+  debug_assert(fs::write_file(world, install_dir_d + "/farview/pion-host.exe", "fv-host-orig-d".to_bytes()) is Ok(_), "write install-d host")
+  debug_assert(fs::write_file(world, install_dir_d + "/farview/pion-app.exe", "fv-app-orig-d".to_bytes()) is Ok(_), "write install-d app")
+  let _ = match ipc::ensure_private_dir(world, data_dir + "/updates") { Ok(d) => d; Err(e) => panic(e) }
+  let staged_root_d = match ipc::ensure_private_dir(world, data_dir + "/updates/staged") { Ok(d) => d; Err(e) => panic(e) }
+  let staged_d = staged_root_d + "/0.1.10-r4"
+  debug_assert(ensure_dir_all(world, staged_d + "/farview") is Ok(_), "win staged-d farview")
+  debug_assert(fs::write_file(world, staged_d + "/droppass-vault.exe", "bin-new-d".to_bytes()) is Ok(_), "win staged-d exe")
+  debug_assert(fs::write_file(world, staged_d + "/DROPPASS_RELEASE.json", make_test_release_json("0.1.10")) is Ok(_), "win staged-d rel")
+  debug_assert(fs::write_file(world, staged_d + "/farview/pion-host.exe", "fv-host-new-d".to_bytes()) is Ok(_), "win staged-d host")
+  debug_assert(fs::write_file(world, staged_d + "/farview/pion-app.exe", "fv-app-new-d".to_bytes()) is Ok(_), "win staged-d app")
+  guard collect_staged_manifest(world, staged_d, false) is Ok(files_d) else { panic("win-d manifest") }
+  debug_assert(write_pending_update(world, data_dir, PendingDesktopUpdate::{
+    version: "0.1.10", platform: "windows", target_dir: normalize_update_path(install_dir_d),
+    staged_dir: normalize_update_path(staged_d), archive_sha256: crypto::sha256_hex("win-r4".to_bytes()), files: files_d,
+  }) is Ok(_), "write win-d pending")
+  guard ipc::listen_local(world, data_dir) is Ok(ld) else { panic("lock d") }
+  let mut ld_closed = false
+  let rel_d = fn() { if !ld_closed { ld_closed = true; ipc::close_listener(world, ld) } }
+  let res_d = apply_pending_desktop_update_with(
+    world, data_dir, "windows", install_dir_d, (0L, 1L, 9L), rel_d,
+    win_replace=fn(dst, src, old) {
+      if old != "" {
+        let _ = fs::rename(world, dst, old)
+        let _ = fs::rename(world, src, dst)
+        0
+      } else if dst.ends_with("droppass-vault.exe") {
+        // Real 1176 state: dst was deleted/moved away while replacement source (bak) stays intact.
+        let _ = fs::remove_file(world, dst)
+        -1176
+      } else {
+        // DROPPASS_RELEASE.json rolls back normally.
+        let _ = fs::remove_file(world, dst)
+        let _ = fs::rename(world, src, dst)
+        0
+      }
+    },
+    relaunch=fn(_, _, _, _) { Err("spawn failed") },
+  )
+  match res_d {
+    Ok(.ContinueWithListener(reacq)) => {
+      debug_assert(fs::read_file(world, install_dir_d + "/droppass-vault.exe") == Ok("bin-orig-d".to_bytes()), "exe recovered from real -1176")
+      debug_assert(fs::read_file(world, install_dir_d + "/farview/pion-host.exe") == Ok("fv-host-orig-d".to_bytes()), "farview recovered after real -1176")
+      debug_assert(read_release_version_file(world, install_dir_d + "/DROPPASS_RELEASE.json") is Ok(("0.1.9", _)), "release version restored after real -1176")
+      ipc::close_listener(world, reacq)
+    }
+    _ => { rel_d(); panic("real -1176 reverse recovery must succeed and return ContinueWithListener") }
+  }
+  let _ = fs::remove_all(world, root)
+}
+
+test "Desktop update rejects 1-byte tamper in staged binary between launches" (world : World) {
+  if os::os_name() == "windows" { return }
+  guard fs::create_temp_dir(world, "", "dp-tmp-*") is Ok(root) else { panic("temp root") }
+  let data_dir = match ipc::ensure_private_dir(world, root + "/data") { Ok(d) => d; Err(e) => panic(e) }
+  let install_dir = make_test_install_dir(world, root, "linux", "0.1.9", "orig")
+  let staged_dir = make_staged_linux_pending(world, data_dir, install_dir, "0.1.10", "new")
+
+  write_test_exec(world, staged_dir + "/droppass-vault", "Bin-new")
+  let outcome = apply_pending_desktop_update_with(
+    world, data_dir, "linux", install_dir, (0L, 1L, 9L), fn() {},
+    relaunch=fn(_, _, _, _) { panic("must not relaunch tampered payload") },
+  )
+  debug_assert(outcome is Ok(.Continue), "tampered stage must be rejected and degrade to current version")
+  debug_assert(fs::read_file(world, install_dir + "/droppass-vault") == Ok("bin-orig".to_bytes()), "original binary untouched")
+  debug_assert(fs::lstat(world, pending_update_path(data_dir)).is_err(), "corrupt pending.json cleaned")
+  debug_assert(fs::lstat(world, data_dir + "/updates/staged").is_err(), "corrupt staged dir cleaned")
+  let _ = fs::remove_all(world, root)
+}
+
+test "Second instance fails singleton lock and never touches pending update" (world : World) {
+  guard fs::create_temp_dir(world, "", "dp-lock-*") is Ok(root) else { panic("temp root") }
+  let data_dir = match ipc::ensure_private_dir(world, root + "/data") { Ok(d) => d; Err(e) => panic(e) }
+  let install_dir = make_test_install_dir(world, root, "linux", "0.1.9", "orig")
+  let _ = make_staged_linux_pending(world, data_dir, install_dir, "0.1.10", "new")
+  guard ipc::listen_local(world, data_dir) is Ok(first_listener) else { panic("first instance acquires lock") }
+  debug_assert(ipc::listen_local(world, data_dir).is_err(), "second instance must not acquire singleton lock")
+  debug_assert(read_pending_update(world, data_dir) is Some(_), "pending.json must remain untouched")
+  ipc::close_listener(world, first_listener)
+  let _ = fs::remove_all(world, root)
 }

@@ -40,9 +40,22 @@ fn with_local_app(
   world : World, dir : String, run : (ui::Worker[AppCommand, AppEvent]) -> Unit,
   notify~ : Option[Channel[Unit]] = None,
 ) -> Result[Unit, String] {
-  let catalog = load_catalog(world, dir)?
-  let settings = load_settings(world, dir)?
   let listener = ipc::listen_local(world, dir)?
+  with_local_app_with_listener(world, dir, listener, run, notify~)
+}
+
+fn with_local_app_with_listener(
+  world : World, dir : String, listener : ipc::Listener, run : (ui::Worker[AppCommand, AppEvent]) -> Unit,
+  notify~ : Option[Channel[Unit]] = None,
+) -> Result[Unit, String] {
+  let catalog = match load_catalog(world, dir) {
+    Ok(value) => value
+    Err(error) => { ipc::close_listener(world, listener); return Err(error) }
+  }
+  let settings = match load_settings(world, dir) {
+    Ok(value) => value
+    Err(error) => { ipc::close_listener(world, listener); return Err(error) }
+  }
   let answers : Mutex[vault_service::ApprovalInbox[DecisionMailbox]] = Mutex::new(vault_service::ApprovalInbox::new())
   let session = Session::{ answers, catalog, settings, runtime: vault_service::VaultSession::new(), access: [], capture: None, capture_generation: 0L, capture_cancel: -1, pending_import: None, leases: Map::new(), lease_changes: false }
   let state = Mutex::new(move session)
@@ -185,10 +198,7 @@ fn with_local_app(
           }
           .DownloadUpdate(update) => if admit_operation(downloading) {
             spawn(tasks, fn() -> Unit {
-              let result = match stage_desktop_update(world, dir, update, update_stop) {
-                Ok(path) => Ok((path, reveal_desktop_update(world, dir, path).is_ok()))
-                Err(message) => Err(message)
-              }
+              let result = stage_desktop_update(world, dir, update, update_stop)
               finish_operation(downloading)
               ctx.emit(.UpdateDownloaded(result))
             })
@@ -262,9 +272,29 @@ fn with_local_app(
 pub fn run_desktop(world : World) -> Int {
   let result = match ipc::private_data_dir(world) {
     Err(error) => Err(error)
-    Ok(dir) => with_local_app(world, dir, fn(worker : ui::Worker[AppCommand, AppEvent]) -> Unit {
-      ui::run("droppass", fn(root : view::View) -> Unit { build_view(root, worker) }, theme=fn() { legacy_theme(ui::system_dark_now()) })
-    })
+    Ok(dir) => match ipc::listen_local(world, dir) {
+      Err(error) => Err(error)
+      Ok(listener) => {
+        let mut listener_closed = false
+        let release_listener = fn() -> Unit {
+          if !listener_closed {
+            listener_closed = true
+            ipc::close_listener(world, listener)
+          }
+        }
+        let run_app = fn(active : ipc::Listener) -> Result[Unit, String] {
+          with_local_app_with_listener(world, dir, active, fn(worker : ui::Worker[AppCommand, AppEvent]) -> Unit {
+            ui::run("droppass", fn(root : view::View) -> Unit { build_view(root, worker) }, theme=fn() { legacy_theme(ui::system_dark_now()) })
+          })
+        }
+        match apply_pending_desktop_update_on_startup(world, dir, release_listener) {
+          Ok(.Relaunched) => { release_listener(); Ok(()) }
+          Ok(.Continue) => run_app(listener)
+          Ok(.ContinueWithListener(reacquired)) => run_app(reacquired)
+          Err(error) => { release_listener(); Err(error) }
+        }
+      }
+    }
   }
   match result {
     Ok(_) => 0
