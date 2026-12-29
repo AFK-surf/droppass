@@ -1,0 +1,128 @@
+name: Warm Farview Release Helper Cache
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/release.yml
+      - .github/workflows/warm-farview-helper.yml
+      - scripts/bootstrap-pion.sh
+      - scripts/bootstrap-pion-windows.sh
+      - scripts/release/build-farview-unix.sh
+      - scripts/release/build-v8-platform-macos.sh
+      - scripts/release/node-locks/*
+      - scripts/release/*farview-windows*
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: warm-farview-helper-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  warm-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Read Farview and compiler pins
+        id: pins
+        shell: bash
+        run: |
+          farview_rev=$(tr -d '\r' < .github/workflows/release.yml | sed -n 's/^  FARVIEW_REV: //p' | head -n 1)
+          [[ "$farview_rev" =~ ^[0-9a-f]{40}$ ]]
+          bash scripts/release/fetch-source.sh AFK-surf/farview "$farview_rev" build/farview
+          revision=$(tr -d '\r' < build/farview/tools/deps.env | sed -n 's/^PION_REV=//p')
+          [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
+          {
+            echo "farview_rev=$farview_rev"
+            echo "pion_rev=$revision"
+          } >> "$GITHUB_OUTPUT"
+      - name: Check Farview helper cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: helper
+        with:
+          path: build/farview-stage
+          lookup-only: true
+          key: farview-release-helper-${{ runner.os }}-${{ runner.arch }}-${{ steps.pins.outputs.pion_rev }}-${{ steps.pins.outputs.farview_rev }}-${{ hashFiles('scripts/bootstrap-pion.sh', 'scripts/release/build-farview-unix.sh', 'scripts/release/build-v8-platform-macos.sh', 'scripts/release/node-locks/*') }}
+      - name: Install Linux native dependencies
+        if: steps.helper.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgtk-4-dev libepoxy-dev libsoup-3.0-dev libsqlite3-dev patchelf zlib1g-dev
+      - name: Build pinned Farview helper
+        if: steps.helper.outputs.cache-hit != 'true'
+        env:
+          FARVIEW_PION_REV: ${{ steps.pins.outputs.pion_rev }}
+        run: |
+          bash scripts/release/fetch-source.sh AFK-surf/pion "$FARVIEW_PION_REV" build/farview-pion
+          bash scripts/release/build-farview-unix.sh build/farview build/farview-pion build/farview-stage
+      - name: Save Farview helper cache to main
+        if: steps.helper.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: build/farview-stage
+          key: ${{ steps.helper.outputs.cache-primary-key }}
+
+  warm-windows:
+    runs-on: windows-2022
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Read Farview and compiler pins
+        id: pins
+        shell: bash
+        run: |
+          farview_rev=$(tr -d '\r' < .github/workflows/release.yml | sed -n 's/^  FARVIEW_REV: //p' | head -n 1)
+          [[ "$farview_rev" =~ ^[0-9a-f]{40}$ ]]
+          bash scripts/release/fetch-source.sh AFK-surf/farview "$farview_rev" build/farview
+          revision=$(tr -d '\r' < build/farview/tools/deps.env | sed -n 's/^PION_REV=//p')
+          [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
+          {
+            echo "farview_rev=$farview_rev"
+            echo "pion_rev=$revision"
+          } >> "$GITHUB_OUTPUT"
+      - name: Check Windows Farview helper cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: helper
+        with:
+          path: build/farview-stage
+          lookup-only: true
+          key: farview-release-helper-${{ runner.os }}-${{ runner.arch }}-${{ steps.pins.outputs.pion_rev }}-${{ steps.pins.outputs.farview_rev }}-${{ hashFiles('scripts/bootstrap-pion-windows.sh', 'scripts/release/*farview-windows*') }}
+      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2
+        if: steps.helper.outputs.cache-hit != 'true'
+        with:
+          msystem: UCRT64
+          path-type: inherit
+          update: false
+          cache: false
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-python
+            mingw-w64-ucrt-x86_64-sqlite3
+            gzip
+            diffutils
+      - name: Prepare Farview compiler
+        if: steps.helper.outputs.cache-hit != 'true'
+        shell: msys2 {0}
+        env:
+          FARVIEW_PION_REV: ${{ steps.pins.outputs.pion_rev }}
+        run: |
+          bash scripts/release/fetch-source.sh AFK-surf/pion "$FARVIEW_PION_REV" build/farview-pion
+          bash scripts/bootstrap-pion-windows.sh build/farview-pion
+      - name: Build pinned Farview helper
+        if: steps.helper.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: scripts/release/build-farview-windows.ps1 -SourceDir build/farview -Toolchain build/farview-pion -Destination build/farview-stage
+      - name: Save Windows Farview helper cache to main
+        if: steps.helper.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: build/farview-stage
+          key: ${{ steps.helper.outputs.cache-primary-key }}
