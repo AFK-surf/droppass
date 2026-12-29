@@ -1,6 +1,8 @@
 import "droppass_vault_service" as vault_service
 import "droppass_local_ipc" as ipc
+import "os"
 import "ui"
+import "updater_sys"
 import "view"
 
 fn signal_sync_change(world : World, changed : Channel[Unit], active : Mutex[ActiveSyncStream]) -> Unit {
@@ -9,6 +11,13 @@ fn signal_sync_change(world : World, changed : Channel[Unit], active : Mutex[Act
 }
 
 struct PendingOperation { mut active : Bool }
+
+struct ShutdownState {
+  mut stopping : Bool
+  mut in_flight_commands : Int
+  mut active_workers : Int
+  mut listener_closed : Bool
+}
 
 fn admit_operation(pending : Mutex[PendingOperation]) -> Bool {
   pending.with_lock(fn(op : PendingOperation) -> Bool {
@@ -39,16 +48,27 @@ fn AppEvents::emit(self : AppEvents, event : AppEvent) -> Unit {
 fn with_local_app(
   world : World, dir : String, run : (ui::Worker[AppCommand, AppEvent]) -> Unit,
   notify~ : Option[Channel[Unit]] = None,
+  enable_update_handoff~ : Bool = false,
+  pending_backup~ : Option[(String, String)] = None,
 ) -> Result[Unit, String] {
   let catalog = load_catalog(world, dir)?
   let settings = load_settings(world, dir)?
   let listener = ipc::listen_local(world, dir)?
+  // Run crash recovery and post-update backup cleanup ONLY AFTER acquiring the single-instance lock.
+  if recover_current_install_on_startup(world) is Err(err) {
+    ipc::close_listener(world, listener)
+    return Err(err)
+  }
+  if pending_backup is Some((backup_id, backup_dir)) && os::current_exe(world) is Ok(exe_path) {
+    let _ = cleanup_verified_backup_dir(resolve_backup_parent_dir(exe_path), backup_id, backup_dir)
+  }
   let answers : Mutex[vault_service::ApprovalInbox[DecisionMailbox]] = Mutex::new(vault_service::ApprovalInbox::new())
   let session = Session::{ answers, catalog, settings, runtime: vault_service::VaultSession::new(), access: [], capture: None, capture_generation: 0L, capture_cancel: -1, pending_import: None, leases: Map::new(), lease_changes: false }
   let state = Mutex::new(move session)
   let vault_pending = Mutex::new(PendingOperation::{ active: false })
   let downloading = Mutex::new(PendingOperation::{ active: false })
   let provider_pending = Mutex::new(PendingOperation::{ active: false })
+  let shutdown = Mutex::new(ShutdownState::{ stopping: false, in_flight_commands: 0, active_workers: 4, listener_closed: false })
   let update_stop : Channel[Unit] = Channel::new()
   let lock_changed : Channel[Unit] = Channel::new()
   let sync_changed : Channel[Unit] = Channel::new()
@@ -61,29 +81,38 @@ fn with_local_app(
       raw.run_loop_in(tasks, fn(tasks : Scope, command : AppCommand, reply : ui::WorkerReply[AppEvent]) -> Unit {
         // Preserve the command's Invar cause before waking a waiting test host.
         let emit = fn(event : AppEvent) -> Unit { reply.emit(event); ctx.wake() }
+        let admitted_cmd = shutdown.with_lock(fn(s : ShutdownState) -> Bool {
+          if s.stopping { return false }
+          s.in_flight_commands += 1
+          true
+        })
+        if !admitted_cmd { return }
         match command {
           .UnlockTouchId | .ConnectVault(_, _) | .CreateSynced(_) | .EnableSync | .DeleteRemoteVault(_) => {
-            if !admit_operation(vault_pending) { emit(.Error("A vault operation is already in progress")); return }
-            let epoch = state.with_lock(fn(session : Session) { session.runtime.generation })
-            spawn(tasks, fn() -> Unit {
-              let publish = fn(event : AppEvent) -> Unit { ctx.emit(event) }
-              let result = match command {
-                .UnlockTouchId => prompt_touch_id(world, dir, state, epoch, publish)
-                .ConnectVault(id, password) => connect_cloud_vault(world, dir, state, epoch, id, password, publish)
-                .CreateSynced(password) => create_synced_vault(world, dir, state, epoch, password, publish)
-                .EnableSync => enable_active_sync(world, dir, state, epoch, publish)
-                .DeleteRemoteVault(confirmation) => delete_remote_active(world, dir, state, epoch, confirmation, publish)
-                _ => Err("Unexpected vault operation")
-              }
-              finish_operation(vault_pending)
-              match result {
-                Ok(_) => {
-                  let _ = lock_changed.send(())
-                  signal_sync_change(world, sync_changed, sync_stream)
+            if !admit_operation(vault_pending) {
+              emit(.Error("A vault operation is already in progress"))
+            } else {
+              let epoch = state.with_lock(fn(session : Session) { session.runtime.generation })
+              spawn(tasks, fn() -> Unit {
+                let publish = fn(event : AppEvent) -> Unit { ctx.emit(event) }
+                let result = match command {
+                  .UnlockTouchId => prompt_touch_id(world, dir, state, epoch, publish)
+                  .ConnectVault(id, password) => connect_cloud_vault(world, dir, state, epoch, id, password, publish)
+                  .CreateSynced(password) => create_synced_vault(world, dir, state, epoch, password, publish)
+                  .EnableSync => enable_active_sync(world, dir, state, epoch, publish)
+                  .DeleteRemoteVault(confirmation) => delete_remote_active(world, dir, state, epoch, confirmation, publish)
+                  _ => Err("Unexpected vault operation")
                 }
-                Err(error) => ctx.emit(.Error(error))
-              }
-            })
+                finish_operation(vault_pending)
+                match result {
+                  Ok(_) => {
+                    let _ = lock_changed.send(())
+                    signal_sync_change(world, sync_changed, sync_stream)
+                  }
+                  Err(error) => ctx.emit(.Error(error))
+                }
+              })
+            }
           }
           .InspectDraft(request, method, token) => {
             if provider_probe_endpoint(method) is Some(endpoint) {
@@ -185,12 +214,75 @@ fn with_local_app(
           }
           .DownloadUpdate(update) => if admit_operation(downloading) {
             spawn(tasks, fn() -> Unit {
-              let result = match stage_desktop_update(world, dir, update, update_stop) {
-                Ok(path) => Ok((path, reveal_desktop_update(world, dir, path).is_ok()))
+              let outcome = match stage_desktop_update(world, dir, update, update_stop) {
+                Ok(path) => match install_desktop_update(world, dir, path, update) {
+                  Ok(installed) => {
+                    if enable_update_handoff && installed.relaunch is Some(plan) {
+                      ctx.emit(.UpdateDownloaded(Ok(installed.outcome)))
+                      // Overall 5s deadline starts BEFORE acquiring the shutdown lock.
+                      let deadline = updater_sys::mono_ms() + DESKTOP_UPDATE_SHUTDOWN_TIMEOUT_MS
+                      let handoff = perform_graceful_update_handoff(
+                        fn() -> Result[Unit, String] {
+                          // Phase A1 (recoverable): atomically reject new commands and wait for in-flight writes.
+                          shutdown.with_lock(fn(s : ShutdownState) { s.stopping = true })
+                          while true {
+                            let in_flight = shutdown.with_lock(fn(s : ShutdownState) { s.in_flight_commands })
+                            let vp = vault_pending.with_lock(fn(op : PendingOperation) { op.active })
+                            let pp = provider_pending.with_lock(fn(op : PendingOperation) { op.active })
+                            if in_flight <= 0 && !vp && !pp { return Ok(()) }
+                            if updater_sys::mono_ms() >= deadline {
+                              shutdown.with_lock(fn(s : ShutdownState) { s.stopping = false })
+                              return Err("Timed out waiting for in-flight operations to finish; restart aborted and backup preserved.")
+                            }
+                            updater_sys::sleep_ms(20L)
+                          }
+                          Ok(())
+                        },
+                        fn() -> Result[Unit, String] {
+                          // Phase A2 (recoverable): wait for active SQLite checkouts and permanently gate new checkouts.
+                          let rem = deadline - updater_sys::mono_ms()
+                          let budget = if rem > 0L { rem } else { 0L }
+                          let rc = unsafe { c_sql_close_for_shutdown(budget) }
+                          if rc == 0 {
+                            Ok(())
+                          } else {
+                            shutdown.with_lock(fn(s : ShutdownState) { s.stopping = false })
+                            Err("Vault database is busy; restart aborted and backup preserved.")
+                          }
+                        },
+                        fn() -> Result[Unit, String] {
+                          // Phase B (point of no return): stop background loops and release single-instance IPC lock.
+                          update_stop.close()
+                          lock_changed.close()
+                          sync_changed.close()
+                          remote_requests.close()
+                          state.with_lock(fn(session : Session) -> Unit {
+                            session.runtime.generation += 1L
+                            cancel_pending_approvals(world, answers, fn(_event : AppEvent) { () })
+                          })
+                          wake_sync_stream(world, sync_stream)
+                          ipc::stop_local(world, listener)
+                          let should_close = shutdown.with_lock(fn(s : ShutdownState) -> Bool {
+                            if s.listener_closed { false } else { s.listener_closed = true; true }
+                          })
+                          if should_close { ipc::close_listener(world, listener) }
+                          Ok(())
+                        },
+                        fn() -> Result[Unit, String] { launch_desktop_relaunch(plan) },
+                        updater_sys::exit_process,
+                      )
+                      finish_operation(downloading)
+                      if handoff is Err(err) { ctx.emit(.UpdateDownloaded(Err(err))) }
+                      return
+                    }
+                    Ok(installed.outcome)
+                  }
+                  Err(message) => Err(message)
+                }
                 Err(message) => Err(message)
               }
               finish_operation(downloading)
-              ctx.emit(.UpdateDownloaded(result))
+              ctx.emit(.UpdateDownloaded(outcome))
             })
           }
           .SyncNow => { emit(.SyncStatus("SYNCING", "")); signal_sync_change(world, sync_changed, sync_stream) }
@@ -232,13 +324,24 @@ fn with_local_app(
             }
           }),
         }
+        shutdown.with_lock(fn(s : ShutdownState) { s.in_flight_commands -= 1 })
       })
     })
-    spawn(tasks, fn() -> Unit { run_sync_worker(world, dir, state, sync_changed, sync_stream, remote_requests, ctx) })
-    spawn(tasks, fn() -> Unit { serve_remote_requests(world, dir, remote_requests, state, answers, ctx, sync_wake=Some((sync_changed, sync_stream))) })
-    spawn(tasks, fn() -> Unit { run_auto_lock(world, state, lock_changed, ctx, fn() { signal_sync_change(world, sync_changed, sync_stream) }) })
+    spawn(tasks, fn() -> Unit {
+      run_sync_worker(world, dir, state, sync_changed, sync_stream, remote_requests, ctx)
+      shutdown.with_lock(fn(s : ShutdownState) { s.active_workers -= 1 })
+    })
+    spawn(tasks, fn() -> Unit {
+      serve_remote_requests(world, dir, remote_requests, state, answers, ctx, sync_wake=Some((sync_changed, sync_stream)))
+      shutdown.with_lock(fn(s : ShutdownState) { s.active_workers -= 1 })
+    })
+    spawn(tasks, fn() -> Unit {
+      run_auto_lock(world, state, lock_changed, ctx, fn() { signal_sync_change(world, sync_changed, sync_stream) })
+      shutdown.with_lock(fn(s : ShutdownState) { s.active_workers -= 1 })
+    })
     spawn(tasks, fn() -> Unit {
       serve(world, dir, listener, state, answers, ctx, sync_wake=Some((sync_changed, sync_stream)))
+      shutdown.with_lock(fn(s : ShutdownState) { s.active_workers -= 1 })
     })
     spawn(tasks, fn() -> Unit { run_desktop_update_checks(world, update_stop, fn(event) { ctx.emit(event) }) })
     run(worker)
@@ -255,16 +358,24 @@ fn with_local_app(
     ipc::stop_local(world, listener)
   })
   unsafe { flush_db() }
-  ipc::close_listener(world, listener)
+  let should_close = shutdown.with_lock(fn(s : ShutdownState) -> Bool {
+    if s.listener_closed { false } else { s.listener_closed = true; true }
+  })
+  if should_close { ipc::close_listener(world, listener) }
   Ok(())
 }
 
 pub fn run_desktop(world : World) -> Int {
+  if maybe_run_staged_windows_helper() is Some(code) { return code }
+  let pending_backup = match prepare_desktop_update_startup() {
+    Ok(backup) => backup
+    Err(error) => { io_println(world, error); return 1 }
+  }
   let result = match ipc::private_data_dir(world) {
     Err(error) => Err(error)
     Ok(dir) => with_local_app(world, dir, fn(worker : ui::Worker[AppCommand, AppEvent]) -> Unit {
       ui::run("droppass", fn(root : view::View) -> Unit { build_view(root, worker) }, theme=fn() { legacy_theme(ui::system_dark_now()) })
-    })
+    }, enable_update_handoff=true, pending_backup=pending_backup)
   }
   match result {
     Ok(_) => 0

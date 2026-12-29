@@ -1,0 +1,2052 @@
+import "droppass_local_ipc" as ipc
+import "fetch"
+import "flate"
+import "fs"
+import "json"
+import "os"
+import "tar"
+import "updater"
+import "updater_sys"
+
+let DESKTOP_UPDATE_MAX_ENTRY_BYTES : Int = 268435456
+let DESKTOP_UPDATE_MAX_UNPACK_BYTES : Int64 = 536870912L
+let DESKTOP_UPDATE_MAX_ENTRIES : Int = 8192
+let DESKTOP_UPDATE_RENAME_RETRY_MS : Int64 = 5000L
+let DESKTOP_UPDATE_LOCK_TIMEOUT_MS : Int64 = 3000L
+let DESKTOP_UPDATE_WAIT_PID_TIMEOUT_MS : Int64 = 10000L
+let DESKTOP_UPDATE_SHUTDOWN_TIMEOUT_MS : Int64 = 5000L
+let DESKTOP_UPDATE_DB_CLOSE_TIMEOUT_MS : Int64 = 5000L
+let DESKTOP_UPDATE_MAC_TOOL_TIMEOUT_MS : Int64 = 60000L
+
+let DROPPASS_MAC_TEAM_ID : String = "D9AAN3VJK8"
+let DROPPASS_MAC_BUNDLE_ID : String = "ai.droppass.vault"
+
+let DESKTOP_INSTALLED_MANIFEST : String = ".droppass-installed-files"
+let DESKTOP_BACKUP_META : String = ".droppass-backup-meta"
+let DESKTOP_UPDATE_JOURNAL : String = ".droppass-update-journal.json"
+let DESKTOP_UPDATE_LOCK_FILE : String = ".droppass-update.lock"
+let DESKTOP_STAGE_PREFIX : String = ".droppass-update-stage-"
+let DESKTOP_BACKUP_PREFIX : String = ".droppass-update-backup-"
+let DESKTOP_WAIT_PID_ENV : String = "DROPPASS_UPDATE_WAIT_PID"
+let DESKTOP_BACKUP_ID_ENV : String = "DROPPASS_UPDATE_BACKUP_ID"
+let DESKTOP_CLEANUP_BACKUP_ENV : String = "DROPPASS_UPDATE_CLEANUP_BACKUP"
+
+extern "C" fn c_win_replace_file(target : Ptr, replacement : Ptr, backup : Ptr) -> Int = "droppass_win_replace_file"
+
+fn win_replace_file(target : String, replacement : String, backup : String) -> Result[Unit, String] {
+  let rc = unsafe { c_win_replace_file(target.as_cstr(), replacement.as_cstr(), backup.as_cstr()) }
+  let _ = target.length()
+  let _ = replacement.length()
+  let _ = backup.length()
+  if rc == 0 { Ok(()) } else { Err("ReplaceFileW failed (code " + (0 - rc).to_string() + ")") }
+}
+
+let ZIP_SIG_LOCAL : Int64 = 0x04034b50L
+let ZIP_SIG_CENTRAL : Int64 = 0x02014b50L
+let ZIP_SIG_EOCD : Int64 = 0x06054b50L
+
+#derive(Eq)
+pub enum DesktopUpdateOutcome {
+  Installed(String, Bool)
+  ManualFallback(String, String, Bool)
+}
+
+#derive(Eq)
+pub struct DesktopRelaunchPlan {
+  pub platform : String
+  pub target : String
+  pub args : Array[String]
+  pub install_dir : String
+  pub backup_id : String
+  pub backup_dir : String
+  pub supervised : Bool
+}
+
+#derive(Eq)
+struct DesktopInstallResult {
+  outcome : DesktopUpdateOutcome
+  relaunch : Option[DesktopRelaunchPlan]
+}
+
+enum InstallTarget {
+  DirInstall(String, String)
+  MacBundle(String)
+}
+
+enum TargetResolution {
+  Ready(InstallTarget)
+  Fallback(String)
+}
+
+struct UpdateJournal {
+  id : String
+  phase : String
+  version : String
+  owner_pid : Int64
+  stage_dir : String
+  stage_root : String
+  backup_dir : String
+  new_files : Array[String]
+  backed_up_files : Array[String]
+}
+
+fn update_norm_path(path : String) -> String {
+  let slash = path.replace("\\", "/")
+  let mut end = slash.length()
+  while end > 1 && slash.code_unit_at(end - 1) == 47 {
+    end -= 1
+  }
+  slash.slice(0, end)
+}
+
+fn update_join_path(dir : String, rel : String) -> String {
+  if dir == "" || dir == "." { return rel }
+  if dir.ends_with("/") || dir.ends_with("\\") { return dir + rel }
+  dir + "/" + rel
+}
+
+fn update_parent_dir(path : String) -> String {
+  let norm = update_norm_path(path)
+  let mut last = -1
+  for i in 0..<norm.length() {
+    if norm.code_unit_at(i) == 47 { last = i }
+  }
+  if last < 0 { return "" }
+  if last == 0 { return "/" }
+  norm.slice(0, last)
+}
+
+fn update_basename(path : String) -> String {
+  let norm = update_norm_path(path)
+  let mut last = -1
+  for i in 0..<norm.length() {
+    if norm.code_unit_at(i) == 47 { last = i }
+  }
+  if last < 0 { norm } else { norm.slice(last + 1, norm.length()) }
+}
+
+fn update_is_root_dir(raw : String) -> Bool {
+  let norm = update_norm_path(raw)
+  if norm.length() == 0 || norm == "/" { return true }
+  if norm.length() == 2 && norm.code_unit_at(1) == 58 {
+    let c0 = norm.code_unit_at(0)
+    if (c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122) { return true }
+  }
+  false
+}
+
+fn update_ascii_lower(text : String) -> String {
+  let sb = StringBuilder::new()
+  let raw = text.to_bytes()
+  for i in 0..<raw.length() {
+    let b = raw[i].to_int()
+    sb.write_byte((if b >= 65 && b <= 90 { b + 32 } else { b }).to_byte())
+  }
+  sb.to_string()
+}
+
+fn update_parse_nonneg_i64(text : String) -> Option[Int64] {
+  let trimmed = text.trim()
+  if trimmed.length() == 0 { return None }
+  let raw = trimmed.to_bytes()
+  let mut acc = 0L
+  for i in 0..<raw.length() {
+    let d = raw[i].to_int()
+    if d < 48 || d > 57 { return None }
+    if acc > (9223372036854775807L - (d - 48).to_int64()) / 10L { return None }
+    acc = acc * 10L + (d - 48).to_int64()
+  }
+  Some(acc)
+}
+
+fn update_split_lines(text : String) -> Array[String] {
+  let out : Array[String] = []
+  let mut start = 0
+  for i in 0..<(text.length() + 1) {
+    let at_end = i == text.length()
+    let c = if at_end { 10 } else { text.code_unit_at(i) }
+    if c == 10 || c == 13 {
+      if i > start {
+        let line = text.slice(start, i).trim()
+        if line.length() > 0 { out.push(line) }
+      }
+      start = i + 1
+    }
+  }
+  out
+}
+
+fn update_is_windows_reserved(seg : String) -> Bool {
+  let mut dot = seg.length()
+  for i in 0..<seg.length() {
+    if seg.code_unit_at(i) == 46 {
+      dot = i
+      break
+    }
+  }
+  let base = update_ascii_lower(seg.slice(0, dot))
+  if base == "con" || base == "prn" || base == "aux" || base == "nul" { return true }
+  if base.length() == 4 {
+    let pref = base.slice(0, 3)
+    let last = base.code_unit_at(3)
+    if (pref == "com" || pref == "lpt") && last >= 49 && last <= 57 { return true }
+  }
+  false
+}
+
+fn validate_archive_rel_path(raw : String) -> Result[String, String] {
+  if raw.length() == 0 || raw.length() > 512 {
+    return Err("Update archive contains an invalid path length")
+  }
+  let first = raw.code_unit_at(0)
+  if first == 47 || first == 92 {
+    return Err("Update archive contains an absolute path: " + raw)
+  }
+  if raw.length() >= 2 && raw.code_unit_at(1) == 58 {
+    return Err("Update archive contains a drive prefix: " + raw)
+  }
+  let mut norm = raw
+  if norm.ends_with("/") {
+    norm = norm.slice(0, norm.length() - 1)
+    if norm.length() == 0 { return Ok("") }
+  }
+  let mut seg_start = 0
+  let mut i = 0
+  while i <= norm.length() {
+    let at_end = i == norm.length()
+    let c = if at_end { 47 } else { norm.code_unit_at(i) }
+    if !at_end && (c < 32 || c >= 127 || c == 92 || c == 58 || c == 42 || c == 63 || c == 34 || c == 60 || c == 62 || c == 124) {
+      return Err("Update archive contains a forbidden path character: " + raw)
+    }
+    if c == 47 {
+      let seg = norm.slice(seg_start, i)
+      if seg.length() == 0 || seg == "." || seg == ".." {
+        return Err("Update archive contains an unsafe path segment: " + raw)
+      }
+      let last_c = seg.code_unit_at(seg.length() - 1)
+      if last_c == 46 || last_c == 32 {
+        return Err("Update archive contains a path segment ending with dot or space: " + raw)
+      }
+      if update_is_windows_reserved(seg) {
+        return Err("Update archive contains a reserved device name: " + raw)
+      }
+      seg_start = i + 1
+    }
+    i += 1
+  }
+  if !updater::is_safe_rel_path(norm) {
+    return Err("Update archive path failed safety check: " + raw)
+  }
+  Ok(norm)
+}
+
+fn ensure_safe_parent_dirs(base_dir : String, rel_path : String) -> Result[Unit, String] {
+  let parts = rel_path.split("/")
+  if parts.length() <= 1 { return Ok(()) }
+  let mut cur = base_dir
+  for i in 0..<(parts.length() - 1) {
+    cur = update_join_path(cur, parts[i])
+    match updater_sys::path_kind(cur) {
+      .Missing => if !updater_sys::mkdir_p(cur) {
+        return Err("Could not create staging directory: " + cur)
+      }
+      .Dir => ()
+      _ => return Err("Staging path is obstructed by a non-directory entry: " + cur)
+    }
+  }
+  Ok(())
+}
+
+fn read_u16_le(data : Bytes, at : Int) -> Int {
+  data[at].to_int() | (data[at + 1].to_int() << 8)
+}
+
+fn read_u32_le(data : Bytes, at : Int) -> Int64 {
+  read_u16_le(data, at).to_int64() | (read_u16_le(data, at + 2).to_int64() << 16)
+}
+
+fn find_zip_eocd(data : Bytes) -> Option[Int] {
+  let n = data.length()
+  if n < 22 { return None }
+  let min_pos = if n > 65557 { n - 65557 } else { 0 }
+  let mut pos = n - 22
+  while pos >= min_pos {
+    if read_u32_le(data, pos) == ZIP_SIG_EOCD {
+      let comment_len = read_u16_le(data, pos + 20)
+      if pos + 22 + comment_len == n { return Some(pos) }
+    }
+    pos -= 1
+  }
+  None
+}
+
+fn extract_zip_safe(archive_path : String, dest_dir : String) -> Result[Array[String], String] {
+  let data = match updater_sys::read_file_bytes(archive_path) {
+    Some(bytes) => bytes
+    None => return Err("Could not read the downloaded ZIP archive")
+  }
+  let eocd = match find_zip_eocd(data) {
+    Some(p) => p
+    None => return Err("Downloaded ZIP archive is missing its central directory")
+  }
+  if read_u16_le(data, eocd + 4) != 0 || read_u16_le(data, eocd + 6) != 0 {
+    return Err("Multi-disk ZIP archives are unsupported")
+  }
+  let total_entries = read_u16_le(data, eocd + 10)
+  if total_entries > DESKTOP_UPDATE_MAX_ENTRIES {
+    return Err("Update ZIP archive exceeds maximum entry count")
+  }
+  let cd_size = read_u32_le(data, eocd + 12).to_int()
+  let cd_offset = read_u32_le(data, eocd + 16).to_int()
+  if cd_offset < 0 || cd_size < 0 || cd_offset > eocd || cd_size > eocd - cd_offset {
+    return Err("Update ZIP central directory is out of bounds")
+  }
+  if !updater_sys::mkdir_p(dest_dir) {
+    return Err("Could not create update staging directory")
+  }
+  let extracted : Array[String] = []
+  let seen_lower : Map[String, Bool] = Map::new()
+  let mut total_uncomp = 0L
+  let mut pos = cd_offset
+  let cd_end = cd_offset + cd_size
+  for _ in 0..<total_entries {
+    if pos + 46 > cd_end { return Err("Truncated ZIP central directory entry") }
+    if read_u32_le(data, pos) != ZIP_SIG_CENTRAL { return Err("Invalid ZIP central directory signature") }
+    let version_made_by = read_u16_le(data, pos + 4)
+    let flags = read_u16_le(data, pos + 8)
+    let method = read_u16_le(data, pos + 10)
+    let expected_crc = read_u32_le(data, pos + 16)
+    let comp_size = read_u32_le(data, pos + 20).to_int()
+    let uncomp_size = read_u32_le(data, pos + 24).to_int()
+    let name_len = read_u16_le(data, pos + 28)
+    let extra_len = read_u16_le(data, pos + 30)
+    let comment_len = read_u16_le(data, pos + 32)
+    let ext_attr = read_u32_le(data, pos + 38)
+    let local_off = read_u32_le(data, pos + 42).to_int()
+    if pos + 46 + name_len + extra_len + comment_len > cd_end {
+      return Err("ZIP central directory entry exceeds bounds")
+    }
+    if (flags & 1) != 0 { return Err("Encrypted ZIP entries are unsupported") }
+    if uncomp_size < 0 || uncomp_size > DESKTOP_UPDATE_MAX_ENTRY_BYTES || comp_size < 0 {
+      return Err("ZIP entry exceeds size limits")
+    }
+    total_uncomp += uncomp_size.to_int64()
+    if total_uncomp > DESKTOP_UPDATE_MAX_UNPACK_BYTES {
+      return Err("Update ZIP exceeds total decompressed size limit")
+    }
+    let made_os = (version_made_by >> 8) & 0xFF
+    let unix_mode = ((ext_attr >> 16) & 0xFFFFL).to_int()
+    if made_os == 3 && (unix_mode & 0xF000) == 0xA000 {
+      return Err("ZIP symlink entries are forbidden in Droppass updates")
+    }
+    let name_start = pos + 46
+    for k in 0..<name_len {
+      let b = data[name_start + k].to_int()
+      if b < 32 || b >= 127 { return Err("ZIP entry name contains non-ASCII or control byte") }
+    }
+    let raw_name = data.slice(name_start, name_start + name_len).to_string()
+    pos = pos + 46 + name_len + extra_len + comment_len
+    let is_dir_entry = raw_name.ends_with("/")
+    let clean_rel = validate_archive_rel_path(raw_name)?
+    if clean_rel.length() == 0 { continue }
+    let low_key = update_ascii_lower(clean_rel)
+    if !is_dir_entry {
+      if seen_lower.get(low_key).unwrap_or(false) {
+        return Err("Update ZIP contains case-colliding duplicate entry: " + clean_rel)
+      }
+      seen_lower.set(low_key, true)
+    }
+    let out_path = update_join_path(dest_dir, clean_rel)
+    if is_dir_entry {
+      ensure_safe_parent_dirs(dest_dir, clean_rel)?
+      match updater_sys::path_kind(out_path) {
+        .Missing => if !updater_sys::mkdir_p(out_path) { return Err("Could not create staged directory") }
+        .Dir => ()
+        _ => return Err("Staged directory path is obstructed")
+      }
+      continue
+    }
+    if local_off < 0 || local_off > data.length() - 30 {
+      return Err("ZIP local header is out of bounds")
+    }
+    if read_u32_le(data, local_off) != ZIP_SIG_LOCAL {
+      return Err("Invalid ZIP local header signature")
+    }
+    let lf_name_len = read_u16_le(data, local_off + 26)
+    let lf_extra_len = read_u16_le(data, local_off + 28)
+    let after_header = data.length() - local_off - 30
+    if lf_name_len > after_header || lf_extra_len > after_header - lf_name_len {
+      return Err("ZIP local header exceeds archive bounds")
+    }
+    let after_names = after_header - lf_name_len - lf_extra_len
+    if comp_size > after_names { return Err("ZIP compressed payload exceeds archive bounds") }
+    let data_start = data.length() - after_names
+    let payload = if method == 0 {
+      if comp_size != uncomp_size { return Err("Stored ZIP entry size mismatch") }
+      data.slice(data_start, data_start + comp_size)
+    } else if method == 8 {
+      let cap = if uncomp_size + 1 < DESKTOP_UPDATE_MAX_ENTRY_BYTES { uncomp_size + 1 } else { DESKTOP_UPDATE_MAX_ENTRY_BYTES }
+      let comp_slice = data.slice(data_start, data_start + comp_size)
+      match flate::deflate_decompress_with_limit_consumed(comp_slice, cap) {
+        Ok((b, consumed)) => {
+          if b.length() != uncomp_size { return Err("ZIP inflated size mismatch for " + clean_rel) }
+          if consumed != comp_size { return Err("ZIP deflate stream did not consume exact entry bytes for " + clean_rel) }
+          b
+        }
+        Err(_) => return Err("ZIP deflate decompression failed for " + clean_rel)
+      }
+    } else {
+      return Err("Unsupported ZIP compression method for " + clean_rel)
+    }
+    let actual_crc = flate::crc32(payload).to_int64() & 0xFFFFFFFFL
+    if actual_crc != (expected_crc & 0xFFFFFFFFL) {
+      return Err("ZIP CRC-32 mismatch for " + clean_rel)
+    }
+    ensure_safe_parent_dirs(dest_dir, clean_rel)?
+    if !updater_sys::write_file_atomic(out_path, payload, DESKTOP_UPDATE_RENAME_RETRY_MS) {
+      return Err("Could not write extracted update file: " + clean_rel)
+    }
+    if made_os == 3 && (unix_mode & 0x49) != 0 {
+      let _ = updater_sys::set_exec(out_path)
+    }
+    extracted.push(clean_rel)
+  }
+  Ok(extracted)
+}
+
+fn validate_mac_zip_entries(archive_path : String) -> Result[Unit, String] {
+  let data = match updater_sys::read_file_bytes(archive_path) {
+    Some(bytes) => bytes
+    None => return Err("Could not read the downloaded macOS ZIP archive")
+  }
+  let eocd = match find_zip_eocd(data) {
+    Some(p) => p
+    None => return Err("Downloaded macOS ZIP archive is missing its central directory")
+  }
+  if read_u16_le(data, eocd + 4) != 0 || read_u16_le(data, eocd + 6) != 0 {
+    return Err("Multi-disk ZIP archives are unsupported")
+  }
+  let total_entries = read_u16_le(data, eocd + 10)
+  if total_entries > DESKTOP_UPDATE_MAX_ENTRIES {
+    return Err("Update ZIP archive exceeds maximum entry count")
+  }
+  let cd_size = read_u32_le(data, eocd + 12).to_int()
+  let cd_offset = read_u32_le(data, eocd + 16).to_int()
+  if cd_offset < 0 || cd_size < 0 || cd_offset > eocd || cd_size > eocd - cd_offset {
+    return Err("Update ZIP central directory is out of bounds")
+  }
+  let mut total_uncomp = 0L
+  let mut pos = cd_offset
+  let cd_end = cd_offset + cd_size
+  for _ in 0..<total_entries {
+    if pos + 46 > cd_end { return Err("Truncated ZIP central directory entry") }
+    if read_u32_le(data, pos) != ZIP_SIG_CENTRAL { return Err("Invalid ZIP central directory signature") }
+    let flags = read_u16_le(data, pos + 8)
+    let uncomp_size = read_u32_le(data, pos + 24).to_int()
+    let name_len = read_u16_le(data, pos + 28)
+    let extra_len = read_u16_le(data, pos + 30)
+    let comment_len = read_u16_le(data, pos + 32)
+    if pos + 46 + name_len + extra_len + comment_len > cd_end {
+      return Err("ZIP central directory entry exceeds bounds")
+    }
+    if (flags & 1) != 0 { return Err("Encrypted ZIP entries are unsupported") }
+    if uncomp_size < 0 || uncomp_size > DESKTOP_UPDATE_MAX_ENTRY_BYTES {
+      return Err("ZIP entry exceeds size limits")
+    }
+    total_uncomp += uncomp_size.to_int64()
+    if total_uncomp > DESKTOP_UPDATE_MAX_UNPACK_BYTES {
+      return Err("Update ZIP exceeds total decompressed size limit")
+    }
+    let name_start = pos + 46
+    for k in 0..<name_len {
+      let b = data[name_start + k].to_int()
+      if b < 32 || b >= 127 { return Err("ZIP entry name contains non-ASCII or control byte") }
+    }
+    let raw_name = data.slice(name_start, name_start + name_len).to_string()
+    pos = pos + 46 + name_len + extra_len + comment_len
+    let _ = validate_archive_rel_path(raw_name)?
+  }
+  Ok(())
+}
+
+fn extract_tar_gz_safe(archive_path : String, dest_dir : String) -> Result[Array[String], String] {
+  let compressed = match updater_sys::read_file_bytes(archive_path) {
+    Some(bytes) => bytes
+    None => return Err("Could not read the downloaded tar.gz archive")
+  }
+  let tar_bytes = match flate::gzip_decompress_with_limit(compressed, DESKTOP_UPDATE_MAX_UNPACK_BYTES.to_int()) {
+    Ok(bytes) => bytes
+    Err(_) => return Err("Could not decompress the downloaded tar.gz update")
+  }
+  if !updater_sys::mkdir_p(dest_dir) {
+    return Err("Could not create update staging directory")
+  }
+  let limits = tar::Limits::{
+    ..tar::Limits::default(),
+    max_entries: DESKTOP_UPDATE_MAX_ENTRIES,
+    max_entry_size: DESKTOP_UPDATE_MAX_ENTRY_BYTES.to_int64(),
+  }
+  let reader = tar::Reader::with_limits(tar_bytes, limits)
+  let extracted : Array[String] = []
+  let seen_lower : Map[String, Bool] = Map::new()
+  let mut total_bytes = 0L
+  while true {
+    let hdr = match reader.next() {
+      Ok(Some(hdr)) => hdr
+      Ok(None) => break
+      Err(_) => return Err("Downloaded tar.gz archive is malformed or exceeds safety limits")
+    }
+    let tf = hdr.typeflag
+    let is_dir = tf == tar::type_dir()
+    let is_reg = tf == tar::type_reg() || tf == tar::type_reg_a()
+    if !is_dir && !is_reg {
+      return Err("Update tar archive contains a forbidden link or special entry: " + hdr.name)
+    }
+    let clean_rel = validate_archive_rel_path(hdr.name)?
+    if clean_rel.length() == 0 { continue }
+    if is_dir {
+      ensure_safe_parent_dirs(dest_dir, clean_rel)?
+      let out_dir = update_join_path(dest_dir, clean_rel)
+      match updater_sys::path_kind(out_dir) {
+        .Missing => if !updater_sys::mkdir_p(out_dir) { return Err("Could not create staged directory") }
+        .Dir => ()
+        _ => return Err("Staged directory path is obstructed")
+      }
+      continue
+    }
+    if hdr.size < 0L || hdr.size > DESKTOP_UPDATE_MAX_ENTRY_BYTES.to_int64() {
+      return Err("Update tar entry exceeds size limit: " + clean_rel)
+    }
+    total_bytes += hdr.size
+    if total_bytes > DESKTOP_UPDATE_MAX_UNPACK_BYTES {
+      return Err("Update tar archive exceeds total decompressed size limit")
+    }
+    let low_key = update_ascii_lower(clean_rel)
+    if seen_lower.get(low_key).unwrap_or(false) {
+      return Err("Update tar archive contains duplicate entry: " + clean_rel)
+    }
+    seen_lower.set(low_key, true)
+    let payload = match reader.read_data() {
+      Ok(bytes) => bytes
+      Err(_) => return Err("Could not read tar entry payload: " + clean_rel)
+    }
+    ensure_safe_parent_dirs(dest_dir, clean_rel)?
+    let out_path = update_join_path(dest_dir, clean_rel)
+    if !updater_sys::write_file_atomic(out_path, payload, DESKTOP_UPDATE_RENAME_RETRY_MS) {
+      return Err("Could not write extracted update file: " + clean_rel)
+    }
+    if (hdr.mode & 0x49L) != 0L {
+      let _ = updater_sys::set_exec(out_path)
+    }
+    extracted.push(clean_rel)
+  }
+  Ok(extracted)
+}
+
+fn resolve_staged_root(stage_dir : String, exe_name : String) -> Option[String] {
+  if updater_sys::path_kind(update_join_path(stage_dir, exe_name)) == .File {
+    return Some(stage_dir)
+  }
+  let entries = updater_sys::list_entries(stage_dir)
+  let mut single_dir : Option[String] = None
+  for name in entries {
+    let sub = update_join_path(stage_dir, name)
+    match updater_sys::path_kind(sub) {
+      .Dir => match single_dir {
+        None => single_dir = Some(sub)
+        Some(_) => return None
+      }
+      _ => return None
+    }
+  }
+  match single_dir {
+    Some(dir) => if updater_sys::path_kind(update_join_path(dir, exe_name)) == .File { Some(dir) } else { None }
+    None => None
+  }
+}
+
+fn verify_release_metadata_file(path : String, expected_version : String) -> Result[Unit, String] {
+  if updater_sys::path_kind(path) != .File {
+    return Err("Staged update is missing DROPPASS_RELEASE.json")
+  }
+  let text = match updater_sys::read_file_text(path) {
+    Some(text) => text
+    None => return Err("Could not read staged DROPPASS_RELEASE.json")
+  }
+  let config = match json::parse(text) {
+    Ok(value) => value
+    Err(_) => return Err("Staged DROPPASS_RELEASE.json is invalid JSON")
+  }
+  let version = provider_json_string(config, "version").unwrap_or("")
+  let base = provider_json_string(config, "downloadBase").unwrap_or("")
+  if version != expected_version || desktop_release_version(version).is_none() {
+    return Err("Staged update version does not match the signed release manifest")
+  }
+  match fetch::parse_url(base) {
+    Ok(url) if url.scheme == "https" && !url.has_userinfo && !url.target.contains("?") => Ok(())
+    _ => Err("Staged DROPPASS_RELEASE.json has an invalid downloadBase")
+  }
+}
+
+fn ensure_no_symlinks_rec(dir : String) -> Result[Unit, String] {
+  let entries = updater_sys::list_entries(dir)
+  for name in entries {
+    let full = update_join_path(dir, name)
+    match updater_sys::path_kind(full) {
+      .File => ()
+      .Dir => ensure_no_symlinks_rec(full)?
+      .Link => return Err("Staged update contains a forbidden symlink: " + name)
+      _ => return Err("Staged update contains an unsupported file type: " + name)
+    }
+  }
+  Ok(())
+}
+
+fn verify_staged_dir_payload(stage_root : String, platform : String, expected_version : String) -> Result[Unit, String] {
+  let is_win = platform == "windows"
+  let exe_name = if is_win { "droppass-vault.exe" } else { "droppass-vault" }
+  let suffix = if is_win { ".exe" } else { "" }
+  ensure_no_symlinks_rec(stage_root)?
+  let exe_path = update_join_path(stage_root, exe_name)
+  if updater_sys::path_kind(exe_path) != .File || updater_sys::file_size(exe_path) <= 0L {
+    return Err("Staged update is missing " + exe_name)
+  }
+  if !is_win {
+    let _ = updater_sys::set_exec(exe_path)
+    if !updater_sys::is_exec(exe_path) { return Err("Staged update binary is not executable") }
+  }
+  verify_release_metadata_file(update_join_path(stage_root, "DROPPASS_RELEASE.json"), expected_version)?
+  let farview_dir = update_join_path(stage_root, "farview")
+  if updater_sys::path_kind(farview_dir) != .Dir {
+    return Err("Staged update is missing the farview helper directory")
+  }
+  let required = [
+    ("pion-host" + suffix, !is_win),
+    ("pion-app" + suffix, !is_win),
+    ("LICENSE", false),
+    ("THIRD_PARTY_NOTICES.md", false),
+  ]
+  for item in required {
+    let p = update_join_path(farview_dir, item.0)
+    if updater_sys::path_kind(p) != .File || updater_sys::file_size(p) <= 0L {
+      return Err("Staged update is missing farview/" + item.0)
+    }
+    if item.1 {
+      let _ = updater_sys::set_exec(p)
+      if !updater_sys::is_exec(p) { return Err("Staged farview/" + item.0 + " is not executable") }
+    }
+  }
+  Ok(())
+}
+
+fn ensure_mac_symlinks_contained(world : World, canon_root : String, dir : String) -> Result[Unit, String] {
+  let entries = updater_sys::list_entries(dir)
+  for name in entries {
+    let full = update_join_path(dir, name)
+    match updater_sys::path_kind(full) {
+      .File => ()
+      .Dir => ensure_mac_symlinks_contained(world, canon_root, full)?
+      .Link => {
+        let resolved = match fs::canonicalize_existing(world, full) {
+          Ok(path) => update_norm_path(path)
+          Err(_) => return Err("Staged macOS bundle contains a dangling symlink: " + name)
+        }
+        if resolved != canon_root && !resolved.starts_with(canon_root + "/") {
+          return Err("Staged macOS bundle contains an escaping symlink: " + name)
+        }
+      }
+      _ => return Err("Staged macOS bundle contains an unsupported file type: " + name)
+    }
+  }
+  Ok(())
+}
+
+fn build_mac_publisher_requirement(bundle_id : String, team_id : String) -> String {
+  "=identifier \"" + bundle_id +
+    "\" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = \"" +
+    team_id + "\""
+}
+
+fn parse_codesign_designated_requirement(stdout : String) -> Option[String] {
+  let marker = "designated => "
+  for line in update_split_lines(stdout) {
+    if line.starts_with(marker) {
+      let req = line.slice(marker.length(), line.length()).trim()
+      if req.length() > 0 { return Some(req) }
+    }
+  }
+  None
+}
+
+fn find_substring(haystack : String, needle : String, start : Int) -> Option[Int] {
+  if needle.length() == 0 { return Some(start) }
+  if start < 0 || needle.length() > haystack.length() - start { return None }
+  let hb = haystack.to_bytes()
+  let nb = needle.to_bytes()
+  let limit = hb.length() - nb.length()
+  let mut i = start
+  while i <= limit {
+    let mut matched = true
+    for j in 0..<nb.length() {
+      if hb[i + j] != nb[j] {
+        matched = false
+        break
+      }
+    }
+    if matched { return Some(i) }
+    i += 1
+  }
+  None
+}
+
+fn parse_plist_string_value(xml : String, key : String) -> Option[String] {
+  let key_tag = "<key>" + key + "</key>"
+  let key_pos = match find_substring(xml, key_tag, 0) {
+    Some(pos) => pos + key_tag.length()
+    None => return None
+  }
+  let open_tag = "<string>"
+  let close_tag = "</string>"
+  let open_pos = match find_substring(xml, open_tag, key_pos) {
+    Some(pos) => pos
+    None => return None
+  }
+  let between = xml.slice(key_pos, open_pos).trim()
+  if between.length() != 0 { return None }
+  let val_start = open_pos + open_tag.length()
+  let close_pos = match find_substring(xml, close_tag, val_start) {
+    Some(pos) => pos
+    None => return None
+  }
+  Some(xml.slice(val_start, close_pos).trim())
+}
+
+fn run_mac_tool_live(program : String, args : Array[String]) -> Result[(Int, String), String] {
+  match updater_sys::run_capture(program, args, DESKTOP_UPDATE_MAC_TOOL_TIMEOUT_MS) {
+    Ok(cap) => Ok((cap.exit_code, cap.output.to_string()))
+    Err(_) => Err("Could not execute " + program)
+  }
+}
+
+fn read_mac_plist_xml(
+  plist_path : String, run_tool : (String, Array[String]) -> Result[(Int, String), String],
+) -> Result[String, String] {
+  match updater_sys::read_file_text(plist_path) {
+    Some(raw) if raw.contains("<plist") => return Ok(raw)
+    Some(_) => ()
+    None => return Err("Could not read macOS Info.plist: " + plist_path)
+  }
+  let (code, xml) = run_tool("/usr/bin/plutil", ["plutil", "-convert", "xml1", "-o", "-", plist_path])?
+  if code != 0 || !xml.contains("<plist") {
+    return Err("Could not decode macOS Info.plist: " + plist_path)
+  }
+  Ok(xml)
+}
+
+fn verify_mac_plist_identity(
+  staged_plist_xml : String, target_plist_xml : Option[String], expected_bundle_id : String, expected_exe : String,
+) -> Result[Unit, String] {
+  let staged_id = match parse_plist_string_value(staged_plist_xml, "CFBundleIdentifier") {
+    Some(id) if id == expected_bundle_id => id
+    Some(id) => return Err("macOS bundle identifier mismatch: expected " + expected_bundle_id + ", got " + id)
+    None => return Err("Staged macOS Info.plist is missing CFBundleIdentifier")
+  }
+  match parse_plist_string_value(staged_plist_xml, "CFBundleExecutable") {
+    Some(exe) if exe == expected_exe => ()
+    _ => return Err("Staged macOS Info.plist has unexpected CFBundleExecutable")
+  }
+  if target_plist_xml is Some(target_xml) {
+    match parse_plist_string_value(target_xml, "CFBundleIdentifier") {
+      Some(tid) if tid == staged_id => ()
+      _ => return Err("Installed macOS Info.plist CFBundleIdentifier does not match " + expected_bundle_id)
+    }
+  }
+  Ok(())
+}
+
+fn verify_mac_bundle_identity(
+  staged_app : String,
+  target_app : String,
+  run_tool : (String, Array[String]) -> Result[(Int, String), String],
+) -> Result[Unit, String] {
+  let staged_xml = read_mac_plist_xml(update_join_path(staged_app, "Contents/Info.plist"), run_tool)?
+  let target_xml = if target_app != "" && updater_sys::path_kind(target_app) == .Dir {
+    Some(read_mac_plist_xml(update_join_path(target_app, "Contents/Info.plist"), run_tool)?)
+  } else {
+    None
+  }
+  verify_mac_plist_identity(staged_xml, target_xml, DROPPASS_MAC_BUNDLE_ID, "droppass-vault")?
+
+  let publisher_req = build_mac_publisher_requirement(DROPPASS_MAC_BUNDLE_ID, DROPPASS_MAC_TEAM_ID)
+  let (pub_code, _) = run_tool(
+    "/usr/bin/codesign",
+    ["codesign", "--verify", "--deep", "--strict", "-R", publisher_req, staged_app],
+  )?
+  if pub_code != 0 {
+    return Err("macOS update signature does not match Droppass Developer ID (" + DROPPASS_MAC_TEAM_ID + ")")
+  }
+
+  let (dr_code, dr_stdout) = run_tool("/usr/bin/codesign", ["codesign", "-d", "-r-", target_app])?
+  if dr_code != 0 {
+    return Err("Could not read designated requirement from installed Droppass.app")
+  }
+  let target_dr = match parse_codesign_designated_requirement(dr_stdout) {
+    Some(req) => req
+    None => return Err("Installed Droppass.app has no valid designated requirement")
+  }
+  let (match_code, _) = run_tool(
+    "/usr/bin/codesign",
+    ["codesign", "--verify", "--deep", "--strict", "-R", "=" + target_dr, staged_app],
+  )?
+  if match_code != 0 {
+    return Err("macOS update does not satisfy the installed Droppass.app designated requirement")
+  }
+  Ok(())
+}
+
+fn verify_staged_mac_bundle(
+  world : World,
+  staged_app : String,
+  target_app : String,
+  expected_version : String,
+  require_signed : Bool,
+  run_tool~ : (String, Array[String]) -> Result[(Int, String), String] = run_mac_tool_live,
+  strip_quarantine_fn~ : (String) -> Result[Unit, String] = updater_sys::strip_quarantine,
+) -> Result[Unit, String] {
+  if updater_sys::path_kind(staged_app) != .Dir {
+    return Err("Staged macOS update is missing Droppass.app")
+  }
+  let canon_root = match fs::canonicalize_existing(world, staged_app) {
+    Ok(path) => update_norm_path(path)
+    Err(_) => return Err("Could not canonicalize staged macOS bundle")
+  }
+  ensure_mac_symlinks_contained(world, canon_root, staged_app)?
+  let plist = update_join_path(staged_app, "Contents/Info.plist")
+  if updater_sys::path_kind(plist) != .File || updater_sys::file_size(plist) <= 0L {
+    return Err("Staged macOS bundle is missing Contents/Info.plist")
+  }
+  let exe = update_join_path(staged_app, "Contents/MacOS/droppass-vault")
+  if updater_sys::path_kind(exe) != .File || updater_sys::file_size(exe) <= 0L {
+    return Err("Staged macOS bundle is missing Contents/MacOS/droppass-vault")
+  }
+  let _ = updater_sys::set_exec(exe)
+  if !updater_sys::is_exec(exe) { return Err("Staged macOS executable is not executable") }
+  verify_release_metadata_file(update_join_path(staged_app, "Contents/Resources/DROPPASS_RELEASE.json"), expected_version)?
+  let farview_dir = update_join_path(staged_app, "Contents/Resources/farview")
+  if updater_sys::path_kind(farview_dir) != .Dir {
+    return Err("Staged macOS bundle is missing Contents/Resources/farview")
+  }
+  let required = [
+    ("pion-host", true),
+    ("pion-app", true),
+    ("LICENSE", false),
+    ("THIRD_PARTY_NOTICES.md", false),
+  ]
+  for item in required {
+    let p = update_join_path(farview_dir, item.0)
+    if updater_sys::path_kind(p) != .File || updater_sys::file_size(p) <= 0L {
+      return Err("Staged macOS bundle is missing Contents/Resources/farview/" + item.0)
+    }
+    if item.1 {
+      let _ = updater_sys::set_exec(p)
+      if !updater_sys::is_exec(p) { return Err("Staged macOS farview/" + item.0 + " is not executable") }
+    }
+  }
+  if require_signed {
+    // Publisher identity verification runs completely independent of integer CFBundleVersion
+    // and strictly BEFORE stripping quarantine.
+    verify_mac_bundle_identity(staged_app, target_app, run_tool)?
+    match strip_quarantine_fn(staged_app) {
+      Ok(_) => ()
+      Err(why) => return Err("Could not clear macOS quarantine attributes: " + why)
+    }
+  }
+  Ok(())
+}
+
+fn extract_mac_bundle(archive_path : String, stage_dir : String) -> Result[String, String] {
+  let staged_app = update_join_path(stage_dir, "Droppass.app")
+  if archive_path.ends_with(".dmg") {
+    let mnt = update_join_path(stage_dir, "mnt")
+    if !updater_sys::mkdir_p(mnt) { return Err("Could not create macOS DMG mount directory") }
+    let mounted = match updater_sys::run_capture(
+      "/usr/bin/hdiutil",
+      ["hdiutil", "attach", "-nobrowse", "-readonly", "-noautoopen", "-mountpoint", mnt, archive_path],
+      DESKTOP_UPDATE_MAC_TOOL_TIMEOUT_MS,
+    ) {
+      Ok(cap) if cap.exit_code == 0 => true
+      _ => false
+    }
+    if !mounted {
+      return Err("Could not mount the downloaded macOS DMG image")
+    }
+    let src_app = update_join_path(mnt, "Droppass.app")
+    let copied = if updater_sys::path_kind(src_app) != .Dir {
+      Err("Mounted macOS DMG does not contain Droppass.app")
+    } else {
+      match updater_sys::run_capture(
+        "/usr/bin/ditto",
+        ["ditto", src_app, staged_app],
+        DESKTOP_UPDATE_MAC_TOOL_TIMEOUT_MS,
+      ) {
+        Ok(cap) if cap.exit_code == 0 => Ok(())
+        _ => Err("Could not copy Droppass.app from the mounted DMG")
+      }
+    }
+    let detached = match updater_sys::run_capture(
+      "/usr/bin/hdiutil",
+      ["hdiutil", "detach", mnt],
+      DESKTOP_UPDATE_MAC_TOOL_TIMEOUT_MS,
+    ) {
+      Ok(cap) if cap.exit_code == 0 => true
+      _ => false
+    }
+    if !detached {
+      let _ = updater_sys::run_capture(
+        "/usr/bin/hdiutil",
+        ["hdiutil", "detach", "-force", mnt],
+        DESKTOP_UPDATE_MAC_TOOL_TIMEOUT_MS,
+      )
+    }
+    copied?
+    return Ok(staged_app)
+  }
+  if archive_path.ends_with(".zip") {
+    validate_mac_zip_entries(archive_path)?
+    let unzip_dir = update_join_path(stage_dir, "unzip")
+    if !updater_sys::mkdir_p(unzip_dir) { return Err("Could not create macOS staging directory") }
+    match updater_sys::run_capture(
+      "/usr/bin/ditto",
+      ["ditto", "-x", "-k", archive_path, unzip_dir],
+      DESKTOP_UPDATE_MAC_TOOL_TIMEOUT_MS,
+    ) {
+      Ok(cap) if cap.exit_code == 0 => ()
+      _ => return Err("Could not extract the downloaded macOS ZIP archive")
+    }
+    let candidate = update_join_path(unzip_dir, "Droppass.app")
+    if updater_sys::path_kind(candidate) != .Dir {
+      return Err("Extracted macOS archive does not contain Droppass.app")
+    }
+    if !updater_sys::rename_retry(candidate, staged_app, DESKTOP_UPDATE_RENAME_RETRY_MS) {
+      return Err("Could not stage extracted Droppass.app")
+    }
+    return Ok(staged_app)
+  }
+  Err("Unsupported macOS update archive format")
+}
+
+fn resolve_install_target(
+  platform : String, exe_path : String, managed_env : updater_sys::ManagedEnv,
+) -> TargetResolution {
+  if !managed_env.allows_self_update() {
+    return .Fallback("Automatic updates are disabled because Droppass is managed by " + managed_env.name() + ".")
+  }
+  let norm_exe = update_norm_path(exe_path)
+  if platform == "macos" {
+    let suffix = "/Contents/MacOS/droppass-vault"
+    if !norm_exe.ends_with(suffix) {
+      return .Fallback("This Droppass build is not running from a Droppass.app bundle.")
+    }
+    let raw_app = norm_exe.slice(0, norm_exe.length() - suffix.length())
+    if !raw_app.ends_with(".app") {
+      return .Fallback("This Droppass build is not running from a Droppass.app bundle.")
+    }
+    let target_app = update_norm_path(updater_sys::resolve_translocated(raw_app))
+    if updater_sys::path_kind(target_app) != .Dir ||
+      updater_sys::path_kind(update_join_path(target_app, "Contents/Info.plist")) != .File ||
+      updater_sys::path_kind(update_join_path(target_app, "Contents/Resources/farview")) != .Dir {
+      return .Fallback("This Droppass.app bundle is incomplete or cannot be resolved.")
+    }
+    match updater_sys::install_owner(target_app) {
+      Some(owner) => return .Fallback("Automatic updates are disabled because this install is managed by " + owner.name() + ".")
+      None => ()
+    }
+    let parent = update_parent_dir(target_app)
+    if update_is_root_dir(parent) && parent != "/" {
+      return .Fallback("The Droppass application folder cannot be updated automatically.")
+    }
+    if !updater_sys::is_writable_dir(parent) {
+      return .Fallback("The Droppass application folder is read-only.")
+    }
+    return .Ready(.MacBundle(target_app))
+  }
+  if platform == "linux" || platform == "windows" {
+    let expected_exe = if platform == "windows" { "droppass-vault.exe" } else { "droppass-vault" }
+    let actual_exe = update_basename(norm_exe)
+    let exe_ok = if platform == "windows" {
+      update_ascii_lower(actual_exe) == expected_exe
+    } else {
+      actual_exe == expected_exe
+    }
+    if !exe_ok {
+      return .Fallback("This Droppass build is not running from a packaged install directory.")
+    }
+    let install_dir = update_parent_dir(norm_exe)
+    if update_is_root_dir(install_dir) ||
+      updater_sys::path_kind(install_dir) != .Dir ||
+      updater_sys::path_kind(update_join_path(install_dir, "DROPPASS_RELEASE.json")) != .File ||
+      updater_sys::path_kind(update_join_path(install_dir, "farview")) != .Dir {
+      return .Fallback("This Droppass build is not running from a packaged install directory.")
+    }
+    match updater_sys::install_owner(install_dir) {
+      Some(owner) => return .Fallback("Automatic updates are disabled because this install is managed by " + owner.name() + ".")
+      None => ()
+    }
+    if !updater_sys::is_writable_dir(install_dir) {
+      return .Fallback("The Droppass install directory is read-only.")
+    }
+    return .Ready(.DirInstall(install_dir, expected_exe))
+  }
+  .Fallback("Automatic updates are unavailable on this platform.")
+}
+
+fn collect_rel_files_rec(base_dir : String, prefix : String, out : Array[String]) -> Unit {
+  let cur_dir = if prefix == "" { base_dir } else { update_join_path(base_dir, prefix) }
+  let entries = updater_sys::list_entries(cur_dir)
+  for name in entries {
+    if name.starts_with(DESKTOP_STAGE_PREFIX) ||
+      name.starts_with(DESKTOP_BACKUP_PREFIX) ||
+      name == DESKTOP_UPDATE_JOURNAL ||
+      name == DESKTOP_UPDATE_LOCK_FILE {
+      continue
+    }
+    let rel = if prefix == "" { name } else { prefix + "/" + name }
+    let full = update_join_path(base_dir, rel)
+    match updater_sys::path_kind(full) {
+      .Dir => collect_rel_files_rec(base_dir, rel, out)
+      .File => out.push(rel)
+      _ => ()
+    }
+  }
+}
+
+fn prune_empty_parents(file_path : String, stop_dir : String) -> Unit {
+  let norm_stop = update_norm_path(stop_dir)
+  let mut cur = update_parent_dir(file_path)
+  while cur.length() > norm_stop.length() && cur.starts_with(norm_stop + "/") {
+    if updater_sys::list_entries(cur).length() > 0 { break }
+    let _ = updater_sys::rm_rf(cur)
+    let next = update_parent_dir(cur)
+    if next == cur { break }
+    cur = next
+  }
+}
+
+fn write_backup_meta(
+  backup_dir : String, backup_id : String, new_version : String, new_files : Array[String], backed_up : Array[String],
+) -> Bool {
+  let sb = StringBuilder::new()
+  sb.write_string("id=" + backup_id + "\n")
+  sb.write_string("version=" + new_version + "\n")
+  for rel in new_files { sb.write_string("N:" + rel + "\n") }
+  for rel in backed_up { sb.write_string("B:" + rel + "\n") }
+  updater_sys::write_text_atomic(
+    update_join_path(backup_dir, DESKTOP_BACKUP_META),
+    sb.to_string(),
+    DESKTOP_UPDATE_RENAME_RETRY_MS,
+  )
+}
+
+fn write_installed_manifest(install_dir : String, files : Array[String]) -> Bool {
+  let sb = StringBuilder::new()
+  for rel in files { sb.write_string(rel + "\n") }
+  updater_sys::write_text_atomic(
+    update_join_path(install_dir, DESKTOP_INSTALLED_MANIFEST),
+    sb.to_string(),
+    DESKTOP_UPDATE_RENAME_RETRY_MS,
+  )
+}
+
+fn json_string_array(items : Array[String]) -> json::JsonValue {
+  let values : Array[json::JsonValue] = []
+  for item in items { values.push(.JStr(item)) }
+  .JArr(values)
+}
+
+fn install_lock_path(install_dir : String) -> String {
+  update_join_path(install_dir, DESKTOP_UPDATE_LOCK_FILE)
+}
+
+fn write_update_journal(install_dir : String, journal : UpdateJournal) -> Bool {
+  let doc = updater::json_obj([
+    ("id", .JStr(journal.id)),
+    ("phase", .JStr(journal.phase)),
+    ("version", .JStr(journal.version)),
+    ("owner_pid", .JInt(journal.owner_pid)),
+    ("stage_dir", .JStr(journal.stage_dir)),
+    ("stage_root", .JStr(journal.stage_root)),
+    ("backup_dir", .JStr(journal.backup_dir)),
+    ("new_files", json_string_array(journal.new_files)),
+    ("backed_up_files", json_string_array(journal.backed_up_files)),
+  ])
+  updater_sys::write_text_atomic(
+    update_join_path(install_dir, DESKTOP_UPDATE_JOURNAL),
+    json::stringify(doc) + "\n",
+    DESKTOP_UPDATE_RENAME_RETRY_MS,
+  )
+}
+
+fn parse_journal_rel_list(doc : json::JsonValue, key : String) -> Result[Array[String], String] {
+  match json::obj_get(doc, key) {
+    Some(.JArr(items)) => {
+      let out : Array[String] = []
+      for item in items {
+        match item {
+          .JStr(raw) => {
+            let clean = validate_archive_rel_path(raw)?
+            if clean.length() == 0 { return Err("Journal contains empty relative path") }
+            out.push(clean)
+          }
+          _ => return Err("Journal contains non-string file entry")
+        }
+      }
+      Ok(out)
+    }
+    _ => Err("Journal is missing file list: " + key)
+  }
+}
+
+fn is_direct_child_with_prefix(install_dir : String, candidate : String, prefix : String) -> Bool {
+  let norm_install = update_norm_path(install_dir)
+  let norm_cand = update_norm_path(candidate)
+  let name = update_basename(norm_cand)
+  name.starts_with(prefix) && update_parent_dir(norm_cand) == norm_install
+}
+
+fn is_within_dir(parent : String, candidate : String) -> Bool {
+  let norm_p = update_norm_path(parent)
+  let norm_c = update_norm_path(candidate)
+  norm_c == norm_p || norm_c.starts_with(norm_p + "/")
+}
+
+fn read_update_journal(install_dir : String) -> Result[Option[UpdateJournal], String] {
+  let path = update_join_path(install_dir, DESKTOP_UPDATE_JOURNAL)
+  if updater_sys::path_kind(path) == .Missing { return Ok(None) }
+  if updater_sys::path_kind(path) != .File { return Err("Update journal is not a regular file") }
+  let raw = match updater_sys::read_file_text(path) {
+    Some(text) => text
+    None => return Err("Could not read update journal")
+  }
+  let doc = match json::parse(raw) {
+    Ok(v) => v
+    Err(_) => return Err("Update journal is corrupt JSON")
+  }
+  let id = provider_json_string(doc, "id").unwrap_or("")
+  let phase = provider_json_string(doc, "phase").unwrap_or("")
+  let version = provider_json_string(doc, "version").unwrap_or("")
+  let owner_pid = match json::obj_get(doc, "owner_pid") {
+    Some(.JInt(n)) if n >= 0L => n
+    _ => 0L
+  }
+  let stage_dir = provider_json_string(doc, "stage_dir").unwrap_or("")
+  let stage_root = provider_json_string(doc, "stage_root").unwrap_or(stage_dir)
+  let backup_dir = provider_json_string(doc, "backup_dir").unwrap_or("")
+  if id == "" || version == "" ||
+    (phase != "staged_windows" && phase != "backing_up" && phase != "placing" && phase != "committed") ||
+    !is_direct_child_with_prefix(install_dir, stage_dir, DESKTOP_STAGE_PREFIX) ||
+    !is_within_dir(stage_dir, stage_root) ||
+    !is_direct_child_with_prefix(install_dir, backup_dir, DESKTOP_BACKUP_PREFIX) {
+    return Err("Update journal metadata is invalid or out of bounds")
+  }
+  let new_files = parse_journal_rel_list(doc, "new_files")?
+  let backed_up_files = parse_journal_rel_list(doc, "backed_up_files")?
+  Ok(Some(UpdateJournal::{ id, phase, version, owner_pid, stage_dir, stage_root, backup_dir, new_files, backed_up_files }))
+}
+
+/// Atomically restore a single backed-up file onto `dst` without ever leaving `dst` absent on POSIX:
+/// copies/hardlinks from `backup_src` into a same-dir temp file, then `rename_retry` onto `dst`.
+fn restore_file_atomic(backup_src : String, dst : String, temp_tag : String) -> Bool {
+  if !updater_sys::mkdir_p(update_parent_dir(dst)) { return false }
+  let tmp = dst + ".restore-" + temp_tag
+  let _ = updater_sys::rm_rf(tmp)
+  if !updater_sys::link_or_copy(backup_src, tmp) { return false }
+  if updater_sys::is_exec(backup_src) { let _ = updater_sys::set_exec(tmp) }
+  if !updater_sys::rename_retry(tmp, dst, DESKTOP_UPDATE_RENAME_RETRY_MS) {
+    let _ = updater_sys::rm_rf(tmp)
+    return false
+  }
+  true
+}
+
+/// Atomically roll back an in-place swap from `backup_dir/files/` without ever leaving existing
+/// entry-point executables missing from `install_dir`.
+fn rollback_in_place_from_backup(
+  install_dir : String, backup_dir : String, new_files : Array[String], backed_up_files : Array[String],
+) -> Bool {
+  let mut ok = true
+  let backup_files = update_join_path(backup_dir, "files")
+  let backed_map : Map[String, Bool] = Map::new()
+  for rel in backed_up_files { backed_map.set(update_ascii_lower(rel), true) }
+
+  // 1. Restore every backed-up file atomically in-place (never unlinking the target first).
+  for i in 0..<backed_up_files.length() {
+    let rel = backed_up_files[backed_up_files.length() - 1 - i]
+    let src = update_join_path(backup_files, rel)
+    let dst = update_join_path(install_dir, rel)
+    if updater_sys::exists(src) {
+      if !restore_file_atomic(src, dst, updater_sys::pid().to_string() + "-" + i.to_string()) {
+        ok = false
+      }
+    }
+  }
+  // 2. Remove files that were new-only (not present in backed_up_files).
+  let aside_root = update_join_path(backup_dir, "aside")
+  let _ = updater_sys::mkdir_p(aside_root)
+  for i in 0..<new_files.length() {
+    let rel = new_files[i]
+    if backed_map.get(update_ascii_lower(rel)).is_none() {
+      let dst = update_join_path(install_dir, rel)
+      if updater_sys::exists(dst) {
+        if !updater_sys::rm_rf(dst) {
+          let aside = update_join_path(aside_root, "new-" + i.to_string())
+          if !updater_sys::rename_retry(dst, aside, DESKTOP_UPDATE_RENAME_RETRY_MS) {
+            ok = false
+          }
+        }
+        prune_empty_parents(dst, install_dir)
+      }
+    }
+  }
+  // 3. Restore previous .droppass-installed-files manifest if backed up; otherwise remove any newly created one.
+  let bak_manifest = update_join_path(backup_dir, DESKTOP_INSTALLED_MANIFEST)
+  let dst_manifest = update_join_path(install_dir, DESKTOP_INSTALLED_MANIFEST)
+  if updater_sys::exists(bak_manifest) {
+    if !restore_file_atomic(bak_manifest, dst_manifest, "manifest") {
+      ok = false
+    }
+  } else if updater_sys::exists(dst_manifest) {
+    if !updater_sys::rm_rf(dst_manifest) {
+      ok = false
+    }
+  }
+  ok
+}
+
+fn acquire_update_lock(lock_path : String, timeout_ms~ : Int64 = DESKTOP_UPDATE_LOCK_TIMEOUT_MS) -> Result[updater_sys::FileLock, String] {
+  let deadline = updater_sys::mono_ms() + timeout_ms
+  while true {
+    match updater_sys::lock_try(lock_path, "droppass-updater") {
+      .Acquired(lock) => return Ok(lock)
+      .Busy => {
+        if updater_sys::mono_ms() >= deadline {
+          return Err("Another Droppass update is already in progress.")
+        }
+        updater_sys::sleep_ms(50L)
+      }
+      .Error(_) => return Err("Could not acquire the Droppass update lock.")
+    }
+  }
+  Err("Could not acquire the Droppass update lock.")
+}
+
+/// Internal crash recovery assuming caller already holds `install_lock_path(install_dir)`.
+fn recover_desktop_update_journal_locked(install_dir : String) -> Result[Bool, String] {
+  let journal = match read_update_journal(install_dir)? {
+    Some(j) => j
+    None => return Ok(false)
+  }
+  let journal_path = update_join_path(install_dir, DESKTOP_UPDATE_JOURNAL)
+  if journal.phase == "committed" {
+    if updater_sys::exists(journal.stage_dir) { let _ = updater_sys::rm_rf(journal.stage_dir) }
+    let _ = updater_sys::rm_rf(journal_path)
+    return Ok(false)
+  }
+  if journal.phase == "staged_windows" {
+    // If the originating process that staged this handoff is still alive, do NOT disturb the active handoff.
+    if journal.owner_pid > 0L && journal.owner_pid != updater_sys::pid() && updater_sys::pid_alive(journal.owner_pid) {
+      return Ok(false)
+    }
+    // Staged Windows helper never started or aborted before touching install_dir.
+    let _ = updater_sys::rm_rf(journal.stage_dir)
+    let _ = updater_sys::rm_rf(journal.backup_dir)
+    let _ = updater_sys::rm_rf(journal_path)
+    return Ok(true)
+  }
+  let restored = rollback_in_place_from_backup(
+    install_dir, journal.backup_dir, journal.new_files, journal.backed_up_files,
+  )
+  if !restored {
+    return Err("Crash recovery could not restore all files; backup preserved at " + journal.backup_dir)
+  }
+  let _ = updater_sys::rm_rf(journal.stage_dir)
+  let _ = updater_sys::rm_rf(journal.backup_dir)
+  let _ = updater_sys::rm_rf(journal_path)
+  Ok(true)
+}
+
+/// Idempotent crash recovery holding the shared `install.lock` so a second instance
+/// never misclassifies an in-flight update as a crash.
+fn recover_desktop_update_journal(
+  install_dir : String, lock_timeout_ms~ : Int64 = DESKTOP_UPDATE_LOCK_TIMEOUT_MS,
+) -> Result[Bool, String] {
+  let journal_path = update_join_path(install_dir, DESKTOP_UPDATE_JOURNAL)
+  if updater_sys::path_kind(journal_path) == .Missing { return Ok(false) }
+  let lock = acquire_update_lock(install_lock_path(install_dir), timeout_ms=lock_timeout_ms)?
+  let result = recover_desktop_update_journal_locked(install_dir)
+  let _ = updater_sys::lock_release(lock)
+  result
+}
+
+fn order_files_exe_last(files : Array[String], exe_name : String) -> Array[String] {
+  let ordered : Array[String] = []
+  let mut exe_rel : Option[String] = None
+  for rel in files {
+    if update_ascii_lower(rel) == update_ascii_lower(exe_name) {
+      exe_rel = Some(rel)
+    } else {
+      ordered.push(rel)
+    }
+  }
+  if exe_rel is Some(rel) { ordered.push(rel) }
+  ordered
+}
+
+fn collect_managed_backup_list(install_dir : String, new_files : Array[String]) -> Array[String] {
+  let managed : Array[String] = []
+  for rel in new_files { managed.push(rel) }
+  let prev_manifest_path = update_join_path(install_dir, DESKTOP_INSTALLED_MANIFEST)
+  for rel in update_split_lines(updater_sys::read_file_text(prev_manifest_path).unwrap_or("")) {
+    if updater::is_safe_rel_path(rel) { managed.push(rel) }
+  }
+  let existing_farview : Array[String] = []
+  collect_rel_files_rec(install_dir, "farview", existing_farview)
+  for rel in existing_farview { managed.push(rel) }
+
+  let to_backup : Array[String] = []
+  let seen : Map[String, Bool] = Map::new()
+  for rel in managed {
+    let low = update_ascii_lower(rel)
+    if !seen.get(low).unwrap_or(false) && updater_sys::path_kind(update_join_path(install_dir, rel)) == .File {
+      seen.set(low, true)
+      to_backup.push(rel)
+    }
+  }
+  to_backup
+}
+
+/// Linux atomic in-place swap: backs up existing files via link/copy (never removing the running
+/// entry point), persists the journal, atomically `rename()`s each staged file into place (main
+/// executable last), verifies manifest + `committed` journal writes, and only then removes obsolete files.
+fn swap_install_dir_linux(
+  install_dir : String,
+  exe_name : String,
+  stage_dir : String,
+  stage_root : String,
+  backup_id : String,
+  backup_dir : String,
+  new_version : String,
+  inject_fail_at : Int,
+  inject_manifest_fail : Bool,
+  inject_commit_fail : Bool,
+) -> Result[Unit, String] {
+  let raw_new_files : Array[String] = []
+  collect_rel_files_rec(stage_root, "", raw_new_files)
+  if raw_new_files.is_empty() { return Err("Staged update contains no files") }
+  let new_files = order_files_exe_last(raw_new_files, exe_name)
+  let to_backup = collect_managed_backup_list(install_dir, new_files)
+  let prev_manifest_path = update_join_path(install_dir, DESKTOP_INSTALLED_MANIFEST)
+
+  let backup_files = update_join_path(backup_dir, "files")
+  if !updater_sys::mkdir_p(backup_files) || !updater_sys::same_volume(backup_dir, install_dir) {
+    return Err("Could not prepare same-volume backup directory")
+  }
+  if !write_backup_meta(backup_dir, backup_id, new_version, new_files, to_backup) {
+    let _ = updater_sys::rm_rf(backup_dir)
+    return Err("Could not write backup recovery metadata")
+  }
+  if updater_sys::path_kind(prev_manifest_path) == .File {
+    if !updater_sys::link_or_copy(prev_manifest_path, update_join_path(backup_dir, DESKTOP_INSTALLED_MANIFEST)) {
+      let _ = updater_sys::rm_rf(backup_dir)
+      return Err("Could not back up existing installed-files manifest")
+    }
+  }
+
+  // Step 1: Copy/hardlink existing files into backup_dir (original files remain intact on disk!).
+  for rel in to_backup {
+    let src = update_join_path(install_dir, rel)
+    let dst = update_join_path(backup_files, rel)
+    if !updater_sys::mkdir_p(update_parent_dir(dst)) || !updater_sys::link_or_copy(src, dst) {
+      let _ = updater_sys::rm_rf(backup_dir)
+      return Err("Could not back up existing file (" + rel + "); installation untouched.")
+    }
+    if updater_sys::is_exec(src) { let _ = updater_sys::set_exec(dst) }
+  }
+
+  // Step 2: Persist WAL journal with phase="placing" BEFORE replacing any target file.
+  let journal_path = update_join_path(install_dir, DESKTOP_UPDATE_JOURNAL)
+  let journal = UpdateJournal::{
+    id: backup_id, phase: "placing", version: new_version, owner_pid: updater_sys::pid(),
+    stage_dir, stage_root, backup_dir, new_files, backed_up_files: to_backup,
+  }
+  if !write_update_journal(install_dir, journal) {
+    let _ = updater_sys::rm_rf(backup_dir)
+    return Err("Could not persist update journal before swapping files")
+  }
+
+  // Step 3: POSIX atomic rename(stage_file, target_file) in-place (target executable never disappears).
+  for i in 0..<new_files.length() {
+    let rel = new_files[i]
+    let src = update_join_path(stage_root, rel)
+    let dst = update_join_path(install_dir, rel)
+    let fail_now = inject_fail_at >= 0 && i == inject_fail_at
+    if fail_now || !updater_sys::mkdir_p(update_parent_dir(dst)) ||
+      !updater_sys::rename_retry(src, dst, DESKTOP_UPDATE_RENAME_RETRY_MS) {
+      let restored = rollback_in_place_from_backup(install_dir, backup_dir, new_files, to_backup)
+      if restored {
+        let _ = updater_sys::rm_rf(backup_dir)
+        let _ = updater_sys::rm_rf(journal_path)
+        return Err("Could not install updated file (" + rel + "); previous installation was restored.")
+      }
+      return Err("Could not install updated file (" + rel + "); recovery backup kept at " + backup_dir)
+    }
+  }
+
+  // Step 4: Strictly verify installed-files manifest write.
+  let manifest_ok = !inject_manifest_fail && write_installed_manifest(install_dir, new_files)
+  if !manifest_ok {
+    let restored = rollback_in_place_from_backup(install_dir, backup_dir, new_files, to_backup)
+    if restored {
+      let _ = updater_sys::rm_rf(backup_dir)
+      let _ = updater_sys::rm_rf(journal_path)
+      return Err("Could not write installed-files manifest; previous installation was restored.")
+    }
+    return Err("Could not write installed-files manifest; recovery backup kept at " + backup_dir)
+  }
+
+  // Step 5: Strictly verify phase="committed" journal write before cleaning obsolete files/backup.
+  let committed_journal = UpdateJournal::{ ..journal, phase: "committed" }
+  let committed_ok = !inject_commit_fail && write_update_journal(install_dir, committed_journal)
+  if !committed_ok {
+    let restored = rollback_in_place_from_backup(install_dir, backup_dir, new_files, to_backup)
+    if restored {
+      let _ = updater_sys::rm_rf(backup_dir)
+      let _ = updater_sys::rm_rf(journal_path)
+      return Err("Could not commit update journal; previous installation was restored.")
+    }
+    return Err("Could not commit update journal; recovery backup kept at " + backup_dir)
+  }
+
+  // Step 6: Remove obsolete files from previous release only after commit succeeded.
+  // Keep backup_dir and committed journal until the relaunched instance acquires ipc::listen_local.
+  let new_map : Map[String, Bool] = Map::new()
+  for rel in new_files { new_map.set(update_ascii_lower(rel), true) }
+  for rel in to_backup {
+    if new_map.get(update_ascii_lower(rel)).is_none() {
+      let obsolete = update_join_path(install_dir, rel)
+      let _ = updater_sys::rm_rf(obsolete)
+      prune_empty_parents(obsolete, install_dir)
+    }
+  }
+  Ok(())
+}
+
+/// Windows Phase 2a (inside old process before graceful shutdown):
+/// prepares backup metadata and persists a `staged_windows` journal without touching the running install.
+fn prepare_windows_staged_journal(
+  install_dir : String,
+  exe_name : String,
+  stage_dir : String,
+  stage_root : String,
+  backup_id : String,
+  backup_dir : String,
+  new_version : String,
+) -> Result[String, String] {
+  let raw_new_files : Array[String] = []
+  collect_rel_files_rec(stage_root, "", raw_new_files)
+  if raw_new_files.is_empty() { return Err("Staged update contains no files") }
+  let new_files = order_files_exe_last(raw_new_files, exe_name)
+  let to_backup = collect_managed_backup_list(install_dir, new_files)
+  let prev_manifest_path = update_join_path(install_dir, DESKTOP_INSTALLED_MANIFEST)
+
+  let backup_files = update_join_path(backup_dir, "files")
+  if !updater_sys::mkdir_p(backup_files) || !updater_sys::same_volume(backup_dir, install_dir) {
+    return Err("Could not prepare same-volume backup directory")
+  }
+  if !write_backup_meta(backup_dir, backup_id, new_version, new_files, to_backup) {
+    let _ = updater_sys::rm_rf(backup_dir)
+    return Err("Could not write backup recovery metadata")
+  }
+  if updater_sys::path_kind(prev_manifest_path) == .File {
+    if !updater_sys::link_or_copy(prev_manifest_path, update_join_path(backup_dir, DESKTOP_INSTALLED_MANIFEST)) {
+      let _ = updater_sys::rm_rf(backup_dir)
+      return Err("Could not back up existing installed-files manifest")
+    }
+  }
+  let journal = UpdateJournal::{
+    id: backup_id, phase: "staged_windows", version: new_version, owner_pid: updater_sys::pid(),
+    stage_dir, stage_root, backup_dir, new_files, backed_up_files: to_backup,
+  }
+  if !write_update_journal(install_dir, journal) {
+    let _ = updater_sys::rm_rf(backup_dir)
+    return Err("Could not persist staged Windows update journal")
+  }
+  Ok(update_join_path(install_dir, DESKTOP_UPDATE_JOURNAL))
+}
+
+/// Windows Phase 2b (run inside detached `stage_root/droppass-vault.exe --apply-staged-update <journal> --wait-pid <pid>`):
+/// waits for the old process to exit, acquires `install.lock`, atomically replaces each existing file via
+/// Win32 `ReplaceFileW` (moving brand-new files in via `rename_retry`), strictly commits manifest & journal,
+/// and relaunches `install_dir/droppass-vault.exe`.
+fn apply_staged_windows_update_with(
+  journal_path : String,
+  wait_pid : Int64,
+  wait_pid_fn~ : (Int64, Int64) -> Bool = updater_sys::wait_pid_gone,
+  replace_fn~ : (String, String, String) -> Result[Unit, String] = win_replace_file,
+  spawn_next~ : (String, Array[String], String) -> Result[Int64, String] = updater_sys::spawn_detached,
+  inject_fail_at~ : Int = -1,
+  inject_manifest_fail~ : Bool = false,
+  inject_commit_fail~ : Bool = false,
+) -> Result[Unit, String] {
+  if wait_pid > 0L && wait_pid != updater_sys::pid() {
+    if !wait_pid_fn(wait_pid, DESKTOP_UPDATE_WAIT_PID_TIMEOUT_MS) {
+      return Err("Timed out waiting for the previous Droppass process to exit; installation untouched.")
+    }
+  }
+  let install_dir = update_parent_dir(journal_path)
+  if update_is_root_dir(install_dir) || updater_sys::path_kind(install_dir) != .Dir {
+    return Err("Invalid Windows update journal directory.")
+  }
+  let lock = acquire_update_lock(install_lock_path(install_dir))?
+  let journal = match read_update_journal(install_dir) {
+    Ok(Some(j)) if j.phase == "staged_windows" => j
+    Ok(_) => {
+      let _ = updater_sys::lock_release(lock)
+      return Err("No staged Windows update journal found.")
+    }
+    Err(e) => {
+      let _ = updater_sys::lock_release(lock)
+      return Err(e)
+    }
+  }
+
+  let backup_files = update_join_path(journal.backup_dir, "files")
+  let placing = UpdateJournal::{ ..journal, phase: "placing" }
+  if !write_update_journal(install_dir, placing) {
+    let _ = updater_sys::lock_release(lock)
+    return Err("Could not advance Windows update journal to placing.")
+  }
+
+  // Replace existing files atomically via ReplaceFileW (target executable never disappears);
+  // copy the running staged helper executable to a sibling `.replace` file before passing it
+  // as the ReplaceFileW source; move brand-new files in via rename_retry.
+  for i in 0..<journal.new_files.length() {
+    let rel = journal.new_files[i]
+    let src = update_join_path(journal.stage_root, rel)
+    let dst = update_join_path(install_dir, rel)
+    let bak = update_join_path(backup_files, rel)
+    let fail_now = inject_fail_at >= 0 && i == inject_fail_at
+    let step_res = if fail_now {
+      Err("injected failure")
+    } else if !updater_sys::mkdir_p(update_parent_dir(dst)) || !updater_sys::mkdir_p(update_parent_dir(bak)) {
+      Err("could not create target or backup directory")
+    } else if updater_sys::exists(dst) {
+      let use_temp_copy = update_ascii_lower(rel) == "droppass-vault.exe"
+      if use_temp_copy {
+        let replace_src = src + ".replace"
+        let _ = updater_sys::rm_rf(replace_src)
+        if !updater_sys::link_or_copy(src, replace_src) {
+          Err("could not duplicate staged executable for ReplaceFileW")
+        } else {
+          let r = replace_fn(dst, replace_src, bak)
+          if r.is_err() { let _ = updater_sys::rm_rf(replace_src) }
+          r
+        }
+      } else {
+        replace_fn(dst, src, bak)
+      }
+    } else if updater_sys::rename_retry(src, dst, DESKTOP_UPDATE_RENAME_RETRY_MS) {
+      Ok(())
+    } else {
+      Err("rename_retry failed")
+    }
+    if step_res is Err(detail) {
+      let restored = rollback_in_place_from_backup(install_dir, journal.backup_dir, journal.new_files, journal.backed_up_files)
+      if restored {
+        let _ = updater_sys::rm_rf(journal.backup_dir)
+        let _ = updater_sys::rm_rf(journal_path)
+      }
+      let _ = updater_sys::lock_release(lock)
+      if restored {
+        return Err("Could not replace Windows file (" + rel + ": " + detail + "); previous installation was restored.")
+      }
+      return Err("Could not replace Windows file (" + rel + ": " + detail + "); recovery backup kept at " + journal.backup_dir)
+    }
+  }
+
+  let manifest_ok = !inject_manifest_fail && write_installed_manifest(install_dir, journal.new_files)
+  if !manifest_ok {
+    let restored = rollback_in_place_from_backup(install_dir, journal.backup_dir, journal.new_files, journal.backed_up_files)
+    if restored {
+      let _ = updater_sys::rm_rf(journal.backup_dir)
+      let _ = updater_sys::rm_rf(journal_path)
+    }
+    let _ = updater_sys::lock_release(lock)
+    if restored {
+      return Err("Could not write Windows installed-files manifest; previous installation was restored.")
+    }
+    return Err("Could not write Windows installed-files manifest; recovery backup kept at " + journal.backup_dir)
+  }
+
+  let committed = UpdateJournal::{ ..journal, phase: "committed" }
+  let committed_ok = !inject_commit_fail && write_update_journal(install_dir, committed)
+  if !committed_ok {
+    let restored = rollback_in_place_from_backup(install_dir, journal.backup_dir, journal.new_files, journal.backed_up_files)
+    if restored {
+      let _ = updater_sys::rm_rf(journal.backup_dir)
+      let _ = updater_sys::rm_rf(journal_path)
+    }
+    let _ = updater_sys::lock_release(lock)
+    if restored {
+      return Err("Could not commit Windows update journal; previous installation was restored.")
+    }
+    return Err("Could not commit Windows update journal; recovery backup kept at " + journal.backup_dir)
+  }
+
+  let new_map : Map[String, Bool] = Map::new()
+  for rel in journal.new_files { new_map.set(update_ascii_lower(rel), true) }
+  for rel in journal.backed_up_files {
+    if new_map.get(update_ascii_lower(rel)).is_none() {
+      let obsolete = update_join_path(install_dir, rel)
+      let _ = updater_sys::rm_rf(obsolete)
+      prune_empty_parents(obsolete, install_dir)
+    }
+  }
+  let _ = updater_sys::lock_release(lock)
+
+  let new_exe = update_join_path(install_dir, "droppass-vault.exe")
+  let helper_pid = updater_sys::pid().to_string()
+  let args = [
+    new_exe,
+    "--relaunch-wait-pid", helper_pid,
+    "--relaunch-backup-id", journal.id,
+    "--relaunch-backup-dir", journal.backup_dir,
+  ]
+  match spawn_next(new_exe, args, install_dir) {
+    Ok(_) => Ok(())
+    Err(why) => Err("Update applied, but relaunching Droppass failed: " + why)
+  }
+}
+
+fn launch_desktop_relaunch(plan : DesktopRelaunchPlan) -> Result[Unit, String] {
+  if plan.supervised { return Ok(()) }
+  let self_pid = updater_sys::pid().to_string()
+  let _ = updater_sys::setenv(DESKTOP_WAIT_PID_ENV, self_pid)
+  let _ = updater_sys::setenv(DESKTOP_BACKUP_ID_ENV, plan.backup_id)
+  let _ = updater_sys::setenv(DESKTOP_CLEANUP_BACKUP_ENV, plan.backup_dir)
+  let launched = if plan.platform == "macos" {
+    match updater_sys::spawn_detached("/usr/bin/open", ["open", "-n", plan.target], update_parent_dir(plan.target)) {
+      Ok(_) => Ok(())
+      Err(why) => Err(why)
+    }
+  } else {
+    let argv : Array[String] = [plan.target]
+    for a in plan.args { argv.push(a) }
+    match updater_sys::spawn_detached(plan.target, argv, plan.install_dir) {
+      Ok(_) => Ok(())
+      Err(why) => Err(why)
+    }
+  }
+  if launched.is_err() {
+    let _ = updater_sys::setenv(DESKTOP_WAIT_PID_ENV, "")
+    let _ = updater_sys::setenv(DESKTOP_BACKUP_ID_ENV, "")
+    let _ = updater_sys::setenv(DESKTOP_CLEANUP_BACKUP_ENV, "")
+  }
+  launched
+}
+
+/// Explicit synchronous 4-step graceful handoff that does NOT rely on `ui::run` returning:
+/// 1. Stop writers & wait for all background tasks to exit (timeout -> abort, preserve backup).
+/// 2. Flush & close SQLite cleanly, retrying `SQLITE_BUSY` up to timeout (busy/timeout -> abort).
+/// 3. Close `local_ipc` listener to release the single-instance lock.
+/// 4. Only after 1–3 all succeed: spawn the replacement/helper and exit deterministically.
+fn perform_graceful_update_handoff(
+  stop_workers : () -> Result[Unit, String],
+  close_db : () -> Result[Unit, String],
+  close_ipc : () -> Result[Unit, String],
+  spawn_next : () -> Result[Unit, String],
+  exit_fn : (Int) -> Unit,
+) -> Result[Unit, String] {
+  stop_workers()?
+  close_db()?
+  close_ipc()?
+  spawn_next()?
+  exit_fn(0)
+  Ok(())
+}
+
+fn backup_meta_matches_id(backup_dir : String, backup_id : String) -> Bool {
+  if backup_id == "" { return false }
+  let meta_path = update_join_path(backup_dir, DESKTOP_BACKUP_META)
+  match updater_sys::read_file_text(meta_path) {
+    Some(text) => {
+      for line in update_split_lines(text) {
+        if line == "id=" + backup_id { return true }
+      }
+      false
+    }
+    None => false
+  }
+}
+
+fn cleanup_verified_backup_dir(install_dir : String, backup_id : String, backup_dir : String) -> Bool {
+  if backup_id == "" || backup_dir == "" { return false }
+  if !is_direct_child_with_prefix(install_dir, backup_dir, DESKTOP_BACKUP_PREFIX) {
+    return false
+  }
+  if updater_sys::path_kind(backup_dir) != .Dir { return false }
+  if !backup_meta_matches_id(backup_dir, backup_id) { return false }
+  let lock = match acquire_update_lock(install_lock_path(install_dir)) {
+    Ok(l) => l
+    Err(_) => return false
+  }
+  let removed = updater_sys::rm_rf(backup_dir)
+  if removed {
+    if read_update_journal(install_dir) is Ok(Some(j)) && j.phase == "committed" && j.id == backup_id {
+      if updater_sys::exists(j.stage_dir) { let _ = updater_sys::rm_rf(j.stage_dir) }
+      let _ = updater_sys::rm_rf(update_join_path(install_dir, DESKTOP_UPDATE_JOURNAL))
+    }
+  }
+  let _ = updater_sys::lock_release(lock)
+  removed
+}
+
+fn parse_cli_flag(args : Array[String], flag : String) -> Option[String] {
+  for i in 0..<(args.length() - 1) {
+    if args[i] == flag { return Some(args[i + 1]) }
+  }
+  None
+}
+
+fn prepare_desktop_update_startup_with(
+  args : Array[String],
+  wait_pid_fn : (Int64, Int64) -> Bool,
+) -> Result[Option[(String, String)], String] {
+  let arg_wait = parse_cli_flag(args, "--relaunch-wait-pid").unwrap_or("")
+  let arg_bid = parse_cli_flag(args, "--relaunch-backup-id").unwrap_or("")
+  let arg_bdir = parse_cli_flag(args, "--relaunch-backup-dir").unwrap_or("")
+  let env_wait = updater_sys::getenv(DESKTOP_WAIT_PID_ENV).unwrap_or("")
+  let env_bid = updater_sys::getenv(DESKTOP_BACKUP_ID_ENV).unwrap_or("")
+  let env_bdir = updater_sys::getenv(DESKTOP_CLEANUP_BACKUP_ENV).unwrap_or("")
+  let _ = updater_sys::setenv(DESKTOP_WAIT_PID_ENV, "")
+  let _ = updater_sys::setenv(DESKTOP_BACKUP_ID_ENV, "")
+  let _ = updater_sys::setenv(DESKTOP_CLEANUP_BACKUP_ENV, "")
+
+  let wait_pid_text = if arg_wait != "" { arg_wait } else { env_wait }
+  let backup_id = if arg_bid != "" { arg_bid } else { env_bid }
+  let backup_dir = if arg_bdir != "" { arg_bdir } else { env_bdir }
+
+  if wait_pid_text != "" {
+    if update_parse_nonneg_i64(wait_pid_text) is Some(old_pid) && old_pid > 0L && old_pid != updater_sys::pid() {
+      if !wait_pid_fn(old_pid, DESKTOP_UPDATE_WAIT_PID_TIMEOUT_MS) {
+        return Err("Timed out waiting for the previous Droppass process to exit; update backup preserved for recovery.")
+      }
+    }
+  }
+  if backup_id != "" && backup_dir != "" {
+    Ok(Some((backup_id, backup_dir)))
+  } else {
+    Ok(None)
+  }
+}
+
+fn prepare_desktop_update_startup() -> Result[Option[(String, String)], String] {
+  prepare_desktop_update_startup_with(updater_sys::argv(), updater_sys::wait_pid_gone)
+}
+
+fn maybe_run_staged_windows_helper() -> Option[Int] {
+  let args = updater_sys::argv()
+  let journal_path = match parse_cli_flag(args, "--apply-staged-update") {
+    Some(path) => path
+    None => return None
+  }
+  let wait_pid = match parse_cli_flag(args, "--wait-pid") {
+    Some(text) => update_parse_nonneg_i64(text).unwrap_or(0L)
+    None => 0L
+  }
+  match apply_staged_windows_update_with(journal_path, wait_pid) {
+    Ok(_) => Some(0)
+    Err(_) => Some(1)
+  }
+}
+
+fn resolve_backup_parent_dir(exe_path : String) -> String {
+  let norm = update_norm_path(exe_path)
+  let mac_suffix = "/Contents/MacOS/droppass-vault"
+  if norm.ends_with(mac_suffix) {
+    let app = norm.slice(0, norm.length() - mac_suffix.length())
+    if app.ends_with(".app") { return update_parent_dir(app) }
+  }
+  update_parent_dir(norm)
+}
+
+fn recover_current_install_on_startup(world : World) -> Result[Unit, String] {
+  let exe_path = match os::current_exe(world) {
+    Ok(path) => path
+    Err(_) => return Ok(())
+  }
+  let install_dir = update_parent_dir(exe_path)
+  if update_is_root_dir(install_dir) || updater_sys::path_kind(install_dir) != .Dir {
+    return Ok(())
+  }
+  let _ = recover_desktop_update_journal(install_dir)?
+  Ok(())
+}
+
+fn install_desktop_update_with(
+  world : World,
+  root : String,
+  archive_path : String,
+  update : DesktopUpdate,
+  platform : String,
+  exe_path : String,
+  managed_env : updater_sys::ManagedEnv,
+  require_mac_signed~ : Bool = true,
+  inject_swap_fail_at~ : Int = -1,
+  inject_manifest_fail~ : Bool = false,
+  inject_commit_fail~ : Bool = false,
+  mac_tool_runner~ : (String, Array[String]) -> Result[(Int, String), String] = run_mac_tool_live,
+  mac_strip_quarantine~ : (String) -> Result[Unit, String] = updater_sys::strip_quarantine,
+  reveal~ : (World, String, String) -> Result[Unit, String] = reveal_desktop_update,
+) -> Result[DesktopInstallResult, String] {
+  // Phase 1a: Read-only archive verification (size + SHA-256) before any environment or disk action.
+  if updater_sys::path_kind(archive_path) != .File {
+    return Err("Downloaded update archive is missing or not a regular file.")
+  }
+  if updater_sys::file_size(archive_path) != update.bytes {
+    return Err("Downloaded update archive size does not match the signed release manifest.")
+  }
+  match updater_sys::file_sha256(archive_path) {
+    Some(digest) if update_ascii_lower(digest) == update_ascii_lower(update.digest) => ()
+    _ => return Err("Downloaded update archive SHA-256 does not match the signed release manifest.")
+  }
+
+  // Phase 1b: Resolve target and detect managed/read-only/non-install environments.
+  let target = match resolve_install_target(platform, exe_path, managed_env) {
+    .Ready(target) => target
+    .Fallback(reason) => return Ok(DesktopInstallResult::{
+      outcome: .ManualFallback(archive_path, reason, reveal(world, root, archive_path).is_ok()),
+      relaunch: None,
+    })
+  }
+
+  let _ = ipc::ensure_private_dir(world, root + "/updates")?
+  let nonce = random_id(world)?
+  let pid_str = updater_sys::pid().to_string()
+  let backup_id = pid_str + "-" + nonce
+
+  match target {
+    .DirInstall(install_dir, exe_name) => {
+      // Acquire shared install.lock BEFORE reading/recovering journal or touching install_dir.
+      let lock = acquire_update_lock(install_lock_path(install_dir))?
+      if recover_desktop_update_journal_locked(install_dir) is Err(error) {
+        let _ = updater_sys::lock_release(lock)
+        return Err(error)
+      }
+
+      let stage_dir = update_join_path(install_dir, DESKTOP_STAGE_PREFIX + backup_id)
+      if !updater_sys::mkdir_p(stage_dir) {
+        let _ = updater_sys::lock_release(lock)
+        return Ok(DesktopInstallResult::{
+          outcome: .ManualFallback(
+            archive_path,
+            "Could not create a staging directory in the Droppass install folder.",
+            reveal(world, root, archive_path).is_ok(),
+          ),
+          relaunch: None,
+        })
+      }
+      if !updater_sys::same_volume(stage_dir, install_dir) {
+        let _ = updater_sys::rm_rf(stage_dir)
+        let _ = updater_sys::lock_release(lock)
+        return Ok(DesktopInstallResult::{
+          outcome: .ManualFallback(
+            archive_path,
+            "Update staging directory is not on the same volume as the installation.",
+            reveal(world, root, archive_path).is_ok(),
+          ),
+          relaunch: None,
+        })
+      }
+
+      // Phase 1c: Safe extraction + payload/helper integrity verification.
+      let extracted = if platform == "windows" {
+        extract_zip_safe(archive_path, stage_dir)
+      } else {
+        extract_tar_gz_safe(archive_path, stage_dir)
+      }
+      if extracted is Err(error) {
+        let _ = updater_sys::rm_rf(stage_dir)
+        let _ = updater_sys::lock_release(lock)
+        return Err(error)
+      }
+      let stage_root = match resolve_staged_root(stage_dir, exe_name) {
+        Some(dir) => dir
+        None => {
+          let _ = updater_sys::rm_rf(stage_dir)
+          let _ = updater_sys::lock_release(lock)
+          return Err("Update archive does not contain a valid Droppass desktop directory.")
+        }
+      }
+      if verify_staged_dir_payload(stage_root, platform, update.version) is Err(error) {
+        let _ = updater_sys::rm_rf(stage_dir)
+        let _ = updater_sys::lock_release(lock)
+        return Err(error)
+      }
+
+      let backup_dir = update_join_path(install_dir, DESKTOP_BACKUP_PREFIX + backup_id)
+      if platform == "windows" {
+        // Windows: persist staged_windows journal without mutating running install; detached staged
+        // helper applies ReplaceFileW after graceful shutdown releases all locks.
+        let journal_path = match prepare_windows_staged_journal(
+          install_dir, exe_name, stage_dir, stage_root, backup_id, backup_dir, update.version,
+        ) {
+          Ok(p) => p
+          Err(error) => {
+            let _ = updater_sys::rm_rf(stage_dir)
+            let _ = updater_sys::lock_release(lock)
+            return Err(error)
+          }
+        }
+        let _ = updater_sys::lock_release(lock)
+        let helper_exe = update_join_path(stage_root, exe_name)
+        let plan = DesktopRelaunchPlan::{
+          platform,
+          target: helper_exe,
+          args: ["--apply-staged-update", journal_path, "--wait-pid", pid_str],
+          install_dir,
+          backup_id,
+          backup_dir,
+          supervised: managed_env.is_supervised(),
+        }
+        return Ok(DesktopInstallResult::{ outcome: .Installed(update.version, true), relaunch: Some(plan) })
+      }
+
+      // Linux: copy/hardlink backup + atomic POSIX rename in-place (entry point never disappears).
+      let swapped = swap_install_dir_linux(
+        install_dir, exe_name, stage_dir, stage_root, backup_id, backup_dir,
+        update.version, inject_swap_fail_at, inject_manifest_fail, inject_commit_fail,
+      )
+      let _ = updater_sys::rm_rf(stage_dir)
+      let _ = updater_sys::lock_release(lock)
+      if swapped is Err(error) { return Err(error) }
+
+      let new_exe = update_join_path(install_dir, exe_name)
+      let plan = DesktopRelaunchPlan::{
+        platform,
+        target: new_exe,
+        args: ["--relaunch-wait-pid", pid_str, "--relaunch-backup-id", backup_id, "--relaunch-backup-dir", backup_dir],
+        install_dir,
+        backup_id,
+        backup_dir,
+        supervised: managed_env.is_supervised(),
+      }
+      Ok(DesktopInstallResult::{ outcome: .Installed(update.version, true), relaunch: Some(plan) })
+    }
+    .MacBundle(target_app) => {
+      let parent = update_parent_dir(target_app)
+      let stage_dir = update_join_path(parent, DESKTOP_STAGE_PREFIX + backup_id)
+      if !updater_sys::mkdir_p(stage_dir) {
+        return Ok(DesktopInstallResult::{
+          outcome: .ManualFallback(
+            archive_path,
+            "Could not create a staging directory beside Droppass.app.",
+            reveal(world, root, archive_path).is_ok(),
+          ),
+          relaunch: None,
+        })
+      }
+      if !updater_sys::same_volume(stage_dir, target_app) {
+        let _ = updater_sys::rm_rf(stage_dir)
+        return Ok(DesktopInstallResult::{
+          outcome: .ManualFallback(
+            archive_path,
+            "Update staging directory is not on the same volume as Droppass.app.",
+            reveal(world, root, archive_path).is_ok(),
+          ),
+          relaunch: None,
+        })
+      }
+
+      // Phase 1c: Extract and verify staged .app bundle (including publisher identity before quarantine strip).
+      let staged_app = match extract_mac_bundle(archive_path, stage_dir) {
+        Ok(app) => app
+        Err(error) => {
+          let _ = updater_sys::rm_rf(stage_dir)
+          return Err(error)
+        }
+      }
+      if verify_staged_mac_bundle(
+        world, staged_app, target_app, update.version, require_mac_signed,
+        run_tool=mac_tool_runner, strip_quarantine_fn=mac_strip_quarantine,
+      ) is Err(error) {
+        let _ = updater_sys::rm_rf(stage_dir)
+        return Err(error)
+      }
+
+      // Phase 2: Acquire shared lock, single-syscall atomic RENAME_SWAP, retain previous bundle as verified backup
+      // until the relaunched app acquires ipc::listen_local.
+      let lock = match acquire_update_lock(install_lock_path(parent)) {
+        Ok(lock) => lock
+        Err(error) => {
+          let _ = updater_sys::rm_rf(stage_dir)
+          return Err(error)
+        }
+      }
+      let swapped = updater_sys::atomic_swap(target_app, staged_app)
+      if swapped is Err(error) {
+        let _ = updater_sys::lock_release(lock)
+        let _ = updater_sys::rm_rf(stage_dir)
+        return Err("Could not swap Droppass.app atomically: " + error)
+      }
+      let _ = updater_sys::mac_ls_unregister(staged_app)
+      let backup_dir = update_join_path(parent, DESKTOP_BACKUP_PREFIX + backup_id)
+      let backup_app = update_join_path(backup_dir, "Droppass.app")
+      let kept_backup = if updater_sys::mkdir_p(backup_dir) &&
+        write_backup_meta(backup_dir, backup_id, update.version, [], []) &&
+        updater_sys::rename_retry(staged_app, backup_app, DESKTOP_UPDATE_RENAME_RETRY_MS) {
+        let _ = updater_sys::mac_ls_unregister(backup_app)
+        true
+      } else {
+        false
+      }
+      let _ = updater_sys::rm_rf(stage_dir)
+      let _ = updater_sys::lock_release(lock)
+
+      let plan = DesktopRelaunchPlan::{
+        platform: "macos",
+        target: target_app,
+        args: [],
+        install_dir: parent,
+        backup_id: if kept_backup { backup_id } else { "" },
+        backup_dir: if kept_backup { backup_dir } else { "" },
+        supervised: managed_env.is_supervised(),
+      }
+      Ok(DesktopInstallResult::{ outcome: .Installed(update.version, true), relaunch: Some(plan) })
+    }
+  }
+}
+
+fn install_desktop_update(
+  world : World, root : String, archive_path : String, update : DesktopUpdate,
+) -> Result[DesktopInstallResult, String] {
+  let exe_path = match os::current_exe(world) {
+    Ok(path) => path
+    Err(_) => return Ok(DesktopInstallResult::{
+      outcome: .ManualFallback(
+        archive_path,
+        "Could not determine the running Droppass executable path.",
+        reveal_desktop_update(world, root, archive_path).is_ok(),
+      ),
+      relaunch: None,
+    })
+  }
+  install_desktop_update_with(
+    world,
+    root,
+    archive_path,
+    update,
+    os::os_name(),
+    exe_path,
+    updater_sys::detect_managed_env(),
+  )
+}

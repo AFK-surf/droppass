@@ -6,7 +6,7 @@ import "view"
 enum DesktopUpdateNotice {
   Offer(DesktopUpdate)
   Downloading
-  Finished(Result[(String, Bool), String])
+  Finished(Result[DesktopUpdateOutcome, String])
 }
 
 #render_thread
@@ -35,7 +35,7 @@ fn desktop_update_notice(
               <DesktopText in={section} text={"Droppass " + update.version + " is available."} wrap />
               <ui::Row in={section} gap={SPACE_2} ref_view={fn(buttons : view::View) {
                 let _ = desktop_button(buttons, "Later", close)
-                let _ = desktop_button(buttons, "Download", fn() {
+                let _ = desktop_button(buttons, "Install Update", fn() {
                   if notice.untracked() is Some(.Offer(current)) && current == update {
                     notice.set(Some(.Downloading))
                     let _ = worker.send(.DownloadUpdate(update))
@@ -44,12 +44,14 @@ fn desktop_update_notice(
               }} />
             }
             Some(.Downloading) => {
-              <DesktopText in={section} text="Downloading and verifying the update…" wrap />
+              <DesktopText in={section} text="Downloading, verifying, and installing the update…" wrap />
             }
             Some(.Finished(result)) => {
               let message = match result {
-                Ok((_, true)) => "The update is verified. Open the downloaded package to install it, then reopen Droppass."
-                Ok((path, false)) => "The update is verified. Open the package at " + path + " to install it, then reopen Droppass."
+                Ok(.Installed(version, true)) => "Droppass " + version + " is installed. Restarting…"
+                Ok(.Installed(version, false)) => "Droppass " + version + " is installed. Close and reopen Droppass to finish updating."
+                Ok(.ManualFallback(_, reason, true)) => reason + " The verified package was opened in your updates folder for manual installation."
+                Ok(.ManualFallback(path, reason, false)) => reason + " Open the verified package at " + path + " to install it manually."
                 Err(error) => error
               }
               <DesktopText in={section} text={message} wrap />

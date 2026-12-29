@@ -1,6 +1,10 @@
 import "base64"
 import "droppass_core" as core
+import "flate"
+import "tar"
 import "updater"
+import "updater_sys"
+import "zip"
 import "crypto"
 import "droppass_local_ipc" as ipc
 import "fetch"
@@ -219,4 +223,726 @@ test "Unified desktop update uses the ML-DSA legacy feed only for an unconfigure
     }
   })
   tcp_close(world, listener)
+}
+
+fn repeat_str(s : String, n : Int) -> String {
+  let sb = StringBuilder::new()
+  for _ in 0..<n { sb.write_string(s) }
+  sb.to_string()
+}
+
+fn write_test_file(path : String, content : String, exec~ : Bool = false) -> Unit {
+  let parent = update_parent_dir(path)
+  if parent != "" { debug_assert(updater_sys::mkdir_p(parent), "create parent dir for " + path) }
+  debug_assert(updater_sys::write_text_atomic(path, content, 1000L), "write fixture " + path)
+  if exec { debug_assert(updater_sys::set_exec(path), "set exec on " + path) }
+}
+
+fn make_release_json(version : String) -> String {
+  "{\"version\":\"" + version + "\",\"downloadBase\":\"https://github.com/AFK-surf/droppass/releases\"}\n"
+}
+
+fn make_mac_plist(bundle_id : String, exe_name : String, version : String) -> String {
+  "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\n" +
+    "<key>CFBundleIdentifier</key><string>" + bundle_id + "</string>\n" +
+    "<key>CFBundleExecutable</key><string>" + exe_name + "</string>\n" +
+    "<key>CFBundleVersion</key><string>" + version + "</string>\n" +
+    "</dict></plist>\n"
+}
+
+fn build_tar_gz_fixture(entries : Array[(String, String, Int64, Byte)]) -> Bytes {
+  let w = tar::Writer::new()
+  for entry in entries {
+    let payload = entry.1.to_bytes()
+    let hdr = tar::Header::{
+      ..tar::Header::new(entry.0, if entry.3 == tar::type_reg() { payload.length().to_int64() } else { 0L }),
+      mode: entry.2,
+      typeflag: entry.3,
+      linkname: if entry.3 == tar::type_symlink() || entry.3 == tar::type_link() { entry.1 } else { "" },
+    }
+    guard w.write_header(hdr) is Ok(_) else { panic("write tar header") }
+    if entry.3 == tar::type_reg() && payload.length() > 0 {
+      guard w.write_data(payload) is Ok(_) else { panic("write tar data") }
+    }
+  }
+  let raw_tar = match w.finish() { Ok(b) => b; Err(_) => panic("finish tar") }
+  flate::gzip_compress_default(raw_tar)
+}
+
+fn build_zip_fixture(entries : Array[(String, String)], deflate~ : Bool = false) -> Bytes {
+  let w = zip::ZipWriter::new()
+  for entry in entries {
+    if deflate {
+      guard w.add_file(entry.0, entry.1.to_bytes()) is Ok(_) else { panic("add deflated zip entry") }
+    } else {
+      guard w.add_file_stored(entry.0, entry.1.to_bytes()) is Ok(_) else { panic("add stored zip entry") }
+    }
+  }
+  match w.finish() { Ok(b) => b; Err(_) => panic("finish zip") }
+}
+
+fn seed_linux_install(dir : String, version : String) -> Unit {
+  write_test_file(dir + "/droppass-vault", "linux-bin-" + version, exec=true)
+  write_test_file(dir + "/DROPPASS_RELEASE.json", make_release_json(version))
+  write_test_file(dir + "/farview/pion-host", "host-" + version, exec=true)
+  write_test_file(dir + "/farview/pion-app", "app-" + version, exec=true)
+  write_test_file(dir + "/farview/LICENSE", "MIT")
+  write_test_file(dir + "/farview/THIRD_PARTY_NOTICES.md", "Notices")
+}
+
+fn seed_windows_install(dir : String, version : String) -> Unit {
+  write_test_file(dir + "/droppass-vault.exe", "win-bin-" + version)
+  write_test_file(dir + "/DROPPASS_RELEASE.json", make_release_json(version))
+  write_test_file(dir + "/libsqlite3-0.dll", "dll-" + version)
+  write_test_file(dir + "/farview/pion-host.exe", "win-host-" + version)
+  write_test_file(dir + "/farview/pion-app.exe", "win-app-" + version)
+  write_test_file(dir + "/farview/LICENSE", "MIT")
+  write_test_file(dir + "/farview/THIRD_PARTY_NOTICES.md", "Notices")
+}
+
+fn make_update_from_archive(version : String, file : String, archive_bytes : Bytes) -> DesktopUpdate {
+  DesktopUpdate::{
+    version,
+    file,
+    download_url: "https://github.com/AFK-surf/droppass/releases/download/latest-stable/" + file,
+    bytes: archive_bytes.length().to_int64(),
+    digest: crypto::sha256_hex(archive_bytes),
+  }
+}
+
+test "Desktop auto-install replaces Linux directory tree with journaled rollback and manifest error recovery" (world : World) {
+  let suffix = match random_id(world) { Ok(v) => v; Err(e) => panic(e) }
+  let base = fs::temp_dir(world) + "/droppass-linux-upd-" + suffix
+  let root = base + "/data"
+  let install_dir = base + "/install"
+  debug_assert(updater_sys::mkdir_p(base) && ipc::ensure_private_dir(world, root).is_ok() &&
+    ipc::ensure_private_dir(world, root + "/updates").is_ok() && updater_sys::mkdir_p(install_dir), "create test dirs")
+  seed_linux_install(install_dir, "0.1.2")
+  write_test_file(install_dir + "/user-note.txt", "keep-me")
+  write_test_file(install_dir + "/farview/obsolete-helper", "old-helper")
+  write_test_file(install_dir + "/.droppass-installed-files", "droppass-vault\nDROPPASS_RELEASE.json\nfarview/obsolete-helper\n")
+
+  let archive_bytes = build_tar_gz_fixture([
+    ("droppass-desktop-linux-x64/droppass-vault", "linux-bin-0.2.0", 493L, tar::type_reg()),
+    ("droppass-desktop-linux-x64/DROPPASS_RELEASE.json", make_release_json("0.2.0"), 420L, tar::type_reg()),
+    ("droppass-desktop-linux-x64/farview/pion-host", "host-0.2.0", 493L, tar::type_reg()),
+    ("droppass-desktop-linux-x64/farview/pion-app", "app-0.2.0", 493L, tar::type_reg()),
+    ("droppass-desktop-linux-x64/farview/LICENSE", "MIT-0.2.0", 420L, tar::type_reg()),
+    ("droppass-desktop-linux-x64/farview/THIRD_PARTY_NOTICES.md", "Notices-0.2.0", 420L, tar::type_reg()),
+  ])
+  let archive_path = root + "/updates/droppass-desktop-linux-x64.tar.gz"
+  debug_assert(updater_sys::write_file_atomic(archive_path, archive_bytes, 1000L), "write tar.gz")
+  let update = make_update_from_archive("0.2.0", "droppass-desktop-linux-x64.tar.gz", archive_bytes)
+  let fake_reveal = fn(_w : World, _r : String, _p : String) -> Result[Unit, String] { Ok(()) }
+
+  // 1. Mid-swap failure must roll back every file byte-for-byte and clear journal.
+  let rolled_back = install_desktop_update_with(
+    world, root, archive_path, update, "linux", install_dir + "/droppass-vault", .SelfManaged,
+    inject_swap_fail_at=2, reveal=fake_reveal,
+  )
+  debug_assert(rolled_back is Err(msg) && msg.contains("previous installation was restored"), "mid-swap failure must roll back cleanly")
+  debug_assert(!updater_sys::exists(install_dir + "/" + DESKTOP_UPDATE_JOURNAL), "journal cleared after clean rollback")
+  debug_assert(updater_sys::read_file_text(install_dir + "/droppass-vault") == Some("linux-bin-0.1.2"), "rollback restores old binary")
+  debug_assert(updater_sys::read_file_text(install_dir + "/DROPPASS_RELEASE.json") == Some(make_release_json("0.1.2")), "rollback restores old release json")
+  debug_assert(updater_sys::read_file_text(install_dir + "/farview/pion-host") == Some("host-0.1.2"), "rollback restores old helper")
+  debug_assert(updater_sys::read_file_text(install_dir + "/user-note.txt") == Some("keep-me"), "rollback keeps user files")
+
+  // 2. Installed-files manifest write failure must NOT be ignored: must roll back and return Err.
+  let manifest_fail = install_desktop_update_with(
+    world, root, archive_path, update, "linux", install_dir + "/droppass-vault", .SelfManaged,
+    inject_manifest_fail=true, reveal=fake_reveal,
+  )
+  debug_assert(manifest_fail is Err(msg) && msg.contains("installed-files manifest") && msg.contains("previous installation was restored"),
+    "manifest write failure must roll back cleanly")
+  debug_assert(updater_sys::read_file_text(install_dir + "/droppass-vault") == Some("linux-bin-0.1.2"), "manifest failure restores old binary")
+  debug_assert(updater_sys::read_file_text(install_dir + "/farview/obsolete-helper") == Some("old-helper"), "manifest failure restores previous managed files")
+
+  // 2b. Committed journal write failure must NOT be ignored: must roll back and return Err.
+  let commit_fail = install_desktop_update_with(
+    world, root, archive_path, update, "linux", install_dir + "/droppass-vault", .SelfManaged,
+    inject_commit_fail=true, reveal=fake_reveal,
+  )
+  debug_assert(commit_fail is Err(msg) && msg.contains("commit update journal") && msg.contains("previous installation was restored"),
+    "committed journal write failure must roll back cleanly")
+  debug_assert(updater_sys::read_file_text(install_dir + "/droppass-vault") == Some("linux-bin-0.1.2"), "commit failure restores old binary")
+  debug_assert(updater_sys::read_file_text(install_dir + "/farview/obsolete-helper") == Some("old-helper"), "commit failure keeps previous files")
+
+  // 3. Full Linux auto-install succeeds, retains backup+committed journal until post-lock cleanup.
+  let res = install_desktop_update_with(
+    world, root, archive_path, update, "linux", install_dir + "/droppass-vault", .SelfManaged,
+    reveal=fake_reveal,
+  )
+  guard res is Ok(installed) else { panic("Linux auto-install should succeed") }
+  debug_assert(installed.outcome == .Installed("0.2.0", true), "outcome is Installed")
+  guard installed.relaunch is Some(plan) else { panic("Linux relaunch plan present") }
+  debug_assert(plan.target == install_dir + "/droppass-vault" && !plan.supervised &&
+    plan.backup_id != "" && plan.backup_dir != "", "relaunch plan retains backup for post-lock cleanup")
+  debug_assert(updater_sys::exists(plan.backup_dir), "Linux backup retained until relaunched instance holds IPC lock")
+  debug_assert(updater_sys::exists(install_dir + "/" + DESKTOP_UPDATE_JOURNAL), "committed journal retained until backup cleanup")
+  debug_assert(cleanup_verified_backup_dir(install_dir, plan.backup_id, plan.backup_dir), "post-lock cleanup removes Linux backup")
+  debug_assert(!updater_sys::exists(plan.backup_dir) && !updater_sys::exists(install_dir + "/" + DESKTOP_UPDATE_JOURNAL),
+    "Linux backup and committed journal removed after post-lock cleanup")
+  debug_assert(updater_sys::read_file_text(install_dir + "/droppass-vault") == Some("linux-bin-0.2.0"), "updated binary in place")
+  debug_assert(updater_sys::is_exec(install_dir + "/droppass-vault"), "updated binary is executable")
+  debug_assert(updater_sys::read_file_text(install_dir + "/DROPPASS_RELEASE.json") == Some(make_release_json("0.2.0")), "updated release metadata")
+  debug_assert(updater_sys::read_file_text(install_dir + "/farview/pion-host") == Some("host-0.2.0"), "updated farview host")
+  debug_assert(updater_sys::read_file_text(install_dir + "/farview/pion-app") == Some("app-0.2.0"), "updated farview app")
+  debug_assert(!updater_sys::exists(install_dir + "/farview/obsolete-helper"), "obsolete managed file removed")
+  debug_assert(updater_sys::read_file_text(install_dir + "/user-note.txt") == Some("keep-me"), "unrelated user file preserved")
+
+  // 4. First-upgrade (no prior .droppass-installed-files) commit failure rollback removes newly created manifest.
+  let first_dir = base + "/first-install"
+  debug_assert(updater_sys::mkdir_p(first_dir), "create first-install dir")
+  seed_linux_install(first_dir, "0.1.2")
+  debug_assert(!updater_sys::exists(first_dir + "/" + DESKTOP_INSTALLED_MANIFEST), "no manifest before first upgrade")
+  let first_rb = install_desktop_update_with(
+    world, root, archive_path, update, "linux", first_dir + "/droppass-vault", .SelfManaged,
+    inject_commit_fail=true, reveal=fake_reveal,
+  )
+  debug_assert(first_rb is Err(msg) && msg.contains("previous installation was restored"), "first-upgrade commit failure rolls back")
+  debug_assert(!updater_sys::exists(first_dir + "/" + DESKTOP_INSTALLED_MANIFEST), "first-upgrade rollback removes newly created manifest")
+
+  let _ = updater_sys::rm_rf(base)
+}
+
+test "Desktop auto-install keeps entry executable on Linux crash, re-execs it, enforces install.lock, and recovers journal" (world : World) {
+  let suffix = match random_id(world) { Ok(v) => v; Err(e) => panic(e) }
+  let base = fs::temp_dir(world) + "/droppass-journal-" + suffix
+  let install_dir = base + "/install"
+  let stage_dir = install_dir + "/" + DESKTOP_STAGE_PREFIX + "99-abc"
+  let backup_dir = install_dir + "/" + DESKTOP_BACKUP_PREFIX + "99-abc"
+  debug_assert(updater_sys::mkdir_p(install_dir) && updater_sys::mkdir_p(stage_dir) && updater_sys::mkdir_p(backup_dir + "/files"), "create journal dirs")
+
+  // Simulate mid-swap crash during "placing" with Linux link/copy backup: original executable is STILL
+  // present and executable at install_dir/droppass-vault, while DROPPASS_RELEASE.json & new-only.txt were placed.
+  let entry_script = "#!/bin/sh\necho \"droppass-entry-ok\"\n"
+  write_test_file(install_dir + "/droppass-vault", entry_script, exec=true)
+  write_test_file(install_dir + "/DROPPASS_RELEASE.json", make_release_json("0.2.0"))
+  write_test_file(install_dir + "/farview/new-only.txt", "partial-new")
+  write_test_file(install_dir + "/user-note.txt", "keep-user")
+  write_test_file(backup_dir + "/files/droppass-vault", entry_script, exec=true)
+  write_test_file(backup_dir + "/files/DROPPASS_RELEASE.json", make_release_json("0.1.2"))
+  write_test_file(backup_dir + "/files/farview/pion-host", "host-0.1.2", exec=true)
+  write_test_file(backup_dir + "/" + DESKTOP_INSTALLED_MANIFEST, "droppass-vault\nDROPPASS_RELEASE.json\nfarview/pion-host\n")
+
+  let journal = UpdateJournal::{
+    id: "99-abc",
+    phase: "placing",
+    version: "0.2.0",
+    owner_pid: 0L,
+    stage_dir,
+    stage_root: stage_dir,
+    backup_dir,
+    new_files: ["DROPPASS_RELEASE.json", "farview/pion-host", "farview/new-only.txt", "droppass-vault"],
+    backed_up_files: ["droppass-vault", "DROPPASS_RELEASE.json", "farview/pion-host"],
+  }
+  debug_assert(write_update_journal(install_dir, journal), "write interrupted journal")
+
+  // 1. Actually re-exec the original entry point to prove it remains runnable at the crash point.
+  let ran = updater_sys::run_capture(install_dir + "/droppass-vault", ["droppass-vault"], 5000L)
+  debug_assert(ran is Ok(cap) && cap.exit_code == 0 && cap.output.to_string().contains("droppass-entry-ok"),
+    "original entry point must remain executable and runnable after mid-swap crash")
+
+  // 2. Shared install.lock mutual exclusion: recovery must NOT treat an active locked swap as a crash.
+  guard acquire_update_lock(install_lock_path(install_dir)) is Ok(held_lock) else { panic("acquire shared lock") }
+  let busy = recover_desktop_update_journal(install_dir, lock_timeout_ms=150L)
+  debug_assert(busy is Err(msg) && msg.contains("already in progress"), "recovery must respect shared install.lock")
+  debug_assert(updater_sys::exists(install_dir + "/" + DESKTOP_UPDATE_JOURNAL), "journal untouched while lock is held")
+  debug_assert(updater_sys::lock_release(held_lock), "release shared lock")
+
+  // 3. Once lock is free, journal recovery atomically restores all files back to 0.1.2.
+  debug_assert(recover_desktop_update_journal(install_dir) == Ok(true), "journal recovery rolls back interrupted swap")
+  debug_assert(updater_sys::read_file_text(install_dir + "/droppass-vault") == Some(entry_script), "recovered original entry binary")
+  debug_assert(updater_sys::is_exec(install_dir + "/droppass-vault"), "recovered entry binary remains executable")
+  debug_assert(updater_sys::read_file_text(install_dir + "/DROPPASS_RELEASE.json") == Some(make_release_json("0.1.2")), "recovered old release json")
+  debug_assert(updater_sys::read_file_text(install_dir + "/farview/pion-host") == Some("host-0.1.2"), "recovered old helper")
+  debug_assert(!updater_sys::exists(install_dir + "/farview/new-only.txt"), "removed partial new-only file")
+  debug_assert(updater_sys::read_file_text(install_dir + "/user-note.txt") == Some("keep-user"), "preserved user file")
+  debug_assert(!updater_sys::exists(install_dir + "/" + DESKTOP_UPDATE_JOURNAL), "removed journal after recovery")
+  debug_assert(!updater_sys::exists(backup_dir) && !updater_sys::exists(stage_dir), "cleaned backup and stage dirs")
+
+  // 4. staged_windows journal with live owner_pid must NOT be cleaned up as an abandoned crash.
+  let live_stage = install_dir + "/" + DESKTOP_STAGE_PREFIX + "live-1"
+  let live_bak = install_dir + "/" + DESKTOP_BACKUP_PREFIX + "live-1"
+  debug_assert(updater_sys::mkdir_p(live_stage) && updater_sys::mkdir_p(live_bak), "create live staged_windows dirs")
+  let live_journal = UpdateJournal::{
+    id: "live-1", phase: "staged_windows", version: "0.2.0", owner_pid: updater_sys::ppid(),
+    stage_dir: live_stage, stage_root: live_stage, backup_dir: live_bak,
+    new_files: ["droppass-vault.exe"], backed_up_files: ["droppass-vault.exe"],
+  }
+  debug_assert(write_update_journal(install_dir, live_journal), "write live staged_windows journal")
+  debug_assert(recover_desktop_update_journal(install_dir) == Ok(false), "active staged_windows handoff is not cleaned up")
+  debug_assert(updater_sys::exists(live_stage) && updater_sys::exists(install_dir + "/" + DESKTOP_UPDATE_JOURNAL),
+    "active staged_windows artifacts stay intact")
+  let _ = updater_sys::rm_rf(live_stage)
+  let _ = updater_sys::rm_rf(live_bak)
+
+  // 5. Corrupt/out-of-bounds journal must fail explicitly instead of silently ignoring.
+  write_test_file(install_dir + "/" + DESKTOP_UPDATE_JOURNAL, "{\"id\":\"x\",\"phase\":\"placing\",\"version\":\"0.2.0\",\"stage_dir\":\"/tmp/evil\",\"backup_dir\":\"/tmp/evil2\",\"new_files\":[],\"backed_up_files\":[]}")
+  debug_assert(recover_desktop_update_journal(install_dir).is_err(), "reject out-of-bounds journal explicitly")
+
+  let _ = updater_sys::rm_rf(base)
+}
+
+test "Desktop auto-install graceful handoff enforces strict shutdown order and aborts on SQLITE_BUSY" (world : World) {
+  // 1. Strict success order: stop_workers -> close_db -> close_ipc -> spawn_detached -> exit(0).
+  let steps : Array[String] = []
+  let ok = perform_graceful_update_handoff(
+    fn() { steps.push("stop_workers"); Ok(()) },
+    fn() { steps.push("close_db"); Ok(()) },
+    fn() { steps.push("close_ipc"); Ok(()) },
+    fn() { steps.push("spawn_detached"); Ok(()) },
+    fn(code : Int) { steps.push("exit:" + code.to_string()) },
+  )
+  debug_assert(ok.is_ok() && steps.length() == 5 &&
+    steps[0] == "stop_workers" && steps[1] == "close_db" && steps[2] == "close_ipc" &&
+    steps[3] == "spawn_detached" && steps[4] == "exit:0",
+    "graceful handoff must run in exact order")
+
+  // 2. Worker drain timeout aborts before DB close, IPC close, spawn, or exit.
+  let steps2 : Array[String] = []
+  let fail_workers = perform_graceful_update_handoff(
+    fn() { steps2.push("stop_workers"); Err("worker timeout") },
+    fn() { steps2.push("close_db"); Ok(()) },
+    fn() { steps2.push("close_ipc"); Ok(()) },
+    fn() { steps2.push("spawn_detached"); Ok(()) },
+    fn(code : Int) { steps2.push("exit:" + code.to_string()) },
+  )
+  debug_assert(fail_workers.is_err() && steps2.length() == 1 && steps2[0] == "stop_workers",
+    "worker drain timeout must abort without closing DB/IPC or spawning")
+
+  // 3. Real SQLITE_BUSY / active checkout blocks close_db_for_shutdown and aborts handoff.
+  let suffix = match random_id(world) { Ok(v) => v; Err(e) => panic(e) }
+  let db_dir = fs::temp_dir(world) + "/droppass-handoff-db-" + suffix
+  debug_assert(updater_sys::mkdir_p(db_dir), "create db test dir")
+  guard open_db(world, db_dir) is Ok(held_db) else { panic("open test sqlite db") }
+  let steps3 : Array[String] = []
+  let busy_handoff = perform_graceful_update_handoff(
+    fn() { steps3.push("stop_workers"); Ok(()) },
+    fn() {
+      steps3.push("close_db")
+      let rc = unsafe { c_sql_close_for_shutdown(60L) }
+      if rc == 0 { Ok(()) } else { Err("SQLITE_BUSY") }
+    },
+    fn() { steps3.push("close_ipc"); Ok(()) },
+    fn() { steps3.push("spawn_detached"); Ok(()) },
+    fn(code : Int) { steps3.push("exit:" + code.to_string()) },
+  )
+  debug_assert(busy_handoff is Err(msg) && msg == "SQLITE_BUSY", "active SQLite checkout must fail close_for_shutdown")
+  debug_assert(steps3.length() == 2 && steps3[0] == "stop_workers" && steps3[1] == "close_db",
+    "SQLITE_BUSY must abort before close_ipc, spawn_detached, and exit")
+  unsafe { release_db(held_db) }
+  debug_assert(unsafe { c_sql_close_for_shutdown(500L) } == 0, "close_for_shutdown succeeds once checkout released")
+  // Once closed for shutdown, new SQLite checkouts MUST be refused under the DB lock.
+  debug_assert(open_db(world, db_dir).is_err(), "new SQLite checkout must be refused after close_for_shutdown")
+  unsafe { c_sql_reset_shutdown_for_test() }
+  let _ = updater_sys::rm_rf(db_dir)
+}
+
+test "Desktop auto-install falls back safely on managed or read-only environments without modifying install" (world : World) {
+  let suffix = match random_id(world) { Ok(v) => v; Err(e) => panic(e) }
+  let base = fs::temp_dir(world) + "/droppass-fallback-" + suffix
+  let root = base + "/data"
+  let install_dir = base + "/install"
+  debug_assert(updater_sys::mkdir_p(base) && ipc::ensure_private_dir(world, root).is_ok() &&
+    ipc::ensure_private_dir(world, root + "/updates").is_ok() && updater_sys::mkdir_p(install_dir), "create dirs")
+  seed_linux_install(install_dir, "0.1.2")
+
+  let archive_bytes = build_tar_gz_fixture([
+    ("droppass-desktop-linux-x64/droppass-vault", "linux-bin-0.2.0", 493L, tar::type_reg()),
+    ("droppass-desktop-linux-x64/DROPPASS_RELEASE.json", make_release_json("0.2.0"), 420L, tar::type_reg()),
+    ("droppass-desktop-linux-x64/farview/pion-host", "host-0.2.0", 493L, tar::type_reg()),
+    ("droppass-desktop-linux-x64/farview/pion-app", "app-0.2.0", 493L, tar::type_reg()),
+    ("droppass-desktop-linux-x64/farview/LICENSE", "MIT", 420L, tar::type_reg()),
+    ("droppass-desktop-linux-x64/farview/THIRD_PARTY_NOTICES.md", "Notices", 420L, tar::type_reg()),
+  ])
+  let archive_path = root + "/updates/droppass-desktop-linux-x64.tar.gz"
+  debug_assert(updater_sys::write_file_atomic(archive_path, archive_bytes, 1000L), "write archive")
+  let update = make_update_from_archive("0.2.0", "droppass-desktop-linux-x64.tar.gz", archive_bytes)
+
+  let revealed : Array[String] = []
+  let fake_reveal = fn(_w : World, _r : String, p : String) -> Result[Unit, String] {
+    revealed.push(p)
+    Ok(())
+  }
+
+  for env in [
+    updater_sys::ManagedEnv::Docker,
+    updater_sys::ManagedEnv::Homebrew,
+    updater_sys::ManagedEnv::Store(.Snap),
+    updater_sys::ManagedEnv::Store(.Flatpak),
+    updater_sys::ManagedEnv::Store(.MicrosoftStore),
+    updater_sys::ManagedEnv::Store(.MacAppStore),
+  ] {
+    let res = install_desktop_update_with(
+      world, root, archive_path, update, "linux", install_dir + "/droppass-vault", env,
+      reveal=fake_reveal,
+    )
+    debug_assert(res is Ok(r) && r.outcome is .ManualFallback(_, _, true) && r.relaunch.is_none(),
+      "managed env must fall back safely: " + env.name())
+  }
+  debug_assert(revealed.length() == 6, "reveal invoked for each managed fallback")
+
+  // Non-install directory (e.g. dev binary without farview/) must fall back safely.
+  let dev_dir = base + "/dev"
+  write_test_file(dev_dir + "/droppass-vault", "dev-bin", exec=true)
+  let dev_res = install_desktop_update_with(
+    world, root, archive_path, update, "linux", dev_dir + "/droppass-vault", .SelfManaged,
+    reveal=fake_reveal,
+  )
+  debug_assert(dev_res is Ok(r) && r.outcome is .ManualFallback(_, _, true) && r.relaunch.is_none(), "non-install directory must fall back safely")
+
+  // Read-only install directory must fall back safely without modifying install.
+  if fs::open_dir(world, install_dir) is Ok(ro_handle) {
+    if fs::dir_set_permissions(world, ro_handle, 365L).is_ok() {
+      if !updater_sys::is_writable_dir(install_dir) {
+        let ro_res = install_desktop_update_with(
+          world, root, archive_path, update, "linux", install_dir + "/droppass-vault", .SelfManaged,
+          reveal=fake_reveal,
+        )
+        debug_assert(ro_res is Ok(r) && r.outcome is .ManualFallback(_, _, true), "read-only install directory must fall back safely")
+      }
+      let _ = fs::dir_set_permissions(world, ro_handle, 493L)
+    }
+    let _ = fs::dir_close(world, ro_handle)
+  }
+
+  debug_assert(updater_sys::read_file_text(install_dir + "/droppass-vault") == Some("linux-bin-0.1.2"), "install untouched after fallbacks")
+
+  let _ = updater_sys::rm_rf(base)
+}
+
+test "Desktop auto-install handles Windows method-8 DEFLATE ZIP swap, backup ID cleanup, wait timeout, and rollback" (world : World) {
+  let suffix = match random_id(world) { Ok(v) => v; Err(e) => panic(e) }
+  let base = fs::temp_dir(world) + "/droppass-win-upd-" + suffix
+  let root = base + "/data"
+  let install_dir = base + "/install"
+  debug_assert(updater_sys::mkdir_p(base) && ipc::ensure_private_dir(world, root).is_ok() &&
+    ipc::ensure_private_dir(world, root + "/updates").is_ok() && updater_sys::mkdir_p(install_dir), "create dirs")
+  seed_windows_install(install_dir, "0.1.2")
+  write_test_file(install_dir + "/user-note.txt", "keep-win")
+
+  // Real method-8 DEFLATE compressed ZIP matching Windows release assets (exe + DLLs + farview).
+  let big_bin = "win-bin-0.2.0-" + repeat_str("ABCDEF0123456789", 32)
+  let big_dll = "dll-0.2.0-" + repeat_str("9876543210FEDCBA", 32)
+  let zip_bytes = build_zip_fixture([
+    ("droppass-desktop-windows-x64/droppass-vault.exe", big_bin),
+    ("droppass-desktop-windows-x64/DROPPASS_RELEASE.json", make_release_json("0.2.0")),
+    ("droppass-desktop-windows-x64/libsqlite3-0.dll", big_dll),
+    ("droppass-desktop-windows-x64/farview/pion-host.exe", "win-host-0.2.0-" + repeat_str("HOST", 16)),
+    ("droppass-desktop-windows-x64/farview/pion-app.exe", "win-app-0.2.0-" + repeat_str("APP", 16)),
+    ("droppass-desktop-windows-x64/farview/LICENSE", "MIT-0.2.0"),
+    ("droppass-desktop-windows-x64/farview/THIRD_PARTY_NOTICES.md", "Notices-0.2.0"),
+  ], deflate=true)
+  let archive_path = root + "/updates/droppass-desktop-windows-x64.zip"
+  debug_assert(updater_sys::write_file_atomic(archive_path, zip_bytes, 1000L), "write deflated zip")
+  let update = make_update_from_archive("0.2.0", "droppass-desktop-windows-x64.zip", zip_bytes)
+  let fake_reveal = fn(_w : World, _r : String, _p : String) -> Result[Unit, String] { Ok(()) }
+
+  // 1. Stage Windows method-8 DEFLATE update: leaves running install untouched & returns staged helper relaunch plan.
+  let res = install_desktop_update_with(
+    world, root, archive_path, update, "windows", install_dir + "/droppass-vault.exe", .SelfManaged,
+    reveal=fake_reveal,
+  )
+  guard res is Ok(installed) && installed.relaunch is Some(plan) else { panic("Windows staging succeeds") }
+  debug_assert(installed.outcome == .Installed("0.2.0", true), "Windows outcome Installed")
+  debug_assert(plan.args.length() >= 4 && plan.args[0] == "--apply-staged-update" && plan.args[2] == "--wait-pid",
+    "Windows relaunch plan invokes detached staged helper")
+  debug_assert(updater_sys::read_file_text(install_dir + "/droppass-vault.exe") == Some("win-bin-0.1.2"),
+    "staging leaves running Windows exe untouched before graceful shutdown")
+  let journal_path = plan.args[1]
+  let bak_dir = plan.backup_dir
+
+  // Simulated Win32 ReplaceFileW on POSIX: copies current target to backup, then atomically renames staged onto target.
+  let replaced_sources : Array[String] = []
+  let posix_replace_double = fn(dst : String, src : String, bak : String) -> Result[Unit, String] {
+    replaced_sources.push(src)
+    if !updater_sys::mkdir_p(update_parent_dir(bak)) || !updater_sys::link_or_copy(dst, bak) {
+      return Err("backup copy failed")
+    }
+    if !updater_sys::rename_retry(src, dst, 1000L) { return Err("atomic replace failed") }
+    Ok(())
+  }
+  let relaunched_args : Array[String] = []
+  let fake_spawn = fn(prog : String, args : Array[String], _cwd : String) -> Result[Int64, String] {
+    relaunched_args.push(prog)
+    for a in args { relaunched_args.push(a) }
+    Ok(12345L)
+  }
+
+  // 2. Helper wait-pid timeout MUST abort without touching install_dir.
+  let helper_timeout = apply_staged_windows_update_with(
+    journal_path, 999999L,
+    wait_pid_fn=fn(_p : Int64, _ms : Int64) { false },
+    replace_fn=posix_replace_double,
+    spawn_next=fake_spawn,
+  )
+  debug_assert(helper_timeout.is_err(), "helper wait-pid timeout must abort")
+  debug_assert(updater_sys::read_file_text(install_dir + "/droppass-vault.exe") == Some("win-bin-0.1.2"),
+    "install_dir untouched on helper timeout")
+
+  // 3. Helper commit failure must roll back cleanly to 0.1.2 and remove newly created manifest.
+  let commit_rb = apply_staged_windows_update_with(
+    journal_path, 0L,
+    replace_fn=posix_replace_double,
+    spawn_next=fake_spawn,
+    inject_commit_fail=true,
+  )
+  debug_assert(commit_rb is Err(msg) && msg.contains("previous installation was restored"),
+    "Windows helper commit failure must roll back cleanly")
+  debug_assert(updater_sys::read_file_text(install_dir + "/droppass-vault.exe") == Some("win-bin-0.1.2"), "rollback restores old exe")
+  debug_assert(updater_sys::read_file_text(install_dir + "/libsqlite3-0.dll") == Some("dll-0.1.2"), "rollback restores old dll")
+  debug_assert(!updater_sys::exists(install_dir + "/" + DESKTOP_INSTALLED_MANIFEST), "first-upgrade rollback removes newly created manifest")
+  debug_assert(!updater_sys::exists(install_dir + "/" + DESKTOP_UPDATE_JOURNAL), "journal removed before unlock on rollback")
+  let mut saw_temp_exe_copy = false
+  for src in replaced_sources {
+    if src.ends_with("droppass-vault.exe.replace") { saw_temp_exe_copy = true }
+  }
+  debug_assert(saw_temp_exe_copy, "Windows helper replaces exe using sibling .replace copy")
+
+  // 4. Re-stage and run full Windows helper swap -> replaces exe & DLLs, commits journal, spawns new exe.
+  let res2 = install_desktop_update_with(
+    world, root, archive_path, update, "windows", install_dir + "/droppass-vault.exe", .SelfManaged,
+    reveal=fake_reveal,
+  )
+  guard res2 is Ok(installed2) && installed2.relaunch is Some(plan2) else { panic("Windows re-staging succeeds") }
+  let applied = apply_staged_windows_update_with(
+    plan2.args[1], 0L,
+    replace_fn=posix_replace_double,
+    spawn_next=fake_spawn,
+  )
+  debug_assert(applied.is_ok(), "Windows staged helper applies update cleanly")
+  debug_assert(updater_sys::read_file_text(install_dir + "/droppass-vault.exe") == Some(big_bin), "method-8 deflated exe replaced accurately")
+  debug_assert(updater_sys::read_file_text(install_dir + "/libsqlite3-0.dll") == Some(big_dll), "method-8 deflated dll replaced accurately")
+  debug_assert(updater_sys::read_file_text(install_dir + "/user-note.txt") == Some("keep-win"), "unrelated user file preserved")
+  debug_assert(updater_sys::read_file_text(plan2.backup_dir + "/files/droppass-vault.exe") == Some("win-bin-0.1.2"), "old exe preserved in backup")
+  debug_assert(relaunched_args.length() > 0 && relaunched_args[0] == install_dir + "/droppass-vault.exe", "helper relaunches installed exe")
+
+  // 5. Startup wait timeout MUST refuse launch and preserve backup untouched.
+  let timed_out = prepare_desktop_update_startup_with(
+    ["droppass-vault.exe", "--relaunch-wait-pid", "999999", "--relaunch-backup-id", plan2.backup_id, "--relaunch-backup-dir", plan2.backup_dir],
+    fn(_pid : Int64, _ms : Int64) { false },
+  )
+  debug_assert(timed_out.is_err(), "wait timeout must fail closed and refuse startup")
+  debug_assert(updater_sys::exists(plan2.backup_dir), "backup preserved on wait timeout")
+
+  // 6. Backup cleanup refuses wrong ID and arbitrary paths, and removes only exact matching ID.
+  debug_assert(!cleanup_verified_backup_dir(install_dir, "wrong-id", plan2.backup_dir), "cleanup refuses mismatched backup_id")
+  debug_assert(!cleanup_verified_backup_dir(install_dir, plan2.backup_id, root), "cleanup refuses non-backup path")
+  debug_assert(cleanup_verified_backup_dir(install_dir, plan2.backup_id, plan2.backup_dir), "cleanup removes verified backup dir")
+  debug_assert(!updater_sys::exists(plan2.backup_dir), "verified backup dir removed")
+  debug_assert(!updater_sys::exists(install_dir + "/" + DESKTOP_UPDATE_JOURNAL), "committed journal removed with backup")
+  let _ = bak_dir
+
+  // 5. Corrupted CRC-32 in method-8 DEFLATE ZIP must be rejected in Phase 1.
+  let corrupt_zip = zip_bytes.slice(0, zip_bytes.length())
+  // Flip a byte in the central directory's expected CRC-32 (located near EOCD).
+  if find_zip_eocd(corrupt_zip) is Some(eocd) {
+    let cd_off = read_u32_le(corrupt_zip, eocd + 16).to_int()
+    corrupt_zip[cd_off + 16] = (corrupt_zip[cd_off + 16].to_int() ^ 0xFF).to_byte()
+  }
+  let bad_crc_path = root + "/updates/bad-crc.zip"
+  debug_assert(updater_sys::write_file_atomic(bad_crc_path, corrupt_zip, 1000L), "write bad crc zip")
+  let bad_crc_upd = make_update_from_archive("0.2.0", "bad-crc.zip", corrupt_zip)
+  debug_assert(install_desktop_update_with(
+    world, root, bad_crc_path, bad_crc_upd, "windows", install_dir + "/droppass-vault.exe", .SelfManaged,
+    reveal=fake_reveal,
+  ).is_err(), "corrupted method-8 ZIP CRC-32 must be rejected")
+
+  let _ = updater_sys::rm_rf(base)
+}
+
+test "Desktop auto-install enforces macOS publisher identity before quarantine strip and validates bundle symlinks" (world : World) {
+  let suffix = match random_id(world) { Ok(v) => v; Err(e) => panic(e) }
+  let base = fs::temp_dir(world) + "/droppass-mac-upd-" + suffix
+  let target_app = base + "/Droppass.app"
+  let staged_app = base + "/Staged.app"
+  debug_assert(updater_sys::mkdir_p(base), "create mac test base")
+
+  // Seed valid macOS .app bundles with 3-part semver CFBundleVersion matching macos-metadata.py.
+  for pair in [(target_app, "0.1.2"), (staged_app, "0.2.0")] {
+    let app = pair.0
+    let ver = pair.1
+    write_test_file(app + "/Contents/Info.plist", make_mac_plist(DROPPASS_MAC_BUNDLE_ID, "droppass-vault", ver))
+    write_test_file(app + "/Contents/MacOS/droppass-vault", "mac-bin-" + ver, exec=true)
+    write_test_file(app + "/Contents/Resources/DROPPASS_RELEASE.json", make_release_json(ver))
+    write_test_file(app + "/Contents/Resources/farview/pion-host", "mac-host-" + ver, exec=true)
+    write_test_file(app + "/Contents/Resources/farview/pion-app", "mac-app-" + ver, exec=true)
+    write_test_file(app + "/Contents/Resources/farview/LICENSE", "MIT")
+    write_test_file(app + "/Contents/Resources/farview/THIRD_PARTY_NOTICES.md", "Notices")
+    debug_assert(updater_sys::symlink("../Resources/DROPPASS_RELEASE.json", app + "/Contents/MacOS/DROPPASS_RELEASE.json"), "create release symlink")
+    debug_assert(updater_sys::symlink("../Resources/farview", app + "/Contents/MacOS/farview"), "create farview symlink")
+  }
+
+  // Target resolution accepts bundle path and rejects non-bundle or Mac App Store.
+  debug_assert(resolve_install_target("macos", target_app + "/Contents/MacOS/droppass-vault", .SelfManaged) is .Ready(.MacBundle(_)),
+    "valid .app resolves to MacBundle")
+  debug_assert(resolve_install_target("macos", base + "/droppass-vault", .SelfManaged) is .Fallback(_), "non-bundle macOS binary falls back")
+  debug_assert(resolve_install_target("macos", target_app + "/Contents/MacOS/droppass-vault", .Store(.MacAppStore)) is .Fallback(_),
+    "Mac App Store falls back")
+
+  // 1. Positive publisher identity check (Team D9AAN3VJK8 + Bundle ID ai.droppass.vault + target DR match)
+  //    runs independent of integer CFBundleVersion and strictly BEFORE quarantine removal.
+  let expected_pub_req = build_mac_publisher_requirement(DROPPASS_MAC_BUNDLE_ID, DROPPASS_MAC_TEAM_ID)
+  let target_dr = "identifier \"ai.droppass.vault\" and certificate leaf[subject.OU] = \"D9AAN3VJK8\""
+  let trace : Array[String] = []
+  let ok_runner = fn(prog : String, args : Array[String]) -> Result[(Int, String), String] {
+    debug_assert(prog == "/usr/bin/codesign", "invoke codesign directly without shell")
+    if args.length() >= 7 && args[1] == "--verify" && args[5] == expected_pub_req {
+      trace.push("publisher-verify")
+      return Ok((0, ""))
+    }
+    if args.length() >= 4 && args[1] == "-d" && args[2] == "-r-" {
+      trace.push("read-target-dr")
+      return Ok((0, "designated => " + target_dr + "\n"))
+    }
+    if args.length() >= 7 && args[1] == "--verify" && args[5] == "=" + target_dr {
+      trace.push("dr-verify")
+      return Ok((0, ""))
+    }
+    Err("unexpected codesign invocation")
+  }
+  let ok_strip = fn(_p : String) -> Result[Unit, String] {
+    trace.push("strip-quarantine")
+    Ok(())
+  }
+  debug_assert(verify_staged_mac_bundle(
+    world, staged_app, target_app, "0.2.0", true, run_tool=ok_runner, strip_quarantine_fn=ok_strip,
+  ).is_ok(), "valid signed macOS bundle with semver CFBundleVersion passes identity verification")
+  debug_assert(trace.length() == 4 && trace[0] == "publisher-verify" && trace[1] == "read-target-dr" &&
+    trace[2] == "dr-verify" && trace[3] == "strip-quarantine",
+    "quarantine must be stripped strictly AFTER all identity checks pass")
+
+  // 2. Wrong Team ID / failed publisher requirement must fail closed and NEVER strip quarantine.
+  let mut stripped_on_fail = false
+  let fail_strip = fn(_p : String) -> Result[Unit, String] { stripped_on_fail = true; Ok(()) }
+  let wrong_team_runner = fn(_prog : String, args : Array[String]) -> Result[(Int, String), String] {
+    if args.length() >= 7 && args[1] == "--verify" && args[5] == expected_pub_req { return Ok((3, "")) }
+    Ok((0, ""))
+  }
+  debug_assert(verify_staged_mac_bundle(
+    world, staged_app, target_app, "0.2.0", true, run_tool=wrong_team_runner, strip_quarantine_fn=fail_strip,
+  ).is_err() && !stripped_on_fail, "wrong Team ID must be rejected without stripping quarantine")
+
+  // 3. Mismatched target designated requirement must fail closed and NEVER strip quarantine.
+  let dr_mismatch_runner = fn(_prog : String, args : Array[String]) -> Result[(Int, String), String] {
+    if args.length() >= 7 && args[1] == "--verify" && args[5] == expected_pub_req { return Ok((0, "")) }
+    if args.length() >= 4 && args[1] == "-d" && args[2] == "-r-" { return Ok((0, "designated => " + target_dr + "\n")) }
+    Ok((1, ""))
+  }
+  debug_assert(verify_staged_mac_bundle(
+    world, staged_app, target_app, "0.2.0", true, run_tool=dr_mismatch_runner, strip_quarantine_fn=fail_strip,
+  ).is_err() && !stripped_on_fail, "DR mismatch must be rejected without stripping quarantine")
+
+  // 4. Wrong Bundle ID in staged Info.plist must fail closed BEFORE codesign or quarantine strip.
+  write_test_file(staged_app + "/Contents/Info.plist", make_mac_plist("com.evil.impostor", "droppass-vault", "0.2.0"))
+  debug_assert(verify_staged_mac_bundle(
+    world, staged_app, target_app, "0.2.0", true, run_tool=ok_runner, strip_quarantine_fn=fail_strip,
+  ).is_err() && !stripped_on_fail, "wrong CFBundleIdentifier must be rejected before codesign")
+  write_test_file(staged_app + "/Contents/Info.plist", make_mac_plist(DROPPASS_MAC_BUNDLE_ID, "droppass-vault", "0.2.0"))
+
+  // 5. Escaping and absolute symlinks must be rejected.
+  debug_assert(updater_sys::symlink("../../../../etc/passwd", staged_app + "/Contents/Resources/escape"), "plant escaping symlink")
+  debug_assert(verify_staged_mac_bundle(world, staged_app, target_app, "0.2.0", false).is_err(), "escaping symlink rejected")
+  let _ = updater_sys::rm_rf(staged_app + "/Contents/Resources/escape")
+  debug_assert(updater_sys::symlink("/etc/passwd", staged_app + "/Contents/Resources/abs"), "plant absolute symlink")
+  debug_assert(verify_staged_mac_bundle(world, staged_app, target_app, "0.2.0", false).is_err(), "absolute symlink rejected")
+  let _ = updater_sys::rm_rf(staged_app + "/Contents/Resources/abs")
+
+  // 6. Atomic swap exchanges target and staged bundles cleanly.
+  debug_assert(updater_sys::atomic_swap(target_app, staged_app).is_ok(), "atomic_swap succeeds on same volume")
+  debug_assert(updater_sys::read_file_text(target_app + "/Contents/MacOS/droppass-vault") == Some("mac-bin-0.2.0"), "target now has new bundle")
+  debug_assert(updater_sys::read_file_text(staged_app + "/Contents/MacOS/droppass-vault") == Some("mac-bin-0.1.2"), "staged now holds previous bundle")
+
+  let _ = updater_sys::rm_rf(base)
+}
+
+test "Desktop auto-install rejects path traversal, symlinks, reserved names, and corrupt archives in Phase 1" (world : World) {
+  for bad in ["../evil", "a/../../evil", "/etc/passwd", "C:/evil", "a\\b", "dir/CON.txt", "dir/NUL", "dir/file.", "dir/file "] {
+    debug_assert(validate_archive_rel_path(bad).is_err(), "must reject unsafe archive path: " + bad)
+  }
+  debug_assert(validate_archive_rel_path("droppass-desktop-linux-x64/farview/pion-host") == Ok("droppass-desktop-linux-x64/farview/pion-host"), "accepts clean relative path")
+
+  let suffix = match random_id(world) { Ok(v) => v; Err(e) => panic(e) }
+  let base = fs::temp_dir(world) + "/droppass-reject-" + suffix
+  let root = base + "/data"
+  let install_dir = base + "/install"
+  debug_assert(updater_sys::mkdir_p(base) && ipc::ensure_private_dir(world, root).is_ok() &&
+    ipc::ensure_private_dir(world, root + "/updates").is_ok() && updater_sys::mkdir_p(install_dir), "create dirs")
+  seed_linux_install(install_dir, "0.1.2")
+
+  let no_reveal = fn(_w : World, _r : String, _p : String) -> Result[Unit, String] { panic("must not reveal rejected archive") }
+
+  // 1. Corrupt gzip bytes
+  let corrupt_bytes = "not a gzip archive".to_bytes()
+  let corrupt_path = root + "/updates/corrupt.tar.gz"
+  debug_assert(updater_sys::write_file_atomic(corrupt_path, corrupt_bytes, 1000L), "write corrupt")
+  let corrupt_upd = make_update_from_archive("0.2.0", "corrupt.tar.gz", corrupt_bytes)
+  debug_assert(install_desktop_update_with(world, root, corrupt_path, corrupt_upd, "linux", install_dir + "/droppass-vault", .SelfManaged, reveal=no_reveal).is_err(), "reject corrupt gzip")
+
+  // 2. Digest mismatch
+  let bad_digest_upd = DesktopUpdate::{ ..corrupt_upd, digest: crypto::sha256_hex("different".to_bytes()) }
+  debug_assert(install_desktop_update_with(world, root, corrupt_path, bad_digest_upd, "linux", install_dir + "/droppass-vault", .SelfManaged, reveal=no_reveal).is_err(), "reject digest mismatch")
+
+  // 3. Tar symlink entry
+  let sym_tar = build_tar_gz_fixture([
+    ("droppass-desktop-linux-x64/droppass-vault", "bin", 493L, tar::type_reg()),
+    ("droppass-desktop-linux-x64/evil-link", "/etc/passwd", 511L, tar::type_symlink()),
+  ])
+  let sym_path = root + "/updates/sym.tar.gz"
+  debug_assert(updater_sys::write_file_atomic(sym_path, sym_tar, 1000L), "write sym tar")
+  let sym_upd = make_update_from_archive("0.2.0", "sym.tar.gz", sym_tar)
+  debug_assert(install_desktop_update_with(world, root, sym_path, sym_upd, "linux", install_dir + "/droppass-vault", .SelfManaged, reveal=no_reveal).is_err(), "reject tar symlink")
+
+  // 4. Tar path traversal
+  let trav_tar = build_tar_gz_fixture([
+    ("../escape.txt", "pwn", 420L, tar::type_reg()),
+  ])
+  let trav_path = root + "/updates/trav.tar.gz"
+  debug_assert(updater_sys::write_file_atomic(trav_path, trav_tar, 1000L), "write trav tar")
+  let trav_upd = make_update_from_archive("0.2.0", "trav.tar.gz", trav_tar)
+  debug_assert(install_desktop_update_with(world, root, trav_path, trav_upd, "linux", install_dir + "/droppass-vault", .SelfManaged, reveal=no_reveal).is_err(), "reject tar traversal")
+
+  // 5. Missing farview helper in tar
+  let missing_helper_tar = build_tar_gz_fixture([
+    ("droppass-desktop-linux-x64/droppass-vault", "bin-0.2.0", 493L, tar::type_reg()),
+    ("droppass-desktop-linux-x64/DROPPASS_RELEASE.json", make_release_json("0.2.0"), 420L, tar::type_reg()),
+  ])
+  let mh_path = root + "/updates/missing-helper.tar.gz"
+  debug_assert(updater_sys::write_file_atomic(mh_path, missing_helper_tar, 1000L), "write missing helper tar")
+  let mh_upd = make_update_from_archive("0.2.0", "missing-helper.tar.gz", missing_helper_tar)
+  debug_assert(install_desktop_update_with(world, root, mh_path, mh_upd, "linux", install_dir + "/droppass-vault", .SelfManaged, reveal=no_reveal).is_err(), "reject missing farview helper")
+
+  // 6. ZIP path traversal, case-colliding duplicates, and POSIX symlink
+  let win_dir = base + "/win-install"
+  seed_windows_install(win_dir, "0.1.2")
+  let bad_zip = build_zip_fixture([
+    ("droppass-desktop-windows-x64/../escape.txt", "pwn"),
+  ])
+  let bad_zip_path = root + "/updates/bad.zip"
+  debug_assert(updater_sys::write_file_atomic(bad_zip_path, bad_zip, 1000L), "write bad zip")
+  let bad_zip_upd = make_update_from_archive("0.2.0", "bad.zip", bad_zip)
+  debug_assert(install_desktop_update_with(world, root, bad_zip_path, bad_zip_upd, "windows", win_dir + "/droppass-vault.exe", .SelfManaged, reveal=no_reveal).is_err(), "reject zip traversal")
+
+  let dup_zip = build_zip_fixture([
+    ("droppass-desktop-windows-x64/droppass-vault.exe", "a"),
+    ("droppass-desktop-windows-x64/DROPPASS-VAULT.EXE", "b"),
+  ])
+  let dup_zip_path = root + "/updates/dup.zip"
+  debug_assert(updater_sys::write_file_atomic(dup_zip_path, dup_zip, 1000L), "write dup zip")
+  let dup_zip_upd = make_update_from_archive("0.2.0", "dup.zip", dup_zip)
+  debug_assert(install_desktop_update_with(world, root, dup_zip_path, dup_zip_upd, "windows", win_dir + "/droppass-vault.exe", .SelfManaged, reveal=no_reveal).is_err(), "reject case-colliding zip entries")
+
+  let sym_zw = zip::ZipWriter::new()
+  guard sym_zw.add_symlink("droppass-desktop-windows-x64/evil-link", "/etc/passwd") is Ok(_) else { panic("add zip symlink") }
+  let sym_zip = match sym_zw.finish() { Ok(b) => b; Err(_) => panic("finish sym zip") }
+  let sym_zip_path = root + "/updates/sym.zip"
+  debug_assert(updater_sys::write_file_atomic(sym_zip_path, sym_zip, 1000L), "write sym zip")
+  let sym_zip_upd = make_update_from_archive("0.2.0", "sym.zip", sym_zip)
+  debug_assert(install_desktop_update_with(world, root, sym_zip_path, sym_zip_upd, "windows", win_dir + "/droppass-vault.exe", .SelfManaged, reveal=no_reveal).is_err(), "reject zip symlink entry")
+
+  debug_assert(updater_sys::read_file_text(install_dir + "/droppass-vault") == Some("linux-bin-0.1.2"), "linux install untouched")
+  debug_assert(updater_sys::read_file_text(win_dir + "/droppass-vault.exe") == Some("win-bin-0.1.2"), "windows install untouched")
+
+  let _ = updater_sys::rm_rf(base)
 }

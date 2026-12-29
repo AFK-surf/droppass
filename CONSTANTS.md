@@ -301,6 +301,17 @@ register. Repeated uses of the same setting in one file share a row.
 | `apps/vault/src/desktop_update.pion` | `follow_redirects fetch::DEFAULT_MAX_REDIRECTS` | Bounds HTTPS redirect hops when fetching release manifests and installers. |
 | `apps/vault/src/desktop_update.pion` | `max_body_bytes core::RELEASE_MANIFEST_MAX_BYTES` | Bounds release manifest response bodies to 64 KiB. |
 | `apps/vault/src/desktop_update.pion` | `max_body_bytes core::RELEASE_SIGNATURE_BYTES.to_int64()` | Bounds detached manifest signature responses to ML-DSA-87's fixed 4,627-byte signature size. |
+| `apps/vault/src/desktop_update_install.pion` | `DESKTOP_UPDATE_MAX_ENTRY_BYTES 268435456` | Caps any single extracted desktop update archive entry at 256 MiB. |
+| `apps/vault/src/desktop_update_install.pion` | `DESKTOP_UPDATE_MAX_UNPACK_BYTES 536870912L` | Caps total decompressed desktop update payload bytes at 512 MiB. |
+| `apps/vault/src/desktop_update_install.pion` | `DESKTOP_UPDATE_MAX_ENTRIES 8192` | Caps total entries unpacked from a desktop update archive at 8,192. |
+| `apps/vault/src/desktop_update_install.pion` | `DESKTOP_UPDATE_RENAME_RETRY_MS 5000L` | Bounds Windows/POSIX file rename retries while transient antivirus or scanner handles clear. |
+| `apps/vault/src/desktop_update_install.pion` | `DESKTOP_UPDATE_LOCK_TIMEOUT_MS 3000L` | Bounds waiting on the cross-process updater lock before reporting a concurrent update in progress. |
+| `apps/vault/src/desktop_update_install.pion` | `DESKTOP_UPDATE_WAIT_PID_TIMEOUT_MS 10000L` | Bounds waiting for the previous desktop process to exit and release its IPC lock on relaunch. |
+| `apps/vault/src/desktop_update_install.pion` | `DESKTOP_UPDATE_SHUTDOWN_TIMEOUT_MS 5000L` | Bounds waiting for background sync/IPC/vault tasks to drain before update handoff. |
+| `apps/vault/src/desktop_update_install.pion` | `DESKTOP_UPDATE_DB_CLOSE_TIMEOUT_MS 5000L` | Bounds waiting for active SQLite checkouts and SQLITE_BUSY retries to clear before update handoff. |
+| `apps/vault/src/desktop_update_install.pion` | `DESKTOP_UPDATE_MAC_TOOL_TIMEOUT_MS 60000L` | Bounds macOS hdiutil, ditto, and codesign subprocesses during DMG/bundle staging and verification. |
+| `apps/vault/src/desktop_update_install.pion` | `raw.length() 512` | Caps relative archive entry paths to 512 ASCII bytes during update extraction validation. |
+| `apps/vault/src/desktop_update_test.pion` | `lock_timeout_ms 150L` | Short lock contention timeout used in the shared install.lock mutual-exclusion unit test. |
 | `apps/vault/src/sync_blobs.pion` | `SYNC_STREAM_READ_BYTES 16384` | One maximum TLS record per desktop blob hashing chunk; bounds working memory, not file size. |
 | `apps/vault/src/sync_events.pion` | `header_end 8192` | Bounds incomplete WebSocket HTTP upgrade response headers to 8 KiB. |
 | `apps/vault/src/sync_events.pion` | `ws::Decoder::new 125` | Caps incoming sync WebSocket frame payloads at RFC 6455's 125-byte control-frame limit. |

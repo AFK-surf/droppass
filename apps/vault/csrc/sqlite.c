@@ -3,12 +3,39 @@
 #include <stdio.h>
 #include <time.h>
 
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+
 #include <sqlite3.h>
 #include <string.h>
 
-// One bounded idle slot. A checkout owns its handle exclusively until
-// release, so concurrent callers never interleave statements in a transaction.
+// One bounded idle slot plus active checkout counter and shutdown gate.
 static sqlite3 *idle_db;
+static int active_checkouts;
+static int db_shutdown_closed;
+
+void droppass_sqlite_reset_shutdown_for_test(void) {
+    if (sqlite3_initialize() != SQLITE_OK) return;
+    sqlite3_mutex *lock = sqlite3_mutex_alloc(SQLITE_MUTEX_STATIC_APP1);
+    sqlite3_mutex_enter(lock);
+    db_shutdown_closed = 0;
+    sqlite3_mutex_leave(lock);
+}
+
+static void droppass_sleep_ms(int ms) {
+#ifdef _WIN32
+    Sleep((DWORD)ms);
+#else
+    struct timespec ts;
+    ts.tv_sec = ms / 1000;
+    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
+    nanosleep(&ts, NULL);
+#endif
+}
 
 static sqlite3 *exchange_idle(sqlite3 *next) {
     if (sqlite3_initialize() != SQLITE_OK) return NULL;
@@ -24,16 +51,73 @@ void droppass_sqlite_flush(void) {
     sqlite3_close(exchange_idle(NULL));
 }
 
+int droppass_sqlite_close_for_shutdown(int64_t timeout_ms) {
+    if (sqlite3_initialize() != SQLITE_OK) return SQLITE_ERROR;
+    sqlite3_mutex *lock = sqlite3_mutex_alloc(SQLITE_MUTEX_STATIC_APP1);
+    int64_t waited = 0;
+    for (;;) {
+        sqlite3_mutex_enter(lock);
+        if (active_checkouts > 0) {
+            sqlite3_mutex_leave(lock);
+            if (waited >= timeout_ms) return SQLITE_BUSY;
+            droppass_sleep_ms(10);
+            waited += 10;
+            continue;
+        }
+        sqlite3 *db = idle_db;
+        idle_db = NULL;
+        db_shutdown_closed = 1;
+        sqlite3_mutex_leave(lock);
+        if (!db) return SQLITE_OK;
+        int rc = sqlite3_close(db);
+        if (rc == SQLITE_OK) return SQLITE_OK;
+        if (rc == SQLITE_BUSY) {
+            sqlite3_mutex_enter(lock);
+            db_shutdown_closed = 0;
+            if (!idle_db) {
+                idle_db = db;
+                db = NULL;
+            }
+            sqlite3_mutex_leave(lock);
+            if (db) sqlite3_close(db);
+            if (waited >= timeout_ms) return SQLITE_BUSY;
+            droppass_sleep_ms(10);
+            waited += 10;
+            continue;
+        }
+        return rc;
+    }
+}
+
 void droppass_sqlite_release(sqlite3 *db) {
+    sqlite3_mutex *lock = sqlite3_mutex_alloc(SQLITE_MUTEX_STATIC_APP1);
     if (!sqlite3_get_autocommit(db)) {
         sqlite3_close(db);
+        sqlite3_mutex_enter(lock);
+        if (active_checkouts > 0) active_checkouts--;
+        sqlite3_mutex_leave(lock);
         return;
     }
-    sqlite3_close(exchange_idle(db));
+    sqlite3_mutex_enter(lock);
+    if (active_checkouts > 0) active_checkouts--;
+    sqlite3 *previous = idle_db;
+    idle_db = db;
+    sqlite3_mutex_leave(lock);
+    sqlite3_close(previous);
 }
 
 sqlite3 *droppass_sqlite_open(const char *path) {
-    sqlite3 *db = exchange_idle(NULL);
+    if (sqlite3_initialize() != SQLITE_OK) return NULL;
+    sqlite3_mutex *lock = sqlite3_mutex_alloc(SQLITE_MUTEX_STATIC_APP1);
+    sqlite3_mutex_enter(lock);
+    if (db_shutdown_closed) {
+        sqlite3_mutex_leave(lock);
+        return NULL;
+    }
+    sqlite3 *db = idle_db;
+    idle_db = NULL;
+    active_checkouts++;
+    sqlite3_mutex_leave(lock);
     if (db) {
         int moved = 0;
         if (!strcmp(sqlite3_db_filename(db, "main"), path) &&
@@ -44,6 +128,9 @@ sqlite3 *droppass_sqlite_open(const char *path) {
     int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOFOLLOW;
     if (sqlite3_open_v2(path, &db, flags, NULL) != SQLITE_OK) {
         sqlite3_close(db);
+        sqlite3_mutex_enter(lock);
+        if (active_checkouts > 0) active_checkouts--;
+        sqlite3_mutex_leave(lock);
         return NULL;
     }
     sqlite3_busy_timeout(db, 5000);
@@ -58,6 +145,9 @@ sqlite3 *droppass_sqlite_open(const char *path) {
         "id TEXT NOT NULL UNIQUE, value BLOB NOT NULL)";
     if (sqlite3_exec(db, schema, NULL, NULL, NULL) != SQLITE_OK) {
         sqlite3_close(db);
+        sqlite3_mutex_enter(lock);
+        if (active_checkouts > 0) active_checkouts--;
+        sqlite3_mutex_leave(lock);
         return NULL;
     }
     return db;
