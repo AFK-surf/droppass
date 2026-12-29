@@ -273,6 +273,12 @@ register. Repeated uses of the same setting in one file share a row.
 | `.github/workflows/windows-validation.yml` | `actions/cache/restore 0057852bfaa89a56745cba8c7296529d2fc39830` | Restore the pinned compiler independent of the integration result. |
 | `.github/workflows/windows-validation.yml` | `actions/cache/save 0057852bfaa89a56745cba8c7296529d2fc39830` | Cache the completed bootstrap before native integration. |
 | `.github/workflows/windows-validation.yml` | `msys2/setup-msys2 3c51bf698df1e37b2261f53cb67797b97761185c` | Same UCRT64 environment action as the pinned Pion compiler's Windows bootstrap. |
+| `.github/workflows/warm-farview-helper.yml` | `timeout-minutes 5` | Bounds the Linux Farview release helper warm job on `main` (cold build took 88 s in run 52448744923; cache hit skips apt and build). |
+| `.github/workflows/warm-farview-helper.yml` | `timeout-minutes 6` | Bounds the Windows Farview release helper warm job on `main` (cold compiler bootstrap + build took 139 s in run 52448744923; cache hit skips MSYS2 and build). |
+| `.github/workflows/warm-farview-helper.yml` | `actions/checkout 11d5960a326750d5838078e36cf38b85af677262` | Immutable checkout action shared with CI and `release.yml`. |
+| `.github/workflows/warm-farview-helper.yml` | `actions/cache/restore 0057852bfaa89a56745cba8c7296529d2fc39830` | Lookup-only check for exact `release.yml` helper cache keys on `refs/heads/main`. |
+| `.github/workflows/warm-farview-helper.yml` | `actions/cache/save 0057852bfaa89a56745cba8c7296529d2fc39830` | Save built `build/farview-stage` helper artifacts onto `refs/heads/main` only on cache miss. |
+| `.github/workflows/warm-farview-helper.yml` | `msys2/setup-msys2 3c51bf698df1e37b2261f53cb67797b97761185c` | Same UCRT64 environment action as `release.yml` and `windows-validation.yml`. |
 | `.github/workflows/release.yml` | `PION_NATIVE_REV 2e27f904886ad2a6556d3ee5471c7ad0294cc1b9` | Build the pinned pion-release CLI for stable Ed25519 feeds. |
 | `pion.toml` | `rev 5fbb0c19da9312bc5f6473d4d3c5a217227a2cd0` | Pin updater v0.3.9 and the matching crypto revision needed by its portable verifier. |
 | `scripts/release/publish_unified.py` | `MANIFEST_MAX_BYTES 65536` | Apply the desktop manifest size limit to public feed reads before verifying the signature. |
