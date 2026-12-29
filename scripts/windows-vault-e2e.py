@@ -38,7 +38,11 @@ pionc = Path(os.environ["PIONC"])
 # manifest. Fetching through the dependency checkout keeps the pin authoritative.
 subprocess.run([pionc, "check", "apps/vault/desktop"], env=env, check=True)
 cache = Path(env["PION_CACHE_DIR"])
-fetch = next(cache.glob("git/checkouts/*/packages/host/tools/fetch-webview2.sh"), None)
+git_cache = cache / "git"
+fetch = next(
+    (p for p in sorted(git_cache.rglob("packages/host/tools/fetch-webview2.sh")) if p.is_file()),
+    None,
+) if git_cache.is_dir() else None
 if fetch is None:
     raise SystemExit(f"WebView2 setup script missing from resolved dependency cache {cache}")
 bash = subprocess.check_output(["where.exe", "bash.exe"], text=True).splitlines()[0]
