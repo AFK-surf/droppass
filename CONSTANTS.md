@@ -167,6 +167,8 @@ register. Repeated uses of the same setting in one file share a row.
 | `.github/workflows/ci.yml` | `GLEAM_SHA256 2ba2afb66ca9f6dcc01a4a6e9169b6942963bad6483bec9571ddc078cfe6f41f` | Official SHA-256 digest verifying the cached/downloaded Gleam 1.19.2 musl release tarball, matching `AFK-surf/afk-id`. |
 | `.github/workflows/ci.yml` | `--retry 3` | Transient network retries when fetching the Gleam release tarball on cache miss. |
 | `.github/workflows/ci.yml` | `--connect-timeout 10` | Ten-second connection deadline when fetching the Gleam release tarball on cache miss, matching `server/scripts/fetch-beamc.sh`. |
+| `.github/workflows/ci.yml` | `Retries 2` | Bounded `apt-get` mirror request retries (`Acquire::Retries=2`) on cache miss before failing over to the next Ubuntu mirror. |
+| `.github/workflows/ci.yml` | `Timeout 15` | Per-connection `apt-get` HTTP/HTTPS timeout in seconds (`Acquire::http::Timeout=15`, `Acquire::https::Timeout=15`) so a stalled mirror fails fast within the 3-minute job cap. |
 | `pion.toml` | `rev d3cf3d58aeeaa6aaa89ac52a5d191d7c630dfb7f` | Shared Invar revision paired with the Pion `052cf6d5` pin and `invar-ui@2523e2f6`. |
 | `pion.toml` | `rev 2523e2f6d6758a19f4bc588c6d37a81d952ba3c9` | Shared `invar-ui` revision supplying `desktop_ui`, `desktop_tokens`, `invar_icons`, and `desktop_audit`. |
 | `apps/vault/pion.toml` | `rev 5f6137f580d12e805b79a7e98afa1b0dbc975adb` | Existing date/time formatting package revision. |
