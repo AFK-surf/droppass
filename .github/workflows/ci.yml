@@ -124,10 +124,145 @@ jobs:
           '
       - name: Test Gleam server
         run: docker exec droppass-ci-beam sh -ec 'gleam test && gleam build'
-      - name: Install native vault test dependencies
+      - name: Compute native apt cache spec
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libgtk-4-dev libepoxy-dev libsqlite3-dev
+          echo "APT_SPEC=$(printf 'v1\n%s\n%s\n' "${ImageOS:-linux}-${ImageVersion:-0}" "libgtk-4-dev libepoxy-dev libsqlite3-dev" | sha256sum | cut -c1-12)" >> "$GITHUB_ENV"
+      - name: Restore native apt cache
+        id: apt-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/apt-debs
+          key: apt-native-${{ env.APT_SPEC }}-${{ github.sha }}
+          restore-keys: |
+            apt-native-${{ env.APT_SPEC }}-
+            apt-native-
+      - name: Install native vault test dependencies
+        env:
+          APT_MATCHED_KEY: ${{ steps.apt-cache.outputs.cache-matched-key }}
+        run: |
+          set -euo pipefail
+          pkgs=(libgtk-4-dev libepoxy-dev libsqlite3-dev)
+          d="$RUNNER_TEMP/apt-debs"
+          mkdir -p "$d/partial"
+          # Skip man-db and doc/locale unpacking on ephemeral runners.
+          sudo rm -f /var/lib/man-db/auto-update
+          printf '%s\n' \
+            'force-unsafe-io' \
+            'path-exclude=/usr/share/man/*' \
+            'path-exclude=/usr/share/doc/*' \
+            'path-exclude=/usr/share/gtk-doc/*' \
+            'path-exclude=/usr/share/locale/*' \
+            | sudo tee /etc/dpkg/dpkg.cfg.d/99-ci-nodoc > /dev/null
+          all_installed() {
+            for p in "${pkgs[@]}"; do
+              [ "$(dpkg-query -W -f='${db:Status-Status}' "$p" 2>/dev/null || true)" = "installed" ] || return 1
+            done
+          }
+          if all_installed; then
+            echo "APT_KEY=$APT_MATCHED_KEY" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          if ls "$d"/*.deb > /dev/null 2>&1; then
+            case "$APT_MATCHED_KEY" in
+              "apt-native-$APT_SPEC-"*)
+                if sudo dpkg --force-unsafe-io --install --force-depends --skip-same-version "$d"/*.deb &&
+                   sudo dpkg --force-unsafe-io --configure --pending &&
+                   sudo apt-get check -qq &&
+                   all_installed; then
+                  echo "Installed native test dependencies from exact apt cache ($APT_MATCHED_KEY)"
+                  echo "APT_KEY=$APT_MATCHED_KEY" >> "$GITHUB_ENV"
+                  exit 0
+                fi
+                echo "::warning::Exact apt cache install failed; refreshing from Ubuntu mirrors"
+                ;;
+            esac
+          fi
+          apt_opts=(
+            -o Acquire::Languages=none
+            -o Acquire::Retries=2
+            -o Acquire::http::Timeout=15
+            -o Acquire::https::Timeout=15
+          )
+          u=/etc/apt/sources.list.d/ubuntu.sources
+          src="$u"
+          if [ -f "$u" ]; then
+            src="$RUNNER_TEMP/ubuntu.sources"
+            awk '/^(Components|Suites):/{out=$1; for(i=2;i<=NF;i++){if($1=="Components:" && ($i=="restricted"||$i=="multiverse")) continue; if($1=="Suites:" && $i~/-backports$/) continue; out=out" "$i} print out; next} {print}' "$u" > "$src"
+          fi
+          dropped=""
+          mirror=""
+          if [ -f /etc/apt/apt-mirrors.txt ]; then
+            mirror="$(awk 'NF { print $1; exit }' /etc/apt/apt-mirrors.txt)"
+          fi
+          drop_mirror() {
+            local bad="$1" m rest tab=$'\t'
+            [ -f /etc/apt/apt-mirrors.txt ] || return 1
+            dropped="$dropped${bad%/} "
+            {
+              for m in 'http://archive.ubuntu.com/ubuntu/' 'http://azure.archive.ubuntu.com/ubuntu/'; do
+                case "$dropped" in *" ${m%/} "*) ;; *) echo "$m" ;; esac
+              done
+              while read -r m rest; do
+                [ -n "$m" ] || continue
+                case "$dropped" in *" ${m%/} "*) ;; *) printf '%s\n' "$m${rest:+$tab$rest}" ;; esac
+              done < /etc/apt/apt-mirrors.txt
+            } | awk '!seen[$1]++' > "$RUNNER_TEMP/apt-mirrors.txt"
+            [ -s "$RUNNER_TEMP/apt-mirrors.txt" ] || return 1
+            sudo cp "$RUNNER_TEMP/apt-mirrors.txt" /etc/apt/apt-mirrors.txt
+            mirror="$(awk 'NF { print $1; exit }' /etc/apt/apt-mirrors.txt)"
+            echo "apt: skipped $bad; trying $mirror"
+          }
+          run_update() {
+            local secs="$1"
+            if [ -f "$src" ]; then
+              sudo timeout -k 5 "$secs" apt-get "${apt_opts[@]}" update -q -o APT::Update::Error-Mode=any \
+                -o Dir::Etc::sourcelist="$src" -o Dir::Etc::sourceparts=-
+            else
+              sudo timeout -k 5 "$secs" apt-get "${apt_opts[@]}" update -q -o APT::Update::Error-Mode=any
+            fi
+          }
+          run_download() {
+            local secs="$1"
+            sudo timeout -k 5 "$secs" apt-get "${apt_opts[@]}" install --download-only -f -y -q --no-install-recommends \
+              -o Dir::Cache::Archives="$d" "${pkgs[@]}"
+          }
+          fetch_ok=0
+          if [ ! -f /etc/apt/apt-mirrors.txt ]; then
+            if run_update 45 && run_download 90; then fetch_ok=1; fi
+          else
+            for attempt in 0 1 2; do
+              dl_secs=55
+              [ "$attempt" != 0 ] || dl_secs=45
+              if run_update 30 && run_download "$dl_secs"; then
+                fetch_ok=1
+                break
+              fi
+              if [ "$attempt" -lt 2 ]; then drop_mirror "$mirror" || break; fi
+            done
+          fi
+          if [ "$fetch_ok" = 1 ]; then
+            sudo apt-get install --no-download -f -y -q --no-install-recommends \
+              -o Dpkg::Options::=--force-unsafe-io -o Dir::Cache::Archives="$d" "${pkgs[@]}"
+            sudo apt-get autoclean -q -o Dir::Cache::Archives="$d"
+            for f in "$d"/*.deb; do
+              [ -f "$f" ] || continue
+              read -r pkg arch ver < <(dpkg-deb --show --showformat='${Package} ${Architecture} ${Version}\n' "$f")
+              [ "$arch" = all ] && q="$pkg" || q="$pkg:$arch"
+              [ "$(dpkg-query -W -f='${db:Status-Status} ${Version}' "$q" 2>/dev/null || true)" = "installed $ver" ] || sudo rm -f "$f"
+            done
+            sudo chown -R "$(id -u)" "$d"
+            echo "APT_KEY=apt-native-$APT_SPEC-$(cd "$d" && ls -1 *.deb | sha256sum | cut -c1-16)" >> "$GITHUB_ENV"
+          elif ls "$d"/*.deb > /dev/null 2>&1; then
+            echo "::warning::Ubuntu mirrors timed out; falling back to cached .debs"
+            sudo dpkg --force-unsafe-io --install --force-depends --skip-same-version "$d"/*.deb
+            sudo dpkg --force-unsafe-io --configure --pending
+            sudo apt-get check -qq
+            all_installed
+            echo "APT_KEY=$APT_MATCHED_KEY" >> "$GITHUB_ENV"
+          else
+            echo "::error::Failed to fetch native test dependencies from Ubuntu mirrors and no cached .debs are available"
+            exit 1
+          fi
       - name: Validate core, native apps and browser entries
         run: |
           "$PIONC" test packages/core
@@ -249,6 +384,12 @@ jobs:
           "$PIONC" test apps/vault
           python3 scripts/codex-transport-fixture.py
 
+      - name: Save native apt cache (main pushes only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && env.APT_KEY != '' && env.APT_KEY != steps.apt-cache.outputs.cache-matched-key
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/apt-debs
+          key: ${{ env.APT_KEY }}
       - name: Save Pion CAS (main pushes only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
