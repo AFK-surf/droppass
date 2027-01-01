@@ -224,6 +224,13 @@ register. Repeated uses of the same setting in one file share a row.
 | `server/scripts/fetch-beamc.sh` | `--speed-time 10` | Existing ten-second observation window for a stalled download. |
 | `server/scripts/fetch-otp-src.sh` | `--retry 5` | Existing artifact-fetch policy for transient network failures. |
 | `server/scripts/fetch-otp-src.sh` | `--connect-timeout 10` | Existing ten-second artifact connection deadline. |
+| `server/scripts/fetch-openssl.sh` | `VERSION 3.5.10` | Pinned OpenSSL 3.5 LTS release providing FIPS 204 `mldsa87` and FIPS 203 `mlkem768` for static `libcrypto.a`, replacing Ubuntu 24.04's OpenSSL 3.0.13 in release builds. |
+| `server/scripts/fetch-openssl.sh` | `URL https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz` | Official OpenSSL 3.5.10 release source archive URL (mirrors `openssl.org/source/`). |
+| `server/scripts/fetch-openssl.sh` | `SHA256 809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03` | Official SHA-256 digest verifying the downloaded OpenSSL 3.5.10 tarball (confirmed against both `openssl.org` and GitHub Releases `.sha256`). |
+| `server/scripts/fetch-openssl.sh` | `--retry 5` | Existing artifact-fetch policy for transient network failures, matching `server/scripts/fetch-beamc.sh` and `server/scripts/fetch-otp-src.sh`. |
+| `server/scripts/fetch-openssl.sh` | `--connect-timeout 10` | Existing ten-second artifact connection deadline, matching `server/scripts/fetch-beamc.sh` and `server/scripts/fetch-otp-src.sh`. |
+| `server/scripts/fetch-openssl.sh` | `--speed-limit 10000` | Existing 10,000 bytes/s stalled-download threshold, matching `server/scripts/fetch-beamc.sh`. |
+| `server/scripts/fetch-openssl.sh` | `--speed-time 10` | Existing ten-second observation window for a stalled download, matching `server/scripts/fetch-beamc.sh`. |
 | `server/src/droppass/bootstrap.gleam` | `8192..1048576 KiB, 1..32 passes, 1..16 lanes, 32 output bytes` | Bound Argon2id work and enforce the profile key size, including the 8 MiB test fixture. |
 | `server/src/droppass/sync_http.gleam` | `bootstrap_max_bytes 16_384` | Fixed profile 3 bootstrap plus Base64 and JSON framing. |
 | `server/src/droppass/blob_http.gleam` | `retry-after 1` | Match the sync API retry advice for temporary storage failures. |

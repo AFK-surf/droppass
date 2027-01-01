@@ -11,12 +11,18 @@ scratch="$(mktemp -d "$root/build/native-work.XXXXXXXX")"
 trap 'rm -rf "$scratch"' EXIT
 
 "$root/scripts/fetch-beamc.sh"
+if [[ -z "${DROPPASS_LIBCRYPTO:-}" && -z "${OPEN_LOOP_OPENSSL_INCLUDE:-}" ]]; then
+  openssl_dir="$("$root/scripts/fetch-openssl.sh")"
+  libcrypto="$openssl_dir/lib/libcrypto.a"
+  export OPEN_LOOP_OPENSSL_INCLUDE="$openssl_dir/include"
+else
+  libcrypto="${DROPPASS_LIBCRYPTO:-$("${CC:-cc}" -print-file-name=libcrypto.a)}"
+fi
+test -f "$libcrypto"
 (cd "$root" && gleam export erlang-shipment)
 "$root/scripts/build-static-nifs.sh" "$scratch/nifs"
 escript "$root/release.escript" "$root/build/erlang-shipment" "$scratch/nifs/beams" "$scratch/release"
 
-libcrypto="${DROPPASS_LIBCRYPTO:-$("${CC:-cc}" -print-file-name=libcrypto.a)}"
-test -f "$libcrypto"
 link_extra=(--link-extra "$libcrypto")
 undefined="$(nm -u "$libcrypto" 2>/dev/null || true)"
 for pair in ZSTD_:zstd deflate:z BrotliEncoder:brotlienc BrotliDecoder:brotlidec Brotli:brotlicommon jent_:jitterentropy; do
