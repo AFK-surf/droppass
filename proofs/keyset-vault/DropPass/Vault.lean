@@ -4,6 +4,15 @@ open Aeneas.Std hiding Str
 
 namespace DropPass
 
+abbrev emptyRefsHash : Str :=
+  Str.lit "f1752a448e0ec72d425088c5cd14054385719fab10f19fc18ecbba644a491ca3"
+
+def refsUnset (s : Str) : Prop :=
+  s = Str.lit "" ∨ s = emptyRefsHash
+
+instance : DecidablePred refsUnset := fun s =>
+  inferInstanceAs (Decidable (s = Str.lit "" ∨ s = emptyRefsHash))
+
 theorem head_acceptance (w : ClientWatermark) (h : VaultHeadP4) (n : ClientWatermark) :
     p4_accept_head w h = pure (.inl n) ↔
       h.vault_id = w.vault_id ∧ h.manifest_rev ≠ 0#u64 ∧ h.epoch ≠ 0#u64 ∧
@@ -11,16 +20,26 @@ theorem head_acceptance (w : ClientWatermark) (h : VaultHeadP4) (n : ClientWater
       w.max_seq ≤ h.seq ∧ w.max_epoch ≤ h.epoch ∧ w.max_manifest_rev ≤ h.manifest_rev ∧
       (h.manifest_rev = w.max_manifest_rev → h.manifest_hash = w.last_manifest_hash) ∧
       (w.max_manifest_rev ≠ 0#u64 → h.seq = w.max_seq →
-        h.epoch = w.max_epoch ∧ h.manifest_rev = w.max_manifest_rev ∧ h.generation = w.last_generation) ∧
+        h.epoch = w.max_epoch ∧ h.manifest_rev = w.max_manifest_rev ∧
+        h.generation = w.last_generation ∧
+        (¬ refsUnset w.last_log_refs_hash → h.log_refs_hash ≠ Str.lit "" →
+          h.log_refs_hash = w.last_log_refs_hash)) ∧
       ClientWatermark.mk w.vault_id h.seq h.epoch h.manifest_rev h.manifest_hash
-        h.generation w.seen_versions w.seen_tombstones = n := by
-  simp [p4_accept_head, ite_eq_iff, not_or, not_and, and_assoc]
+        h.generation
+        (if h.seq = w.max_seq ∧ refsUnset h.log_refs_hash ∧ w.last_log_refs_hash ≠ Str.lit ""
+         then w.last_log_refs_hash else h.log_refs_hash)
+        w.seen_versions w.seen_tombstones w.seen_epochs = n := by
+  unfold p4_accept_head P4_EMPTY_REFS_HASH refsUnset
+  by_cases hw : w.last_log_refs_hash = Str.lit "" <;>
+  by_cases hh : h.log_refs_hash = Str.lit "" <;>
+  simp [hw, hh, ite_eq_iff, not_or, not_and, and_assoc]
 
-theorem record_advance (w : ClientWatermark) (epoch : U64) (versions tombstones : Arr RecordVerEntry)
-    (n : ClientWatermark) (ok : p4_record_watermark w epoch versions tombstones = pure n) :
+theorem record_advance (w : ClientWatermark) (epoch : U64)
+    (versions tombstones epochs : Arr RecordVerEntry)
+    (n : ClientWatermark) (ok : p4_record_watermark w epoch versions tombstones epochs = pure n) :
     w.max_seq = n.max_seq ∧ w.max_epoch ≤ n.max_epoch ∧
     w.max_manifest_rev = n.max_manifest_rev ∧ w.last_manifest_hash = n.last_manifest_hash ∧
-    w.last_generation = n.last_generation := by
+    w.last_generation = n.last_generation ∧ w.last_log_refs_hash = n.last_log_refs_hash := by
   simp [p4_record_watermark] at ok
   subst n
   simp
@@ -49,7 +68,8 @@ theorem stale_write_cannot_revive (deletedAt current base proposed : U64)
 the address of the next version index and cannot change the head counters. -/
 inductive Step : ClientWatermark → ClientWatermark → Prop where
   | head {w h n} (ok : p4_accept_head w h = pure (.inl n)) : Step w n
-  | record {w epoch versions tombstones n} (ok : p4_record_watermark w epoch versions tombstones = pure n) : Step w n
+  | record {w epoch versions tombstones epochs n}
+      (ok : p4_record_watermark w epoch versions tombstones epochs = pure n) : Step w n
 
 theorem watermark_step {w n : ClientWatermark} (step : Step w n) :
     w.max_seq ≤ n.max_seq ∧ w.max_epoch ≤ n.max_epoch ∧ w.max_manifest_rev ≤ n.max_manifest_rev := by
@@ -58,7 +78,7 @@ theorem watermark_step {w n : ClientWatermark} (step : Step w n) :
     obtain ⟨_, _, _, _, _, hseq, hepoch, hrev, _, _, rfl⟩ := (head_acceptance _ _ _).mp ok
     exact ⟨hseq, hepoch, hrev⟩
   | record ok =>
-    obtain ⟨hseq, hepoch, hrev, _⟩ := record_advance _ _ _ _ _ ok
+    obtain ⟨hseq, hepoch, hrev, _⟩ := record_advance _ _ _ _ _ _ ok
     exact ⟨le_of_eq hseq, hepoch, le_of_eq hrev⟩
 
 theorem watermark_trace {w n : ClientWatermark} (trace : Relation.ReflTransGen Step w n) :
@@ -81,34 +101,50 @@ theorem rollback_rejected (w : ClientWatermark) (h : VaultHeadP4)
 
 theorem fork_rejected (w : ClientWatermark) (h : VaultHeadP4)
     (pinned : w.max_manifest_rev ≠ 0#u64) (same : h.seq = w.max_seq)
-    (fork : (h.manifest_hash, h.generation) ≠ (w.last_manifest_hash, w.last_generation))
+    (fork : (h.manifest_hash, h.generation) ≠ (w.last_manifest_hash, w.last_generation) ∨
+      (¬ refsUnset w.last_log_refs_hash ∧ h.log_refs_hash ≠ Str.lit "" ∧ h.log_refs_hash ≠ w.last_log_refs_hash))
     (n : ClientWatermark) : p4_accept_head w h ≠ pure (.inl n) := by
   intro ok
   obtain ⟨_, _, _, _, _, _, _, _, lock, ident, _⟩ := (head_acceptance _ _ _).mp ok
-  obtain ⟨_, rev, gen⟩ := ident pinned same
-  exact fork (Prod.ext (lock rev) gen)
+  obtain ⟨_, rev, gen, lrefs⟩ := ident pinned same
+  rcases fork with hmg | ⟨hwp, hhn, hdiff⟩
+  · exact hmg (Prod.ext (lock rev) gen)
+  · exact hdiff (lrefs hwp hhn)
 
 /-- Head and record reads can be interleaved arbitrarily. If the terminal
-sequence is unchanged, the pinned pair cannot have changed anywhere. -/
+sequence is unchanged, the pinned manifest/generation remain fixed, and once a
+non-empty refs digest is pinned it cannot change or be stripped back to the empty digest. -/
 theorem same_seq_history {w n : ClientWatermark}
     (history : Relation.ReflTransGen Step w n)
     (pinned : w.max_manifest_rev ≠ 0#u64) (same : n.max_seq = w.max_seq) :
     n.max_manifest_rev = w.max_manifest_rev ∧ n.last_manifest_hash = w.last_manifest_hash ∧
-    n.last_generation = w.last_generation := by
+    n.last_generation = w.last_generation ∧
+    (¬ refsUnset w.last_log_refs_hash → n.last_log_refs_hash = w.last_log_refs_hash) := by
   induction history with
-  | refl => exact ⟨rfl, rfl, rfl⟩
+  | refl => exact ⟨rfl, rfl, rfl, fun _ => rfl⟩
   | @tail mid final history step ih =>
     have sameMid : mid.max_seq = w.max_seq :=
       le_antisymm ((watermark_step step).1.trans (le_of_eq same)) (watermark_trace history).1
-    obtain ⟨rev, hash, gen⟩ := ih sameMid
+    obtain ⟨rev, hash, gen, lrefs⟩ := ih sameMid
     cases step with
     | head ok =>
-      obtain ⟨_, _, _, _, _, _, _, _, lock, ident, rfl⟩ := (head_acceptance _ _ _).mp ok
-      obtain ⟨_, unchanged, fixedGen⟩ := ident (rev ▸ pinned) (same.trans sameMid.symm)
-      exact ⟨unchanged.trans rev, (lock unchanged).trans hash, fixedGen.trans gen⟩
+      rename_i hhd
+      obtain ⟨_, _, _, _, _, _, _, _, lock, ident, rfl⟩ := (head_acceptance mid hhd final).mp ok
+      have hseq_eq : hhd.seq = mid.max_seq := same.trans sameMid.symm
+      obtain ⟨_, unchanged, fixedGen, fixedLogs⟩ := ident (rev ▸ pinned) hseq_eq
+      refine ⟨unchanged.trans rev, (lock unchanged).trans hash, fixedGen.trans gen, ?_⟩
+      intro hwp
+      have hmid_eq := lrefs hwp
+      have hmid_pinned : ¬ refsUnset mid.last_log_refs_hash := hmid_eq ▸ hwp
+      by_cases hh : hhd.log_refs_hash = Str.lit ""
+      · have hu : refsUnset hhd.log_refs_hash := Or.inl hh
+        have hw_ne : w.last_log_refs_hash ≠ Str.lit "" := fun hw0 => hwp (Or.inl hw0)
+        simp [hseq_eq, hu, hmid_eq, hw_ne]
+      · have heq := fixedLogs hmid_pinned hh
+        simp [heq, hmid_eq]
     | record ok =>
-      obtain ⟨_, _, r, h, g⟩ := record_advance _ _ _ _ _ ok
-      exact ⟨r.symm.trans rev, h.symm.trans hash, g.symm.trans gen⟩
+      obtain ⟨_, _, r, h, g, lr⟩ := record_advance _ _ _ _ _ _ ok
+      exact ⟨r.symm.trans rev, h.symm.trans hash, g.symm.trans gen, fun hwp => lr.symm.trans (lrefs hwp)⟩
 
 /-- Histories of a fixed (vault,item,field). Other keys take zero steps. -/
 def Written (old new : U64) : Prop :=

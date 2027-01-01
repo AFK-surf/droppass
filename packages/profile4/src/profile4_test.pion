@@ -183,12 +183,13 @@ test "vault anti-rollback, manifest decode, vault_id stability, fork rejection, 
   guard p4_accept_head(new_client_watermark(head0.vault_id), head2) is Ok(wm1) else { panic("wm1") }
   debug_assert(p4_accept_head(wm1, VaultHeadP4::{ ..head2, manifest_hash: crypto::sha256_hex("fork".to_bytes()) }) is Err(.RollbackDetected), "C3 refused")
   debug_assert(p4_accept_head(wm1, VaultHeadP4::{ ..head2, manifest_rev: head2.manifest_rev + 1UL, manifest_hash: crypto::sha256_hex("fork2".to_bytes()) }) is Err(.RollbackDetected), "same seq bumped rev refused")
-  guard p4_accept_record(wm1, epoch_key, tomb_v2) is Ok((wm2, kind, _)) else { panic("accept tomb") }
+  guard p4_accept_record(wm1, manifest, commit2, epoch_key, tomb_v2) is Ok((wm2, kind, _)) else { panic("accept tomb") }
   debug_assert(kind == .Tombstone, "tombstone")
-  debug_assert(p4_accept_record(wm2, epoch_key, tomb_v2) is Ok((_, .Tombstone, _)), "same-ver tombstone reread idempotent")
+  debug_assert(p4_accept_record(wm2, manifest, commit2, epoch_key, tomb_v2) is Ok((_, .Tombstone, _)), "same-ver tombstone reread idempotent")
   guard p4_seal_record(epoch_key, head1.vault_id, 1UL, "item_1", "password", 1UL, .Live, "revived".to_bytes(), fill_bytes(12, 43)) is Ok(live_v2) else { panic("live v2") }
-  debug_assert(p4_accept_record(wm2, epoch_key, live_v2) is Err(.RollbackDetected), "same-ver live after tombstone refused")
-  debug_assert(p4_accept_record(wm2, epoch_key, rec_v1) is Err(.RollbackDetected), "downgrade refused")
+  guard p4_sign_commit(head1, "alice", alice_sign_sk, [live_v2]) is Ok(live_commit2) else { panic("live commit2") }
+  debug_assert(p4_accept_record(wm2, manifest, live_commit2, epoch_key, live_v2) is Err(.RollbackDetected), "same-ver live after tombstone refused")
+  debug_assert(p4_accept_record(wm2, manifest, commit1, epoch_key, rec_v1) is Err(.RollbackDetected), "downgrade refused")
 
   // Even with a fresh sequence and a valid author signature, a stale
   // field base cannot overwrite a committed deletion.
@@ -197,9 +198,9 @@ test "vault anti-rollback, manifest decode, vault_id stability, fork rejection, 
   guard p4_seal_record(epoch_key, head2.vault_id, 1UL, "item_1", "password", 2UL, .Live, "new".to_bytes(), fill_bytes(12, 44)) is Ok(live_v3) else { panic("fresh") }
   guard p4_sign_commit(head2, "alice", alice_sign_sk, [live_v3]) is Ok(fresh) else { panic("fresh commit") }
   debug_assert(p4_apply_commit(head2, manifest, vers2, fresh) is Ok(_), "explicit new write")
-  guard p4_accept_record(wm2, epoch_key, live_v3) is Ok((wm3, .Live, _)) else { panic("accept v3") }
-  debug_assert(p4_accept_record(wm3, epoch_key, tomb_v2) is Err(.RollbackDetected), "no old tombstone")
-  debug_assert(p4_accept_record(wm3, epoch_key, live_v2) is Err(.RollbackDetected), "no old live value")
+  guard p4_accept_record(wm2, manifest, fresh, epoch_key, live_v3) is Ok((wm3, .Live, _)) else { panic("accept v3") }
+  debug_assert(p4_accept_record(wm3, manifest, commit2, epoch_key, tomb_v2) is Err(.RollbackDetected), "no old tombstone")
+  debug_assert(p4_accept_record(wm3, manifest, live_commit2, epoch_key, live_v2) is Err(.RollbackDetected), "no old live value")
 
   p4_zero_bytes(alice_sign_sk)
   p4_zero_bytes(mal_sk)
@@ -230,7 +231,8 @@ test "batch remove & member succession, unpinned hard error, rotation proof & hi
   guard p4_auto_join_org_member(m0, h0, p0, "alice", k1, [], "bob", .Member, bob_enc.share, bob_pk, bob_rec_pk, [fill_bytes(32, 4)], [fill_bytes(32, 5)], [fill_bytes(12, 6)]) is Ok((m1, h1, p1)) else { panic("join bob") }
   guard p4_auto_join_org_member(m1, h1, p1, "alice", k1, [], "carol", .Member, carol_enc.share, carol_pk, carol_rec_pk, [fill_bytes(32, 7)], [fill_bytes(32, 8)], [fill_bytes(12, 9)]) is Ok((m2, h2, p2)) else { panic("join carol") }
 
-  // p4_remove_member_and_rekey rejects unpinned server-added member.
+  // p4_remove_member_and_rekey allows evicting a spoofed/unpinned departing member
+  // while still rejecting unpinned surviving members.
   guard make_vault_member("eve", .Member, dave_enc.share, dave_pk, dave_rec_pk) is Ok(eve) else { panic("eve") }
   let evil_m = VaultManifest::{ ..m2, members: [m2.members[0], m2.members[1], m2.members[2], eve] }
   guard p4_manifest_hash(evil_m) is Ok(eh) else { panic("eh") }
@@ -241,7 +243,16 @@ test "batch remove & member succession, unpinned hard error, rotation proof & hi
       [fill_bytes(32, 13), fill_bytes(32, 14), fill_bytes(32, 15)],
       [fill_bytes(12, 16), fill_bytes(12, 17), fill_bytes(12, 18)],
     ) is Err(.PinnedKeyMismatch("eve")),
-    "unpinned member refused directly by p4_remove_member_and_rekey",
+    "unpinned surviving member still refused by p4_remove_member_and_rekey",
+  )
+  debug_assert(
+    p4_remove_member_and_rekey(
+      evil_m, VaultHeadP4::{ ..h2, manifest_hash: eh }, p2, "alice", ["eve"], None, k2,
+      [fill_bytes(32, 10), fill_bytes(32, 11), fill_bytes(32, 12)],
+      [fill_bytes(32, 13), fill_bytes(32, 14), fill_bytes(32, 15)],
+      [fill_bytes(12, 16), fill_bytes(12, 17), fill_bytes(12, 18)],
+    ) is Ok(_),
+    "owner can evict unpinned spoofed member",
   )
 
   // Seal an epoch-1 record before rekey.
@@ -306,7 +317,7 @@ test "batch remove & member succession, unpinned hard error, rotation proof & hi
   guard p4_verify_manifest_transition(h_ab, m_ab, p2, m_rot, "bob", rot_sig, Some(proof), Some(new_bob_rec_pk)) is Ok((updated_pins, false)) else {
     panic("other member verifies rotation proof and updates pin")
   }
-  debug_assert(p4_verify_member_pin(updated_pins, "bob", new_bob_enc.share, new_bob_pk, p4_pk_hash(new_bob_rec_pk)) is Ok(false), "pin updated")
+  debug_assert(p4_verify_member_pin(updated_pins, "bob", new_bob_enc.share, new_bob_pk, p4_pk_hash(new_bob_rec_pk), 2UL) is Ok(false), "pin updated")
   // Bob opens epoch-1 key at epoch 3 with new key and alice keeps epoch-1 key.
   guard open_epoch_key_for_epoch(h_ab.vault_id, m_rot, "bob", 1UL, new_bob_enc) is Ok(bob_k1_rewrapped) else { panic("bob opens k1 at epoch 3") }
   guard open_epoch_key_for_epoch(h_ab.vault_id, m_rot, "alice", 1UL, alice_enc) is Ok(alice_k1_kept) else { panic("alice keeps k1 at epoch 3") }
@@ -358,21 +369,27 @@ test "dual-end approvals caller cred verification, approver-key request seal, pl
   let relay_cred = CallerCredentialP4::{ ..caller_cred, caller_sign_pk: relay_pk }
   debug_assert(
     p4_seal_approval_response(
-      forged_req, relay_cred, m0, pins, .Approved, "alice", alice_sk, "ghp_secret".to_bytes(),
-      None, None, None, fill_bytes(32, 81), fill_bytes(32, 82), fill_bytes(12, 83),
-    ) is Err(.InvalidSignature),
+      forged_req, relay_cred, h0, m0, pins, .Approved, "alice", alice_sk, 1010UL, [], [], None,
+      "ghp_secret".to_bytes(), None, None, None, fill_bytes(32, 81), fill_bytes(32, 82), fill_bytes(12, 83),
+    ) is Err(.Unauthorized),
     "relay self-supplied caller key refused",
   )
 
-  // Valid inline + A2 forged response refused + 64KB & 768KB blobs round-trip.
+  // Valid inline + forged response refused by both seal and open + 64KB & 768KB blobs round-trip.
   guard p4_seal_approval_response(
-    req, caller_cred, m0, pins, .Approved, "alice", alice_sk, "tok_live_123".to_bytes(),
-    None, None, None, fill_bytes(32, 81), fill_bytes(32, 82), fill_bytes(12, 83),
+    req, caller_cred, h0, m0, pins, .Approved, "alice", alice_sk, 1010UL, [], [], None,
+    "tok_live_123".to_bytes(), None, None, None, fill_bytes(32, 81), fill_bytes(32, 82), fill_bytes(12, 83),
   ) is Ok((approve_env, None)) else { panic("approve") }
-  guard p4_seal_approval_response(
-    req, caller_cred, m0, pins, .Approved, "alice", attacker_sk, "bad".to_bytes(),
-    None, None, None, fill_bytes(32, 84), fill_bytes(32, 85), fill_bytes(12, 86),
-  ) is Ok((forged_env, None)) else { panic("forged resp") }
+  debug_assert(
+    p4_seal_approval_response(
+      req, caller_cred, h0, m0, pins, .Approved, "alice", attacker_sk, 1010UL, [], [], None,
+      "bad".to_bytes(), None, None, None, fill_bytes(32, 84), fill_bytes(32, 85), fill_bytes(12, 86),
+    ) is Err(.InvalidSignature),
+    "forged approver key refused at seal time",
+  )
+  guard approval_response_sign_body(req, .Approved, "alice", approve_env.boxed) is Ok(forged_body) else { panic("forged body") }
+  guard p4_mldsa87_sign(forged_body, attacker_sk, P4_APPROVAL_RESP_SIGN_CTX) is Ok(forged_sig) else { panic("forged sig") }
+  let forged_env = ApprovalResponseEnvelopeP4::{ ..approve_env, approver_signature: forged_sig }
   debug_assert(p4_open_approval_response(req, alice_pk, eph, forged_env, None) is Err(.InvalidSignature), "A2 refused")
   guard p4_open_approval_response(req, alice_pk, eph, approve_env, None) is Ok((dec, _, plain)) else { panic("open") }
   debug_assert(dec == .Approved && plain.to_string() == "tok_live_123", "inline ok")
@@ -382,27 +399,43 @@ test "dual-end approvals caller cred verification, approver-key request seal, pl
   guard p4_sign_approval_request(ApprovalRequestP4::{ ..req, req_eph_pk: disk_pk }, caller_sk) is Ok(disk_req) else { panic("disk req") }
   debug_assert(
     p4_seal_approval_response(
-      disk_req, caller_cred, m0, pins, .Approved, "alice", alice_sk, "tok".to_bytes(),
-      None, None, None, fill_bytes(32, 87), fill_bytes(32, 88), fill_bytes(12, 89),
+      disk_req, caller_cred, h0, m0, pins, .Approved, "alice", alice_sk, 1010UL, [], [], None,
+      "tok".to_bytes(), None, None, None, fill_bytes(32, 87), fill_bytes(32, 88), fill_bytes(12, 89),
     ) is Err(.InvalidKey),
     "registered disk pk refused as req_eph_pk",
   )
   let pending_state = ApprovalStateP4::Pending(req)
   debug_assert(
-    p4_decide_approval_cas(pending_state, .Approved, "alice", 1010UL, false, true, approve_env) is Err(.Unauthorized),
+    p4_decide_approval_cas(
+      pending_state, caller_cred, h0, m0, pins, None, .Approved, "alice", 1010UL, ["monoid_chat_1"], [], approve_env,
+    ) is Err(.Unauthorized),
     "revoked caller cannot be approved",
   )
   debug_assert(
-    p4_decide_approval_cas(pending_state, .Approved, "alice", 1010UL, true, false, approve_env) is Err(.Unauthorized),
-    "revoked plugin grant cannot be approved",
+    p4_seal_approval_response(
+      req, caller_cred, h0, m0, pins, .Approved, "alice", alice_sk, 1010UL, ["monoid_chat_1"], [], None,
+      Bytes::new(0), None, None, None, fill_bytes(32, 87), fill_bytes(32, 88), fill_bytes(12, 89),
+    ) is Err(.Unauthorized),
+    "revoked caller still rejected on approve at seal time",
+  )
+  debug_assert(
+    p4_seal_approval_response(
+      req, caller_cred, h0, m0, pins, .Denied, "alice", alice_sk, 1010UL, ["monoid_chat_1"], [], None,
+      Bytes::new(0), None, None, None, fill_bytes(32, 87), fill_bytes(32, 88), fill_bytes(12, 89),
+    ) is Ok((_, None)),
+    "denied seal succeeds even after caller revocation",
   )
   guard p4_seal_approval_response(
-    req, caller_cred, m0, pins, .Cancelled, "alice", alice_sk, Bytes::new(0),
-    None, None, None, fill_bytes(32, 87), fill_bytes(32, 88), fill_bytes(12, 89),
-  ) is Ok((cancel_env, None)) else { panic("cancel seal") }
-  guard p4_decide_approval_cas(pending_state, .Cancelled, "alice", 1010UL, false, false, cancel_env) is Ok(cancelled_state) else { panic("cancel cas") }
+    req, caller_cred, h0, m0, pins, .Cancelled, "alice", alice_sk, 1010UL, ["monoid_chat_1"], [], None,
+    Bytes::new(0), None, None, None, fill_bytes(32, 87), fill_bytes(32, 88), fill_bytes(12, 89),
+  ) is Ok((cancel_env, None)) else { panic("cancel seal succeeds after revocation") }
+  guard p4_decide_approval_cas(
+    pending_state, caller_cred, h0, m0, pins, None, .Cancelled, "alice", 1010UL, ["monoid_chat_1"], [], cancel_env,
+  ) is Ok(cancelled_state) else { panic("cancel cas") }
   debug_assert(
-    p4_decide_approval_cas(cancelled_state, .Approved, "alice", 1011UL, true, true, approve_env) is Err(.AlreadyDecided),
+    p4_decide_approval_cas(
+      cancelled_state, caller_cred, h0, m0, pins, None, .Approved, "alice", 1011UL, [], [], approve_env,
+    ) is Err(.AlreadyDecided),
     "cancelled is terminal",
   )
 
@@ -410,7 +443,7 @@ test "dual-end approvals caller cred verification, approver-key request seal, pl
     let payload = fill_bytes(size, size & 255)
     let bref = if size == 65536 { "blob_64k" } else { "blob_768k" }
     guard p4_seal_approval_response(
-      req, caller_cred, m0, pins, .Approved, "alice", alice_sk, payload,
+      req, caller_cred, h0, m0, pins, .Approved, "alice", alice_sk, 1010UL, [], [], None, payload,
       Some(bref), Some(fill_bytes(32, 94)), Some(fill_bytes(12, 95)),
       fill_bytes(32, 91), fill_bytes(32, 92), fill_bytes(12, 93),
     ) is Ok((blob_env, Some(stored_blob))) else { panic("blob seal") }
@@ -464,19 +497,27 @@ test "cross-seat keyset recovery signer transfer bridges cleanly into member key
     "bob", 1UL, bob_u1.user_sign_pk, bob_u1.user_enc_key.share, bob_rec_pub1, bob_rec_pk1, bob_rec_sk1,
   ) is Ok(bob_end1) else { panic("bob end1") }
   let bob_dev_target = DeviceTarget::{ device_id: "bob_laptop", device_enc_pk: bob_dev.share }
+  let bob_phone_dev = make_hybrid_key(506)
+  let bob_tablet_dev = make_hybrid_key(507)
+  let bob_phone_target = DeviceTarget::{ device_id: "bob_phone", device_enc_pk: bob_phone_dev.share }
+  let bob_tablet_target = DeviceTarget::{ device_id: "bob_tablet", device_enc_pk: bob_tablet_dev.share }
   guard create_account_keyset(
     "bob", 1UL, bob_root1, bob_u1.user_enc_key.share, bob_u1.user_sign_pk, bob_u1.user_sign_sk,
-    bob_rec_pub1, bob_rec_pk1, bob_end1, [bob_dev_target], "bob_laptop",
-    [fill_bytes(32, 530)], [fill_bytes(32, 531)], [fill_bytes(12, 532)],
-    fill_bytes(32, 533), fill_bytes(32, 534),
+    bob_rec_pub1, bob_rec_pk1, bob_end1, [bob_dev_target, bob_phone_target, bob_tablet_target], "bob_laptop",
+    [fill_bytes(32, 530), fill_bytes(32, 531), fill_bytes(32, 532)],
+    [fill_bytes(32, 533), fill_bytes(32, 534), fill_bytes(32, 535)],
+    [fill_bytes(12, 536), fill_bytes(12, 537), fill_bytes(12, 538)],
+    fill_bytes(32, 539), fill_bytes(32, 540),
   ) is Ok(bob_ks1) else { panic("bob ks1") }
 
   // Rotate to a new 24-word recovery kit producing dual-signed envelope (v2).
   guard rotate_keyset_for_lost_device(
     bob_ks1, ["bob_phone"], bob_root2, bob_rec_sk1, bob_rec_pub2, bob_rec_pk2,
-    [bob_dev_target], "bob_laptop",
-    [fill_bytes(32, 535)], [fill_bytes(32, 536)], [fill_bytes(12, 537)],
-    fill_bytes(32, 538), fill_bytes(32, 539), new_recovery_sign_sk=bob_rec_sk2,
+    [bob_dev_target, bob_tablet_target], "bob_laptop",
+    [fill_bytes(32, 535), fill_bytes(32, 536)],
+    [fill_bytes(32, 537), fill_bytes(32, 538)],
+    [fill_bytes(12, 539), fill_bytes(12, 540)],
+    fill_bytes(32, 541), fill_bytes(32, 542), new_recovery_sign_sk=bob_rec_sk2,
   ) is Ok(bob_ks2) else { panic("bob ks2 transfer") }
   let rec2 = bob_ks2.recovery_envelope
   guard rec2.transfer_authorization is Some(transfer_sig) else { panic("expected transfer_authorization") }
@@ -514,7 +555,7 @@ test "cross-seat keyset recovery signer transfer bridges cleanly into member key
   guard p4_verify_manifest_transition(h1, m1, p1, m2, "bob", m2_sig, Some(xfer_proof), Some(rec2.recovery_sign_pk)) is Ok((verified_pins, false)) else {
     panic("verify transition with transfer_authorization")
   }
-  debug_assert(p4_verify_member_pin(verified_pins, "bob", bob_ks2.user_enc_pk, bob_ks2.user_sign_pk, p4_pk_hash(bob_rec_pk2)) is Ok(false), "bob pin updated to new recovery suite")
+  debug_assert(p4_verify_member_pin(verified_pins, "bob", bob_ks2.user_enc_pk, bob_ks2.user_sign_pk, p4_pk_hash(bob_rec_pk2), 2UL) is Ok(false), "bob pin updated to new recovery suite")
 
   // Negative 1: misusing the new signer's self-endorsement is rejected.
   debug_assert(

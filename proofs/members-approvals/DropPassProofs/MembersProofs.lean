@@ -30,11 +30,11 @@ noncomputable section
 
 namespace DropPassProofs.Members
 
-def PinMatches (pin : PinnedMemberKey) (enc sign rec : Str) : Prop :=
-  pin.enc_pk_hash = enc ∧ pin.sign_pk_hash = sign ∧ pin.recovery_sign_pk_hash = rec
+def PinMatches (pin : PinnedMemberKey) (enc sign rec : Str) (kv : U64) : Prop :=
+  pin.enc_pk_hash = enc ∧ pin.sign_pk_hash = sign ∧ pin.recovery_sign_pk_hash = rec ∧ pin.key_version = kv
 
-def MemberMatchesKeys (m : KernelMember) (enc sign rec : Str) : Prop :=
-  m.enc_pk_hash = enc ∧ m.sign_pk_hash = sign ∧ m.recovery_sign_pk_hash = rec
+def MemberMatchesKeys (m : KernelMember) (enc sign rec : Str) (kv : U64) : Prop :=
+  m.enc_pk_hash = enc ∧ m.sign_pk_hash = sign ∧ m.recovery_sign_pk_hash = rec ∧ m.key_version = kv
 
 def UniqueMemberSubs (members : List KernelMember) : Prop :=
   members.Pairwise (fun a b => a.sub ≠ b.sub)
@@ -58,15 +58,15 @@ theorem unique_pin_eq {pins : List PinnedMemberKey} (hu : UniquePinSubs pins)
   · exact (List.pairwise_iff_getElem.1 hu) i j hi hj hlt heq
   · exact (List.pairwise_iff_getElem.1 hu) j i hj hi hgt heq.symm
 
-theorem pin_matches_iff (pin : PinnedMemberKey) (enc sign rec : Str) :
-    p4k_pin_matches pin enc sign rec = ok true ↔ PinMatches pin enc sign rec := by
+theorem pin_matches_iff (pin : PinnedMemberKey) (enc sign rec : Str) (kv : U64) :
+    p4k_pin_matches pin enc sign rec kv = ok true ↔ PinMatches pin enc sign rec kv := by
   unfold p4k_pin_matches PinMatches
-  simp [rt_eq_true_iff, and_assoc]
+  simp [rt_eq_true_iff, beq_iff_eq, and_assoc]
 
-theorem pin_matches_false_iff (pin : PinnedMemberKey) (enc sign rec : Str) :
-    p4k_pin_matches pin enc sign rec = ok false ↔ ¬ PinMatches pin enc sign rec := by
+theorem pin_matches_false_iff (pin : PinnedMemberKey) (enc sign rec : Str) (kv : U64) :
+    p4k_pin_matches pin enc sign rec kv = ok false ↔ ¬ PinMatches pin enc sign rec kv := by
   unfold p4k_pin_matches PinMatches
-  simp only [Result.ok.injEq, Bool.and_eq_false_iff, rt_eq_false_iff, not_and]
+  simp only [Result.ok.injEq, Bool.and_eq_false_iff, rt_eq_false_iff, beq_eq_false_iff_ne, not_and]
   tauto
 
 theorem countP_le_one_of_unique_sub {members : List KernelMember} (hu : UniqueMemberSubs members)
@@ -96,16 +96,67 @@ theorem countP_le_one_of_unique_sub {members : List KernelMember} (hu : UniqueMe
 -- 1. PUBLIC-KEY PINNING INVARIANT (ACTIVE MEMBERS + HISTORICAL REMOVED PINS)
 -- ============================================================================
 
-theorem verify_key_active_member_mismatch
+theorem verify_key_zero_version_rejected
     (members : Pion.Array KernelMember) (pins : Pion.Array PinnedMemberKey)
-    (sub enc sign rec : Str)
+    (sub enc sign rec : Str) (recovery_endorsed : Bool) :
+    p4k_verify_key_against_pins_and_members members pins sub enc sign rec 0#u64 recovery_endorsed =
+      ok (.Err .InvalidFormat) := by
+  unfold p4k_verify_key_against_pins_and_members
+  simp
+
+theorem verify_key_active_member_rollback_rejected
+    (members : Pion.Array KernelMember) (pins : Pion.Array PinnedMemberKey)
+    (sub enc sign rec : Str) (kv : U64) (recovery_endorsed : Bool)
     (hm_len : members.val.length ≤ 2147483647)
     (hu : UniqueMemberSubs members.val)
+    (hkv_pos : 1 ≤ kv.val)
     (m : KernelMember) (hm : m ∈ members.val) (hsub : m.sub = sub)
-    (hdiff : ¬ MemberMatchesKeys m enc sign rec) :
-    p4k_verify_key_against_pins_and_members members pins sub enc sign rec false =
+    (hroll : if recovery_endorsed then kv.val ≤ m.key_version.val else kv.val < m.key_version.val) :
+    p4k_verify_key_against_pins_and_members members pins sub enc sign rec kv recovery_endorsed =
+      ok (.Err .RollbackDetected) := by
+  unfold p4k_verify_key_against_pins_and_members
+  have hne0 : (kv == 0#u64) = false := by
+    simp only [beq_eq_false_iff_ne]
+    intro heq; rw [heq] at hkv_pos; simp at hkv_pos
+  rw [hne0, ite_eq_right Bool.false_ne_true]
+  obtain ⟨m_idx, hfind, hspec⟩ := p4k_find_member_index_spec members sub hm_len
+  rw [hfind, b_ok]
+  have hm_ge : 0 ≤ m_idx.val := by
+    by_contra hlt; rw [if_neg hlt] at hspec; exact hspec m hm hsub
+  rw [if_pos hm_ge] at hspec
+  have hge_dec : decide (m_idx >= 0#i32) = true := by
+    have : m_idx >= 0#i32 := by show (0#i32 : I32).val ≤ m_idx.val; simp; omega
+    simp [this]
+  rw [if_pos hge_dec, arr_get_eq members m_idx hm_ge hspec.1, b_ok]
+  obtain ⟨j, hj, rfl⟩ := List.mem_iff_getElem.1 hm
+  have hidx_eq : m_idx.val.toNat = j :=
+    unique_member_eq hu (by omega) hj ((hspec.2 (by omega)).trans hsub.symm)
+  cases recovery_endorsed
+  · simp only [Bool.false_eq_true, ↓reduceIte] at hroll ⊢
+    have hlt_dec : decide (kv < (members.val[m_idx.val.toNat]'(by omega)).key_version) = true := by
+      simp only [hidx_eq, decide_eq_true_eq]; exact hroll
+    rw [ite_eq_left hlt_dec]
+  · simp only [↓reduceIte] at hroll ⊢
+    have hle_dec : decide (kv <= (members.val[m_idx.val.toNat]'(by omega)).key_version) = true := by
+      simp only [hidx_eq, decide_eq_true_eq]; exact hroll
+    rw [ite_eq_left hle_dec]
+
+theorem verify_key_active_member_mismatch
+    (members : Pion.Array KernelMember) (pins : Pion.Array PinnedMemberKey)
+    (sub enc sign rec : Str) (kv : U64)
+    (hm_len : members.val.length ≤ 2147483647)
+    (hu : UniqueMemberSubs members.val)
+    (hkv_pos : 1 ≤ kv.val)
+    (m : KernelMember) (hm : m ∈ members.val) (hsub : m.sub = sub)
+    (hkv_ge : m.key_version.val ≤ kv.val)
+    (hdiff : ¬ MemberMatchesKeys m enc sign rec kv) :
+    p4k_verify_key_against_pins_and_members members pins sub enc sign rec kv false =
       ok (.Err (.PinnedKeyMismatch sub)) := by
   unfold p4k_verify_key_against_pins_and_members
+  have hne0 : (kv == 0#u64) = false := by
+    simp only [beq_eq_false_iff_ne]
+    intro heq; rw [heq] at hkv_pos; simp at hkv_pos
+  rw [hne0, ite_eq_right Bool.false_ne_true]
   obtain ⟨m_idx, hfind, hspec⟩ := p4k_find_member_index_spec members sub hm_len
   rw [hfind, b_ok]
   have hm_ge : 0 ≤ m_idx.val := by
@@ -116,29 +167,70 @@ theorem verify_key_active_member_mismatch
   have hge_dec : decide (m_idx >= 0#i32) = true := by
     have : m_idx >= 0#i32 := by show (0#i32 : I32).val ≤ m_idx.val; simp; omega
     simp [this]
-  rw [if_pos (by exact hge_dec)]
-  rw [arr_get_eq members m_idx hm_ge hspec.1, b_ok]
+  rw [if_pos hge_dec, arr_get_eq members m_idx hm_ge hspec.1, b_ok]
   obtain ⟨j, hj, rfl⟩ := List.mem_iff_getElem.1 hm
   have hidx_eq : m_idx.val.toNat = j :=
     unique_member_eq hu (by omega) hj ((hspec.2 (by omega)).trans hsub.symm)
-  have hsame_false : (((Rt.eq (members.val[m_idx.val.toNat]'(by omega)).enc_pk_hash enc) &&
+  have hnot_lt : decide (kv < (members.val[m_idx.val.toNat]'(by omega)).key_version) = false := by
+    simp only [hidx_eq, decide_eq_false_iff_not]; show ¬ (kv.val < members.val[j].key_version.val); omega
+  have hsame_false : ((((Rt.eq (members.val[m_idx.val.toNat]'(by omega)).enc_pk_hash enc) &&
       (Rt.eq (members.val[m_idx.val.toNat]'(by omega)).sign_pk_hash sign)) &&
-      (Rt.eq (members.val[m_idx.val.toNat]'(by omega)).recovery_sign_pk_hash rec)) = false := by
+      (Rt.eq (members.val[m_idx.val.toNat]'(by omega)).recovery_sign_pk_hash rec)) &&
+      ((members.val[m_idx.val.toNat]'(by omega)).key_version == kv)) = false := by
     simp only [hidx_eq]
     cases h1 : Rt.eq members.val[j].enc_pk_hash enc <;>
     cases h2 : Rt.eq members.val[j].sign_pk_hash sign <;>
-    cases h3 : Rt.eq members.val[j].recovery_sign_pk_hash rec <;> simp
+    cases h3 : Rt.eq members.val[j].recovery_sign_pk_hash rec <;>
+    cases h4 : (members.val[j].key_version == kv) <;> simp
     exfalso; apply hdiff
-    exact ⟨(rt_eq_true_iff _ _).1 h1, (rt_eq_true_iff _ _).1 h2, (rt_eq_true_iff _ _).1 h3⟩
-  simp [hsame_false]
+    exact ⟨(rt_eq_true_iff _ _).1 h1, (rt_eq_true_iff _ _).1 h2, (rt_eq_true_iff _ _).1 h3, beq_iff_eq.1 h4⟩
+  simp only [Bool.false_eq_true, ↓reduceIte]
+  rw [hnot_lt, ite_eq_right Bool.false_ne_true]
+  change (if (!((((Rt.eq (members.val[m_idx.val.toNat]'(by omega)).enc_pk_hash enc) &&
+      (Rt.eq (members.val[m_idx.val.toNat]'(by omega)).sign_pk_hash sign)) &&
+      (Rt.eq (members.val[m_idx.val.toNat]'(by omega)).recovery_sign_pk_hash rec)) &&
+      ((members.val[m_idx.val.toNat]'(by omega)).key_version == kv))) = true then _ else _) = _
+  rw [hsame_false, Bool.not_false, ite_eq_left rfl]
 
-theorem verify_key_pin_tail_mismatch
-    (pins : Pion.Array PinnedMemberKey) (m_idx : I32) (sub enc sign rec : Str)
+theorem verify_key_pin_tail_rollback
+    (pins : Pion.Array PinnedMemberKey) (m_idx : I32) (sub enc sign rec : Str) (kv : U64) (recovery_endorsed : Bool)
     (hp_len : pins.val.length ≤ 2147483647)
     (hup : UniquePinSubs pins.val)
     (pin : PinnedMemberKey) (hp : pin ∈ pins.val) (hsub : pin.sub = sub)
-    (hdiff : ¬ PinMatches pin enc sign rec) :
-    p4k_verify_key_pin_tail pins m_idx sub enc sign rec false =
+    (hroll : if recovery_endorsed then kv.val ≤ pin.key_version.val else kv.val < pin.key_version.val) :
+    p4k_verify_key_pin_tail pins m_idx sub enc sign rec kv recovery_endorsed =
+      ok (.Err .RollbackDetected) := by
+  unfold p4k_verify_key_pin_tail
+  obtain ⟨p_idx, hfind_p, hspec_p⟩ := p4k_find_pin_index_spec pins sub hp_len
+  rw [hfind_p, b_ok]
+  have hp_ge : 0 ≤ p_idx.val := by
+    by_contra hlt; rw [if_neg hlt] at hspec_p; exact hspec_p pin hp hsub
+  rw [if_pos hp_ge] at hspec_p
+  have hp_ge_dec : decide (p_idx >= 0#i32) = true := by
+    have : p_idx >= 0#i32 := by show (0#i32 : I32).val ≤ p_idx.val; simp; omega
+    simp [this]
+  rw [if_pos hp_ge_dec, arr_get_eq pins p_idx hp_ge hspec_p.1, b_ok]
+  obtain ⟨j, hj, rfl⟩ := List.mem_iff_getElem.1 hp
+  have hidx_eq : p_idx.val.toNat = j :=
+    unique_pin_eq hup (by omega) hj ((hspec_p.2 (by omega)).trans hsub.symm)
+  cases recovery_endorsed
+  · simp only [Bool.false_eq_true, ↓reduceIte] at hroll ⊢
+    have hlt_dec : decide (kv < (pins.val[p_idx.val.toNat]'(by omega)).key_version) = true := by
+      simp only [hidx_eq, decide_eq_true_eq]; exact hroll
+    rw [ite_eq_left hlt_dec]
+  · simp only [↓reduceIte] at hroll ⊢
+    have hle_dec : decide (kv <= (pins.val[p_idx.val.toNat]'(by omega)).key_version) = true := by
+      simp only [hidx_eq, decide_eq_true_eq]; exact hroll
+    rw [ite_eq_left hle_dec]
+
+theorem verify_key_pin_tail_mismatch
+    (pins : Pion.Array PinnedMemberKey) (m_idx : I32) (sub enc sign rec : Str) (kv : U64)
+    (hp_len : pins.val.length ≤ 2147483647)
+    (hup : UniquePinSubs pins.val)
+    (pin : PinnedMemberKey) (hp : pin ∈ pins.val) (hsub : pin.sub = sub)
+    (hkv_ge : pin.key_version.val ≤ kv.val)
+    (hdiff : ¬ PinMatches pin enc sign rec kv) :
+    p4k_verify_key_pin_tail pins m_idx sub enc sign rec kv false =
       ok (.Err (.PinnedKeyMismatch sub)) := by
   unfold p4k_verify_key_pin_tail
   obtain ⟨p_idx, hfind_p, hspec_p⟩ := p4k_find_pin_index_spec pins sub hp_len
@@ -151,28 +243,35 @@ theorem verify_key_pin_tail_mismatch
   have hp_ge_dec : decide (p_idx >= 0#i32) = true := by
     have : p_idx >= 0#i32 := by show (0#i32 : I32).val ≤ p_idx.val; simp; omega
     simp [this]
-  rw [if_pos (by exact hp_ge_dec)]
-  rw [arr_get_eq pins p_idx hp_ge hspec_p.1, b_ok]
+  rw [if_pos hp_ge_dec, arr_get_eq pins p_idx hp_ge hspec_p.1, b_ok]
   obtain ⟨j, hj, rfl⟩ := List.mem_iff_getElem.1 hp
   have hidx_eq : p_idx.val.toNat = j :=
     unique_pin_eq hup (by omega) hj ((hspec_p.2 (by omega)).trans hsub.symm)
-  have hpm_false : p4k_pin_matches (pins.val[p_idx.val.toNat]'(by omega)) enc sign rec = ok false := by
+  have hnot_lt : decide (kv < (pins.val[p_idx.val.toNat]'(by omega)).key_version) = false := by
+    simp only [hidx_eq, decide_eq_false_iff_not]; show ¬ (kv.val < pins.val[j].key_version.val); omega
+  have hpm_false : p4k_pin_matches (pins.val[p_idx.val.toNat]'(by omega)) enc sign rec kv = ok false := by
     simp only [hidx_eq]
-    exact (pin_matches_false_iff _ _ _ _).2 hdiff
-  rw [hpm_false, b_ok]
+    exact (pin_matches_false_iff _ _ _ _ _).2 hdiff
+  simp only [Bool.false_eq_true, ↓reduceIte]
+  rw [hnot_lt, ite_eq_right Bool.false_ne_true, hpm_false, b_ok]
   simp
 
-theorem verify_key_historical_pin_mismatch
+theorem verify_key_historical_pin_rollback_rejected
     (members : Pion.Array KernelMember) (pins : Pion.Array PinnedMemberKey)
-    (sub enc sign rec : Str)
+    (sub enc sign rec : Str) (kv : U64) (recovery_endorsed : Bool)
     (hm_len : members.val.length ≤ 2147483647)
     (hp_len : pins.val.length ≤ 2147483647)
     (hup : UniquePinSubs pins.val)
+    (hkv_pos : 1 ≤ kv.val)
     (pin : PinnedMemberKey) (hp : pin ∈ pins.val) (hsub : pin.sub = sub)
-    (hdiff : ¬ PinMatches pin enc sign rec) :
-    p4k_verify_key_against_pins_and_members members pins sub enc sign rec false =
-      ok (.Err (.PinnedKeyMismatch sub)) := by
+    (hroll : if recovery_endorsed then kv.val ≤ pin.key_version.val else kv.val < pin.key_version.val) :
+    ∃ err, p4k_verify_key_against_pins_and_members members pins sub enc sign rec kv recovery_endorsed = ok (.Err err) ∧
+      (err = .RollbackDetected ∨ err = .PinnedKeyMismatch sub) := by
   unfold p4k_verify_key_against_pins_and_members
+  have hne0 : (kv == 0#u64) = false := by
+    simp only [beq_eq_false_iff_ne]
+    intro heq; rw [heq] at hkv_pos; simp at hkv_pos
+  rw [hne0, ite_eq_right Bool.false_ne_true]
   obtain ⟨m_idx, hfind_m, hspec_m⟩ := p4k_find_member_index_spec members sub hm_len
   rw [hfind_m, b_ok]
   by_cases hm_ge : 0 ≤ m_idx.val
@@ -182,21 +281,67 @@ theorem verify_key_historical_pin_mismatch
       simp [this]
     rw [ite_eq_left hge_dec, arr_get_eq members m_idx hm_ge hspec_m.1, b_ok]
     dsimp only
-    split
-    · rfl
-    · exact verify_key_pin_tail_mismatch pins m_idx sub enc sign rec hp_len hup pin hp hsub hdiff
+    cases recovery_endorsed
+    · simp only [Bool.false_eq_true, ↓reduceIte]
+      split
+      · exact ⟨.RollbackDetected, rfl, .inl rfl⟩
+      · split
+        · exact ⟨.PinnedKeyMismatch sub, rfl, .inr rfl⟩
+        · exact ⟨.RollbackDetected, verify_key_pin_tail_rollback pins m_idx sub enc sign rec kv false hp_len hup pin hp hsub hroll, .inl rfl⟩
+    · simp only [↓reduceIte]
+      split
+      · exact ⟨.RollbackDetected, rfl, .inl rfl⟩
+      · exact ⟨.RollbackDetected, verify_key_pin_tail_rollback pins m_idx sub enc sign rec kv true hp_len hup pin hp hsub hroll, .inl rfl⟩
   · have hge_dec : decide (m_idx >= 0#i32) = false := by
       have : ¬ (m_idx >= 0#i32) := by intro h; have : (0#i32 : I32).val ≤ m_idx.val := h; simp at this; omega
       simp [this]
     rw [hge_dec, ite_eq_right Bool.false_ne_true]
-    exact verify_key_pin_tail_mismatch pins m_idx sub enc sign rec hp_len hup pin hp hsub hdiff
+    exact ⟨.RollbackDetected, verify_key_pin_tail_rollback pins m_idx sub enc sign rec kv recovery_endorsed hp_len hup pin hp hsub hroll, .inl rfl⟩
+
+theorem verify_key_historical_pin_mismatch
+    (members : Pion.Array KernelMember) (pins : Pion.Array PinnedMemberKey)
+    (sub enc sign rec : Str) (kv : U64)
+    (hm_len : members.val.length ≤ 2147483647)
+    (hp_len : pins.val.length ≤ 2147483647)
+    (hup : UniquePinSubs pins.val)
+    (hkv_pos : 1 ≤ kv.val)
+    (pin : PinnedMemberKey) (hp : pin ∈ pins.val) (hsub : pin.sub = sub)
+    (hkv_ge : pin.key_version.val ≤ kv.val)
+    (hdiff : ¬ PinMatches pin enc sign rec kv) :
+    ∃ err, p4k_verify_key_against_pins_and_members members pins sub enc sign rec kv false = ok (.Err err) ∧
+      (err = .PinnedKeyMismatch sub ∨ err = .RollbackDetected) := by
+  unfold p4k_verify_key_against_pins_and_members
+  have hne0 : (kv == 0#u64) = false := by
+    simp only [beq_eq_false_iff_ne]
+    intro heq; rw [heq] at hkv_pos; simp at hkv_pos
+  rw [hne0, ite_eq_right Bool.false_ne_true]
+  obtain ⟨m_idx, hfind_m, hspec_m⟩ := p4k_find_member_index_spec members sub hm_len
+  rw [hfind_m, b_ok]
+  by_cases hm_ge : 0 ≤ m_idx.val
+  · rw [if_pos hm_ge] at hspec_m
+    have hge_dec : decide (m_idx >= 0#i32) = true := by
+      have : m_idx >= 0#i32 := by show (0#i32 : I32).val ≤ m_idx.val; simp; omega
+      simp [this]
+    rw [ite_eq_left hge_dec, arr_get_eq members m_idx hm_ge hspec_m.1, b_ok]
+    dsimp only
+    simp only [Bool.false_eq_true, ↓reduceIte]
+    split
+    · exact ⟨.RollbackDetected, rfl, .inr rfl⟩
+    · split
+      · exact ⟨.PinnedKeyMismatch sub, rfl, .inl rfl⟩
+      · exact ⟨.PinnedKeyMismatch sub, verify_key_pin_tail_mismatch pins m_idx sub enc sign rec kv hp_len hup pin hp hsub hkv_ge hdiff, .inl rfl⟩
+  · have hge_dec : decide (m_idx >= 0#i32) = false := by
+      have : ¬ (m_idx >= 0#i32) := by intro h; have : (0#i32 : I32).val ≤ m_idx.val := h; simp at this; omega
+      simp [this]
+    rw [hge_dec, ite_eq_right Bool.false_ne_true]
+    exact ⟨.PinnedKeyMismatch sub, verify_key_pin_tail_mismatch pins m_idx sub enc sign rec kv hp_len hup pin hp hsub hkv_ge hdiff, .inl rfl⟩
 
 -- ============================================================================
 -- 2. STRICT PIN CHECK FOR REKEY (BLOCKS UNPINNED UNKNOWN MEMBERS & KEY SWAPS)
 -- ============================================================================
 
 def AllStrictlyPinned (pins : List PinnedMemberKey) (members : List KernelMember) : Prop :=
-  ∀ m ∈ members, ∃ pin ∈ pins, pin.sub = m.sub ∧ PinMatches pin m.enc_pk_hash m.sign_pk_hash m.recovery_sign_pk_hash
+  ∀ m ∈ members, ∃ pin ∈ pins, pin.sub = m.sub ∧ PinMatches pin m.enc_pk_hash m.sign_pk_hash m.recovery_sign_pk_hash m.key_version
 
 theorem all_members_strictly_pinned_loop_sound
     (n : I32) (pins : Pion.Array PinnedMemberKey) (members : Pion.Array KernelMember)
@@ -206,10 +351,10 @@ theorem all_members_strictly_pinned_loop_sound
       (∀ res, p4k_all_members_strictly_pinned_loop0 n pins members i = ok (.inr res) →
         ∀ j, i.val.toNat ≤ j → (hj : j < members.val.length) →
           ∃ pin ∈ pins.val, pin.sub = (members.val[j]'hj).sub ∧
-            PinMatches pin (members.val[j]'hj).enc_pk_hash (members.val[j]'hj).sign_pk_hash (members.val[j]'hj).recovery_sign_pk_hash) ∧
+            PinMatches pin (members.val[j]'hj).enc_pk_hash (members.val[j]'hj).sign_pk_hash (members.val[j]'hj).recovery_sign_pk_hash (members.val[j]'hj).key_version) ∧
       ((∀ j, i.val.toNat ≤ j → (hj : j < members.val.length) →
           ∃ pin ∈ pins.val, pin.sub = (members.val[j]'hj).sub ∧
-            PinMatches pin (members.val[j]'hj).enc_pk_hash (members.val[j]'hj).sign_pk_hash (members.val[j]'hj).recovery_sign_pk_hash) →
+            PinMatches pin (members.val[j]'hj).enc_pk_hash (members.val[j]'hj).sign_pk_hash (members.val[j]'hj).recovery_sign_pk_hash (members.val[j]'hj).key_version) →
         UniquePinSubs pins.val →
         p4k_all_members_strictly_pinned_loop0 n pins members i = ok (.inr n)) := by
   intro k
@@ -253,10 +398,11 @@ theorem all_members_strictly_pinned_loop_sound
         have hlt_dec : decide (p_idx < 0#i32) = false := by
           have : ¬ (p_idx < 0#i32) := by intro hc; have : p_idx.val < (0#i32 : I32).val := hc; simp at this; omega
           simp [this]
-        set bpm := (((Rt.eq (pins.val[p_idx.val.toNat]'(by omega)).enc_pk_hash m.enc_pk_hash) &&
+        set bpm := ((((Rt.eq (pins.val[p_idx.val.toNat]'(by omega)).enc_pk_hash m.enc_pk_hash) &&
             (Rt.eq (pins.val[p_idx.val.toNat]'(by omega)).sign_pk_hash m.sign_pk_hash)) &&
-            (Rt.eq (pins.val[p_idx.val.toNat]'(by omega)).recovery_sign_pk_hash m.recovery_sign_pk_hash))
-        have hpm : p4k_pin_matches (pins.val[p_idx.val.toNat]'(by omega)) m.enc_pk_hash m.sign_pk_hash m.recovery_sign_pk_hash = ok bpm := rfl
+            (Rt.eq (pins.val[p_idx.val.toNat]'(by omega)).recovery_sign_pk_hash m.recovery_sign_pk_hash)) &&
+            ((pins.val[p_idx.val.toNat]'(by omega)).key_version == m.key_version))
+        have hpm : p4k_pin_matches (pins.val[p_idx.val.toNat]'(by omega)) m.enc_pk_hash m.sign_pk_hash m.recovery_sign_pk_hash m.key_version = ok bpm := rfl
         cases hbpm : bpm
         · rw [hbpm] at hpm
           have hb : p4k_all_members_strictly_pinned_loop0.body n pins members i =
@@ -280,7 +426,7 @@ theorem all_members_strictly_pinned_loop_sound
           by_cases hjeq : j = i.val.toNat
           · subst hjeq
             exact ⟨pins.val[p_idx.val.toNat]'(by omega), List.getElem_mem (by omega),
-              hspec.2 (by omega), (pin_matches_iff _ _ _ _).1 hpm⟩
+              hspec.2 (by omega), (pin_matches_iff _ _ _ _ _).1 hpm⟩
           · exact hih.1 res hloop j (by omega) hj2
     · intro hall hup
       obtain ⟨pin, hp_mem, hp_sub, hp_match⟩ := hall i.val.toNat (le_refl _) hi_lt
@@ -295,9 +441,9 @@ theorem all_members_strictly_pinned_loop_sound
       obtain ⟨pj, hpj, rfl⟩ := List.mem_iff_getElem.1 hp_mem
       have hidx_eq : p_idx.val.toNat = pj :=
         unique_pin_eq hup (by omega) hpj ((hspec.2 (by omega)).trans hp_sub.symm)
-      have hpm : p4k_pin_matches (pins.val[p_idx.val.toNat]'(by omega)) m.enc_pk_hash m.sign_pk_hash m.recovery_sign_pk_hash = ok true := by
+      have hpm : p4k_pin_matches (pins.val[p_idx.val.toNat]'(by omega)) m.enc_pk_hash m.sign_pk_hash m.recovery_sign_pk_hash m.key_version = ok true := by
         simp only [hidx_eq]
-        exact (pin_matches_iff _ _ _ _).2 hp_match
+        exact (pin_matches_iff _ _ _ _ _).2 hp_match
       have hb : p4k_all_members_strictly_pinned_loop0.body n pins members i =
           ok (.cont (Pion.I32.add i 1#i32)) := by
         unfold p4k_all_members_strictly_pinned_loop0.body
@@ -355,13 +501,15 @@ theorem all_members_strictly_pinned_sound
             have hlt_dec : decide (pi < 0#i32) = false := by
               have : ¬ (pi < 0#i32) := by intro hc; have : pi.val < (0#i32 : I32).val := hc; simp at this; omega
               simp [this]
-            set bpm := (((Rt.eq (pins.val[pi.val.toNat]'(by omega)).enc_pk_hash (members.val[i.val.toNat]'(by omega)).enc_pk_hash) &&
+            set bpm := ((((Rt.eq (pins.val[pi.val.toNat]'(by omega)).enc_pk_hash (members.val[i.val.toNat]'(by omega)).enc_pk_hash) &&
                 (Rt.eq (pins.val[pi.val.toNat]'(by omega)).sign_pk_hash (members.val[i.val.toNat]'(by omega)).sign_pk_hash)) &&
-                (Rt.eq (pins.val[pi.val.toNat]'(by omega)).recovery_sign_pk_hash (members.val[i.val.toNat]'(by omega)).recovery_sign_pk_hash))
+                (Rt.eq (pins.val[pi.val.toNat]'(by omega)).recovery_sign_pk_hash (members.val[i.val.toNat]'(by omega)).recovery_sign_pk_hash)) &&
+                ((pins.val[pi.val.toNat]'(by omega)).key_version == (members.val[i.val.toNat]'(by omega)).key_version))
             have hpm : p4k_pin_matches (pins.val[pi.val.toNat]'(by omega))
                 (members.val[i.val.toNat]'(by omega)).enc_pk_hash
                 (members.val[i.val.toNat]'(by omega)).sign_pk_hash
-                (members.val[i.val.toNat]'(by omega)).recovery_sign_pk_hash = ok bpm := rfl
+                (members.val[i.val.toNat]'(by omega)).recovery_sign_pk_hash
+                (members.val[i.val.toNat]'(by omega)).key_version = ok bpm := rfl
             cases hbpm : bpm
             · rw [hbpm] at hpm
               have hb : p4k_all_members_strictly_pinned_loop0.body n pins members i =
@@ -481,7 +629,7 @@ theorem change_role_loop_eq (n : I32) (members : Pion.Array KernelMember) (targe
       p4k_change_member_role_loop0 n members target_sub new_role out i =
         ok (⟨out.val ++ (members.val.drop i.val.toNat).map (fun m =>
           if Rt.eq m.sub target_sub then
-            Pt.droppass_profile4.KernelMember.mk m.sub new_role m.enc_pk_hash m.sign_pk_hash m.recovery_sign_pk_hash
+            Pt.droppass_profile4.KernelMember.mk m.sub new_role m.enc_pk_hash m.sign_pk_hash m.recovery_sign_pk_hash m.key_version
           else m)⟩, n) := by
   intro k
   induction k with
@@ -508,10 +656,10 @@ theorem change_role_loop_eq (n : I32) (members : Pion.Array KernelMember) (targe
       List.drop_eq_getElem_cons hi_lt
     set m := members.val[i.val.toNat]
     let m' := if Rt.eq m.sub target_sub then
-      Pt.droppass_profile4.KernelMember.mk m.sub new_role m.enc_pk_hash m.sign_pk_hash m.recovery_sign_pk_hash
+      Pt.droppass_profile4.KernelMember.mk m.sub new_role m.enc_pk_hash m.sign_pk_hash m.recovery_sign_pk_hash m.key_version
       else m
     have hpush_if : (if Rt.eq m.sub target_sub then
-        Pion.Array.push out (Pt.droppass_profile4.KernelMember.mk m.sub new_role m.enc_pk_hash m.sign_pk_hash m.recovery_sign_pk_hash)
+        Pion.Array.push out (Pt.droppass_profile4.KernelMember.mk m.sub new_role m.enc_pk_hash m.sign_pk_hash m.recovery_sign_pk_hash m.key_version)
       else Pion.Array.push out m) = Pion.Array.push out m' := by
       cases h : Rt.eq m.sub target_sub <;> simp [m', h]
     have hb : p4k_change_member_role_loop0.body n members target_sub new_role out i =
@@ -570,7 +718,7 @@ theorem change_role_never_zero_owners
         rw [hdrop0]
         by_cases hnr : new_role = .Owner
         · set t := members.val[t_idx.val.toNat]'(by omega)
-          refine ⟨Pt.droppass_profile4.KernelMember.mk t.sub new_role t.enc_pk_hash t.sign_pk_hash t.recovery_sign_pk_hash, ?_, hnr⟩
+          refine ⟨Pt.droppass_profile4.KernelMember.mk t.sub new_role t.enc_pk_hash t.sign_pk_hash t.recovery_sign_pk_hash t.key_version, ?_, hnr⟩
           refine List.mem_map.2 ⟨t, List.getElem_mem (by omega), ?_⟩
           rw [ite_eq_left ((rt_eq_true_iff _ _).2 (hst.2 (by omega)))]
         · by_cases hother : ∃ o ∈ members.val, o.role = .Owner ∧ o.sub ≠ target_sub
@@ -819,7 +967,7 @@ def BatchLoop1Inv (survivors : List KernelMember) (has_promote : Bool) (promo_su
     (pref : List KernelMember) (fm : List KernelMember) (pf : Bool) (fo : I32) : Prop :=
   fm = pref.map (fun s =>
     if has_promote && Rt.eq s.sub promo_sub then
-      Pt.droppass_profile4.KernelMember.mk s.sub .Owner s.enc_pk_hash s.sign_pk_hash s.recovery_sign_pk_hash
+      Pt.droppass_profile4.KernelMember.mk s.sub .Owner s.enc_pk_hash s.sign_pk_hash s.recovery_sign_pk_hash s.key_version
     else s) ∧
   (pf = true ↔ has_promote = true ∧ ∃ s ∈ pref, s.sub = promo_sub) ∧
   fo.val = (fm.countP (fun m => Rt.eq m.role .Owner) : Int)
@@ -866,7 +1014,7 @@ theorem batch_rekey_loop1_spec
     by_cases hpr : (has_promote && Rt.eq s.sub promo_sub) = true
     · have ⟨hhp, hps⟩ : has_promote = true ∧ s.sub = promo_sub := by
         simp only [Bool.and_eq_true, rt_eq_true_iff] at hpr; exact hpr
-      let s' := Pt.droppass_profile4.KernelMember.mk s.sub .Owner s.enc_pk_hash s.sign_pk_hash s.recovery_sign_pk_hash
+      let s' := Pt.droppass_profile4.KernelMember.mk s.sub .Owner s.enc_pk_hash s.sign_pk_hash s.recovery_sign_pk_hash s.key_version
       let fm1 := Pion.Array.push fm s'
       let fo1 := Pion.I32.add fo 1#i32
       have hb : p4k_batch_rekey_loop1.body sn survivors has_promote promo_sub fm pf fo j =
@@ -929,21 +1077,23 @@ theorem batch_rekey_loop1_spec
       rw [loop_step_cont hb, hrec]
       exact ⟨fm', pf', fo', rfl, hinv'⟩
 
--- Loop 2 specification (historical epoch key retention strictly for survivors)
+-- Loop 2 specification (historical epoch key retention strictly for survivors within [min_retained_epoch, key_epoch])
 theorem batch_rekey_loop2_spec
-    (ekn : I32) (epoch_keys : Pion.Array KernelEpochKeyRef) (key_epoch : U64)
+    (ekn : I32) (epoch_keys : Pion.Array KernelEpochKeyRef) (min_retained_epoch key_epoch : U64)
     (final_members : Pion.Array KernelMember)
     (hekn : ekn.val = epoch_keys.val.length)
     (hek_len : epoch_keys.val.length ≤ 2147483647)
     (hfm_len : final_members.val.length ≤ 2147483647) :
     ∀ (k : Nat) (nk : Pion.Array KernelEpochKeyRef) (idx : I32),
       0 ≤ idx.val → idx.val ≤ ekn.val → ekn.val - idx.val = k →
-      ∃ nk', p4k_batch_rekey_loop2 ekn epoch_keys key_epoch final_members nk idx = ok (nk', ekn) ∧
+      ∃ nk', p4k_batch_rekey_loop2 ekn epoch_keys min_retained_epoch key_epoch final_members nk idx = ok (nk', ekn) ∧
         (∀ wk ∈ nk'.val, wk ∈ nk.val ∨
-          (wk ∈ epoch_keys.val.drop idx.val.toNat ∧ wk.epoch.val ≤ key_epoch.val ∧
+          (wk ∈ epoch_keys.val.drop idx.val.toNat ∧
+            min_retained_epoch.val ≤ wk.epoch.val ∧ wk.epoch.val ≤ key_epoch.val ∧
             ∃ s ∈ final_members.val, s.sub = wk.sub)) ∧
         (∀ wk ∈ nk.val, wk ∈ nk'.val) ∧
-        (∀ wk ∈ epoch_keys.val.drop idx.val.toNat, wk.epoch.val ≤ key_epoch.val →
+        (∀ wk ∈ epoch_keys.val.drop idx.val.toNat,
+          min_retained_epoch.val ≤ wk.epoch.val → wk.epoch.val ≤ key_epoch.val →
           (∃ s ∈ final_members.val, s.sub = wk.sub) → wk ∈ nk'.val) := by
   intro k
   induction k with
@@ -951,7 +1101,7 @@ theorem batch_rekey_loop2_spec
     intro nk idx hi0 hle hk
     have hieq : idx = ekn := i32_ext (by omega)
     subst hieq
-    have hb : p4k_batch_rekey_loop2.body idx epoch_keys key_epoch final_members nk idx =
+    have hb : p4k_batch_rekey_loop2.body idx epoch_keys min_retained_epoch key_epoch final_members nk idx =
         ok (.done (nk, idx)) := by
       unfold p4k_batch_rekey_loop2.body
       have hlt : ¬ (idx < idx) := by intro h; have : idx.val < idx.val := h; omega
@@ -970,83 +1120,85 @@ theorem batch_rekey_loop2_spec
     have htoNat : (Pion.I32.add idx 1#i32).val.toNat = idx.val.toNat + 1 := by omega
     have hdrop_cons : epoch_keys.val.drop idx.val.toNat = wk :: epoch_keys.val.drop (idx.val.toNat + 1) :=
       List.drop_eq_getElem_cons hi_lt
-    by_cases hle_ep : wk.epoch.val ≤ key_epoch.val
-    · have hle_dec : decide (wk.epoch <= key_epoch) = true := by
-        have : wk.epoch <= key_epoch := hle_ep; simp [this]
+    by_cases hwin : min_retained_epoch.val ≤ wk.epoch.val ∧ wk.epoch.val ≤ key_epoch.val
+    · have hwin_dec : (decide (wk.epoch >= min_retained_epoch) && decide (wk.epoch <= key_epoch)) = true := by
+        simp only [Bool.and_eq_true, decide_eq_true_eq]; exact hwin
       obtain ⟨fidx, hff, hsf⟩ := p4k_find_member_index_spec final_members wk.sub hfm_len
       by_cases hfge : 0 ≤ fidx.val
       · rw [if_pos hfge] at hsf
         have hfge_dec : decide (fidx >= 0#i32) = true := by
           have : fidx >= 0#i32 := by show (0#i32 : I32).val ≤ fidx.val; simp; omega
           simp [this]
-        have hb : p4k_batch_rekey_loop2.body ekn epoch_keys key_epoch final_members nk idx =
+        have hb : p4k_batch_rekey_loop2.body ekn epoch_keys min_retained_epoch key_epoch final_members nk idx =
             ok (.cont (Pion.Array.push nk wk, Pion.I32.add idx 1#i32)) := by
           unfold p4k_batch_rekey_loop2.body
           rw [if_pos hlt, arr_get_eq epoch_keys idx hi0 (by omega), b_ok,
-            if_pos hle_dec, hff, b_ok, b_ok, if_pos hfge_dec]
+            ite_eq_left hwin_dec, hff, b_ok, b_ok, if_pos hfge_dec]
         obtain ⟨nk', hrec, h1, h2, h3⟩ := ih (Pion.Array.push nk wk) (Pion.I32.add idx 1#i32) (by omega) (by omega) (by omega)
         rw [htoNat] at h1 h3
         unfold p4k_batch_rekey_loop2 at hrec ⊢
         rw [loop_step_cont hb, hrec]
         refine ⟨nk', rfl, ?_, ?_, ?_⟩
         · intro x hx
-          rcases h1 x hx with hpush | ⟨hmem, hep, hs⟩
+          rcases h1 x hx with hpush | ⟨hmem, hge, hle, hs⟩
           · simp only [Pion.Array.push, List.mem_append, List.mem_singleton] at hpush
             rcases hpush with hnk | rfl
             · exact .inl hnk
-            · exact .inr ⟨by rw [hdrop_cons]; exact List.mem_cons_self, hle_ep,
+            · exact .inr ⟨by rw [hdrop_cons]; exact List.mem_cons_self, hwin.1, hwin.2,
                 final_members.val[fidx.val.toNat]'(by omega), List.getElem_mem (by omega), hsf.2 (by omega)⟩
-          · exact .inr ⟨by rw [hdrop_cons]; exact List.mem_cons_of_mem _ hmem, hep, hs⟩
+          · exact .inr ⟨by rw [hdrop_cons]; exact List.mem_cons_of_mem _ hmem, hge, hle, hs⟩
         · intro x hx; exact h2 x (by simp [Pion.Array.push, hx])
-        · intro x hx hep hs
+        · intro x hx hge hle hs
           rw [hdrop_cons] at hx
           rcases List.mem_cons.1 hx with rfl | htail
           · exact h2 wk (by simp [Pion.Array.push])
-          · exact h3 x htail hep hs
+          · exact h3 x htail hge hle hs
       · rw [if_neg hfge] at hsf
         have hfge_dec : decide (fidx >= 0#i32) = false := by
           have : ¬ (fidx >= 0#i32) := by intro h; have : (0#i32 : I32).val ≤ fidx.val := h; simp at this; omega
           simp [this]
-        have hb : p4k_batch_rekey_loop2.body ekn epoch_keys key_epoch final_members nk idx =
+        have hb : p4k_batch_rekey_loop2.body ekn epoch_keys min_retained_epoch key_epoch final_members nk idx =
             ok (.cont (nk, Pion.I32.add idx 1#i32)) := by
           unfold p4k_batch_rekey_loop2.body
           rw [ite_eq_left hlt, arr_get_eq epoch_keys idx hi0 (by omega), b_ok,
-            ite_eq_left hle_dec, hff, b_ok, b_ok, hfge_dec, ite_eq_right Bool.false_ne_true]
+            ite_eq_left hwin_dec, hff, b_ok, b_ok, hfge_dec, ite_eq_right Bool.false_ne_true]
         obtain ⟨nk', hrec, h1, h2, h3⟩ := ih nk (Pion.I32.add idx 1#i32) (by omega) (by omega) (by omega)
         rw [htoNat] at h1 h3
         unfold p4k_batch_rekey_loop2 at hrec ⊢
         rw [loop_step_cont hb, hrec]
         refine ⟨nk', rfl, ?_, h2, ?_⟩
         · intro x hx
-          rcases h1 x hx with hnk | ⟨hmem, hep, hs⟩
+          rcases h1 x hx with hnk | ⟨hmem, hge, hle, hs⟩
           · exact .inl hnk
-          · exact .inr ⟨by rw [hdrop_cons]; exact List.mem_cons_of_mem _ hmem, hep, hs⟩
-        · intro x hx hep hs
+          · exact .inr ⟨by rw [hdrop_cons]; exact List.mem_cons_of_mem _ hmem, hge, hle, hs⟩
+        · intro x hx hge hle hs
           rw [hdrop_cons] at hx
           rcases List.mem_cons.1 hx with rfl | htail
           · obtain ⟨s, hsm, hss⟩ := hs; exact absurd hss (hsf s hsm)
-          · exact h3 x htail hep hs
-    · have hle_dec : decide (wk.epoch <= key_epoch) = false := by
-        have : ¬ (wk.epoch <= key_epoch) := hle_ep; simp [this]
-      have hb : p4k_batch_rekey_loop2.body ekn epoch_keys key_epoch final_members nk idx =
+          · exact h3 x htail hge hle hs
+    · have hwin_dec : (decide (wk.epoch >= min_retained_epoch) && decide (wk.epoch <= key_epoch)) = false := by
+        cases hge : decide (wk.epoch >= min_retained_epoch) <;> cases hle : decide (wk.epoch <= key_epoch) <;> simp
+        simp only [decide_eq_true_eq] at hge hle
+        exact hwin ⟨hge, hle⟩
+      have hb : p4k_batch_rekey_loop2.body ekn epoch_keys min_retained_epoch key_epoch final_members nk idx =
           ok (.cont (nk, Pion.I32.add idx 1#i32)) := by
         unfold p4k_batch_rekey_loop2.body
         rw [ite_eq_left hlt, arr_get_eq epoch_keys idx hi0 (by omega), b_ok,
-          hle_dec, ite_eq_right Bool.false_ne_true, b_ok, ite_eq_right Bool.false_ne_true]
+          hwin_dec, ite_eq_right Bool.false_ne_true, b_ok, ite_eq_right Bool.false_ne_true]
       obtain ⟨nk', hrec, h1, h2, h3⟩ := ih nk (Pion.I32.add idx 1#i32) (by omega) (by omega) (by omega)
       rw [htoNat] at h1 h3
       unfold p4k_batch_rekey_loop2 at hrec ⊢
       rw [loop_step_cont hb, hrec]
       refine ⟨nk', rfl, ?_, h2, ?_⟩
       · intro x hx
-        rcases h1 x hx with hnk | ⟨hmem, hep, hs⟩
+        rcases h1 x hx with hnk | ⟨hmem, hge, hle, hs⟩
         · exact .inl hnk
-        · exact .inr ⟨by rw [hdrop_cons]; exact List.mem_cons_of_mem _ hmem, hep, hs⟩
-      · intro x hx hep hs
+        · exact .inr ⟨by rw [hdrop_cons]; exact List.mem_cons_of_mem _ hmem, hge, hle, hs⟩
+      · intro x hx hge hle hs
         rw [hdrop_cons] at hx
         rcases List.mem_cons.1 hx with rfl | htail
-        · exact absurd hep hle_ep
-        · exact h3 x htail hep hs
+        · exact absurd ⟨hge, hle⟩ hwin
+        · exact h3 x htail hge hle hs
 
 -- Loop 3 exact specification (fresh next_epoch keys strictly for final_members)
 theorem batch_rekey_loop3_eq
@@ -1056,7 +1208,7 @@ theorem batch_rekey_loop3_eq
       0 ≤ mi.val → mi.val ≤ fn_len.val → fn_len.val - mi.val = k →
       p4k_batch_rekey_loop3 fn_len final_members next_epoch nk mi =
         ok (⟨nk.val ++ (final_members.val.drop mi.val.toNat).map (fun m =>
-          Pt.droppass_profile4.KernelEpochKeyRef.mk m.sub next_epoch)⟩, fn_len) := by
+          Pt.droppass_profile4.KernelEpochKeyRef.mk m.sub next_epoch (Str.lit ""))⟩, fn_len) := by
   intro k
   induction k with
   | zero =>
@@ -1075,7 +1227,7 @@ theorem batch_rekey_loop3_eq
     have hlt : mi < fn_len := by show mi.val < fn_len.val; omega
     have hi_lt : mi.val.toNat < final_members.val.length := by omega
     have hb : p4k_batch_rekey_loop3.body fn_len final_members next_epoch nk mi =
-        ok (.cont (Pion.Array.push nk (Pt.droppass_profile4.KernelEpochKeyRef.mk final_members.val[mi.val.toNat].sub next_epoch),
+        ok (.cont (Pion.Array.push nk (Pt.droppass_profile4.KernelEpochKeyRef.mk final_members.val[mi.val.toNat].sub next_epoch (Str.lit "")),
           Pion.I32.add mi 1#i32)) := by
       unfold p4k_batch_rekey_loop3.body
       rw [if_pos hlt, arr_get_eq final_members mi hi0 (by omega), b_ok]
@@ -1085,7 +1237,7 @@ theorem batch_rekey_loop3_eq
     have hdrop_cons : final_members.val.drop mi.val.toNat =
         final_members.val[mi.val.toNat] :: final_members.val.drop (mi.val.toNat + 1) :=
       List.drop_eq_getElem_cons hi_lt
-    have hrec := ih (Pion.Array.push nk (Pt.droppass_profile4.KernelEpochKeyRef.mk final_members.val[mi.val.toNat].sub next_epoch))
+    have hrec := ih (Pion.Array.push nk (Pt.droppass_profile4.KernelEpochKeyRef.mk final_members.val[mi.val.toNat].sub next_epoch (Str.lit "")))
       (Pion.I32.add mi 1#i32) (by omega) (by omega) (by omega)
     rw [htoNat] at hrec
     unfold p4k_batch_rekey_loop3 at hrec ⊢
@@ -1094,11 +1246,11 @@ theorem batch_rekey_loop3_eq
     simp only [Pion.Array.push, hdrop_cons, List.append_assoc, List.singleton_append, List.map_cons]
 
 -- ============================================================================
--- MASTER SAFETY THEOREM: Atomic Batch Removal, Zero Leakage, History & Role Guards
+-- MASTER SAFETY THEOREM: Atomic Batch Removal, Zero Leakage, Pruning, History & Role Guards
 -- ============================================================================
 
 theorem batch_rekey_master_safety
-    (key_epoch manifest_rev : U64)
+    (key_epoch manifest_rev min_retained_epoch : U64)
     (members : Pion.Array KernelMember)
     (pending_removals extra_removals : Pion.Array Str)
     (pins : Pion.Array PinnedMemberKey)
@@ -1111,9 +1263,9 @@ theorem batch_rekey_master_safety
     (her_len : extra_removals.val.length ≤ 2147483647)
     (hp_len : pins.val.length ≤ 2147483647)
     (hek_len : epoch_keys.val.length ≤ 2147483647)
-    (hok : p4k_batch_remove_and_rekey key_epoch manifest_rev members pending_removals extra_removals
+    (hok : p4k_batch_remove_and_rekey key_epoch manifest_rev min_retained_epoch members pending_removals extra_removals
       pins epoch_keys actor_sub has_promote promote_owner_sub = ok (.Ok (plan, final_members, next_keys))) :
-    -- 1. Strict epoch & manifest_rev increment, and rekey_pending cleared
+    -- 1. Strict epoch & manifest_rev increment, valid retention floor, and rekey_pending cleared
     plan.next_epoch.val = key_epoch.val + 1 ∧
     plan.next_manifest_rev.val = manifest_rev.val + 1 ∧
     plan.rekey_pending = false ∧
@@ -1121,14 +1273,17 @@ theorem batch_rekey_master_safety
     (∃ o ∈ final_members.val, o.role = .Owner) ∧
     -- 3. Zero leakage: NO key in `next_keys` belongs to ANY removed member
     (∀ wk ∈ next_keys.val, wk.sub ∉ pending_removals.val ∧ wk.sub ∉ extra_removals.val) ∧
-    -- 4. Zero leakage to unpinned unknown members: EVERY key in `next_keys` is strictly pinned
+    -- 4. Zero leakage to unpinned unknown survivors: EVERY key in `next_keys` is strictly pinned
     (∀ wk ∈ next_keys.val, ∃ pin ∈ pins.val, pin.sub = wk.sub) ∧
     -- 5. Every surviving member receives a fresh key for `plan.next_epoch`
-    (∀ s ∈ final_members.val, Pt.droppass_profile4.KernelEpochKeyRef.mk s.sub plan.next_epoch ∈ next_keys.val) ∧
-    -- 6. Survivor historical readability preserved for all epochs ≤ key_epoch
-    (∀ wk ∈ epoch_keys.val, wk.epoch.val ≤ key_epoch.val →
+    (∀ s ∈ final_members.val, Pt.droppass_profile4.KernelEpochKeyRef.mk s.sub plan.next_epoch (Str.lit "") ∈ next_keys.val) ∧
+    -- 6. Survivor historical readability preserved within `[min_retained_epoch, key_epoch]`
+    (∀ wk ∈ epoch_keys.val, min_retained_epoch.val ≤ wk.epoch.val → wk.epoch.val ≤ key_epoch.val →
       (∃ s ∈ final_members.val, s.sub = wk.sub) → wk ∈ next_keys.val) ∧
-    -- 7. Role guards: if `extra_removals` is non-empty, actor is NOT `.Member`, and if actor is `.Admin`,
+    -- 7. Epoch-key pruning floor: EVERY key in `next_keys` satisfies `min_retained_epoch ≤ epoch ≤ plan.next_epoch`
+    (1 ≤ min_retained_epoch.val ∧ min_retained_epoch.val ≤ plan.next_epoch.val ∧
+      ∀ wk ∈ next_keys.val, min_retained_epoch.val ≤ wk.epoch.val ∧ wk.epoch.val ≤ plan.next_epoch.val) ∧
+    -- 8. Role guards: if `extra_removals` is non-empty, actor is NOT `.Member`, and if actor is `.Admin`,
     --    no active `.Owner` was in `extra_removals`
     (extra_removals.val ≠ [] →
       ∃ a ∈ members.val, a.sub = actor_sub ∧ a.role ≠ .Member ∧
@@ -1151,13 +1306,17 @@ theorem batch_rekey_master_safety
         intro heq; apply hne
         cases manifest_rev; congr; exact BitVec.eq_of_toNat_eq heq
       omega
-    obtain ⟨pr, hpin, hok⟩ := bind_eq_ok hok
-    cases pr with
-    | Err _ => exact (ok_err_ne_ok hok).elim
-    | Ok u =>
-      cases u
-      have hall_pinned : AllStrictlyPinned pins.val members.val :=
-        all_members_strictly_pinned_sound pins members hp_len hm_len hpin
+    dsimp only at hok
+    split at hok; · exact (ok_err_ne_ok hok).elim
+    next hfloor_ok =>
+      simp only [Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq, not_or] at hfloor_ok
+      have hmin_ge : 1 ≤ min_retained_epoch.val := by
+        have hne0 : min_retained_epoch.val ≠ 0 := by
+          intro h0; apply hfloor_ok.1
+          cases min_retained_epoch; congr; exact BitVec.eq_of_toNat_eq h0
+        omega
+      have hmin_le : min_retained_epoch.val ≤ (Pion.U64.add key_epoch 1#u64).val :=
+        Nat.le_of_not_lt hfloor_ok.2
       obtain ⟨n, hn, hlen_eq⟩ := arr_len_eq members hm_len
       rw [hlen_eq, b_ok] at hok
       have h0v : (0#i32 : I32).val = 0 := by simp
@@ -1180,156 +1339,167 @@ theorem batch_rekey_master_safety
       by_cases hsl0 : (sl == 0#i32) = true
       · rw [ite_eq_left hsl0] at hok; exact (ok_err_ne_ok hok).elim
       rw [ite_eq_right hsl0] at hok
-      by_cases haf_f : (!af) = true
-      · rw [ite_eq_left haf_f] at hok; exact (ok_err_ne_ok hok).elim
-      rw [ite_eq_right haf_f] at hok
-      have haf_eq : af = true := by
-        cases haf : af
-        · rw [haf] at haf_f; exact absurd rfl haf_f
-        · rfl
-      obtain ⟨el, hel, hel_eq⟩ := arr_len_eq extra_removals her_len
-      rw [hel_eq, b_ok] at hok
-      by_cases hextra_err : (if decide (el > 0#i32) then
-          Rt.eq ar .Member || (Rt.eq ar .Admin && exo)
-        else false) = true
-      · rw [ite_eq_left hextra_err] at hok; exact (ok_err_ne_ok hok).elim
-      rw [ite_eq_right hextra_err] at hok
-      by_cases htier_err : (if decide (so > 0#i32) then
-          Rt.eq ar .Member || has_promote
-        else
-          (decide (sa > 0#i32) && Rt.eq ar .Member) || !has_promote) = true
-      · rw [ite_eq_left htier_err] at hok; exact (ok_err_ne_ok hok).elim
-      rw [ite_eq_right htier_err, b_ok] at hok
-      have hinit1 : BatchLoop1Inv surv.val has_promote promote_owner_sub
-          (surv.val.take (0#i32 : I32).val.toNat) (Pion.Array.ofList [] : Pion.Array KernelMember).val false 0#i32 := by
-        simp [BatchLoop1Inv, Pion.Array.ofList]
-      obtain ⟨fm, pf, fo, hl1, hinv1⟩ :=
-        batch_rekey_loop1_spec sl surv has_promote promote_owner_sub hsl hsurv_len
-          surv.val.length (Pion.Array.ofList []) false 0#i32 0#i32 (by omega) (by omega) (by omega) hinit1
-      rw [hl1, b_ok4] at hok
-      by_cases hpromo_err : (has_promote && !pf) = true
-      · rw [ite_eq_left hpromo_err] at hok; exact (ok_err_ne_ok hok).elim
-      rw [ite_eq_right hpromo_err] at hok
-      by_cases hfo0 : (fo == 0#i32) = true
-      · rw [ite_eq_left hfo0] at hok; exact (ok_err_ne_ok hok).elim
-      rw [ite_eq_right hfo0] at hok
-      have hfm_len : fm.val.length ≤ 2147483647 := by
-        rw [hinv1.1, List.length_map]; exact hsurv_len
-      obtain ⟨ekn, hekn, hekn_eq⟩ := arr_len_eq epoch_keys hek_len
-      rw [hekn_eq, b_ok] at hok
-      obtain ⟨nk1, hl2, h2_in, _, h2_keep⟩ :=
-        batch_rekey_loop2_spec ekn epoch_keys key_epoch fm hekn hek_len hfm_len
-          epoch_keys.val.length (Pion.Array.ofList []) 0#i32 (by omega) (by omega) (by omega)
-      rw [hl2, b_ok2] at hok
-      obtain ⟨fnl, hfnl, hfnl_eq⟩ := arr_len_eq fm hfm_len
-      rw [hfnl_eq, b_ok] at hok
-      rw [batch_rekey_loop3_eq fnl fm (Pion.U64.add key_epoch 1#u64) hfnl hfm_len
-        fm.val.length nk1 0#i32 (by omega) (by omega) (by omega), b_ok2] at hok
-      have hEq := ok_ok_inj hok
-      injection hEq with hplan hpair
-      injection hpair with hfm_eq hnk_eq
-      subst hplan; subst hfm_eq; subst hnk_eq
-      have hdrop0_fm : fm.val.drop (0#i32 : I32).val.toNat = fm.val := by simp
-      have hdrop0_ek : epoch_keys.val.drop (0#i32 : I32).val.toNat = epoch_keys.val := by simp
-      rw [hdrop0_fm]
-      rw [hdrop0_ek] at h2_in h2_keep
-      -- Every member of `fm.val` corresponds to a survivor in `surv.val` with the same `sub`
-      have hfm_sub_surv : ∀ s ∈ fm.val, ∃ m ∈ members.val, m.sub = s.sub ∧
-          m.sub ∉ pending_removals.val ∧ m.sub ∉ extra_removals.val := by
-        intro s hs
-        rw [hinv1.1] at hs
-        obtain ⟨orig, horig, rfl⟩ := List.mem_map.1 hs
-        have horig_sub : (if has_promote && Rt.eq orig.sub promote_owner_sub then
-            Pt.droppass_profile4.KernelMember.mk orig.sub .Owner orig.enc_pk_hash orig.sign_pk_hash orig.recovery_sign_pk_hash
-            else orig).sub = orig.sub := by
-          cases (has_promote && Rt.eq orig.sub promote_owner_sub) <;> rfl
-        rw [hinv0.1] at horig
-        obtain ⟨hm_mem, hfilt⟩ := List.mem_filter.1 horig
-        simp only [Bool.not_eq_true', Bool.or_eq_false_iff, List.any_eq_false, rt_eq_true_iff] at hfilt
-        refine ⟨orig, hm_mem, horig_sub.symm, ?_, ?_⟩
-        · intro hp; exact hfilt.1 orig.sub hp rfl
-        · intro he; exact hfilt.2 orig.sub he rfl
-      -- Every key in next_keys belongs to some `s ∈ fm.val`
-      have hnk_in_fm : ∀ wk ∈ nk1.val ++ fm.val.map (fun m => Pt.droppass_profile4.KernelEpochKeyRef.mk m.sub (Pion.U64.add key_epoch 1#u64)),
-          ∃ s ∈ fm.val, s.sub = wk.sub := by
-        intro wk hwk
-        rcases List.mem_append.1 hwk with h1 | h2
-        · rcases h2_in wk h1 with hnil | ⟨_, _, hs⟩
-          · simp [Pion.Array.ofList] at hnil
-          · exact hs
-        · obtain ⟨s, hs, rfl⟩ := List.mem_map.1 h2
-          exact ⟨s, hs, rfl⟩
-      -- Owner exists in `fm.val` because `fo != 0`
-      have hhas_ow : ∃ o ∈ fm.val, o.role = .Owner := by
-        have hfo_ne0 : fo.val ≠ 0 := by
-          intro h0; apply hfo0
-          simp only [beq_iff_eq]
-          cases fo; congr; exact BitVec.eq_of_toInt_eq h0
-        have hcnt_pos : 0 < fm.val.countP (fun m => Rt.eq m.role .Owner) := by
-          have := hinv1.2.2; omega
-        obtain ⟨o, ho, hor⟩ := List.countP_pos_iff.1 hcnt_pos
-        exact ⟨o, ho, (rt_eq_true_iff _ _).1 hor⟩
-      refine ⟨u64_add_val key_epoch 1#u64 hke_lt, u64_add_val manifest_rev 1#u64 hmr_lt, rfl,
-        hhas_ow, ?_, ?_, ?_, ?_, ?_⟩
-      · -- Zero leakage to removed members
-        intro wk hwk
-        obtain ⟨s, hs, hsub⟩ := hnk_in_fm wk hwk
-        obtain ⟨m, _, hms, hnp, hne⟩ := hfm_sub_surv s hs
-        rw [← hsub, ← hms]; exact ⟨hnp, hne⟩
-      · -- Zero leakage to unpinned unknown members
-        intro wk hwk
-        obtain ⟨s, hs, hsub⟩ := hnk_in_fm wk hwk
-        obtain ⟨m, hm_mem, hms, _, _⟩ := hfm_sub_surv s hs
-        obtain ⟨pin, hp_mem, hp_sub, _⟩ := hall_pinned m hm_mem
-        exact ⟨pin, hp_mem, hp_sub.trans (hms.trans hsub)⟩
-      · -- Every survivor receives new epoch key
-        intro s hs
-        exact List.mem_append_right _ (List.mem_map.2 ⟨s, hs, rfl⟩)
-      · -- Historical readability preserved for survivors
-        intro wk hwk hep hs
-        exact List.mem_append_left _ (h2_keep wk hwk hep hs)
-      · -- Role guards for extra_removals
-        intro hex_ne
-        have hel_pos : el > 0#i32 := by
-          show (0#i32 : I32).val < el.val
-          have hne0 : extra_removals.val.length ≠ 0 := fun h => hex_ne (List.eq_nil_of_length_eq_zero h)
-          omega
-        have hdec_pos : decide (el > 0#i32) = true := by simp [hel_pos]
-        rw [ite_eq_left hdec_pos] at hextra_err
-        simp only [Bool.or_eq_true, Bool.and_eq_true, not_or, not_and] at hextra_err
-        obtain ⟨a, ha_surv, ha_sub, ha_role⟩ := hinv0.2.2.2.2.2.2 haf_eq
-        rw [hinv0.1] at ha_surv
-        have ha_mem : a ∈ members.val := (List.mem_filter.1 ha_surv).1
-        refine ⟨a, ha_mem, ha_sub, ?_, ?_⟩
-        · intro hmem
-          rw [hmem] at ha_role
-          exact hextra_err.1 ((rt_eq_true_iff _ _).2 ha_role.symm)
-        · intro hadm m hm_m hm_ex hm_ow
-          rw [hadm] at ha_role
-          have hexo_true : exo = true := hinv0.2.2.1.2 ⟨m, hm_m, hm_ex, hm_ow⟩
-          exact hextra_err.2 ((rt_eq_true_iff _ _).2 ha_role.symm) hexo_true
+      obtain ⟨pr, hpin, hok⟩ := bind_eq_ok hok
+      cases pr with
+      | Err _ => exact (ok_err_ne_ok hok).elim
+      | Ok u =>
+        cases u
+        have hall_pinned_surv : AllStrictlyPinned pins.val surv.val :=
+          all_members_strictly_pinned_sound pins surv hp_len hsurv_len hpin
+        by_cases haf_f : (!af) = true
+        · rw [ite_eq_left haf_f] at hok; exact (ok_err_ne_ok hok).elim
+        rw [ite_eq_right haf_f] at hok
+        have haf_eq : af = true := by
+          cases haf : af
+          · rw [haf] at haf_f; exact absurd rfl haf_f
+          · rfl
+        obtain ⟨el, hel, hel_eq⟩ := arr_len_eq extra_removals her_len
+        rw [hel_eq, b_ok] at hok
+        by_cases hextra_err : (if decide (el > 0#i32) then
+            Rt.eq ar .Member || (Rt.eq ar .Admin && exo)
+          else false) = true
+        · rw [ite_eq_left hextra_err] at hok; exact (ok_err_ne_ok hok).elim
+        rw [ite_eq_right hextra_err] at hok
+        by_cases htier_err : (if decide (so > 0#i32) then
+            Rt.eq ar .Member || has_promote
+          else
+            (decide (sa > 0#i32) && Rt.eq ar .Member) || !has_promote) = true
+        · rw [ite_eq_left htier_err] at hok; exact (ok_err_ne_ok hok).elim
+        rw [ite_eq_right htier_err, b_ok] at hok
+        have hinit1 : BatchLoop1Inv surv.val has_promote promote_owner_sub
+            (surv.val.take (0#i32 : I32).val.toNat) (Pion.Array.ofList [] : Pion.Array KernelMember).val false 0#i32 := by
+          simp [BatchLoop1Inv, Pion.Array.ofList]
+        obtain ⟨fm, pf, fo, hl1, hinv1⟩ :=
+          batch_rekey_loop1_spec sl surv has_promote promote_owner_sub hsl hsurv_len
+            surv.val.length (Pion.Array.ofList []) false 0#i32 0#i32 (by omega) (by omega) (by omega) hinit1
+        rw [hl1, b_ok4] at hok
+        by_cases hpromo_err : (has_promote && !pf) = true
+        · rw [ite_eq_left hpromo_err] at hok; exact (ok_err_ne_ok hok).elim
+        rw [ite_eq_right hpromo_err] at hok
+        by_cases hfo0 : (fo == 0#i32) = true
+        · rw [ite_eq_left hfo0] at hok; exact (ok_err_ne_ok hok).elim
+        rw [ite_eq_right hfo0] at hok
+        have hfm_len : fm.val.length ≤ 2147483647 := by
+          rw [hinv1.1, List.length_map]; exact hsurv_len
+        obtain ⟨ekn, hekn, hekn_eq⟩ := arr_len_eq epoch_keys hek_len
+        rw [hekn_eq, b_ok] at hok
+        obtain ⟨nk1, hl2, h2_in, _, h2_keep⟩ :=
+          batch_rekey_loop2_spec ekn epoch_keys min_retained_epoch key_epoch fm hekn hek_len hfm_len
+            epoch_keys.val.length (Pion.Array.ofList []) 0#i32 (by omega) (by omega) (by omega)
+        rw [hl2, b_ok2] at hok
+        obtain ⟨fnl, hfnl, hfnl_eq⟩ := arr_len_eq fm hfm_len
+        rw [hfnl_eq, b_ok] at hok
+        rw [batch_rekey_loop3_eq fnl fm (Pion.U64.add key_epoch 1#u64) hfnl hfm_len
+          fm.val.length nk1 0#i32 (by omega) (by omega) (by omega), b_ok2] at hok
+        have hEq := ok_ok_inj hok
+        injection hEq with hplan hpair
+        injection hpair with hfm_eq hnk_eq
+        subst hplan; subst hfm_eq; subst hnk_eq
+        have hdrop0_fm : fm.val.drop (0#i32 : I32).val.toNat = fm.val := by simp
+        have hdrop0_ek : epoch_keys.val.drop (0#i32 : I32).val.toNat = epoch_keys.val := by simp
+        rw [hdrop0_fm]
+        rw [hdrop0_ek] at h2_in h2_keep
+        have hne_val : (Pion.U64.add key_epoch 1#u64).val = key_epoch.val + 1 := u64_add_val key_epoch 1#u64 hke_lt
+        have hfm_sub_surv : ∀ s ∈ fm.val, ∃ orig ∈ surv.val, orig.sub = s.sub ∧
+            orig.sub ∉ pending_removals.val ∧ orig.sub ∉ extra_removals.val := by
+          intro s hs
+          rw [hinv1.1] at hs
+          obtain ⟨orig, horig, rfl⟩ := List.mem_map.1 hs
+          have horig_sub : (if has_promote && Rt.eq orig.sub promote_owner_sub then
+              Pt.droppass_profile4.KernelMember.mk orig.sub .Owner orig.enc_pk_hash orig.sign_pk_hash orig.recovery_sign_pk_hash orig.key_version
+              else orig).sub = orig.sub := by
+            cases (has_promote && Rt.eq orig.sub promote_owner_sub) <;> rfl
+          have horig' := horig
+          rw [hinv0.1] at horig'
+          obtain ⟨_, hfilt⟩ := List.mem_filter.1 horig'
+          simp only [Bool.not_eq_true', Bool.or_eq_false_iff, List.any_eq_false, rt_eq_true_iff] at hfilt
+          refine ⟨orig, horig, horig_sub.symm, ?_, ?_⟩
+          · intro hp; exact hfilt.1 orig.sub hp rfl
+          · intro he; exact hfilt.2 orig.sub he rfl
+        have hnk_in_fm : ∀ wk ∈ nk1.val ++ fm.val.map (fun m => Pt.droppass_profile4.KernelEpochKeyRef.mk m.sub (Pion.U64.add key_epoch 1#u64) (Str.lit "")),
+            ∃ s ∈ fm.val, s.sub = wk.sub := by
+          intro wk hwk
+          rcases List.mem_append.1 hwk with h1 | h2
+          · rcases h2_in wk h1 with hnil | ⟨_, _, _, hs⟩
+            · simp [Pion.Array.ofList] at hnil
+            · exact hs
+          · obtain ⟨s, hs, rfl⟩ := List.mem_map.1 h2
+            exact ⟨s, hs, rfl⟩
+        have hhas_ow : ∃ o ∈ fm.val, o.role = .Owner := by
+          have hfo_ne0 : fo.val ≠ 0 := by
+            intro h0; apply hfo0
+            simp only [beq_iff_eq]
+            cases fo; congr; exact BitVec.eq_of_toInt_eq h0
+          have hcnt_pos : 0 < fm.val.countP (fun m => Rt.eq m.role .Owner) := by
+            have := hinv1.2.2; omega
+          obtain ⟨o, ho, hor⟩ := List.countP_pos_iff.1 hcnt_pos
+          exact ⟨o, ho, (rt_eq_true_iff _ _).1 hor⟩
+        refine ⟨hne_val, u64_add_val manifest_rev 1#u64 hmr_lt, rfl,
+          hhas_ow, ?_, ?_, ?_, ?_, ⟨hmin_ge, hmin_le, ?_⟩, ?_⟩
+        · intro wk hwk
+          obtain ⟨s, hs, hsub⟩ := hnk_in_fm wk hwk
+          obtain ⟨orig, _, hms, hnp, hne⟩ := hfm_sub_surv s hs
+          rw [← hsub, ← hms]; exact ⟨hnp, hne⟩
+        · intro wk hwk
+          obtain ⟨s, hs, hsub⟩ := hnk_in_fm wk hwk
+          obtain ⟨orig, horig_s, hms, _, _⟩ := hfm_sub_surv s hs
+          obtain ⟨pin, hp_mem, hp_sub, _⟩ := hall_pinned_surv orig horig_s
+          exact ⟨pin, hp_mem, hp_sub.trans (hms.trans hsub)⟩
+        · intro s hs
+          exact List.mem_append_right _ (List.mem_map.2 ⟨s, hs, rfl⟩)
+        · intro wk hwk hge hle hs
+          exact List.mem_append_left _ (h2_keep wk hwk hge hle hs)
+        · intro wk hwk
+          rcases List.mem_append.1 hwk with h1 | h2
+          · rcases h2_in wk h1 with hnil | ⟨_, hge, hle, _⟩
+            · simp [Pion.Array.ofList] at hnil
+            · exact ⟨hge, by rw [hne_val]; omega⟩
+          · obtain ⟨_, _, rfl⟩ := List.mem_map.1 h2
+            exact ⟨hmin_le, le_refl _⟩
+        · intro hex_ne
+          have hel_pos : el > 0#i32 := by
+            show (0#i32 : I32).val < el.val
+            have hne0 : extra_removals.val.length ≠ 0 := fun h => hex_ne (List.eq_nil_of_length_eq_zero h)
+            omega
+          have hdec_pos : decide (el > 0#i32) = true := by simp [hel_pos]
+          rw [ite_eq_left hdec_pos] at hextra_err
+          simp only [Bool.or_eq_true, Bool.and_eq_true, not_or, not_and] at hextra_err
+          obtain ⟨a, ha_surv, ha_sub, ha_role⟩ := hinv0.2.2.2.2.2.2 haf_eq
+          rw [hinv0.1] at ha_surv
+          have ha_mem : a ∈ members.val := (List.mem_filter.1 ha_surv).1
+          refine ⟨a, ha_mem, ha_sub, ?_, ?_⟩
+          · intro hmem
+            rw [hmem] at ha_role
+            exact hextra_err.1 ((rt_eq_true_iff _ _).2 ha_role.symm)
+          · intro hadm m hm_m hm_ex hm_ow
+            rw [hadm] at ha_role
+            have hexo_true : exo = true := hinv0.2.2.1.2 ⟨m, hm_m, hm_ex, hm_ow⟩
+            exact hextra_err.2 ((rt_eq_true_iff _ _).2 ha_role.symm) hexo_true
 
 -- ============================================================================
 -- MASTER LIVENESS THEOREM: SUCCESSION EXISTS UNDER 1..N `pending_removals`
--- (PRECONDITION: ALL MEMBERS—INCLUDING REMOVED ONES—MATCH `pins`,
---  AND AT LEAST ONE PINNED SURVIVOR REMAINS; MANIFEST SIZE LIMITS ARE EXTERNAL)
+-- (PRECONDITION: ONLY *SURVIVING* MEMBERS MUST MATCH `pins` — A DEPARTED
+--  MEMBER'S DRIFTED OR MISSING PIN CANNOT BLOCK REMOVAL!)
 -- ============================================================================
 
 theorem batch_rekey_liveness_no_permanent_freeze
-    (key_epoch manifest_rev : U64)
+    (key_epoch manifest_rev min_retained_epoch : U64)
     (members : Pion.Array KernelMember)
     (pending_removals : Pion.Array Str)
     (pins : Pion.Array PinnedMemberKey)
     (epoch_keys : Pion.Array KernelEpochKeyRef)
     (hke_lt : key_epoch.val + 1 < 2 ^ 64)
     (hmr_lt : manifest_rev.val + 1 < 2 ^ 64)
+    (hmin_ge : 1 ≤ min_retained_epoch.val)
+    (hmin_le : min_retained_epoch.val ≤ key_epoch.val + 1)
     (hm_len : members.val.length ≤ 2147483647)
     (hpr_len : pending_removals.val.length ≤ 2147483647)
     (hp_len : pins.val.length ≤ 2147483647)
     (hek_len : epoch_keys.val.length ≤ 2147483647)
     (hu : UniqueMemberSubs members.val)
     (hup : UniquePinSubs pins.val)
-    (hall_pinned : AllStrictlyPinned pins.val members.val)
+    (hall_pinned_survivors :
+      AllStrictlyPinned pins.val (members.val.filter (fun m => !(pending_removals.val.any (fun s => Rt.eq s m.sub)))))
     -- At least 1 member departed (1..N members in pending_removals, possibly ALL Owners & ALL Admins)
     (hdeparted : ∃ r ∈ members.val, r.sub ∈ pending_removals.val)
     -- At least 1 member survives
@@ -1337,7 +1507,7 @@ theorem batch_rekey_liveness_no_permanent_freeze
     ∃ (actor_sub : Str) (has_promote : Bool) (promote_owner_sub : Str)
       (plan : KernelBatchRekeyPlan) (final_members : Pion.Array KernelMember)
       (next_keys : Pion.Array KernelEpochKeyRef),
-      p4k_batch_remove_and_rekey key_epoch manifest_rev members pending_removals
+      p4k_batch_remove_and_rekey key_epoch manifest_rev min_retained_epoch members pending_removals
         (Pion.Array.ofList []) pins epoch_keys actor_sub has_promote promote_owner_sub =
         ok (.Ok (plan, final_members, next_keys)) ∧
       plan.rekey_pending = false ∧
@@ -1345,7 +1515,8 @@ theorem batch_rekey_liveness_no_permanent_freeze
       (∃ o ∈ final_members.val, o.role = .Owner) := by
   let extra : Pion.Array Str := Pion.Array.ofList []
   let filt := members.val.filter (fun m => !(pending_removals.val.any (fun s => Rt.eq s m.sub) || extra.val.any (fun s => Rt.eq s m.sub)))
-  -- Show any member not in pending_removals is in `filt`
+  have hfilt_eq_surv : filt = members.val.filter (fun m => !(pending_removals.val.any (fun s => Rt.eq s m.sub))) := by
+    simp [filt, extra, Pion.Array.ofList]
   have hmem_filt : ∀ m, m ∈ filt ↔ m ∈ members.val ∧ m.sub ∉ pending_removals.val := by
     intro m
     simp only [filt, extra, Pion.Array.ofList, List.mem_filter, List.any_nil, Bool.or_false,
@@ -1353,10 +1524,6 @@ theorem batch_rekey_liveness_no_permanent_freeze
     constructor
     · rintro ⟨hm, hnp⟩; exact ⟨hm, fun h => hnp m.sub h rfl⟩
     · rintro ⟨hm, hnp⟩; exact ⟨hm, fun s hs he => hnp (he ▸ hs)⟩
-  -- Pick the tiered succession witness `(actor, has_promote, promo_sub)`!
-  -- Tier 1: surviving Owner -> acts without promotion
-  -- Tier 2: no surviving Owner, surviving Admin -> Admin acts & promotes self to Owner
-  -- Tier 3: no surviving Owner & no surviving Admin -> surviving Member acts & promotes self to Owner
   have hwitness : ∃ (actor : KernelMember) (has_promote : Bool) (promo_sub : Str),
       actor ∈ filt ∧
       ((∃ o ∈ filt, o.role = .Owner) → actor.role = .Owner ∧ has_promote = false) ∧
@@ -1377,14 +1544,19 @@ theorem batch_rekey_liveness_no_permanent_freeze
         exact ⟨s, true, s.sub, hsf, fun h => absurd h ho,
           fun _ h => absurd h ha, fun _ _ => ⟨rfl, rfl⟩⟩
   obtain ⟨actor, has_promote, promo_sub, hact_filt, htier1, htier2, htier3⟩ := hwitness
-  -- Now evaluate `p4k_batch_remove_and_rekey` step-by-step on this exact witness!
   have hke_ne : (key_epoch == 18446744073709551615#u64) = false := by
     simp only [beq_eq_false_iff_ne]
     intro heq; rw [heq] at hke_lt; simp at hke_lt
   have hmr_ne : (manifest_rev == 18446744073709551615#u64) = false := by
     simp only [beq_eq_false_iff_ne]
     intro heq; rw [heq] at hmr_lt; simp at hmr_lt
-  have hpin_ok := all_members_strictly_pinned_complete pins members hp_len hm_len hup hall_pinned
+  have hne_val : (Pion.U64.add key_epoch 1#u64).val = key_epoch.val + 1 := u64_add_val key_epoch 1#u64 hke_lt
+  have hfloor_false : ((min_retained_epoch == 0#u64) || decide (min_retained_epoch > Pion.U64.add key_epoch 1#u64)) = false := by
+    have h0 : (min_retained_epoch == 0#u64) = false := by
+      simp only [beq_eq_false_iff_ne]; intro heq; rw [heq] at hmin_ge; simp at hmin_ge
+    have hgt : decide (min_retained_epoch > Pion.U64.add key_epoch 1#u64) = false := by
+      apply decide_eq_false; show ¬ ((Pion.U64.add key_epoch 1#u64).val < min_retained_epoch.val); omega
+    rw [h0, hgt, Bool.or_self]
   obtain ⟨n, hn, hlen_eq⟩ := arr_len_eq members hm_len
   have h0v : (0#i32 : I32).val = 0 := by simp
   have hinit0 : BatchLoop0Inv members.val pending_removals.val extra.val actor.sub
@@ -1401,12 +1573,13 @@ theorem batch_rekey_liveness_no_permanent_freeze
     rw [hsurv_eq]; exact (List.length_filter_le _ _).trans hm_len
   have hsurv_ne0 : surv.val.length ≠ 0 := by
     intro h0; rw [hsurv_eq] at h0; rw [List.eq_nil_of_length_eq_zero h0] at hact_filt; cases hact_filt
+  have hpin_ok := all_members_strictly_pinned_complete pins surv hp_len hsurv_len hup
+    (by rw [hsurv_eq, hfilt_eq_surv]; exact hall_pinned_survivors)
   obtain ⟨sl, hsl, hsl_eq⟩ := arr_len_eq surv hsurv_len
   have hsl_ne0 : (sl == 0#i32) = false := by
     simp only [beq_eq_false_iff_ne]
     intro heq; rw [heq] at hsl; simp at hsl; exact hsurv_ne0 (by omega)
   have haf_true : af = true := hinv0.2.2.2.2.2.1.2 ⟨actor, hsurv_eq ▸ hact_filt, rfl⟩
-  -- Since `UniqueMemberSubs members.val`, `ar = actor.role`
   have har_eq : ar = actor.role := by
     obtain ⟨m, hm_surv, hm_sub, hm_role⟩ := hinv0.2.2.2.2.2.2 haf_true
     rw [hsurv_eq] at hm_surv
@@ -1422,7 +1595,6 @@ theorem batch_rekey_liveness_no_permanent_freeze
     subst hz0; exact hzeq
   have hextra_gt_f : decide ((0#i32 : I32) > 0#i32) = false := by
     apply decide_eq_false; intro h; have : (0#i32 : I32).val < (0#i32 : I32).val := h; omega
-  -- Verify tier_err is false!
   have htier_false : (if decide (so > 0#i32) then
       Rt.eq ar .Member || has_promote
     else
@@ -1466,7 +1638,6 @@ theorem batch_rekey_liveness_no_permanent_freeze
           have := hinv0.2.2.2.2.1; omega
         have ⟨hhp_t, _⟩ := htier3 hno_ow hno_adm
         rw [hsa_dec, hhp_t]; rfl
-  -- Now run Loop 1, Loop 2, Loop 3
   obtain ⟨sn, hsn, hsn_eq⟩ := arr_len_eq surv hsurv_len
   have hinit1 : BatchLoop1Inv surv.val has_promote promo_sub
       (surv.val.take (0#i32 : I32).val.toNat) (Pion.Array.ofList [] : Pion.Array KernelMember).val false 0#i32 := by
@@ -1474,7 +1645,6 @@ theorem batch_rekey_liveness_no_permanent_freeze
   obtain ⟨fm, pf, fo, hl1, hinv1⟩ :=
     batch_rekey_loop1_spec sn surv has_promote promo_sub hsn hsurv_len
       surv.val.length (Pion.Array.ofList []) false 0#i32 0#i32 (by omega) (by omega) (by omega) hinit1
-  -- Show `has_promote && !pf = false` and `fo != 0`
   have hpromo_ok : (has_promote && !pf) = false := by
     cases hhp : has_promote
     · rfl
@@ -1499,7 +1669,7 @@ theorem batch_rekey_liveness_no_permanent_freeze
         by_cases ha : ∃ a ∈ filt, a.role = .Admin
         · exact (htier2 ho ha).2
         · exact htier3 ho ha
-      let promoted := Pt.droppass_profile4.KernelMember.mk actor.sub .Owner actor.enc_pk_hash actor.sign_pk_hash actor.recovery_sign_pk_hash
+      let promoted := Pt.droppass_profile4.KernelMember.mk actor.sub .Owner actor.enc_pk_hash actor.sign_pk_hash actor.recovery_sign_pk_hash actor.key_version
       refine ⟨promoted, ?_, rfl⟩
       rw [hinv1.1]
       exact List.mem_map.2 ⟨actor, hsurv_eq ▸ hact_filt, by simp [hhp_t, hps_eq, rt_eq_self, promoted]⟩
@@ -1515,7 +1685,7 @@ theorem batch_rekey_liveness_no_permanent_freeze
     rw [hinv1.1, List.length_map]; exact hsurv_len
   obtain ⟨ekn, hekn, hekn_eq⟩ := arr_len_eq epoch_keys hek_len
   obtain ⟨nk1, hl2, _, _, _⟩ :=
-    batch_rekey_loop2_spec ekn epoch_keys key_epoch fm hekn hek_len hfm_len
+    batch_rekey_loop2_spec ekn epoch_keys min_retained_epoch key_epoch fm hekn hek_len hfm_len
       epoch_keys.val.length (Pion.Array.ofList []) 0#i32 (by omega) (by omega) (by omega)
   obtain ⟨fnl, hfnl, hfnl_eq⟩ := arr_len_eq fm hfm_len
   have hl3 := batch_rekey_loop3_eq fnl fm (Pion.U64.add key_epoch 1#u64) hfnl hfm_len
@@ -1523,13 +1693,16 @@ theorem batch_rekey_liveness_no_permanent_freeze
   refine ⟨actor.sub, has_promote, promo_sub,
     Pt.droppass_profile4.KernelBatchRekeyPlan.mk (Pion.U64.add key_epoch 1#u64) (Pion.U64.add manifest_rev 1#u64) false,
     fm,
-    ⟨nk1.val ++ (fm.val.drop (0#i32 : I32).val.toNat).map (fun m => Pt.droppass_profile4.KernelEpochKeyRef.mk m.sub (Pion.U64.add key_epoch 1#u64))⟩,
-    ?_, rfl, u64_add_val key_epoch 1#u64 hke_lt, hhas_fm_owner⟩
+    ⟨nk1.val ++ (fm.val.drop (0#i32 : I32).val.toNat).map (fun m => Pt.droppass_profile4.KernelEpochKeyRef.mk m.sub (Pion.U64.add key_epoch 1#u64) (Str.lit ""))⟩,
+    ?_, rfl, hne_val, hhas_fm_owner⟩
   unfold p4k_batch_remove_and_rekey
   rw [hke_ne, hmr_ne, Bool.or_self, ite_eq_right Bool.false_ne_true]
-  rw [hpin_ok, b_ok, hlen_eq, b_ok, hl0, b_ok8]
+  dsimp only
+  rw [hfloor_false, ite_eq_right Bool.false_ne_true]
+  rw [hlen_eq, b_ok, hl0, b_ok8]
   rw [hrem_true, Bool.not_true, ite_eq_right Bool.false_ne_true]
   rw [hsl_eq, b_ok, hsl_ne0, ite_eq_right Bool.false_ne_true]
+  rw [hpin_ok, b_ok]
   rw [haf_true, Bool.not_true, ite_eq_right Bool.false_ne_true]
   rw [hextra_len, b_ok]; dsimp only; rw [hextra_gt_f, ite_eq_right Bool.false_ne_true, ite_eq_right Bool.false_ne_true]
   rw [htier_false, ite_eq_right Bool.false_ne_true]
@@ -1541,39 +1714,59 @@ theorem batch_rekey_liveness_no_permanent_freeze
   rw [hfnl_eq, b_ok, hl3, b_ok2]
 
 -- ============================================================================
--- 5. PLAIN-MEMBER SELF-ROTATION `only_self_keys_changed`
+-- 5. PLAIN-MEMBER SELF-ROTATION `only_self_keys_changed` (+ EPOCH KEYS & KEY_VERSION)
 -- ============================================================================
 
-def OnlySelfKeysChanged (prev_members next_members : List KernelMember) (actor_sub : Str) : Prop :=
+def OnlySelfKeysChanged (prev_members next_members : List KernelMember)
+    (next_epoch : U64) (next_epoch_keys : List KernelEpochKeyRef) (actor_sub : Str) : Prop :=
   next_members.length = prev_members.length ∧
   (∀ pm ∈ prev_members, ∃ nm ∈ next_members,
     nm.sub = pm.sub ∧ nm.role = pm.role ∧
+    (pm.sub = actor_sub → pm.key_version.val < nm.key_version.val) ∧
     (pm.sub ≠ actor_sub →
       nm.enc_pk_hash = pm.enc_pk_hash ∧
       nm.sign_pk_hash = pm.sign_pk_hash ∧
-      nm.recovery_sign_pk_hash = pm.recovery_sign_pk_hash)) ∧
+      nm.recovery_sign_pk_hash = pm.recovery_sign_pk_hash ∧
+      nm.key_version = pm.key_version) ∧
+    (∃ ek ∈ next_epoch_keys, ek.sub = nm.sub ∧ ek.epoch = next_epoch)) ∧
   (∀ nm ∈ next_members, ∃ pm ∈ prev_members, pm.sub = nm.sub)
 
+def OnlySelfEpochKeysChanged (prev_epoch next_epoch min_retained_epoch : U64)
+    (prev_epoch_keys next_epoch_keys : List KernelEpochKeyRef)
+    (next_members : List KernelMember) (actor_sub : Str) : Prop :=
+  (∀ pek ∈ prev_epoch_keys,
+    pek.sub ≠ actor_sub → min_retained_epoch.val ≤ pek.epoch.val → pek.epoch.val ≤ prev_epoch.val →
+    pek ∈ next_epoch_keys) ∧
+  (∀ nek ∈ next_epoch_keys,
+    min_retained_epoch.val ≤ nek.epoch.val ∧ nek.epoch.val ≤ next_epoch.val ∧
+    (∃ nm ∈ next_members, nm.sub = nek.sub) ∧
+    (nek.sub ≠ actor_sub → nek.epoch.val ≤ prev_epoch.val → nek ∈ prev_epoch_keys))
+
 theorem self_rotation_loop0_sound
-    (pn : I32) (prev_members next_members : Pion.Array KernelMember) (actor_sub : Str)
+    (pn : I32) (next_epoch : U64) (prev_members next_members : Pion.Array KernelMember)
+    (next_epoch_keys : Pion.Array KernelEpochKeyRef) (actor_sub : Str)
     (hpn : pn.val = prev_members.val.length)
     (hp_len : prev_members.val.length ≤ 2147483647)
-    (hn_len : next_members.val.length ≤ 2147483647) :
+    (hn_len : next_members.val.length ≤ 2147483647)
+    (hnek_len : next_epoch_keys.val.length ≤ 2147483647) :
     ∀ (k : Nat) (i : I32), 0 ≤ i.val → i.val ≤ pn.val → pn.val - i.val = k →
-      (p4k_verify_self_rotation_loop0 pn prev_members next_members actor_sub i ≠ ok (.inl (.Ok ()))) ∧
-      (∀ res, p4k_verify_self_rotation_loop0 pn prev_members next_members actor_sub i = ok (.inr res) →
+      (p4k_verify_self_rotation_loop0 pn next_epoch prev_members next_members next_epoch_keys actor_sub i ≠ ok (.inl (.Ok ()))) ∧
+      (∀ res, p4k_verify_self_rotation_loop0 pn next_epoch prev_members next_members next_epoch_keys actor_sub i = ok (.inr res) →
         ∀ j, i.val.toNat ≤ j → (hj : j < prev_members.val.length) →
           let pm := prev_members.val[j]'hj
           ∃ nm ∈ next_members.val, nm.sub = pm.sub ∧ nm.role = pm.role ∧
+            (pm.sub = actor_sub → pm.key_version.val < nm.key_version.val) ∧
             (pm.sub ≠ actor_sub →
               nm.enc_pk_hash = pm.enc_pk_hash ∧
               nm.sign_pk_hash = pm.sign_pk_hash ∧
-              nm.recovery_sign_pk_hash = pm.recovery_sign_pk_hash)) := by
+              nm.recovery_sign_pk_hash = pm.recovery_sign_pk_hash ∧
+              nm.key_version = pm.key_version) ∧
+            (∃ ek ∈ next_epoch_keys.val, ek.sub = nm.sub ∧ ek.epoch = next_epoch)) := by
   intro k
   induction k with
   | zero =>
     intro i hi0 hle hk
-    have hb : p4k_verify_self_rotation_loop0.body pn prev_members next_members actor_sub i = ok (.done (.inr i)) := by
+    have hb : p4k_verify_self_rotation_loop0.body pn next_epoch prev_members next_members next_epoch_keys actor_sub i = ok (.done (.inr i)) := by
       unfold p4k_verify_self_rotation_loop0.body
       have hlt : ¬ (i < pn) := by intro h; have : i.val < pn.val := h; omega
       rw [ite_eq_right hlt]
@@ -1594,7 +1787,7 @@ theorem self_rotation_loop0_sound
     · have hlt_dec : decide (n_idx < 0#i32) = true := by
         have : n_idx < 0#i32 := by show n_idx.val < (0#i32 : I32).val; simp; omega
         simp [this]
-      have hb : p4k_verify_self_rotation_loop0.body pn prev_members next_members actor_sub i =
+      have hb : p4k_verify_self_rotation_loop0.body pn next_epoch prev_members next_members next_epoch_keys actor_sub i =
           ok (.done (.inl (.Err .Unauthorized))) := by
         unfold p4k_verify_self_rotation_loop0.body
         rw [ite_eq_left hlt, arr_get_eq prev_members i hi0 (by omega), b_ok, hfind, b_ok, ite_eq_left hlt_dec]
@@ -1608,7 +1801,7 @@ theorem self_rotation_loop0_sound
         simp [this]
       set nm := next_members.val[n_idx.val.toNat]'(by omega)
       cases hrole : Rt.eq nm.role pm.role
-      · have hb : p4k_verify_self_rotation_loop0.body pn prev_members next_members actor_sub i =
+      · have hb : p4k_verify_self_rotation_loop0.body pn next_epoch prev_members next_members next_epoch_keys actor_sub i =
             ok (.done (.inl (.Err .Unauthorized))) := by
           unfold p4k_verify_self_rotation_loop0.body
           rw [ite_eq_left hlt, arr_get_eq prev_members i hi0 (by omega), b_ok, hfind, b_ok,
@@ -1619,60 +1812,368 @@ theorem self_rotation_loop0_sound
         rw [loop_step_done hb]
         exact ⟨fun hc => (by have := ok_inj hc; cases this), fun _ hc => (by have := ok_inj hc; cases this)⟩
       · have hrole_eq : nm.role = pm.role := (rt_eq_true_iff _ _).1 hrole
+        have hhas_eq := p4k_has_epoch_key_for_sub_epoch_eq next_epoch_keys nm.sub next_epoch hnek_len
         cases hself : Rt.eq pm.sub actor_sub
-        · cases hpk : ((!Rt.eq nm.enc_pk_hash pm.enc_pk_hash || !Rt.eq nm.sign_pk_hash pm.sign_pk_hash) ||
-              !Rt.eq nm.recovery_sign_pk_hash pm.recovery_sign_pk_hash)
-          · have hb : p4k_verify_self_rotation_loop0.body pn prev_members next_members actor_sub i =
-                ok (.cont (Pion.I32.add i 1#i32)) := by
-              unfold p4k_verify_self_rotation_loop0.body
-              rw [ite_eq_left hlt, arr_get_eq prev_members i hi0 (by omega), b_ok, hfind, b_ok,
-                hlt_dec, ite_eq_right Bool.false_ne_true, arr_get_eq next_members n_idx hn_ge hspec.1, b_ok]
-              change (if (!Rt.eq nm.role pm.role) = true then _
-                else if ((!Rt.eq pm.sub actor_sub) && (((!Rt.eq nm.enc_pk_hash pm.enc_pk_hash) || (!Rt.eq nm.sign_pk_hash pm.sign_pk_hash)) || (!Rt.eq nm.recovery_sign_pk_hash pm.recovery_sign_pk_hash))) = true then _
-                else _) = _
-              rw [hrole, Bool.not_true, ite_eq_right Bool.false_ne_true,
-                hself, Bool.not_false, hpk, Bool.true_and, ite_eq_right Bool.false_ne_true]
-            unfold p4k_verify_self_rotation_loop0
-            rw [loop_step_cont hb]
-            refine ⟨hih.1, ?_⟩
-            intro res hloop j hj1 hj2
-            by_cases hjeq : j = i.val.toNat
-            · subst hjeq
-              simp only [Bool.or_eq_false_iff, Bool.not_eq_false'] at hpk
-              exact ⟨nm, List.getElem_mem (by omega), hspec.2 (by omega), hrole_eq, fun _ =>
-                ⟨(rt_eq_true_iff _ _).1 hpk.1.1, (rt_eq_true_iff _ _).1 hpk.1.2, (rt_eq_true_iff _ _).1 hpk.2⟩⟩
-            · exact hih.2 res hloop j (by omega) hj2
-          · have hb : p4k_verify_self_rotation_loop0.body pn prev_members next_members actor_sub i =
+        · cases hpk : (((!Rt.eq nm.enc_pk_hash pm.enc_pk_hash || !Rt.eq nm.sign_pk_hash pm.sign_pk_hash) ||
+              !Rt.eq nm.recovery_sign_pk_hash pm.recovery_sign_pk_hash) || (nm.key_version != pm.key_version))
+          · cases hek : next_epoch_keys.val.any (fun ek => Rt.eq ek.sub nm.sub && (ek.epoch == next_epoch))
+            · have hb : p4k_verify_self_rotation_loop0.body pn next_epoch prev_members next_members next_epoch_keys actor_sub i =
+                  ok (.done (.inl (.Err .InvalidFormat))) := by
+                unfold p4k_verify_self_rotation_loop0.body
+                rw [ite_eq_left hlt, arr_get_eq prev_members i hi0 (by omega), b_ok, hfind, b_ok,
+                  hlt_dec, ite_eq_right Bool.false_ne_true, arr_get_eq next_members n_idx hn_ge hspec.1, b_ok]
+                change (if (!Rt.eq nm.role pm.role) = true then _
+                  else if Rt.eq pm.sub actor_sub = true then _
+                  else if ((((!Rt.eq nm.enc_pk_hash pm.enc_pk_hash) || (!Rt.eq nm.sign_pk_hash pm.sign_pk_hash)) || (!Rt.eq nm.recovery_sign_pk_hash pm.recovery_sign_pk_hash)) || (nm.key_version != pm.key_version)) = true then _
+                  else _) = _
+                rw [hrole, Bool.not_true, ite_eq_right Bool.false_ne_true,
+                  hself, ite_eq_right Bool.false_ne_true, hpk, ite_eq_right Bool.false_ne_true,
+                  hhas_eq, hek, b_ok, Bool.not_false, ite_eq_left rfl]
+              unfold p4k_verify_self_rotation_loop0
+              rw [loop_step_done hb]
+              exact ⟨fun hc => (by have := ok_inj hc; cases this), fun _ hc => (by have := ok_inj hc; cases this)⟩
+            · have hb : p4k_verify_self_rotation_loop0.body pn next_epoch prev_members next_members next_epoch_keys actor_sub i =
+                  ok (.cont (Pion.I32.add i 1#i32)) := by
+                unfold p4k_verify_self_rotation_loop0.body
+                rw [ite_eq_left hlt, arr_get_eq prev_members i hi0 (by omega), b_ok, hfind, b_ok,
+                  hlt_dec, ite_eq_right Bool.false_ne_true, arr_get_eq next_members n_idx hn_ge hspec.1, b_ok]
+                change (if (!Rt.eq nm.role pm.role) = true then _
+                  else if Rt.eq pm.sub actor_sub = true then _
+                  else if ((((!Rt.eq nm.enc_pk_hash pm.enc_pk_hash) || (!Rt.eq nm.sign_pk_hash pm.sign_pk_hash)) || (!Rt.eq nm.recovery_sign_pk_hash pm.recovery_sign_pk_hash)) || (nm.key_version != pm.key_version)) = true then _
+                  else _) = _
+                rw [hrole, Bool.not_true, ite_eq_right Bool.false_ne_true,
+                  hself, ite_eq_right Bool.false_ne_true, hpk, ite_eq_right Bool.false_ne_true,
+                  hhas_eq, hek, b_ok, Bool.not_true, ite_eq_right Bool.false_ne_true]
+              unfold p4k_verify_self_rotation_loop0
+              rw [loop_step_cont hb]
+              refine ⟨hih.1, ?_⟩
+              intro res hloop j hj1 hj2
+              by_cases hjeq : j = i.val.toNat
+              · subst hjeq
+                simp only [Bool.or_eq_false_iff, Bool.not_eq_false', bne_eq_false_iff_eq] at hpk
+                obtain ⟨ek, hek_m, hek_p⟩ := List.any_eq_true.1 hek
+                simp only [Bool.and_eq_true, rt_eq_true_iff, beq_iff_eq] at hek_p
+                exact ⟨nm, List.getElem_mem (by omega), hspec.2 (by omega), hrole_eq,
+                  fun he => absurd he ((rt_eq_false_iff _ _).1 hself),
+                  fun _ => ⟨(rt_eq_true_iff _ _).1 hpk.1.1.1, (rt_eq_true_iff _ _).1 hpk.1.1.2,
+                    (rt_eq_true_iff _ _).1 hpk.1.2, hpk.2⟩,
+                  ⟨ek, hek_m, hek_p.1, hek_p.2⟩⟩
+              · exact hih.2 res hloop j (by omega) hj2
+          · have hb : p4k_verify_self_rotation_loop0.body pn next_epoch prev_members next_members next_epoch_keys actor_sub i =
                 ok (.done (.inl (.Err .Unauthorized))) := by
               unfold p4k_verify_self_rotation_loop0.body
               rw [ite_eq_left hlt, arr_get_eq prev_members i hi0 (by omega), b_ok, hfind, b_ok,
                 hlt_dec, ite_eq_right Bool.false_ne_true, arr_get_eq next_members n_idx hn_ge hspec.1, b_ok]
               change (if (!Rt.eq nm.role pm.role) = true then _
-                else if ((!Rt.eq pm.sub actor_sub) && (((!Rt.eq nm.enc_pk_hash pm.enc_pk_hash) || (!Rt.eq nm.sign_pk_hash pm.sign_pk_hash)) || (!Rt.eq nm.recovery_sign_pk_hash pm.recovery_sign_pk_hash))) = true then _
+                else if Rt.eq pm.sub actor_sub = true then _
+                else if ((((!Rt.eq nm.enc_pk_hash pm.enc_pk_hash) || (!Rt.eq nm.sign_pk_hash pm.sign_pk_hash)) || (!Rt.eq nm.recovery_sign_pk_hash pm.recovery_sign_pk_hash)) || (nm.key_version != pm.key_version)) = true then _
                 else _) = _
               rw [hrole, Bool.not_true, ite_eq_right Bool.false_ne_true,
-                hself, Bool.not_false, hpk, Bool.true_and, ite_eq_left rfl]
+                hself, ite_eq_right Bool.false_ne_true, hpk, ite_eq_left rfl]
             unfold p4k_verify_self_rotation_loop0
             rw [loop_step_done hb]
             exact ⟨fun hc => (by have := ok_inj hc; cases this), fun _ hc => (by have := ok_inj hc; cases this)⟩
-        · have hb : p4k_verify_self_rotation_loop0.body pn prev_members next_members actor_sub i =
-              ok (.cont (Pion.I32.add i 1#i32)) := by
-            unfold p4k_verify_self_rotation_loop0.body
-            rw [ite_eq_left hlt, arr_get_eq prev_members i hi0 (by omega), b_ok, hfind, b_ok,
-              hlt_dec, ite_eq_right Bool.false_ne_true, arr_get_eq next_members n_idx hn_ge hspec.1, b_ok]
-            change (if (!Rt.eq nm.role pm.role) = true then _
-              else if ((!Rt.eq pm.sub actor_sub) && _) = true then _ else _) = _
-            rw [hrole, Bool.not_true, ite_eq_right Bool.false_ne_true,
-              hself, Bool.not_true, Bool.false_and, ite_eq_right Bool.false_ne_true]
-          unfold p4k_verify_self_rotation_loop0
+        · cases hkv : decide (nm.key_version <= pm.key_version)
+          · cases hek : next_epoch_keys.val.any (fun ek => Rt.eq ek.sub nm.sub && (ek.epoch == next_epoch))
+            · have hb : p4k_verify_self_rotation_loop0.body pn next_epoch prev_members next_members next_epoch_keys actor_sub i =
+                  ok (.done (.inl (.Err .InvalidFormat))) := by
+                unfold p4k_verify_self_rotation_loop0.body
+                rw [ite_eq_left hlt, arr_get_eq prev_members i hi0 (by omega), b_ok, hfind, b_ok,
+                  hlt_dec, ite_eq_right Bool.false_ne_true, arr_get_eq next_members n_idx hn_ge hspec.1, b_ok]
+                change (if (!Rt.eq nm.role pm.role) = true then _
+                  else if Rt.eq pm.sub actor_sub = true then
+                    if decide (nm.key_version <= pm.key_version) = true then _ else _
+                  else _) = _
+                rw [hrole, Bool.not_true, ite_eq_right Bool.false_ne_true,
+                  hself, ite_eq_left rfl, hkv, ite_eq_right Bool.false_ne_true,
+                  hhas_eq, hek, b_ok, Bool.not_false, ite_eq_left rfl]
+              unfold p4k_verify_self_rotation_loop0
+              rw [loop_step_done hb]
+              exact ⟨fun hc => (by have := ok_inj hc; cases this), fun _ hc => (by have := ok_inj hc; cases this)⟩
+            · have hb : p4k_verify_self_rotation_loop0.body pn next_epoch prev_members next_members next_epoch_keys actor_sub i =
+                  ok (.cont (Pion.I32.add i 1#i32)) := by
+                unfold p4k_verify_self_rotation_loop0.body
+                rw [ite_eq_left hlt, arr_get_eq prev_members i hi0 (by omega), b_ok, hfind, b_ok,
+                  hlt_dec, ite_eq_right Bool.false_ne_true, arr_get_eq next_members n_idx hn_ge hspec.1, b_ok]
+                change (if (!Rt.eq nm.role pm.role) = true then _
+                  else if Rt.eq pm.sub actor_sub = true then
+                    if decide (nm.key_version <= pm.key_version) = true then _ else _
+                  else _) = _
+                rw [hrole, Bool.not_true, ite_eq_right Bool.false_ne_true,
+                  hself, ite_eq_left rfl, hkv, ite_eq_right Bool.false_ne_true,
+                  hhas_eq, hek, b_ok, Bool.not_true, ite_eq_right Bool.false_ne_true]
+              unfold p4k_verify_self_rotation_loop0
+              rw [loop_step_cont hb]
+              refine ⟨hih.1, ?_⟩
+              intro res hloop j hj1 hj2
+              by_cases hjeq : j = i.val.toNat
+              · subst hjeq
+                have hself_eq : pm.sub = actor_sub := (rt_eq_true_iff _ _).1 hself
+                have hkv_lt : pm.key_version.val < nm.key_version.val := by
+                  simp only [decide_eq_false_iff_not] at hkv
+                  exact Nat.lt_of_not_ge hkv
+                obtain ⟨ek, hek_m, hek_p⟩ := List.any_eq_true.1 hek
+                simp only [Bool.and_eq_true, rt_eq_true_iff, beq_iff_eq] at hek_p
+                exact ⟨nm, List.getElem_mem (by omega), hspec.2 (by omega), hrole_eq,
+                  fun _ => hkv_lt, fun hne => absurd hself_eq hne,
+                  ⟨ek, hek_m, hek_p.1, hek_p.2⟩⟩
+              · exact hih.2 res hloop j (by omega) hj2
+          · have hb : p4k_verify_self_rotation_loop0.body pn next_epoch prev_members next_members next_epoch_keys actor_sub i =
+                ok (.done (.inl (.Err .RollbackDetected))) := by
+              unfold p4k_verify_self_rotation_loop0.body
+              rw [ite_eq_left hlt, arr_get_eq prev_members i hi0 (by omega), b_ok, hfind, b_ok,
+                hlt_dec, ite_eq_right Bool.false_ne_true, arr_get_eq next_members n_idx hn_ge hspec.1, b_ok]
+              change (if (!Rt.eq nm.role pm.role) = true then _
+                else if Rt.eq pm.sub actor_sub = true then
+                  if decide (nm.key_version <= pm.key_version) = true then _ else _
+                else _) = _
+              rw [hrole, Bool.not_true, ite_eq_right Bool.false_ne_true,
+                hself, ite_eq_left rfl, hkv, ite_eq_left rfl]
+            unfold p4k_verify_self_rotation_loop0
+            rw [loop_step_done hb]
+            exact ⟨fun hc => (by have := ok_inj hc; cases this), fun _ hc => (by have := ok_inj hc; cases this)⟩
+
+theorem self_rotation_loop1_sound
+    (pekn : I32) (prev_epoch min_retained_epoch : U64)
+    (prev_epoch_keys next_epoch_keys : Pion.Array KernelEpochKeyRef) (actor_sub : Str)
+    (hpekn : pekn.val = prev_epoch_keys.val.length)
+    (hpek_len : prev_epoch_keys.val.length ≤ 2147483647)
+    (hnek_len : next_epoch_keys.val.length ≤ 2147483647) :
+    ∀ (k : Nat) (j : I32), 0 ≤ j.val → j.val ≤ pekn.val → pekn.val - j.val = k →
+      (p4k_verify_self_rotation_loop1 pekn prev_epoch min_retained_epoch prev_epoch_keys next_epoch_keys actor_sub j ≠ ok (.inl (.Ok ()))) ∧
+      (∀ res, p4k_verify_self_rotation_loop1 pekn prev_epoch min_retained_epoch prev_epoch_keys next_epoch_keys actor_sub j = ok (.inr res) →
+        ∀ q, j.val.toNat ≤ q → (hq : q < prev_epoch_keys.val.length) →
+          let pek := prev_epoch_keys.val[q]'hq
+          pek.sub ≠ actor_sub → min_retained_epoch.val ≤ pek.epoch.val → pek.epoch.val ≤ prev_epoch.val →
+          pek ∈ next_epoch_keys.val) := by
+  intro k
+  induction k with
+  | zero =>
+    intro j hj0 hle hk
+    have hb : p4k_verify_self_rotation_loop1.body pekn prev_epoch min_retained_epoch prev_epoch_keys next_epoch_keys actor_sub j = ok (.done (.inr j)) := by
+      unfold p4k_verify_self_rotation_loop1.body
+      have hlt : ¬ (j < pekn) := by intro h; have : j.val < pekn.val := h; omega
+      rw [ite_eq_right hlt]
+    unfold p4k_verify_self_rotation_loop1
+    rw [loop_step_done hb]
+    exact ⟨fun hc => (by have := ok_inj hc; cases this), fun _ _ q hq1 hq2 => by omega⟩
+  | succ k ih =>
+    intro j hj0 hle hk
+    have hlt : j < pekn := by show j.val < pekn.val; omega
+    have hj_lt : j.val.toNat < prev_epoch_keys.val.length := by omega
+    have h1v : (1#i32 : I32).val = 1 := by simp
+    have hj1 : (Pion.I32.add j 1#i32).val = j.val + 1 := i32_add_val j 1#i32 (by omega) (by omega)
+    have htoNat : (Pion.I32.add j 1#i32).val.toNat = j.val.toNat + 1 := by omega
+    have hih := ih (Pion.I32.add j 1#i32) (by omega) (by omega) (by omega)
+    set pek := prev_epoch_keys.val[j.val.toNat]'hj_lt
+    cases hcond : (((!Rt.eq pek.sub actor_sub) && decide (pek.epoch >= min_retained_epoch)) && decide (pek.epoch <= prev_epoch))
+    · have hb : p4k_verify_self_rotation_loop1.body pekn prev_epoch min_retained_epoch prev_epoch_keys next_epoch_keys actor_sub j =
+          ok (.cont (Pion.I32.add j 1#i32)) := by
+        unfold p4k_verify_self_rotation_loop1.body
+        rw [ite_eq_left hlt, arr_get_eq prev_epoch_keys j hj0 (by omega), b_ok]
+        change (if ((((!Rt.eq pek.sub actor_sub) && decide (pek.epoch >= min_retained_epoch)) && decide (pek.epoch <= prev_epoch)) = true) then _ else _) = _
+        rw [hcond, ite_eq_right Bool.false_ne_true]
+      unfold p4k_verify_self_rotation_loop1
+      rw [loop_step_cont hb]
+      refine ⟨hih.1, ?_⟩
+      intro res hloop q hq1 hq2
+      dsimp only
+      intro hne hge hle'
+      by_cases hqeq : q = j.val.toNat
+      · subst hqeq
+        have : (((!Rt.eq pek.sub actor_sub) && decide (pek.epoch >= min_retained_epoch)) && decide (pek.epoch <= prev_epoch)) = true := by
+          simp only [Bool.and_eq_true, Bool.not_eq_true', rt_eq_false_iff, decide_eq_true_eq]
+          exact ⟨⟨hne, hge⟩, hle'⟩
+        rw [this] at hcond; cases hcond
+      · exact hih.2 res hloop q (by omega) hq2 hne hge hle'
+    · obtain ⟨fidx, hfind, hspec⟩ := p4k_find_epoch_key_exact_spec next_epoch_keys pek.sub pek.epoch pek.boxed_hash hnek_len
+      by_cases hf_lt : fidx.val < 0
+      · have hlt_dec : decide (fidx < 0#i32) = true := by
+          have : fidx < 0#i32 := by show fidx.val < (0#i32 : I32).val; simp; omega
+          simp [this]
+        have hb : p4k_verify_self_rotation_loop1.body pekn prev_epoch min_retained_epoch prev_epoch_keys next_epoch_keys actor_sub j =
+            ok (.done (.inl (.Err .Unauthorized))) := by
+          unfold p4k_verify_self_rotation_loop1.body
+          rw [ite_eq_left hlt, arr_get_eq prev_epoch_keys j hj0 (by omega), b_ok]
+          change (if ((((!Rt.eq pek.sub actor_sub) && decide (pek.epoch >= min_retained_epoch)) && decide (pek.epoch <= prev_epoch)) = true) then _ else _) = _
+          rw [hcond, ite_eq_left rfl, hfind, b_ok, ite_eq_left hlt_dec]
+        unfold p4k_verify_self_rotation_loop1
+        rw [loop_step_done hb]
+        exact ⟨fun hc => (by have := ok_inj hc; cases this), fun _ hc => (by have := ok_inj hc; cases this)⟩
+      · have hf_ge : 0 ≤ fidx.val := by omega
+        rw [if_pos hf_ge] at hspec
+        have hlt_dec : decide (fidx < 0#i32) = false := by
+          have : ¬ (fidx < 0#i32) := by intro hc; have : fidx.val < (0#i32 : I32).val := hc; simp at this; omega
+          simp [this]
+        have hb : p4k_verify_self_rotation_loop1.body pekn prev_epoch min_retained_epoch prev_epoch_keys next_epoch_keys actor_sub j =
+            ok (.cont (Pion.I32.add j 1#i32)) := by
+          unfold p4k_verify_self_rotation_loop1.body
+          rw [ite_eq_left hlt, arr_get_eq prev_epoch_keys j hj0 (by omega), b_ok]
+          change (if ((((!Rt.eq pek.sub actor_sub) && decide (pek.epoch >= min_retained_epoch)) && decide (pek.epoch <= prev_epoch)) = true) then _ else _) = _
+          rw [hcond, ite_eq_left rfl, hfind, b_ok, hlt_dec, ite_eq_right Bool.false_ne_true]
+        unfold p4k_verify_self_rotation_loop1
+        rw [loop_step_cont hb]
+        refine ⟨hih.1, ?_⟩
+        intro res hloop q hq1 hq2
+        dsimp only
+        intro hne hge hle'
+        by_cases hqeq : q = j.val.toNat
+        · subst hqeq
+          have heq := hspec.2 (by omega)
+          have hmem := List.getElem_mem (l := next_epoch_keys.val) (n := fidx.val.toNat) (by omega)
+          have hfound_eq : next_epoch_keys.val[fidx.val.toNat]'(by omega) = pek := by
+            cases hne_c : next_epoch_keys.val[fidx.val.toNat]'(by omega)
+            cases hpek_c : pek
+            simp only [hne_c, hpek_c] at heq
+            rcases heq with ⟨rfl, rfl, rfl⟩; rfl
+          exact show pek ∈ next_epoch_keys.val from hfound_eq ▸ hmem
+        · exact hih.2 res hloop q (by omega) hq2 hne hge hle'
+
+theorem self_rotation_loop2_sound
+    (nekn : I32) (prev_epoch next_epoch min_retained_epoch : U64)
+    (next_members : Pion.Array KernelMember)
+    (prev_epoch_keys next_epoch_keys : Pion.Array KernelEpochKeyRef) (actor_sub : Str)
+    (hnekn : nekn.val = next_epoch_keys.val.length)
+    (hnm_len : next_members.val.length ≤ 2147483647)
+    (hpek_len : prev_epoch_keys.val.length ≤ 2147483647)
+    (hnek_len : next_epoch_keys.val.length ≤ 2147483647) :
+    ∀ (m : Nat) (k : I32), 0 ≤ k.val → k.val ≤ nekn.val → nekn.val - k.val = m →
+      (p4k_verify_self_rotation_loop2 nekn prev_epoch next_epoch min_retained_epoch next_members prev_epoch_keys next_epoch_keys actor_sub k ≠ ok (.inl (.Ok ()))) ∧
+      (∀ res, p4k_verify_self_rotation_loop2 nekn prev_epoch next_epoch min_retained_epoch next_members prev_epoch_keys next_epoch_keys actor_sub k = ok (.inr res) →
+        ∀ q, k.val.toNat ≤ q → (hq : q < next_epoch_keys.val.length) →
+          let nek := next_epoch_keys.val[q]'hq
+          min_retained_epoch.val ≤ nek.epoch.val ∧ nek.epoch.val ≤ next_epoch.val ∧
+          (∃ nm ∈ next_members.val, nm.sub = nek.sub) ∧
+          (nek.sub ≠ actor_sub → nek.epoch.val ≤ prev_epoch.val → nek ∈ prev_epoch_keys.val)) := by
+  intro m
+  induction m with
+  | zero =>
+    intro k hk0 hle hm
+    have hb : p4k_verify_self_rotation_loop2.body nekn prev_epoch next_epoch min_retained_epoch next_members prev_epoch_keys next_epoch_keys actor_sub k = ok (.done (.inr k)) := by
+      unfold p4k_verify_self_rotation_loop2.body
+      have hlt : ¬ (k < nekn) := by intro h; have : k.val < nekn.val := h; omega
+      rw [ite_eq_right hlt]
+    unfold p4k_verify_self_rotation_loop2
+    rw [loop_step_done hb]
+    exact ⟨fun hc => (by have := ok_inj hc; cases this), fun _ _ q hq1 hq2 => by omega⟩
+  | succ m ih =>
+    intro k hk0 hle hm
+    have hlt : k < nekn := by show k.val < nekn.val; omega
+    have hk_lt : k.val.toNat < next_epoch_keys.val.length := by omega
+    have h1v : (1#i32 : I32).val = 1 := by simp
+    have hk1 : (Pion.I32.add k 1#i32).val = k.val + 1 := i32_add_val k 1#i32 (by omega) (by omega)
+    have htoNat : (Pion.I32.add k 1#i32).val.toNat = k.val.toNat + 1 := by omega
+    have hih := ih (Pion.I32.add k 1#i32) (by omega) (by omega) (by omega)
+    set nek := next_epoch_keys.val[k.val.toNat]'hk_lt
+    cases hbound : (decide (nek.epoch < min_retained_epoch) || decide (nek.epoch > next_epoch))
+    · simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not] at hbound
+      have hge_min : min_retained_epoch.val ≤ nek.epoch.val :=
+        Nat.le_of_not_lt hbound.1
+      have hle_next : nek.epoch.val ≤ next_epoch.val :=
+        Nat.le_of_not_lt hbound.2
+      obtain ⟨midx, hfindm, hspecm⟩ := p4k_find_member_index_spec next_members nek.sub hnm_len
+      by_cases hm_lt : midx.val < 0
+      · have hlt_dec : decide (midx < 0#i32) = true := by
+          have : midx < 0#i32 := by show midx.val < (0#i32 : I32).val; simp; omega
+          simp [this]
+        have hb : p4k_verify_self_rotation_loop2.body nekn prev_epoch next_epoch min_retained_epoch next_members prev_epoch_keys next_epoch_keys actor_sub k =
+            ok (.done (.inl (.Err .Unauthorized))) := by
+          unfold p4k_verify_self_rotation_loop2.body
+          rw [ite_eq_left hlt, arr_get_eq next_epoch_keys k hk0 (by omega), b_ok]
+          change (if ((decide (nek.epoch < min_retained_epoch) || decide (nek.epoch > next_epoch)) = true) then _ else _) = _
+          rw [show (decide (nek.epoch < min_retained_epoch) || decide (nek.epoch > next_epoch)) = false by
+            simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not]; exact hbound]
+          rw [ite_eq_right Bool.false_ne_true, hfindm, b_ok, ite_eq_left hlt_dec]
+        unfold p4k_verify_self_rotation_loop2
+        rw [loop_step_done hb]
+        exact ⟨fun hc => (by have := ok_inj hc; cases this), fun _ hc => (by have := ok_inj hc; cases this)⟩
+      · have hm_ge : 0 ≤ midx.val := by omega
+        rw [if_pos hm_ge] at hspecm
+        have hlt_dec : decide (midx < 0#i32) = false := by
+          have : ¬ (midx < 0#i32) := by intro hc; have : midx.val < (0#i32 : I32).val := hc; simp at this; omega
+          simp [this]
+        have hnm_ex : ∃ nm ∈ next_members.val, nm.sub = nek.sub :=
+          ⟨next_members.val[midx.val.toNat]'(by omega), List.getElem_mem (by omega), hspecm.2 (by omega)⟩
+        cases hchk : ((!Rt.eq nek.sub actor_sub) && decide (nek.epoch <= prev_epoch))
+        · have hb : p4k_verify_self_rotation_loop2.body nekn prev_epoch next_epoch min_retained_epoch next_members prev_epoch_keys next_epoch_keys actor_sub k =
+              ok (.cont (Pion.I32.add k 1#i32)) := by
+            unfold p4k_verify_self_rotation_loop2.body
+            rw [ite_eq_left hlt, arr_get_eq next_epoch_keys k hk0 (by omega), b_ok]
+            change (if ((decide (nek.epoch < min_retained_epoch) || decide (nek.epoch > next_epoch)) = true) then _ else _) = _
+            rw [show (decide (nek.epoch < min_retained_epoch) || decide (nek.epoch > next_epoch)) = false by
+              simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not]; exact hbound]
+            rw [ite_eq_right Bool.false_ne_true, hfindm, b_ok, hlt_dec, ite_eq_right Bool.false_ne_true,
+              hchk, ite_eq_right Bool.false_ne_true]
+          unfold p4k_verify_self_rotation_loop2
           rw [loop_step_cont hb]
           refine ⟨hih.1, ?_⟩
-          intro res hloop j hj1 hj2
-          by_cases hjeq : j = i.val.toNat
-          · subst hjeq
-            have hself_eq : pm.sub = actor_sub := (rt_eq_true_iff _ _).1 hself
-            exact ⟨nm, List.getElem_mem (by omega), hspec.2 (by omega), hrole_eq, fun hne => absurd hself_eq hne⟩
-          · exact hih.2 res hloop j (by omega) hj2
+          intro res hloop q hq1 hq2
+          by_cases hqeq : q = k.val.toNat
+          · subst hqeq
+            refine ⟨hge_min, hle_next, hnm_ex, fun hne hle' => ?_⟩
+            have : ((!Rt.eq nek.sub actor_sub) && decide (nek.epoch <= prev_epoch)) = true := by
+              simp only [Bool.and_eq_true, Bool.not_eq_true', rt_eq_false_iff, decide_eq_true_eq]
+              exact ⟨hne, hle'⟩
+            rw [this] at hchk; cases hchk
+          · exact hih.2 res hloop q (by omega) hq2
+        · obtain ⟨pidx, hfindp, hspecp⟩ := p4k_find_epoch_key_exact_spec prev_epoch_keys nek.sub nek.epoch nek.boxed_hash hpek_len
+          by_cases hp_lt : pidx.val < 0
+          · have hlt_p : decide (pidx < 0#i32) = true := by
+              have : pidx < 0#i32 := by show pidx.val < (0#i32 : I32).val; simp; omega
+              simp [this]
+            have hb : p4k_verify_self_rotation_loop2.body nekn prev_epoch next_epoch min_retained_epoch next_members prev_epoch_keys next_epoch_keys actor_sub k =
+                ok (.done (.inl (.Err .Unauthorized))) := by
+              unfold p4k_verify_self_rotation_loop2.body
+              rw [ite_eq_left hlt, arr_get_eq next_epoch_keys k hk0 (by omega), b_ok]
+              change (if ((decide (nek.epoch < min_retained_epoch) || decide (nek.epoch > next_epoch)) = true) then _ else _) = _
+              rw [show (decide (nek.epoch < min_retained_epoch) || decide (nek.epoch > next_epoch)) = false by
+                simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not]; exact hbound]
+              rw [ite_eq_right Bool.false_ne_true, hfindm, b_ok, hlt_dec, ite_eq_right Bool.false_ne_true,
+                hchk, ite_eq_left rfl, hfindp, b_ok, ite_eq_left hlt_p]
+            unfold p4k_verify_self_rotation_loop2
+            rw [loop_step_done hb]
+            exact ⟨fun hc => (by have := ok_inj hc; cases this), fun _ hc => (by have := ok_inj hc; cases this)⟩
+          · have hp_ge : 0 ≤ pidx.val := by omega
+            rw [if_pos hp_ge] at hspecp
+            have hlt_p : decide (pidx < 0#i32) = false := by
+              have : ¬ (pidx < 0#i32) := by intro hc; have : pidx.val < (0#i32 : I32).val := hc; simp at this; omega
+              simp [this]
+            have hb : p4k_verify_self_rotation_loop2.body nekn prev_epoch next_epoch min_retained_epoch next_members prev_epoch_keys next_epoch_keys actor_sub k =
+                ok (.cont (Pion.I32.add k 1#i32)) := by
+              unfold p4k_verify_self_rotation_loop2.body
+              rw [ite_eq_left hlt, arr_get_eq next_epoch_keys k hk0 (by omega), b_ok]
+              change (if ((decide (nek.epoch < min_retained_epoch) || decide (nek.epoch > next_epoch)) = true) then _ else _) = _
+              rw [show (decide (nek.epoch < min_retained_epoch) || decide (nek.epoch > next_epoch)) = false by
+                simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not]; exact hbound]
+              rw [ite_eq_right Bool.false_ne_true, hfindm, b_ok, hlt_dec, ite_eq_right Bool.false_ne_true,
+                hchk, ite_eq_left rfl, hfindp, b_ok, hlt_p, ite_eq_right Bool.false_ne_true]
+            unfold p4k_verify_self_rotation_loop2
+            rw [loop_step_cont hb]
+            refine ⟨hih.1, ?_⟩
+            intro res hloop q hq1 hq2
+            by_cases hqeq : q = k.val.toNat
+            · subst hqeq
+              refine ⟨hge_min, hle_next, hnm_ex, fun _ _ => ?_⟩
+              have heq := hspecp.2 (by omega)
+              have hmem := List.getElem_mem (l := prev_epoch_keys.val) (n := pidx.val.toNat) (by omega)
+              cases hnek_c : nek with
+              | mk s e bh =>
+                simp only [hnek_c] at heq
+                have hfound_eq : prev_epoch_keys.val[pidx.val.toNat]'(by omega) = Pt.droppass_profile4.KernelEpochKeyRef.mk s e bh := by
+                  cases hpe_c : prev_epoch_keys.val[pidx.val.toNat]'(by omega) with
+                  | mk s' e' bh' =>
+                    simp only [hpe_c] at heq; rcases heq with ⟨rfl, rfl, rfl⟩; rfl
+                exact show nek ∈ prev_epoch_keys.val from (hnek_c ▸ hfound_eq) ▸ hmem
+            · exact hih.2 res hloop q (by omega) hq2
+    · have hb : p4k_verify_self_rotation_loop2.body nekn prev_epoch next_epoch min_retained_epoch next_members prev_epoch_keys next_epoch_keys actor_sub k =
+          ok (.done (.inl (.Err .StaleEpoch))) := by
+        unfold p4k_verify_self_rotation_loop2.body
+        rw [ite_eq_left hlt, arr_get_eq next_epoch_keys k hk0 (by omega), b_ok]
+        change (if ((decide (nek.epoch < min_retained_epoch) || decide (nek.epoch > next_epoch)) = true) then _ else _) = _
+        rw [hbound, ite_eq_left rfl]
+      unfold p4k_verify_self_rotation_loop2
+      rw [loop_step_done hb]
+      exact ⟨fun hc => (by have := ok_inj hc; cases this), fun _ hc => (by have := ok_inj hc; cases this)⟩
 
 theorem all_subs_in_members_loop0_sound
     (n : I32) (needles haystack : Pion.Array KernelMember)
@@ -1758,21 +2259,29 @@ theorem all_subs_in_members_sound
 
 /-- Plain-member self-rotation security theorem:
     A plain `.Member` self-rotation transition is accepted ONLY if `rotation_proof_valid = true`,
-    `rotated_sub = actor_sub`, `next_epoch = prev_epoch + 1`, and `OnlySelfKeysChanged` holds
-    (exact same length, exact same member set, every role unchanged, and every other member's
-    public keys strictly unchanged). Blocks removing admins, self-promoting, adding strangers,
-    or tampering with other members' keys! -/
+    `rotated_sub = actor_sub`, `next_epoch = prev_epoch + 1`, `1 ≤ min_retained_epoch ≤ next_epoch`,
+    `OnlySelfKeysChanged` holds (same member set, unchanged roles, actor `key_version` strictly
+    increases, other members' keys and `key_version` unchanged, every member has a `next_epoch` key),
+    AND `OnlySelfEpochKeysChanged` holds (other members' historical epoch keys in
+    `[min_retained_epoch, prev_epoch]` are identically preserved including `boxed_hash`, and no
+    stranger/out-of-range/tampered epoch key is introduced). -/
 theorem self_rotation_only_self_keys_changed
-    (prev_epoch next_epoch : U64)
+    (prev_epoch next_epoch min_retained_epoch : U64)
     (prev_members next_members : Pion.Array KernelMember)
+    (prev_epoch_keys next_epoch_keys : Pion.Array KernelEpochKeyRef)
     (actor_sub rotated_sub : Str) (rotation_proof_valid : Bool)
     (hp_len : prev_members.val.length ≤ 2147483647)
     (hn_len : next_members.val.length ≤ 2147483647)
-    (hok : p4k_verify_self_rotation_transition prev_epoch next_epoch prev_members next_members actor_sub rotated_sub rotation_proof_valid = ok (.Ok ())) :
+    (hpek_len : prev_epoch_keys.val.length ≤ 2147483647)
+    (hnek_len : next_epoch_keys.val.length ≤ 2147483647)
+    (hok : p4k_verify_self_rotation_transition prev_epoch next_epoch min_retained_epoch
+      prev_members next_members prev_epoch_keys next_epoch_keys actor_sub rotated_sub rotation_proof_valid = ok (.Ok ())) :
     rotation_proof_valid = true ∧
     rotated_sub = actor_sub ∧
     next_epoch.val = prev_epoch.val + 1 ∧
-    OnlySelfKeysChanged prev_members.val next_members.val actor_sub := by
+    1 ≤ min_retained_epoch.val ∧ min_retained_epoch.val ≤ next_epoch.val ∧
+    OnlySelfKeysChanged prev_members.val next_members.val next_epoch next_epoch_keys.val actor_sub ∧
+    OnlySelfEpochKeysChanged prev_epoch next_epoch min_retained_epoch prev_epoch_keys.val next_epoch_keys.val next_members.val actor_sub := by
   unfold p4k_verify_self_rotation_transition at hok
   by_cases hauth : ((!rotation_proof_valid) || (!Rt.eq rotated_sub actor_sub)) = true
   · rw [ite_eq_left hauth] at hok; exact (ok_err_ne_ok hok).elim
@@ -1798,6 +2307,17 @@ theorem self_rotation_only_self_keys_changed
     omega
   have hne_val : next_epoch.val = prev_epoch.val + 1 := by
     rw [hepoch.2]; exact u64_add_val prev_epoch 1#u64 hpe_lt
+  by_cases hfloor : ((min_retained_epoch == 0#u64) || decide (min_retained_epoch > next_epoch)) = true
+  · rw [ite_eq_left hfloor] at hok; exact (ok_err_ne_ok hok).elim
+  rw [ite_eq_right hfloor] at hok
+  simp only [Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq, not_or] at hfloor
+  have hmin_ge : 1 ≤ min_retained_epoch.val := by
+    have hne0 : min_retained_epoch.val ≠ 0 := by
+      intro h0; apply hfloor.1
+      cases min_retained_epoch; congr; exact BitVec.eq_of_toNat_eq h0
+    omega
+  have hmin_le : min_retained_epoch.val ≤ next_epoch.val :=
+    Nat.le_of_not_lt hfloor.2
   obtain ⟨pn, hpn, hpn_eq⟩ := arr_len_eq prev_members hp_len
   obtain ⟨nn, hnn, hnn_eq⟩ := arr_len_eq next_members hn_len
   rw [hpn_eq, b_ok, hnn_eq, b_ok] at hok
@@ -1814,7 +2334,6 @@ theorem self_rotation_only_self_keys_changed
     rw [Bool.not_false, ite_eq_left rfl] at hok; exact (ok_err_ne_ok hok).elim
   | true =>
     rw [Bool.not_true, ite_eq_right Bool.false_ne_true] at hok
-    dsimp only at hok
     have h0v : (0#i32 : I32).val = 0 := by simp
     obtain ⟨s0, hl0, hok⟩ := bind_eq_ok hok
     cases s0 with
@@ -1823,13 +2342,43 @@ theorem self_rotation_only_self_keys_changed
       | Err _ => exact (ok_err_ne_ok hok).elim
       | Ok u =>
         cases u
-        exact absurd hl0 (self_rotation_loop0_sound pn prev_members next_members actor_sub hpn hp_len hn_len prev_members.val.length 0#i32 (by omega) (by omega) (by omega)).1
+        exact absurd hl0 (self_rotation_loop0_sound pn next_epoch prev_members next_members next_epoch_keys actor_sub hpn hp_len hn_len hnek_len prev_members.val.length 0#i32 (by omega) (by omega) (by omega)).1
     | inr r0 =>
-      have hspec0 := (self_rotation_loop0_sound pn prev_members next_members actor_sub hpn hp_len hn_len prev_members.val.length 0#i32 (by omega) (by omega) (by omega)).2 r0 hl0
-      have hspec1 := all_subs_in_members_sound next_members prev_members hn_len hp_len hall_eq
-      refine ⟨hvalid, hrot_eq, hne_val, hlen_eq, ?_, hspec1⟩
-      intro pm hpm
-      obtain ⟨j, hj, rfl⟩ := List.mem_iff_getElem.1 hpm
-      exact hspec0 j (by omega) hj
+      have hspec0 := (self_rotation_loop0_sound pn next_epoch prev_members next_members next_epoch_keys actor_sub hpn hp_len hn_len hnek_len prev_members.val.length 0#i32 (by omega) (by omega) (by omega)).2 r0 hl0
+      have hspec_all := all_subs_in_members_sound next_members prev_members hn_len hp_len hall_eq
+      obtain ⟨pekn, hpekn, hpekn_eq⟩ := arr_len_eq prev_epoch_keys hpek_len
+      rw [hpekn_eq, b_ok] at hok
+      obtain ⟨s1, hl1, hok⟩ := bind_eq_ok hok
+      cases s1 with
+      | inl r =>
+        cases r with
+        | Err _ => exact (ok_err_ne_ok hok).elim
+        | Ok u =>
+          cases u
+          exact absurd hl1 (self_rotation_loop1_sound pekn prev_epoch min_retained_epoch prev_epoch_keys next_epoch_keys actor_sub hpekn hpek_len hnek_len prev_epoch_keys.val.length 0#i32 (by omega) (by omega) (by omega)).1
+      | inr r1 =>
+        have hspec1 := (self_rotation_loop1_sound pekn prev_epoch min_retained_epoch prev_epoch_keys next_epoch_keys actor_sub hpekn hpek_len hnek_len prev_epoch_keys.val.length 0#i32 (by omega) (by omega) (by omega)).2 r1 hl1
+        obtain ⟨nekn, hnekn, hnekn_eq⟩ := arr_len_eq next_epoch_keys hnek_len
+        rw [hnekn_eq, b_ok] at hok
+        obtain ⟨s2, hl2, hok⟩ := bind_eq_ok hok
+        cases s2 with
+        | inl r =>
+          cases r with
+          | Err _ => exact (ok_err_ne_ok hok).elim
+          | Ok u =>
+            cases u
+            exact absurd hl2 (self_rotation_loop2_sound nekn prev_epoch next_epoch min_retained_epoch next_members prev_epoch_keys next_epoch_keys actor_sub hnekn hn_len hpek_len hnek_len next_epoch_keys.val.length 0#i32 (by omega) (by omega) (by omega)).1
+        | inr r2 =>
+          have hspec2 := (self_rotation_loop2_sound nekn prev_epoch next_epoch min_retained_epoch next_members prev_epoch_keys next_epoch_keys actor_sub hnekn hn_len hpek_len hnek_len next_epoch_keys.val.length 0#i32 (by omega) (by omega) (by omega)).2 r2 hl2
+          refine ⟨hvalid, hrot_eq, hne_val, hmin_ge, hmin_le, ⟨hlen_eq, ?_, hspec_all⟩, ⟨?_, ?_⟩⟩
+          · intro pm hpm
+            obtain ⟨j, hj, rfl⟩ := List.mem_iff_getElem.1 hpm
+            exact hspec0 j (by omega) hj
+          · intro pek hpek hne hge hle'
+            obtain ⟨q, hq, rfl⟩ := List.mem_iff_getElem.1 hpek
+            exact hspec1 q (by omega) hq hne hge hle'
+          · intro nek hnek
+            obtain ⟨q, hq, rfl⟩ := List.mem_iff_getElem.1 hnek
+            exact hspec2 q (by omega) hq
 
 end DropPassProofs.Members

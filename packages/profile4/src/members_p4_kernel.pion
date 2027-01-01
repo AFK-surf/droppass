@@ -1,10 +1,11 @@
 // Pure, Lean-4-extractable decision kernel for Profile 4 team membership,
-// public-key pinning, atomic batch removal/rekey, role guards, and liveness.
+// public-key pinning (with monotonic `key_version`), atomic batch removal/rekey
+// (pin-checking survivors only and supporting `min_retained_epoch` pruning),
+// self-rotation `epoch_keys` preservation, role guards, and liveness.
 // Zero cryptographic or I/O dependencies: callers pass verified hashes and
 // recovery-endorsement booleans. Wrapper boundary: `p4_verify_manifest_transition`'s
-// removal/succession/role checks and `p4_remove_member_and_rekey`'s final `epoch_keys`
-// reconstruction lie outside the extracted proof, and `p4k_mark_member_departed` is
-// currently not called by production code in this package.
+// removal/succession/role checks lie outside the extracted proof, and
+// `p4k_mark_member_departed` is not currently called by production code in this package.
 
 pub struct KernelMember {
   pub sub : String
@@ -12,11 +13,13 @@ pub struct KernelMember {
   pub enc_pk_hash : String
   pub sign_pk_hash : String
   pub recovery_sign_pk_hash : String
+  pub key_version : UInt64
 }
 
 pub struct KernelEpochKeyRef {
   pub sub : String
   pub epoch : UInt64
+  pub boxed_hash : String
 }
 
 pub struct KernelBatchRekeyPlan {
@@ -42,10 +45,46 @@ pub fn p4k_pin_matches(
   enc_hash : String,
   sign_hash : String,
   rec_hash : String,
+  key_version : UInt64,
 ) -> Bool {
   pin.enc_pk_hash == enc_hash &&
   pin.sign_pk_hash == sign_hash &&
-  pin.recovery_sign_pk_hash == rec_hash
+  pin.recovery_sign_pk_hash == rec_hash &&
+  pin.key_version == key_version
+}
+
+pub fn p4k_find_epoch_key_exact(
+  keys : Array[KernelEpochKeyRef],
+  sub : String,
+  epoch : UInt64,
+  boxed_hash : String,
+) -> Int {
+  let n = keys.length()
+  let mut i = 0
+  while i < n {
+    let k = keys[i]
+    if k.sub == sub && k.epoch == epoch && k.boxed_hash == boxed_hash {
+      return i
+    }
+    i = i + 1
+  }
+  -1
+}
+
+pub fn p4k_has_epoch_key_for_sub_epoch(
+  keys : Array[KernelEpochKeyRef],
+  sub : String,
+  epoch : UInt64,
+) -> Bool {
+  let n = keys.length()
+  let mut i = 0
+  while i < n {
+    if keys[i].sub == sub && keys[i].epoch == epoch {
+      return true
+    }
+    i = i + 1
+  }
+  false
 }
 
 pub fn p4k_find_pin_index(pins : Array[PinnedMemberKey], sub : String) -> Int {
@@ -85,11 +124,16 @@ pub fn p4k_count_owners(members : Array[KernelMember]) -> Int {
   count
 }
 
-// Public-key pinning invariant across BOTH active `members` and historical `pins`.
+// Public-key pinning & monotonic `key_version` invariant across BOTH active
+// `members` and historical `pins`.
 // Returns:
+// - `Err(.InvalidFormat)` if `key_version == 0`.
+// - `Err(.RollbackDetected)` if `key_version` regresses (or fails to strictly increase
+//   when `recovery_endorsed == true`).
 // - `Err(.PinnedKeyMismatch(sub))` whenever `sub` exists in `members` or `pins` with
-//   any differing key hash and `!recovery_endorsed` (NEVER silently overwrites).
-// - `Ok(false)` when `sub` is already pinned (matching, or validly recovery-endorsed).
+//   any differing key hash or version and `!recovery_endorsed`.
+// - `Ok(false)` when `sub` is already pinned (matching, or validly recovery-endorsed
+//   with strictly greater `key_version`).
 // - `Ok(true)` when `sub` is brand new (neither in `members` nor in `pins`).
 pub fn p4k_verify_key_against_pins_and_members(
   members : Array[KernelMember],
@@ -98,24 +142,45 @@ pub fn p4k_verify_key_against_pins_and_members(
   enc_hash : String,
   sign_hash : String,
   rec_hash : String,
+  key_version : UInt64,
   recovery_endorsed : Bool,
 ) -> Result[Bool, Profile4Error] {
+  if key_version == 0UL {
+    return Err(.InvalidFormat)
+  }
   let m_idx = p4k_find_member_index(members, sub)
   if m_idx >= 0 {
     let m = members[m_idx]
-    let same =
-      m.enc_pk_hash == enc_hash &&
-      m.sign_pk_hash == sign_hash &&
-      m.recovery_sign_pk_hash == rec_hash
-    if !same && !recovery_endorsed {
-      return Err(.PinnedKeyMismatch(sub))
+    if recovery_endorsed {
+      if key_version <= m.key_version {
+        return Err(.RollbackDetected)
+      }
+    } else {
+      if key_version < m.key_version {
+        return Err(.RollbackDetected)
+      }
+      let same =
+        m.enc_pk_hash == enc_hash &&
+        m.sign_pk_hash == sign_hash &&
+        m.recovery_sign_pk_hash == rec_hash &&
+        m.key_version == key_version
+      if !same {
+        return Err(.PinnedKeyMismatch(sub))
+      }
     }
   }
   let p_idx = p4k_find_pin_index(pins, sub)
   if p_idx >= 0 {
     let pin = pins[p_idx]
-    if !p4k_pin_matches(pin, enc_hash, sign_hash, rec_hash) {
-      if !recovery_endorsed {
+    if recovery_endorsed {
+      if key_version <= pin.key_version {
+        return Err(.RollbackDetected)
+      }
+    } else {
+      if key_version < pin.key_version {
+        return Err(.RollbackDetected)
+      }
+      if !p4k_pin_matches(pin, enc_hash, sign_hash, rec_hash, key_version) {
         return Err(.PinnedKeyMismatch(sub))
       }
     }
@@ -128,9 +193,9 @@ pub fn p4k_verify_key_against_pins_and_members(
 }
 
 // Strict pin verification for rekey/rotation: EVERY member in `members` MUST already
-// exist in `pins` with exact matching key hashes.
+// exist in `pins` with exact matching key hashes and `key_version`.
 // - Unknown unpinned member -> `Err(.PinnedKeyMismatch(m.sub))`
-// - Pinned member with changed key -> `Err(.PinnedKeyMismatch(m.sub))`
+// - Pinned member with changed key or key_version -> `Err(.PinnedKeyMismatch(m.sub))`
 pub fn p4k_all_members_strictly_pinned(
   pins : Array[PinnedMemberKey],
   members : Array[KernelMember],
@@ -144,7 +209,7 @@ pub fn p4k_all_members_strictly_pinned(
       return Err(.PinnedKeyMismatch(m.sub))
     }
     let pin = pins[p_idx]
-    if !p4k_pin_matches(pin, m.enc_pk_hash, m.sign_pk_hash, m.recovery_sign_pk_hash) {
+    if !p4k_pin_matches(pin, m.enc_pk_hash, m.sign_pk_hash, m.recovery_sign_pk_hash, m.key_version) {
       return Err(.PinnedKeyMismatch(m.sub))
     }
     i = i + 1
@@ -171,17 +236,30 @@ pub fn p4k_all_subs_in_members(
 
 // Strict guard for plain-member self-rotation manifest transition:
 // When a plain `.Member` holds a valid self-rotation proof (`rotation_proof_valid && rotated_sub == actor_sub`),
-// `only_self_keys_changed` MUST hold:
+// `only_self_keys_changed` MUST hold over BOTH `members` and `epoch_keys`:
 // - `key_epoch` strictly bumps by 1 (`next_epoch == prev_epoch + 1`)
+// - `1 <= min_retained_epoch <= next_epoch`
 // - member list length unchanged (`next_members.length() == prev_members.length()`)
 // - exact same member `sub` set (no admin/member removed, no stranger added)
 // - EVERY member's role strictly unchanged (cannot self-promote to Admin/Owner or demote anyone)
-// - EVERY other member (`sub != actor_sub`) has identical `enc_pk_hash`, `sign_pk_hash`, `recovery_sign_pk_hash`.
+// - `actor_sub`'s `key_version` strictly increases (`nm.key_version > pm.key_version`)
+// - EVERY other member (`sub != actor_sub`) has identical `enc_pk_hash`, `sign_pk_hash`,
+//   `recovery_sign_pk_hash`, AND `key_version`
+// - EVERY historical `prev_epoch_keys` entry for `sub != actor_sub` with
+//   `min_retained_epoch <= epoch <= prev_epoch` is preserved in `next_epoch_keys`
+//   with the exact same `boxed_hash`
+// - EVERY `next_epoch_keys` entry has `min_retained_epoch <= epoch <= next_epoch`,
+//   belongs to a member in `next_members`, and if `sub != actor_sub && epoch <= prev_epoch`,
+//   matches an exact entry in `prev_epoch_keys`
+// - EVERY member in `next_members` has a key entry for `next_epoch`.
 pub fn p4k_verify_self_rotation_transition(
   prev_epoch : UInt64,
   next_epoch : UInt64,
+  min_retained_epoch : UInt64,
   prev_members : Array[KernelMember],
   next_members : Array[KernelMember],
+  prev_epoch_keys : Array[KernelEpochKeyRef],
+  next_epoch_keys : Array[KernelEpochKeyRef],
   actor_sub : String,
   rotated_sub : String,
   rotation_proof_valid : Bool,
@@ -191,6 +269,9 @@ pub fn p4k_verify_self_rotation_transition(
   }
   if prev_epoch == 0xFFFFFFFFFFFFFFFFUL || next_epoch != prev_epoch + 1UL {
     return Err(.StaleEpoch)
+  }
+  if min_retained_epoch == 0UL || min_retained_epoch > next_epoch {
+    return Err(.InvalidFormat)
   }
   let pn = prev_members.length()
   let nn = next_members.length()
@@ -211,13 +292,48 @@ pub fn p4k_verify_self_rotation_transition(
     if nm.role != pm.role {
       return Err(.Unauthorized)
     }
-    if pm.sub != actor_sub &&
-       (nm.enc_pk_hash != pm.enc_pk_hash ||
-        nm.sign_pk_hash != pm.sign_pk_hash ||
-        nm.recovery_sign_pk_hash != pm.recovery_sign_pk_hash) {
+    if pm.sub == actor_sub {
+      if nm.key_version <= pm.key_version {
+        return Err(.RollbackDetected)
+      }
+    } else if nm.enc_pk_hash != pm.enc_pk_hash ||
+              nm.sign_pk_hash != pm.sign_pk_hash ||
+              nm.recovery_sign_pk_hash != pm.recovery_sign_pk_hash ||
+              nm.key_version != pm.key_version {
       return Err(.Unauthorized)
     }
+    if !p4k_has_epoch_key_for_sub_epoch(next_epoch_keys, nm.sub, next_epoch) {
+      return Err(.InvalidFormat)
+    }
     i = i + 1
+  }
+  let pekn = prev_epoch_keys.length()
+  let mut j = 0
+  while j < pekn {
+    let pek = prev_epoch_keys[j]
+    if pek.sub != actor_sub && pek.epoch >= min_retained_epoch && pek.epoch <= prev_epoch {
+      if p4k_find_epoch_key_exact(next_epoch_keys, pek.sub, pek.epoch, pek.boxed_hash) < 0 {
+        return Err(.Unauthorized)
+      }
+    }
+    j = j + 1
+  }
+  let nekn = next_epoch_keys.length()
+  let mut k = 0
+  while k < nekn {
+    let nek = next_epoch_keys[k]
+    if nek.epoch < min_retained_epoch || nek.epoch > next_epoch {
+      return Err(.StaleEpoch)
+    }
+    if p4k_find_member_index(next_members, nek.sub) < 0 {
+      return Err(.Unauthorized)
+    }
+    if nek.sub != actor_sub && nek.epoch <= prev_epoch {
+      if p4k_find_epoch_key_exact(prev_epoch_keys, nek.sub, nek.epoch, nek.boxed_hash) < 0 {
+        return Err(.Unauthorized)
+      }
+    }
+    k = k + 1
   }
   Ok(())
 }
@@ -264,6 +380,7 @@ pub fn p4k_change_member_role(
         enc_pk_hash: m.enc_pk_hash,
         sign_pk_hash: m.sign_pk_hash,
         recovery_sign_pk_hash: m.recovery_sign_pk_hash,
+        key_version: m.key_version,
       })
     } else {
       out.push(m)
@@ -316,6 +433,7 @@ pub fn p4k_mark_member_departed(
       enc_pk_hash: m.enc_pk_hash,
       sign_pk_hash: m.sign_pk_hash,
       recovery_sign_pk_hash: m.recovery_sign_pk_hash,
+      key_version: m.key_version,
     })
   }
   (next_pending, next_pins, true)
@@ -325,18 +443,19 @@ pub fn p4k_mark_member_departed(
 // Guarantees:
 // 1. Strict epoch increment (`next_epoch == key_epoch + 1 > key_epoch`) and `rekey_pending == false`.
 // 2. Zero key leakage: new epoch keys exclude every removed member AND every unpinned unknown member.
-// 3. Historical readability: prior epoch keys (`epoch <= key_epoch`) are retained strictly for survivors.
+// 3. Survivor historical readability & bounded pruning: retains prior epoch keys in
+//    `[min_retained_epoch, key_epoch]` strictly for survivors and prunes epochs `< min_retained_epoch`.
 // 4. Role guards: regular Member cannot initiate `extra_removals`; Admin cannot remove an active Owner
 //    via `extra_removals` or unilaterally promote when an Owner survives; never produces 0 Owners.
-// 5. Liveness (assuming all current members—including departing ones—match `pins`,
-//    at least one pinned survivor remains, and the manifest stays under its size limit):
+// 5. Liveness (assuming all SURVIVING members match `pins`—departing spoofed/mismatched members
+//    do NOT block eviction—at least one pinned survivor remains, and `1 <= min_retained_epoch <= next_epoch`):
 //    when 1..N members appear in `pending_removals` (including all Owners and Admins),
 //    a succession transition exists (`Owner` -> `Admin` -> emergency `Member` tier) that
-//    clears `rekey_pending` and restores >= 1 valid Owner. Epoch-key history pruning
-//    before hitting the manifest ceiling is a prerequisite before enabling `/v4/`.
+//    clears `rekey_pending` and restores >= 1 valid Owner.
 pub fn p4k_batch_remove_and_rekey(
   key_epoch : UInt64,
   manifest_rev : UInt64,
+  min_retained_epoch : UInt64,
   members : Array[KernelMember],
   pending_removals : Array[String],
   extra_removals : Array[String],
@@ -349,7 +468,11 @@ pub fn p4k_batch_remove_and_rekey(
   if key_epoch == 0xFFFFFFFFFFFFFFFFUL || manifest_rev == 0xFFFFFFFFFFFFFFFFUL {
     return Err(.InvalidTransition)
   }
-  p4k_all_members_strictly_pinned(pins, members)?
+  let next_epoch = key_epoch + 1UL
+  let next_rev = manifest_rev + 1UL
+  if min_retained_epoch == 0UL || min_retained_epoch > next_epoch {
+    return Err(.InvalidTransition)
+  }
   let n = members.length()
   let survivors : Array[KernelMember] = []
   let mut removed_any = false
@@ -388,6 +511,7 @@ pub fn p4k_batch_remove_and_rekey(
   if survivors.length() == 0 {
     return Err(.Unauthorized)
   }
+  p4k_all_members_strictly_pinned(pins, survivors)?
   if !actor_found {
     return Err(.Unauthorized)
   }
@@ -430,6 +554,7 @@ pub fn p4k_batch_remove_and_rekey(
         enc_pk_hash: s.enc_pk_hash,
         sign_pk_hash: s.sign_pk_hash,
         recovery_sign_pk_hash: s.recovery_sign_pk_hash,
+        key_version: s.key_version,
       })
     } else {
       if s.role == .Owner {
@@ -445,14 +570,14 @@ pub fn p4k_batch_remove_and_rekey(
   if final_owners == 0 {
     return Err(.Unauthorized)
   }
-  let next_epoch = key_epoch + 1UL
-  let next_rev = manifest_rev + 1UL
   let next_keys : Array[KernelEpochKeyRef] = []
   let ekn = epoch_keys.length()
   let mut k = 0
   while k < ekn {
     let wk = epoch_keys[k]
-    if wk.epoch <= key_epoch && p4k_find_member_index(final_members, wk.sub) >= 0 {
+    if wk.epoch >= min_retained_epoch &&
+       wk.epoch <= key_epoch &&
+       p4k_find_member_index(final_members, wk.sub) >= 0 {
       next_keys.push(wk)
     }
     k = k + 1
@@ -463,6 +588,7 @@ pub fn p4k_batch_remove_and_rekey(
     next_keys.push(KernelEpochKeyRef::{
       sub: final_members[m_i].sub,
       epoch: next_epoch,
+      boxed_hash: "",
     })
     m_i = m_i + 1
   }

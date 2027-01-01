@@ -313,6 +313,11 @@ pub fn p4_validate_approval_request(req : ApprovalRequestP4) -> Result[Unit, Pro
     return Err(.InvalidFormat)
   }
   match req.grant_kind {
+    .ShortLived(secs) => {
+      if secs == 0UL || secs > P4_APPROVAL_MAX_TTL_SECS {
+        return Err(.InvalidFormat)
+      }
+    }
     .PluginStanding(plugin_id, grant_scope) => {
       if !p4_is_safe_ident(plugin_id) || grant_scope == "" {
         return Err(.InvalidFormat)
@@ -325,31 +330,7 @@ pub fn p4_validate_approval_request(req : ApprovalRequestP4) -> Result[Unit, Pro
 
 pub fn p4_validate_ephemeral_not_disk_key(req : ApprovalRequestP4, caller_disk_pk : Bytes) -> Result[Unit, Profile4Error] {
   p4_validate_approval_request(req)?
-  let eph_hash = p4_pk_hash(req.req_eph_pk)
-  let disk_hash = p4_pk_hash(caller_disk_pk)
-  let (has_grant, grant_id) = match req.grant_kind {
-    .PluginStanding(pid, _) => (true, pid)
-    _ => (false, "")
-  }
-  let _ = p4k_submit_approval(
-    KernelApprovalRequest::{
-      req_id: req.req_id,
-      vault_id: req.vault_id,
-      caller_id: req.caller_id,
-      has_plugin_grant: has_grant,
-      plugin_grant_id: grant_id,
-      created_at: req.created_at,
-      ttl_secs: req.ttl_secs,
-      req_eph_pk_hash: eph_hash,
-      caller_disk_pk_hash: disk_hash,
-      eph_is_memory_only: req.eph_is_memory_only,
-      caller_registered: true,
-      caller_sig_valid: true,
-    },
-    [],
-    [],
-  )?
-  if p4_ct_eq(req.req_eph_pk, caller_disk_pk) {
+  if caller_disk_pk.length() != P4_HYBRID_CLIENT_SHARE_BYTES || p4_ct_eq(req.req_eph_pk, caller_disk_pk) {
     return Err(.InvalidKey)
   }
   Ok(())
@@ -451,20 +432,147 @@ pub fn p4_open_approval_blob(
   Ok(plain)
 }
 
-// Verifies the caller's registration credential against `manifest` + `pins` (so
-// a compromised relay cannot substitute its own caller key), verifies caller_signature
-// over the request (blocking req_eph_pk MITM), seals solely to req.req_eph_pk, signs
-// with approver_sign_sk, and spills >32 KiB payloads to encrypted blob refs.
-// Note: this helper does not yet accept server time, revocation lists, or plugin grants;
-// callers must enforce those checks before enabling `/v4/`.
+fn build_verified_kernel_approval(
+  req : ApprovalRequestP4,
+  caller_cred : CallerCredentialP4,
+  head : VaultHeadP4,
+  manifest : VaultManifest,
+  pins : Array[PinnedMemberKey],
+  plugin_grant_opt : Option[PluginGrantP4],
+  revoked_grants : Array[String],
+) -> Result[(KernelApprovalState, KernelApprovalRequest, Array[String]), Profile4Error] {
+  if head.vault_id != req.vault_id {
+    return Err(.InvalidFormat)
+  }
+  require_synced_manifest_head(manifest, head)?
+  let caller_registered = match find_vault_member(manifest, caller_cred.registered_by) {
+    Some(registrar) => {
+      let pin_ok = match p4_verify_member_pin(
+        pins,
+        registrar.sub,
+        registrar.user_enc_pk,
+        registrar.user_sign_pk,
+        registrar.pinned_recovery_hash,
+        registrar.key_version,
+      ) {
+        Ok(false) => true
+        _ => false
+      }
+      pin_ok && p4_verify_caller_credential(caller_cred, registrar.user_sign_pk, req.vault_id, req.caller_id)
+    }
+    None => false
+  }
+  let caller_sig_valid = caller_registered && p4_verify_approval_request_sig(req, caller_cred.caller_sign_pk)
+  let (has_grant, grant_id, effective_revoked_grants) = match req.grant_kind {
+    .PluginStanding(plugin_id, grant_scope) => {
+      let gid = match plugin_grant_opt {
+        Some(grant) => {
+          let author_ok = match find_vault_member(manifest, grant.granted_by) {
+            Some(author) => {
+              let role_ok = author.role == .Owner || author.role == .Admin
+              let pin_ok = match p4_verify_member_pin(
+                pins,
+                author.sub,
+                author.user_enc_pk,
+                author.user_sign_pk,
+                author.pinned_recovery_hash,
+                author.key_version,
+              ) {
+                Ok(false) => true
+                _ => false
+              }
+              role_ok && pin_ok && p4_verify_plugin_grant(grant, author.user_sign_pk)
+            }
+            None => false
+          }
+          if author_ok &&
+             grant.vault_id == req.vault_id &&
+             grant.plugin_id == plugin_id &&
+             grant.grant_scope == grant_scope &&
+             p4_is_safe_ident(grant.grant_id) {
+            grant.grant_id
+          } else {
+            ""
+          }
+        }
+        None => ""
+      }
+      // Treat a revoked `plugin_id` as revoking its standing grant too.
+      let rg_out = if gid != "" && p4k_str_in_list(revoked_grants, plugin_id) && !p4k_str_in_list(revoked_grants, gid) {
+        let next = revoked_grants.copy()
+        next.push(gid)
+        next
+      } else {
+        revoked_grants
+      }
+      (true, gid, rg_out)
+    }
+    _ => (false, "", revoked_grants)
+  }
+  let kstate = KernelApprovalState::{
+    req_id: req.req_id,
+    vault_id: req.vault_id,
+    caller_id: req.caller_id,
+    has_plugin_grant: has_grant,
+    plugin_grant_id: grant_id,
+    created_at: req.created_at,
+    ttl_secs: req.ttl_secs,
+    status: .Pending,
+    decided_by: "",
+  }
+  let kreq = KernelApprovalRequest::{
+    req_id: req.req_id,
+    vault_id: req.vault_id,
+    caller_id: req.caller_id,
+    has_plugin_grant: has_grant,
+    plugin_grant_id: grant_id,
+    created_at: req.created_at,
+    ttl_secs: req.ttl_secs,
+    req_eph_pk_hash: p4_pk_hash(req.req_eph_pk),
+    caller_disk_pk_hash: caller_cred.disk_pk_hash,
+    eph_is_memory_only: req.eph_is_memory_only,
+    caller_registered,
+    caller_sig_valid,
+  }
+  Ok((kstate, kreq, effective_revoked_grants))
+}
+
+fn verify_pinned_approver_member(
+  manifest : VaultManifest,
+  pins : Array[PinnedMemberKey],
+  decided_by : String,
+) -> Result[VaultMember, Profile4Error] {
+  let approver = match find_vault_member(manifest, decided_by) {
+    Some(m) => m
+    None => return Err(.Unauthorized)
+  }
+  let is_new_pin = p4_verify_member_pin(
+    pins, approver.sub, approver.user_enc_pk, approver.user_sign_pk,
+    approver.pinned_recovery_hash, approver.key_version,
+  )?
+  if is_new_pin {
+    return Err(.PinnedKeyMismatch(approver.sub))
+  }
+  Ok(approver)
+}
+
+// Verifies vault/manifest binding, caller credential against `manifest` + `pins`,
+// caller request signature, standing plugin grant (if required), server clock window,
+// revocation lists, and pinned approver identity via the Lean-verified approval
+// kernel BEFORE sealing any secret payload.
 pub fn p4_seal_approval_response(
   req : ApprovalRequestP4,
   caller_cred : CallerCredentialP4,
+  head : VaultHeadP4,
   manifest : VaultManifest,
   pins : Array[PinnedMemberKey],
   decision : ApprovalDecisionP4,
   decided_by : String,
   approver_sign_sk : Bytes,
+  now_unix : UInt64,
+  revoked_callers : Array[String],
+  revoked_grants : Array[String],
+  plugin_grant_opt : Option[PluginGrantP4],
   payload_plain : Bytes,
   blob_ref_opt : Option[String],
   blob_key_opt : Option[Bytes],
@@ -474,28 +582,16 @@ pub fn p4_seal_approval_response(
   resp_nonce : Bytes,
 ) -> Result[(ApprovalResponseEnvelopeP4, Option[Bytes]), Profile4Error] {
   p4_validate_approval_request(req)?
-  let registrar = match find_vault_member(manifest, caller_cred.registered_by) {
-    Some(m) => m
-    None => return Err(.Unauthorized),
-  }
-  let is_new_pin = p4_verify_member_pin(
-    pins, registrar.sub, registrar.user_enc_pk, registrar.user_sign_pk, registrar.pinned_recovery_hash,
-  )?
-  if is_new_pin {
-    return Err(.PinnedKeyMismatch(registrar.sub))
-  }
-  if !p4_verify_caller_credential(caller_cred, registrar.user_sign_pk, req.vault_id, req.caller_id) {
-    return Err(.InvalidSignature)
-  }
-  if !p4_verify_approval_request_sig(req, caller_cred.caller_sign_pk) {
-    return Err(.InvalidSignature)
-  }
-  // Refuse sealing response to the caller's registered disk identity key.
-  if p4_ct_eq(p4_pk_hash(req.req_eph_pk).to_bytes(), caller_cred.disk_pk_hash.to_bytes()) {
-    return Err(.InvalidKey)
-  }
   if !p4_is_safe_ident(decided_by) || (decision != .Approved && payload_plain.length() != 0) {
     return Err(.InvalidFormat)
+  }
+  let (kstate, kreq, eff_revoked_grants) = build_verified_kernel_approval(
+    req, caller_cred, head, manifest, pins, plugin_grant_opt, revoked_grants,
+  )?
+  let verified_state = if decision == .Approved {
+    p4k_submit_approval(kreq, now_unix, revoked_callers, eff_revoked_grants)?
+  } else {
+    kstate
   }
   let (inner_value, maybe_blob) : (cbor::CborValue, Option[Bytes]) = if payload_plain.length() > P4_APPROVAL_INLINE_MAX_BYTES {
     let (bref, bkey, bnonce) = match (blob_ref_opt, blob_key_opt, blob_nonce_opt) {
@@ -518,9 +614,39 @@ pub fn p4_seal_approval_response(
   }
   let inner_bytes = p4_cbor_encode(inner_value)?
   let aad = approval_response_aad(req, decision, decided_by)?
-  let boxed = p4_seal_hybrid(req.req_eph_pk, aad, inner_bytes, mlkem_rand, x25519_secret, resp_nonce)?
+  let boxed_res = p4_seal_hybrid(req.req_eph_pk, aad, inner_bytes, mlkem_rand, x25519_secret, resp_nonce)
+  p4_zero_bytes(inner_bytes)
+  let boxed = boxed_res?
   let sig_body = approval_response_sign_body(req, decision, decided_by, boxed)?
   let approver_signature = p4_mldsa87_sign(sig_body, approver_sign_sk, P4_APPROVAL_RESP_SIGN_CTX)?
+  let approver_sig_valid = if decision == .Expired {
+    false
+  } else {
+    let caller_ok = decision == .Cancelled && decided_by == req.caller_id && kreq.caller_registered &&
+      p4_mldsa87_verify(sig_body, approver_signature, caller_cred.caller_sign_pk, P4_APPROVAL_RESP_SIGN_CTX)
+    if caller_ok {
+      true
+    } else {
+      match verify_pinned_approver_member(manifest, pins, decided_by) {
+        Ok(approver) =>
+          p4_mldsa87_verify(sig_body, approver_signature, approver.user_sign_pk, P4_APPROVAL_RESP_SIGN_CTX)
+        Err(_) => false
+      }
+    }
+  }
+  if decision == .Cancelled && !approver_sig_valid {
+    return Err(.InvalidSignature)
+  }
+  let _ = p4k_decide_approval_cas(
+    verified_state,
+    kreq,
+    decision,
+    decided_by,
+    now_unix,
+    approver_sig_valid,
+    revoked_callers,
+    eff_revoked_grants,
+  )?
   Ok((
     ApprovalResponseEnvelopeP4::{
       req_id: req.req_id, decision, decided_by, boxed, approver_signature,
@@ -584,11 +710,16 @@ pub fn p4_open_approval_response(
 
 pub fn p4_decide_approval_cas(
   state : ApprovalStateP4,
+  caller_cred : CallerCredentialP4,
+  head : VaultHeadP4,
+  manifest : VaultManifest,
+  pins : Array[PinnedMemberKey],
+  plugin_grant_opt : Option[PluginGrantP4],
   decision : ApprovalDecisionP4,
   decided_by : String,
   now_unix : UInt64,
-  caller_active : Bool,
-  grant_active : Bool,
+  revoked_callers : Array[String],
+  revoked_grants : Array[String],
   response : ApprovalResponseEnvelopeP4,
 ) -> Result[ApprovalStateP4, Profile4Error] {
   match state {
@@ -597,51 +728,31 @@ pub fn p4_decide_approval_cas(
       p4_validate_approval_request(req)?
       if response.req_id != req.req_id ||
          response.decision != decision ||
-         response.decided_by != decided_by ||
-         response.approver_signature.length() != P4_MLDSA87_SIG_BYTES {
+         response.decided_by != decided_by {
         return Err(.InvalidFormat)
       }
-      let (has_grant, grant_id) = match req.grant_kind {
-        .PluginStanding(pid, _) => (true, pid)
-        _ => (false, "")
-      }
-      let eph_hash = p4_pk_hash(req.req_eph_pk)
-      let kstate = KernelApprovalState::{
-        req_id: req.req_id,
-        vault_id: req.vault_id,
-        caller_id: req.caller_id,
-        has_plugin_grant: has_grant,
-        plugin_grant_id: grant_id,
-        created_at: req.created_at,
-        ttl_secs: req.ttl_secs,
-        status: .Pending,
-        decided_by: "",
-      }
-      let kreq = KernelApprovalRequest::{
-        req_id: req.req_id,
-        vault_id: req.vault_id,
-        caller_id: req.caller_id,
-        has_plugin_grant: has_grant,
-        plugin_grant_id: grant_id,
-        created_at: req.created_at,
-        ttl_secs: req.ttl_secs,
-        req_eph_pk_hash: eph_hash,
-        caller_disk_pk_hash: "",
-        eph_is_memory_only: req.eph_is_memory_only,
-        caller_registered: true,
-        caller_sig_valid: true,
-      }
-      let revoked_callers : Array[String] = if caller_active { [] } else { [req.caller_id] }
-      let revoked_grants : Array[String] = if grant_active {
-        []
-      } else if has_grant {
-        [grant_id]
+      let (kstate, kreq, eff_revoked_grants) = build_verified_kernel_approval(
+        req, caller_cred, head, manifest, pins, plugin_grant_opt, revoked_grants,
+      )?
+      let sig_body = approval_response_sign_body(req, decision, decided_by, response.boxed)?
+      let approver_sig_valid = if decision == .Expired {
+        false
       } else {
-        []
+        let caller_ok = decision == .Cancelled && decided_by == req.caller_id && kreq.caller_registered &&
+          p4_mldsa87_verify(sig_body, response.approver_signature, caller_cred.caller_sign_pk, P4_APPROVAL_RESP_SIGN_CTX)
+        if caller_ok {
+          true
+        } else {
+          match verify_pinned_approver_member(manifest, pins, decided_by) {
+            Ok(approver) =>
+              p4_mldsa87_verify(sig_body, response.approver_signature, approver.user_sign_pk, P4_APPROVAL_RESP_SIGN_CTX)
+            Err(_) => false
+          }
+        }
       }
-      // If caller is non-PluginStanding and `!grant_active`, still enforce caller/grant active gate.
-      if decision == .Approved && !grant_active && !has_grant {
-        return Err(.Unauthorized)
+      // Cancellation requires a valid signature from either the registered caller or a pinned member.
+      if decision == .Cancelled && !approver_sig_valid {
+        return Err(.InvalidSignature)
       }
       let _ = p4k_decide_approval_cas(
         kstate,
@@ -649,9 +760,9 @@ pub fn p4_decide_approval_cas(
         decision,
         decided_by,
         now_unix,
-        true,
+        approver_sig_valid,
         revoked_callers,
-        revoked_grants,
+        eff_revoked_grants,
       )?
       Ok(.Resolved(decision, decided_by, response))
     }

@@ -10,7 +10,10 @@ import DropPassProofs.MigrationProofs
 import DropPassProofs.MembersApprovalsProgram
 
 -- Q1: Members, Public-Key Pinning, Atomic Batch Removal & Liveness (Model Theorems)
+#print axioms DropPassProofs.Members.verify_key_zero_version_rejected
+#print axioms DropPassProofs.Members.verify_key_active_member_rollback_rejected
 #print axioms DropPassProofs.Members.verify_key_active_member_mismatch
+#print axioms DropPassProofs.Members.verify_key_historical_pin_rollback_rejected
 #print axioms DropPassProofs.Members.verify_key_historical_pin_mismatch
 #print axioms DropPassProofs.Members.all_members_strictly_pinned_sound
 #print axioms DropPassProofs.Members.all_members_strictly_pinned_complete
@@ -28,6 +31,7 @@ import DropPassProofs.MembersApprovalsProgram
 #print axioms DropPassProofs.Approvals.approval_decide_ok_is_terminal
 #print axioms DropPassProofs.Approvals.approval_dual_end_cas_single_winner
 #print axioms DropPassProofs.Approvals.approval_submit_rejects_bad_ttl
+#print axioms DropPassProofs.Approvals.approval_submit_rejects_expired_or_future
 #print axioms DropPassProofs.Approvals.approval_decide_rejects_bad_ttl
 #print axioms DropPassProofs.Approvals.approval_expired_cannot_be_approved
 #print axioms DropPassProofs.Approvals.approval_submit_requires_memory_ephemeral_and_auth
@@ -48,12 +52,14 @@ import DropPassProofs.MembersApprovalsProgram
 
 -- End-to-End Extracted Program Theorems (`Px.droppass_profile4.*`)
 #print axioms DropPassProofs.Program.verify_key_active_member_mismatch_program
+#print axioms DropPassProofs.Program.verify_key_active_member_rollback_program
 #print axioms DropPassProofs.Program.verify_key_historical_pin_mismatch_program
 #print axioms DropPassProofs.Program.change_role_member_unauthorized_program
 #print axioms DropPassProofs.Program.change_role_admin_cannot_touch_owner_program
 #print axioms DropPassProofs.Program.batch_rekey_master_safety_program
 #print axioms DropPassProofs.Program.batch_rekey_liveness_program
 #print axioms DropPassProofs.Program.self_rotation_only_self_keys_changed_program
+#print axioms DropPassProofs.Program.approval_submit_rejects_expired_program
 #print axioms DropPassProofs.Program.approval_terminal_irreversible_program
 #print axioms DropPassProofs.Program.approval_approve_security_invariants_program
 #print axioms DropPassProofs.Program.migration_id_preimage_injective_program

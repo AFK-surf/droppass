@@ -75,6 +75,19 @@ pub fn handle(
           }
       }
     })
+    Get, ["accounts", sub, "keysets", ver_raw] -> with_session(req, storage, fn(session) {
+      case session.sub == sub, int.parse(ver_raw) {
+        False, _ -> error(403, "forbidden")
+        True, Ok(ver) if ver >= 1 ->
+          case v4_store.read_keyset_version(storage, sub, ver) {
+            Ok(ks) ->
+              reply(200, v4_store.keyset_summary_json(ks))
+              |> response.set_header("cache-control", "no-store")
+            Error(e) -> store_error(e)
+          }
+        True, _ -> error(400, "invalid_key_version")
+      }
+    })
     Put, ["accounts", sub, "keyset"] -> with_session(req, storage, fn(session) {
       case session.sub == sub {
         False -> error(403, "forbidden")
@@ -472,10 +485,11 @@ fn update_manifest(
     use new_rec_pk_b64 <- decode.optional_field("new_recovery_sign_pk", "", decode.string)
     use prev_rec_pk_b64 <- decode.optional_field("prev_recovery_sign_pk", "", decode.string)
     use rec_end_b64 <- decode.optional_field("recovery_endorsement", "", decode.string)
+    use rotation_proof <- decode.optional_field("rotation_proof", None, decode.optional(v4_store.rotation_proof_decoder()))
     decode.success(#(
       kind, expected_manifest_rev, author_sig_b64, manifest_hash, manifest_cbor_b64, staged_hash,
       target_sub, target_subs_raw, promote_owner_sub, role, next_epoch, new_key_version,
-      new_recovery_pub, new_rec_pk_b64, prev_rec_pk_b64, rec_end_b64,
+      new_recovery_pub, new_rec_pk_b64, prev_rec_pk_b64, rec_end_b64, rotation_proof,
     ))
   }
   use read <- json_http.with_limited(req, v4_control_max_bytes, decoder)
@@ -484,7 +498,7 @@ fn update_manifest(
     Ok(#(
       kind, expected_rev, author_sig_b64, mhash, mcbor_b64, staged_hash,
       target_sub, target_subs_raw, promote_owner_sub, role, next_epoch, new_kv,
-      new_rec_pub, new_rec_pk_b64, prev_rec_pk_b64, rec_end_b64,
+      new_rec_pub, new_rec_pk_b64, prev_rec_pk_b64, rec_end_b64, rotation_proof,
     )) -> {
       let mcbor_res = case staged_hash, mcbor_b64 {
         h, _ if h != "" -> v4_store.read_staged_manifest(storage, vault_id, h)
@@ -499,7 +513,7 @@ fn update_manifest(
             subs, _ -> subs
           }
           let update_res = case kind {
-            "auto_join" -> Ok(v4_store.AutoJoin(mhash, mcbor))
+            "auto_join" -> Ok(v4_store.AutoJoin(mhash, mcbor, rotation_proof))
             "role_change" -> Ok(v4_store.RoleChange(target_sub, role, mhash, mcbor))
             "remove_and_rekey" ->
               Ok(v4_store.RemoveMemberAndRekey(target_subs, promote_owner_sub, next_epoch, mhash, mcbor))

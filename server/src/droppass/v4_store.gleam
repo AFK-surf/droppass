@@ -77,6 +77,7 @@ pub type MemberPin {
     enc_pk_hash: String,
     sign_pk_hash: String,
     recovery_sign_pk_hash: String,
+    key_version: Int,
   )
 }
 
@@ -88,6 +89,7 @@ pub type Member {
     user_sign_pk_hash: String,
     recovery_sign_pk_hash: String,
     user_sign_pk: BitArray,
+    key_version: Int,
   )
 }
 
@@ -166,6 +168,7 @@ pub type VaultHead {
     creator_sub: String,
     seq: Int,
     epoch: Int,
+    min_retained_epoch: Int,
     manifest_rev: Int,
     manifest_hash: String,
     generation: String,
@@ -180,6 +183,7 @@ pub type VaultHead {
     manifest_page_hashes: Dict(Int, String),
     log_page_hashes: Dict(Int, String),
     ver_shard_hashes: Dict(Int, String),
+    epoch_live_counts: Dict(Int, Int),
   )
 }
 
@@ -209,7 +213,11 @@ pub type CommitRequest {
 }
 
 pub type ManifestUpdate {
-  AutoJoin(next_manifest_hash: String, manifest_cbor: BitArray)
+  AutoJoin(
+    next_manifest_hash: String,
+    manifest_cbor: BitArray,
+    rotation_proof: Option(RotationProofRecord),
+  )
   RoleChange(
     target_sub: String,
     new_role: String,
@@ -254,6 +262,10 @@ pub type StoreError {
 
 pub fn keyset_path(sub: String) -> String {
   "v4/accounts/" <> v4_afk_auth.sub_key_hash(sub) <> "/keyset"
+}
+
+pub fn keyset_version_path(sub: String, key_version: Int) -> String {
+  "v4/accounts/" <> v4_afk_auth.sub_key_hash(sub) <> "/keysets/" <> int.to_string(key_version)
 }
 
 pub fn vault_head_path(vault_id: String) -> String {
@@ -355,6 +367,7 @@ pub fn valid_role(role: String) -> Bool {
 pub fn valid_member(m: Member) -> Bool {
   v4_afk_auth.valid_ident(m.sub)
   && valid_role(m.role)
+  && m.key_version >= 1
   && v4_afk_auth.valid_hex(m.user_enc_pk_hash, 64)
   && v4_afk_auth.valid_hex(m.user_sign_pk_hash, 64)
   && v4_afk_auth.valid_hex(m.recovery_sign_pk_hash, 64)
@@ -761,13 +774,41 @@ pub fn read_keyset(storage: Storage, sub: String) -> Result(#(KeysetRecord, Stri
   #(ks, obj.etag)
 }
 
+pub fn read_keyset_version(storage: Storage, sub: String, key_version: Int) -> Result(KeysetRecord, StoreError) {
+  case v4_afk_auth.valid_ident(sub) && key_version >= 1 {
+    False -> Error(InvalidInput("invalid_key_version"))
+    True -> {
+      use obj <- result.try(storage.read_object(keyset_version_path(sub, key_version)) |> result.map_error(map_put_error))
+      decode_keyset(obj.bytes)
+    }
+  }
+}
+
+pub fn read_keyset_chain(
+  storage: Storage,
+  sub: String,
+  from_version: Int,
+  to_version: Int,
+) -> Result(List(KeysetRecord), StoreError) {
+  case v4_afk_auth.valid_ident(sub) && from_version >= 1 && to_version >= from_version && to_version - from_version <= 256 {
+    False -> Error(InvalidInput("invalid_keyset_chain_range"))
+    True ->
+      int_range_inclusive(from_version, to_version)
+      |> list.try_map(fn(ver) { read_keyset_version(storage, sub, ver) })
+  }
+}
+
 pub fn create_keyset(storage: Storage, ks: KeysetRecord) -> Result(String, StoreError) {
   case ks.key_version == 1 {
     False -> Error(InvalidInput("initial_key_version_must_be_1"))
     True -> {
       use _ <- result.try(verify_keyset_signature(ks))
-      case storage.put_if_none_match(keyset_path(ks.sub), encode_keyset(ks)) {
-        Ok(etag) -> Ok(etag)
+      let encoded = encode_keyset(ks)
+      case storage.put_if_none_match(keyset_path(ks.sub), encoded) {
+        Ok(etag) -> {
+          use _ <- result.map(put_immutable_cas(storage, keyset_version_path(ks.sub, ks.key_version), encoded, max_index_cas_retries))
+          etag
+        }
         Error(port.PreconditionFailed) ->
           case read_keyset(storage, ks.sub) {
             Ok(#(winner, _)) -> Error(KeysetExists(winner))
@@ -823,9 +864,16 @@ pub fn update_keyset(
         True ->
           case keyset_authorized(prev_body, next_body) {
             False -> Error(InvalidSignature)
-            True ->
-              storage.put_if_match(keyset_path(ks.sub), expected_etag, encode_keyset(ks))
-              |> result.map_error(map_put_error)
+            True -> {
+              use _ <- result.try(put_immutable_cas(storage, keyset_version_path(current.sub, current.key_version), encode_keyset(current), max_index_cas_retries))
+              let encoded = encode_keyset(ks)
+              use new_etag <- result.try(
+                storage.put_if_match(keyset_path(ks.sub), expected_etag, encoded)
+                |> result.map_error(map_put_error),
+              )
+              use _ <- result.map(put_immutable_cas(storage, keyset_version_path(ks.sub, ks.key_version), encoded, max_index_cas_retries))
+              new_etag
+            }
           }
       }
   }
@@ -905,12 +953,14 @@ fn parse_manifest_members(
         CText(enc_hash),
         CText(sign_hash),
         CText(rec_hash),
+        CUint(key_version),
       ]),
       ..rest
     ] -> {
       let ok =
         v4_afk_auth.valid_ident(sub)
         && valid_role(role)
+        && key_version >= 1
         && bit_array.byte_size(enc_pk) == hybrid_client_share_bytes
         && bit_array.byte_size(sign_pk) == mldsa87_pk_bytes
         && v4_afk_auth.sha256_hex(enc_pk) == enc_hash
@@ -921,18 +971,96 @@ fn parse_manifest_members(
         True -> {
           let m = Member(
             sub:, role:, user_enc_pk_hash: enc_hash, user_sign_pk_hash: sign_hash,
-            recovery_sign_pk_hash: rec_hash, user_sign_pk: sign_pk,
+            recovery_sign_pk_hash: rec_hash, user_sign_pk: sign_pk, key_version:,
           )
           let dm = DirectoryMember(
             sub:, role:, user_enc_pk: enc_pk, user_sign_pk: sign_pk,
             user_enc_pk_hash: enc_hash, user_sign_pk_hash: sign_hash,
-            recovery_sign_pk_hash: rec_hash, key_version: 1,
+            recovery_sign_pk_hash: rec_hash, key_version:,
           )
           parse_manifest_members(rest, [m, ..acc], [dm, ..full_acc])
         }
       }
     }
     _ -> Error(InvalidInput("invalid_manifest_member"))
+  }
+}
+
+fn min_live_epoch_of(epoch_live_counts: Dict(Int, Int), fallback_epoch: Int) -> Int {
+  dict.fold(epoch_live_counts, None, fn(acc, epoch, count) {
+    case count > 0, acc {
+      True, None -> Some(epoch)
+      True, Some(lo) if epoch < lo -> Some(epoch)
+      _, _ -> acc
+    }
+  })
+  |> option.unwrap(int.max(1, fallback_epoch))
+}
+
+fn apply_epoch_count_deltas(
+  counts: Dict(Int, Int),
+  deltas: List(#(Int, Int)),
+) -> Dict(Int, Int) {
+  list.fold(deltas, counts, fn(acc, pair) {
+    let next = { dict.get(acc, pair.0) |> result.unwrap(0) } + pair.1
+    case next > 0 {
+      True -> dict.insert(acc, pair.0, next)
+      False -> dict.delete(acc, pair.0)
+    }
+  })
+}
+
+fn int_int_map_json(m: Dict(Int, Int)) -> Json {
+  json.object(list.map(dict.to_list(m), fn(row) { #(int.to_string(row.0), json.int(row.1)) }))
+}
+
+fn decode_int_int_map(raw: Dict(String, Int)) -> Result(Dict(Int, Int), Nil) {
+  dict.fold(raw, Ok(dict.new()), fn(acc_res, k, v) {
+    use acc <- result.try(acc_res)
+    case int.parse(k) {
+      Ok(epoch) if epoch >= 1 && v >= 1 -> Ok(dict.insert(acc, epoch, v))
+      _ -> Error(Nil)
+    }
+  })
+}
+
+fn min_retained_epoch_of(epoch_keys: List(#(String, Int)), key_epoch: Int) -> Int {
+  case epoch_keys {
+    [] -> int.max(1, key_epoch)
+    _ -> {
+      let lo = list.fold(epoch_keys, key_epoch, fn(acc, pair) {
+        case pair.1 > 0 && pair.1 < acc {
+          True -> pair.1
+          False -> acc
+        }
+      })
+      int.max(1, lo)
+    }
+  }
+}
+
+fn cbor_val_bytes(val: CborVal) -> Result(BitArray, StoreError) {
+  case val {
+    CArray([CBytes(resp_share), CBytes(nonce), CBytes(ct)]) ->
+      Ok(bit_array.concat([cbor_head(4, 3), cbor_bytes(resp_share), cbor_bytes(nonce), cbor_bytes(ct)]))
+    _ -> Error(InvalidInput("invalid_manifest_epoch_key"))
+  }
+}
+
+fn decode_manifest_epoch_key_hashes(mcbor: BitArray) -> Result(Dict(#(String, Int), String), StoreError) {
+  use root <- result.try(read_cbor_exact(mcbor) |> result.replace_error(InvalidInput("invalid_manifest_cbor")))
+  case root {
+    CArray([_, _, _, _, _, _, _, _, CArray(raw_keys)]) ->
+      list.try_fold(raw_keys, dict.new(), fn(acc, item) {
+        case item {
+          CArray([CText(sub), CUint(epoch), boxed]) -> {
+            use boxed_cbor <- result.map(cbor_val_bytes(boxed))
+            dict.insert(acc, #(sub, epoch), v4_afk_auth.sha256_hex(boxed_cbor))
+          }
+          _ -> Error(InvalidInput("invalid_manifest_epoch_key"))
+        }
+      })
+    _ -> Error(InvalidInput("invalid_manifest_cbor"))
   }
 }
 
@@ -985,10 +1113,11 @@ fn encode_manifest_genesis_bytes(
           CText(enc_hash),
           CText(sign_hash),
           CText(rec_hash),
+          CUint(key_version),
         ]) ->
           bit_array.concat([
             acc,
-            cbor_head(4, 7),
+            cbor_head(4, 8),
             cbor_text(sub),
             cbor_text(role),
             cbor_bytes(enc_pk),
@@ -996,6 +1125,7 @@ fn encode_manifest_genesis_bytes(
             cbor_text(enc_hash),
             cbor_text(sign_hash),
             cbor_text(rec_hash),
+            cbor_head(0, key_version),
           ])
         _ -> acc
       }
@@ -1020,6 +1150,7 @@ fn member_json(m: Member) -> Json {
   json.object([
     #("sub", json.string(m.sub)),
     #("role", json.string(m.role)),
+    #("key_version", json.int(m.key_version)),
     #("user_enc_pk_hash", json.string(m.user_enc_pk_hash)),
     #("user_sign_pk_hash", json.string(m.user_sign_pk_hash)),
     #("recovery_sign_pk_hash", json.string(m.recovery_sign_pk_hash)),
@@ -1038,7 +1169,7 @@ pub fn rotation_proof_json(proof: RotationProofRecord) -> Json {
   ])
 }
 
-fn rotation_proof_decoder() -> Decoder(RotationProofRecord) {
+pub fn rotation_proof_decoder() -> Decoder(RotationProofRecord) {
   use target_sub <- decode.field("target_sub", decode.string)
   use key_version <- decode.field("key_version", decode.int)
   use new_recovery_pub <- decode.field("new_recovery_pub", decode.string)
@@ -1095,6 +1226,7 @@ pub fn directory_json(dir: VaultDirectory) -> Json {
 fn member_decoder() -> Decoder(Member) {
   use sub <- decode.field("sub", decode.string)
   use role <- decode.field("role", decode.string)
+  use key_version <- decode.field("key_version", decode.int)
   use enc_hash <- decode.field("user_enc_pk_hash", decode.string)
   use sign_hash <- decode.field("user_sign_pk_hash", decode.string)
   use rec_hash <- decode.field("recovery_sign_pk_hash", decode.string)
@@ -1103,14 +1235,14 @@ fn member_decoder() -> Decoder(Member) {
     Ok(pk) -> {
       let member = Member(
         sub:, role:, user_enc_pk_hash: enc_hash, user_sign_pk_hash: sign_hash,
-        recovery_sign_pk_hash: rec_hash, user_sign_pk: pk,
+        recovery_sign_pk_hash: rec_hash, user_sign_pk: pk, key_version:,
       )
       case valid_member(member) {
         True -> decode.success(member)
         False -> decode.failure(member, "invalid_member")
       }
     }
-    Error(_) -> decode.failure(Member("", "", "", "", "", <<>>), "invalid_member_pk")
+    Error(_) -> decode.failure(Member("", "", "", "", "", <<>>, 0), "invalid_member_pk")
   }
 }
 
@@ -1118,7 +1250,11 @@ fn pin_decoder() -> Decoder(MemberPin) {
   use enc_pk_hash <- decode.field("enc_pk_hash", decode.string)
   use sign_pk_hash <- decode.field("sign_pk_hash", decode.string)
   use recovery_sign_pk_hash <- decode.field("recovery_sign_pk_hash", decode.string)
-  decode.success(MemberPin(enc_pk_hash:, sign_pk_hash:, recovery_sign_pk_hash:))
+  use key_version <- decode.field("key_version", decode.int)
+  case key_version >= 1 {
+    True -> decode.success(MemberPin(enc_pk_hash:, sign_pk_hash:, recovery_sign_pk_hash:, key_version:))
+    False -> decode.failure(MemberPin("", "", "", 0), "invalid_pin_key_version")
+  }
 }
 
 fn int_map_json(m: Dict(Int, String)) -> Json {
@@ -1307,11 +1443,11 @@ fn stage_ref_page_update(
 }
 
 // --- Immutable paged binary hash-prefix trie per version shard (P0-N1) ---
-// Leaf node:   [1, bucket, [[item_id, field_key, ver], ...]] (<= 1,024 rows, <= 4,100 CBOR items)
+// Leaf node:   [1, bucket, [[item_id, field_key, ver, epoch], ...]] (<= 1,024 rows, <= 5,124 CBOR items)
 // Branch node: [2, bucket, depth, left_hash32_or_null, right_hash32_or_null] (5 CBOR items)
 
 type VerTrieNode {
-  VerLeaf(Dict(#(String, String), Int))
+  VerLeaf(Dict(#(String, String), #(Int, Int)))
   VerBranch(left: Option(String), right: Option(String))
 }
 
@@ -1355,7 +1491,7 @@ fn decode_opt_hash32(val: CborVal) -> Result(Option(String), Nil) {
   }
 }
 
-fn encode_ver_leaf(bucket: Int, entries: Dict(#(String, String), Int)) -> Result(BitArray, StoreError) {
+fn encode_ver_leaf(bucket: Int, entries: Dict(#(String, String), #(Int, Int))) -> Result(BitArray, StoreError) {
   case dict.size(entries) > ver_page_max_rows {
     True -> Error(InvalidInput("version_shard_page_overflow"))
     False -> {
@@ -1370,10 +1506,11 @@ fn encode_ver_leaf(bucket: Int, entries: Dict(#(String, String), Int)) -> Result
       let body_parts =
         list.map(rows, fn(row) {
           bit_array.concat([
-            cbor_head(4, 3),
+            cbor_head(4, 4),
             cbor_text(row.0.0),
             cbor_text(row.0.1),
-            cbor_head(0, row.1),
+            cbor_head(0, row.1.0),
+            cbor_head(0, row.1.1),
           ])
         })
       let bytes =
@@ -1437,21 +1574,22 @@ fn decode_ver_node(bytes: BitArray, expected_bucket: Int, expected_depth: Int) -
 fn parse_ver_shard_rows(
   rows: List(CborVal),
   expected_bucket: Int,
-  acc: Dict(#(String, String), Int),
-) -> Result(Dict(#(String, String), Int), Nil) {
+  acc: Dict(#(String, String), #(Int, Int)),
+) -> Result(Dict(#(String, String), #(Int, Int)), Nil) {
   case rows {
     [] -> Ok(acc)
-    [CArray([CText(item_id), CText(field_key), CUint(ver)]), ..rest] -> {
+    [CArray([CText(item_id), CText(field_key), CUint(ver), CUint(epoch)]), ..rest] -> {
       let key = #(item_id, field_key)
       case
         v4_afk_auth.valid_ident(item_id)
         && v4_afk_auth.valid_ident(field_key)
         && ver >= 1
+        && epoch >= 1
         && version_shard_bucket(item_id, field_key) == expected_bucket
         && !dict.has_key(acc, key)
       {
         False -> Error(Nil)
-        True -> parse_ver_shard_rows(rest, expected_bucket, dict.insert(acc, key, ver))
+        True -> parse_ver_shard_rows(rest, expected_bucket, dict.insert(acc, key, #(ver, epoch)))
       }
     }
     _ -> Error(Nil)
@@ -1490,7 +1628,7 @@ fn read_ver_node(
 }
 
 type VerTriePlan {
-  PlanLeaf(bucket: Int, entries: Dict(#(String, String), Int))
+  PlanLeaf(bucket: Int, entries: Dict(#(String, String), #(Int, Int)))
   PlanBranch(
     bucket: Int,
     depth: Int,
@@ -1508,32 +1646,37 @@ fn plan_ver_trie_update(
   depth: Int,
   node_hash_opt: Option(String),
   records: List(CommitRecord),
-) -> Result(VerTriePlan, StoreError) {
+) -> Result(#(VerTriePlan, List(#(Int, Int))), StoreError) {
   use node <- result.try(read_ver_node(storage, vault_id, bucket, depth, node_hash_opt))
   case node {
     VerLeaf(rows) -> {
-      use updated <- result.try(apply_bucket_versions(rows, records))
+      use #(updated, deltas) <- result.try(apply_bucket_versions(rows, records, []))
       case dict.size(updated) <= ver_page_max_rows {
-        True -> Ok(PlanLeaf(bucket:, entries: updated))
-        False -> split_leaf_plan(bucket, depth, updated)
+        True -> Ok(#(PlanLeaf(bucket:, entries: updated), deltas))
+        False ->
+          split_leaf_plan(bucket, depth, updated)
+          |> result.map(fn(plan) { #(plan, deltas) })
       }
     }
     VerBranch(left_opt, right_opt) -> {
       let #(left_recs, right_recs) =
         list.partition(records, fn(r) { ver_hash_bit(ver_key_hash(r.item_id, r.field_key), depth) == 0 })
-      use left_plan <- result.try(case left_recs {
-        [] -> Ok(None)
+      use #(left_plan, left_deltas) <- result.try(case left_recs {
+        [] -> Ok(#(None, []))
         _ ->
           plan_ver_trie_update(storage, vault_id, bucket, depth + 1, left_opt, left_recs)
-          |> result.map(Some)
+          |> result.map(fn(pair) { #(Some(pair.0), pair.1) })
       })
-      use right_plan <- result.map(case right_recs {
-        [] -> Ok(None)
+      use #(right_plan, right_deltas) <- result.map(case right_recs {
+        [] -> Ok(#(None, []))
         _ ->
           plan_ver_trie_update(storage, vault_id, bucket, depth + 1, right_opt, right_recs)
-          |> result.map(Some)
+          |> result.map(fn(pair) { #(Some(pair.0), pair.1) })
       })
-      PlanBranch(bucket:, depth:, left: left_plan, right: right_plan, keep_left: left_opt, keep_right: right_opt)
+      #(
+        PlanBranch(bucket:, depth:, left: left_plan, right: right_plan, keep_left: left_opt, keep_right: right_opt),
+        list.append(left_deltas, right_deltas),
+      )
     }
   }
 }
@@ -1541,7 +1684,7 @@ fn plan_ver_trie_update(
 fn split_leaf_plan(
   bucket: Int,
   depth: Int,
-  entries: Dict(#(String, String), Int),
+  entries: Dict(#(String, String), #(Int, Int)),
 ) -> Result(VerTriePlan, StoreError) {
   case depth >= max_ver_trie_depth {
     True -> Error(InvalidInput("version_shard_depth_exceeded"))
@@ -1605,6 +1748,7 @@ pub fn head_json(head: VaultHead) -> Json {
     #("creator_sub", json.string(head.creator_sub)),
     #("seq", json.int(head.seq)),
     #("epoch", json.int(head.epoch)),
+    #("min_retained_epoch", json.int(head.min_retained_epoch)),
     #("manifest_rev", json.int(head.manifest_rev)),
     #("manifest_hash", json.string(head.manifest_hash)),
     #("generation", json.string(head.generation)),
@@ -1626,6 +1770,7 @@ pub fn head_json(head: VaultHead) -> Json {
               #("enc_pk_hash", json.string(row.1.enc_pk_hash)),
               #("sign_pk_hash", json.string(row.1.sign_pk_hash)),
               #("recovery_sign_pk_hash", json.string(row.1.recovery_sign_pk_hash)),
+              #("key_version", json.int(row.1.key_version)),
             ]),
           )
         }),
@@ -1642,6 +1787,7 @@ pub fn head_json(head: VaultHead) -> Json {
     #("manifest_page_hashes", int_map_json(head.manifest_page_hashes)),
     #("log_page_hashes", int_map_json(head.log_page_hashes)),
     #("ver_shard_hashes", ver_shard_hashes_json(head.ver_shard_hashes)),
+    #("epoch_live_counts", int_int_map_json(head.epoch_live_counts)),
   ])
 }
 
@@ -1666,6 +1812,7 @@ pub fn decode_head(raw: BitArray) -> Result(VaultHead, StoreError) {
     use creator_sub <- decode.optional_field("creator_sub", "", decode.string)
     use seq <- decode.field("seq", decode.int)
     use epoch <- decode.field("epoch", decode.int)
+    use min_retained_epoch <- decode.optional_field("min_retained_epoch", 1, decode.int)
     use manifest_rev <- decode.field("manifest_rev", decode.int)
     use manifest_hash <- decode.field("manifest_hash", decode.string)
     use generation <- decode.field("generation", decode.string)
@@ -1680,40 +1827,45 @@ pub fn decode_head(raw: BitArray) -> Result(VaultHead, StoreError) {
     use manifest_pages_raw <- decode.field("manifest_page_hashes", decode.dict(decode.string, decode.string))
     use log_pages_raw <- decode.field("log_page_hashes", decode.dict(decode.string, decode.string))
     use ver_shards_raw <- decode.field("ver_shard_hashes", decode.dict(decode.string, decode.optional(decode.string)))
+    use epoch_counts_raw <- decode.optional_field("epoch_live_counts", dict.new(), decode.dict(decode.string, decode.int))
     case
       v == 4
       && seq >= 0
       && epoch >= 1
+      && min_retained_epoch >= 1
+      && min_retained_epoch <= epoch
       && manifest_rev >= 1
       && v4_afk_auth.valid_hex(vault_id, 32)
       && v4_afk_auth.valid_hex(manifest_hash, 64),
       decode_int_hash_map(manifest_pages_raw, None),
       decode_int_hash_map(log_pages_raw, None),
-      decode_ver_shard_hashes(ver_shards_raw)
+      decode_ver_shard_hashes(ver_shards_raw),
+      decode_int_int_map(epoch_counts_raw)
     {
-      True, Ok(manifest_page_hashes), Ok(log_page_hashes), Ok(ver_shard_hashes) -> {
+      True, Ok(manifest_page_hashes), Ok(log_page_hashes), Ok(ver_shard_hashes), Ok(epoch_live_counts) -> {
         let log_ok = seq == 0 || all_pages_present(log_page_hashes, ref_page_index(seq))
         let man_ok = all_pages_present(manifest_page_hashes, ref_page_index(manifest_rev))
         case log_ok && man_ok {
           True ->
             decode.success(VaultHead(
-              vault_id:, vault_nonce:, creator_sub:, seq:, epoch:, manifest_rev:, manifest_hash:, generation:,
+              vault_id:, vault_nonce:, creator_sub:, seq:, epoch:, min_retained_epoch:, manifest_rev:, manifest_hash:, generation:,
               org_id:, rekey_pending:, members:, removed_members:, pending_removals:,
               pinned_keys:, member_key_versions:, member_event_seqs:,
               manifest_page_hashes:,
               log_page_hashes:,
               ver_shard_hashes:,
+              epoch_live_counts:,
             ))
           False ->
             decode.failure(
-              VaultHead("", "", "", 0, 0, 0, "", "", None, False, [], [], [], dict.new(), dict.new(), dict.new(), dict.new(), dict.new(), dict.new()),
+              VaultHead("", "", "", 0, 0, 1, 0, "", "", None, False, [], [], [], dict.new(), dict.new(), dict.new(), dict.new(), dict.new(), dict.new(), dict.new()),
               "invalid_head",
             )
         }
       }
-      _, _, _, _ ->
+      _, _, _, _, _ ->
         decode.failure(
-          VaultHead("", "", "", 0, 0, 0, "", "", None, False, [], [], [], dict.new(), dict.new(), dict.new(), dict.new(), dict.new(), dict.new()),
+          VaultHead("", "", "", 0, 0, 1, 0, "", "", None, False, [], [], [], dict.new(), dict.new(), dict.new(), dict.new(), dict.new(), dict.new(), dict.new()),
           "invalid_head",
         )
     }
@@ -1849,7 +2001,7 @@ pub fn read_vault_directory_at(storage: Storage, head: VaultHead) -> Result(Vaul
       case member_has_sub(head.members, dm.sub) {
         False -> Error(Nil)
         True -> {
-          let kv = dict.get(head.member_key_versions, dm.sub) |> result.unwrap(1)
+          let kv = dict.get(head.member_key_versions, dm.sub) |> result.unwrap(dm.key_version)
           Ok(DirectoryMember(..dm, key_version: kv))
         }
       }
@@ -1910,12 +2062,12 @@ pub fn read_staged_manifest(storage: Storage, vault_id: String, digest: String) 
 
 fn pins_from_members(members: List(Member)) -> Dict(String, MemberPin) {
   list.fold(members, dict.new(), fn(acc, m) {
-    dict.insert(acc, m.sub, MemberPin(m.user_enc_pk_hash, m.user_sign_pk_hash, m.recovery_sign_pk_hash))
+    dict.insert(acc, m.sub, MemberPin(m.user_enc_pk_hash, m.user_sign_pk_hash, m.recovery_sign_pk_hash, m.key_version))
   })
 }
 
 fn key_versions_from_members(members: List(Member)) -> Dict(String, Int) {
-  list.fold(members, dict.new(), fn(acc, m) { dict.insert(acc, m.sub, 1) })
+  list.fold(members, dict.new(), fn(acc, m) { dict.insert(acc, m.sub, m.key_version) })
 }
 
 // --- Monotonic per-(org_id, sub) membership state & vault index ---
@@ -2338,7 +2490,7 @@ pub fn create_vault(
           let head =
             VaultHead(
               vault_id:, vault_nonce: decoded.vault_nonce, creator_sub: decoded.creator_sub,
-              seq: 0, epoch: 1, manifest_rev: 1, manifest_hash: mhash,
+              seq: 0, epoch: 1, min_retained_epoch: min_retained_epoch_of(decoded.epoch_key_subs, decoded.key_epoch), manifest_rev: 1, manifest_hash: mhash,
               generation:, org_id: decoded.org_id, rekey_pending: False,
               members: decoded.members, removed_members: [], pending_removals: [],
               pinned_keys: pins_from_members(decoded.members),
@@ -2347,6 +2499,7 @@ pub fn create_vault(
               manifest_page_hashes:,
               log_page_hashes: dict.new(),
               ver_shard_hashes: dict.new(),
+              epoch_live_counts: dict.new(),
             )
           use head_bytes <- result.try(case encode_head_checked(head) {
             Ok(b) -> Ok(b)
@@ -2500,8 +2653,8 @@ pub fn commit_vault(
                       {
                         False -> Error(InvalidSignature)
                         True -> {
-                          use next_ver_shards <- result.try(stage_record_versions_sharded(
-                            storage, vault_id, head.epoch, head.ver_shard_hashes, req.records,
+                          use #(next_ver_shards, next_epoch_live_counts) <- result.try(stage_record_versions_sharded(
+                            storage, vault_id, head.epoch, head.ver_shard_hashes, head.epoch_live_counts, req.records,
                           ))
                           let log_bytes = encode_commit_log(vault_id, req)
                           let commit_hash = v4_afk_auth.sha256_hex(log_bytes)
@@ -2515,6 +2668,7 @@ pub fn commit_vault(
                               seq: req.seq,
                               log_page_hashes: next_log_pages,
                               ver_shard_hashes: next_ver_shards,
+                              epoch_live_counts: next_epoch_live_counts,
                             )
                           use head_bytes <- result.try(encode_head_checked(next_head))
                           use new_etag <- result.map(
@@ -2538,8 +2692,9 @@ fn stage_record_versions_sharded(
   vault_id: String,
   epoch: Int,
   shard_hashes: Dict(Int, String),
+  epoch_live_counts: Dict(Int, Int),
   records: List(CommitRecord),
-) -> Result(Dict(Int, String), StoreError) {
+) -> Result(#(Dict(Int, String), Dict(Int, Int)), StoreError) {
   use _ <- result.try(validate_commit_records(vault_id, epoch, records, dict.new()))
   let grouped =
     list.fold(records, dict.new(), fn(acc, rec) {
@@ -2548,21 +2703,25 @@ fn stage_record_versions_sharded(
       dict.insert(acc, bucket, [rec, ..prev])
     })
   // Validate and plan every touched bucket trie BEFORE writing any candidate node.
-  use plans <- result.try(
-    dict.fold(grouped, Ok([]), fn(acc_res, bucket, rev_recs) {
-      use acc <- result.try(acc_res)
+  use #(plans, all_deltas) <- result.try(
+    dict.fold(grouped, Ok(#([], [])), fn(acc_res, bucket, rev_recs) {
+      use #(acc_plans, acc_deltas) <- result.try(acc_res)
       let root_opt = dict.get(shard_hashes, bucket) |> option.from_result
-      use plan <- result.map(
+      use #(plan, deltas) <- result.map(
         plan_ver_trie_update(storage, vault_id, bucket, 0, root_opt, list.reverse(rev_recs)),
       )
-      [#(bucket, plan), ..acc]
+      #([#(bucket, plan), ..acc_plans], list.append(acc_deltas, deltas))
     }),
   )
-  list.try_fold(plans, shard_hashes, fn(cur_hashes, pair) {
-    let #(bucket, plan) = pair
-    use root_hash <- result.map(write_ver_trie_plan(storage, vault_id, plan))
-    dict.insert(cur_hashes, bucket, root_hash)
-  })
+  let next_counts = apply_epoch_count_deltas(epoch_live_counts, all_deltas)
+  use next_shards <- result.map(
+    list.try_fold(plans, shard_hashes, fn(cur_hashes, pair) {
+      let #(bucket, plan) = pair
+      use root_hash <- result.map(write_ver_trie_plan(storage, vault_id, plan))
+      dict.insert(cur_hashes, bucket, root_hash)
+    }),
+  )
+  #(next_shards, next_counts)
 }
 
 fn validate_commit_records(
@@ -2592,20 +2751,30 @@ fn validate_commit_records(
 }
 
 fn apply_bucket_versions(
-  versions: Dict(#(String, String), Int),
+  versions: Dict(#(String, String), #(Int, Int)),
   records: List(CommitRecord),
-) -> Result(Dict(#(String, String), Int), StoreError) {
+  deltas: List(#(Int, Int)),
+) -> Result(#(Dict(#(String, String), #(Int, Int)), List(#(Int, Int))), StoreError) {
   case records {
-    [] -> Ok(versions)
+    [] -> Ok(#(versions, deltas))
     [rec, ..rest] -> {
       let key = #(rec.item_id, rec.field_key)
-      let current = dict.get(versions, key) |> result.unwrap(0)
+      let #(current, prev_epoch_opt) = case dict.get(versions, key) {
+        Ok(#(v, e)) -> #(v, Some(e))
+        Error(_) -> #(0, None)
+      }
       case rec.base_ver < current || rec.ver <= current {
         True -> Error(RollbackDetected)
         False ->
           case rec.base_ver == current && rec.ver == current + 1 {
             False -> Error(VersionConflict("base_ver_conflict"))
-            True -> apply_bucket_versions(dict.insert(versions, key, rec.ver), rest)
+            True -> {
+              let next_deltas = case prev_epoch_opt {
+                Some(prev_epoch) -> [#(rec.epoch, 1), #(prev_epoch, -1), ..deltas]
+                None -> [#(rec.epoch, 1), ..deltas]
+              }
+              apply_bucket_versions(dict.insert(versions, key, #(rec.ver, rec.epoch)), rest, next_deltas)
+            }
           }
       }
     }
@@ -2616,16 +2785,26 @@ fn same_member_keys(a: Member, b: Member) -> Bool {
   a.user_enc_pk_hash == b.user_enc_pk_hash
   && a.user_sign_pk_hash == b.user_sign_pk_hash
   && a.recovery_sign_pk_hash == b.recovery_sign_pk_hash
+  && a.key_version == b.key_version
 }
 
 fn check_pin(head: VaultHead, member: Member) -> Result(Nil, StoreError) {
   case dict.get(head.pinned_keys, member.sub) {
-    Ok(pin)
-      if pin.enc_pk_hash != member.user_enc_pk_hash
-      || pin.sign_pk_hash != member.user_sign_pk_hash
-      || pin.recovery_sign_pk_hash != member.recovery_sign_pk_hash
-    -> Error(PinnedKeyMismatch(member.sub))
-    _ -> Ok(Nil)
+    Ok(pin) ->
+      case member.key_version < pin.key_version {
+        True -> Error(RollbackDetected)
+        False ->
+          case
+            pin.enc_pk_hash != member.user_enc_pk_hash
+            || pin.sign_pk_hash != member.user_sign_pk_hash
+            || pin.recovery_sign_pk_hash != member.recovery_sign_pk_hash
+            || pin.key_version != member.key_version
+          {
+            True -> Error(PinnedKeyMismatch(member.sub))
+            False -> Ok(Nil)
+          }
+      }
+    Error(_) -> Ok(Nil)
   }
 }
 
@@ -2633,9 +2812,63 @@ fn check_members_pinned_unchanged(head: VaultHead, members: List(Member)) -> Res
   list.try_each(members, fn(m) { check_pin(head, m) })
 }
 
+fn verify_non_target_epoch_keys_preserved(
+  prev_keys: Dict(#(String, Int), String),
+  next_keys: Dict(#(String, Int), String),
+  target_sub: String,
+  prev_epoch: Int,
+  min_retained_epoch: Int,
+) -> Result(Nil, StoreError) {
+  let prev_ok =
+    dict.fold(prev_keys, True, fn(ok, k, v) {
+      case ok && k.0 != target_sub && k.1 >= min_retained_epoch && k.1 <= prev_epoch {
+        True -> dict.get(next_keys, k) == Ok(v)
+        False -> ok
+      }
+    })
+  let next_ok =
+    dict.fold(next_keys, prev_ok, fn(ok, k, v) {
+      case ok && k.0 != target_sub && k.1 <= prev_epoch {
+        True -> k.1 >= min_retained_epoch && dict.get(prev_keys, k) == Ok(v)
+        False -> ok
+      }
+    })
+  case next_ok {
+    True -> Ok(Nil)
+    False -> Error(Forbidden)
+  }
+}
+
+fn verify_survivors_epoch_keys_preserved(
+  prev_keys: Dict(#(String, Int), String),
+  next_keys: Dict(#(String, Int), String),
+  survivors: List(Member),
+  prev_epoch: Int,
+  min_retained_epoch: Int,
+) -> Result(Nil, StoreError) {
+  let prev_ok =
+    dict.fold(prev_keys, True, fn(ok, k, v) {
+      case ok && member_has_sub(survivors, k.0) && k.1 >= min_retained_epoch && k.1 <= prev_epoch {
+        True -> dict.get(next_keys, k) == Ok(v)
+        False -> ok
+      }
+    })
+  let next_ok =
+    dict.fold(next_keys, prev_ok, fn(ok, k, v) {
+      case ok && k.1 <= prev_epoch {
+        True -> k.1 >= min_retained_epoch && dict.get(prev_keys, k) == Ok(v)
+        False -> ok
+      }
+    })
+  case next_ok {
+    True -> Ok(Nil)
+    False -> Error(Forbidden)
+  }
+}
+
 fn manifest_cbor_of(update: ManifestUpdate) -> #(String, BitArray) {
   case update {
-    AutoJoin(h, c) -> #(h, c)
+    AutoJoin(h, c, _) -> #(h, c)
     RoleChange(_, _, h, c) -> #(h, c)
     RemoveMemberAndRekey(_, _, _, h, c) -> #(h, c)
     RotateMemberKeys(_, _, _, _, _, _, _, h, c) -> #(h, c)
@@ -2711,6 +2944,12 @@ pub fn update_manifest(
   use decoded <- result.try(decode_manifest_cbor(mcbor))
   let next_rev = head.manifest_rev + 1
   let next_seq = head.seq + 1
+  let next_min_epoch = min_retained_epoch_of(decoded.epoch_key_subs, decoded.key_epoch)
+  let min_live_epoch = min_live_epoch_of(head.epoch_live_counts, decoded.key_epoch)
+  use _ <- result.try(case next_min_epoch >= head.min_retained_epoch && next_min_epoch <= min_live_epoch {
+    True -> Ok(Nil)
+    False -> Error(EpochStale)
+  })
   // P2-F: immutable genesis fields must never change across manifest revisions.
   let nonce_ok = head.vault_nonce == "" || decoded.vault_nonce == head.vault_nonce
   let creator_ok = head.creator_sub == "" || decoded.creator_sub == head.creator_sub
@@ -2719,7 +2958,11 @@ pub fn update_manifest(
       // Empty-vault re-entry (same pinned keys) after all members departed via AFK ID.
       // Marks succession=True, clears pending_removals (keeping removed_members & pins),
       // and binds member_event_seqs under write-ahead pending_vaults intent.
-      True, AutoJoin(_, _) -> {
+      True, AutoJoin(_, _, None) -> {
+        use _ <- result.try(case next_min_epoch == head.min_retained_epoch {
+          True -> Ok(Nil)
+          False -> Error(Forbidden)
+        })
         use org_id <- result.try(case head.org_id {
           Some(o) -> Ok(o)
           None -> Error(Forbidden)
@@ -2762,12 +3005,14 @@ pub fn update_manifest(
                   ..head,
                   seq: next_seq,
                   epoch: decoded.key_epoch,
+                  min_retained_epoch: next_min_epoch,
                   manifest_rev: next_rev,
                   manifest_hash: mhash,
                   rekey_pending: False,
                   members: [returning],
                   removed_members: list.filter(head.removed_members, fn(s) { s != actor_sub }),
                   pending_removals: [],
+                  member_key_versions: dict.insert(head.member_key_versions, actor_sub, returning.key_version),
                   member_event_seqs: dict.insert(head.member_event_seqs, actor_sub, captured_seq),
                 )
                 #(next_head, True, None, [], Some(#(org_id, actor_sub, intent_entry)))
@@ -2804,12 +3049,12 @@ pub fn update_manifest(
           True -> Ok(Nil)
           False -> Error(InvalidInput("invalid_recovery_pub"))
         })
-        let prev_kv = dict.get(head.member_key_versions, actor_sub) |> result.unwrap(1)
+        use pin <- result.try(dict.get(head.pinned_keys, actor_sub) |> result.replace_error(Forbidden))
+        let prev_kv = int.max(pin.key_version, dict.get(head.member_key_versions, actor_sub) |> result.unwrap(1))
         use _ <- result.try(case new_kv > prev_kv {
           True -> Ok(Nil)
           False -> Error(VersionConflict("key_version_conflict"))
         })
-        use pin <- result.try(dict.get(head.pinned_keys, actor_sub) |> result.replace_error(Forbidden))
         use _ <- result.try(case v4_afk_auth.sha256_hex(prev_rec_pk) == pin.recovery_sign_pk_hash {
           True -> Ok(Nil)
           False -> Error(PinnedKeyMismatch(actor_sub))
@@ -2823,7 +3068,7 @@ pub fn update_manifest(
           False -> Error(InvalidInput("invalid_recovery_sign_pk"))
         })
         case decoded.members, decoded.full_members {
-          [returning], [returning_full] if returning.sub == actor_sub && returning.role == "owner" -> {
+          [returning], [returning_full] if returning.sub == actor_sub && returning.role == "owner" && returning_full.key_version == new_kv -> {
             case
               v4_afk_auth.sha256_hex(next_rec_pk) == returning_full.recovery_sign_pk_hash
               && verify_recovery_endorsement(
@@ -2848,6 +3093,7 @@ pub fn update_manifest(
                       returning_full.user_enc_pk_hash,
                       returning_full.user_sign_pk_hash,
                       returning_full.recovery_sign_pk_hash,
+                      new_kv,
                     ),
                   )
                 let proof = RotationProofRecord(
@@ -2859,6 +3105,7 @@ pub fn update_manifest(
                   ..head,
                   seq: next_seq,
                   epoch: next_epoch,
+                  min_retained_epoch: next_min_epoch,
                   manifest_rev: next_rev,
                   manifest_hash: mhash,
                   rekey_pending: False,
@@ -2892,7 +3139,7 @@ pub fn update_manifest(
         {
           False -> Error(InvalidSignature)
           True ->
-            build_next_manifest_head(storage, head, actor, decoded, mhash, next_seq, next_rev, update)
+            build_next_manifest_head(storage, head, actor, decoded, mcbor, mhash, next_seq, next_rev, next_min_epoch, update)
         }
       }
     },
@@ -3029,14 +3276,20 @@ fn build_next_manifest_head(
   head: VaultHead,
   actor: Member,
   decoded: DecodedManifest,
+  mcbor: BitArray,
   mhash: String,
   next_seq: Int,
   next_rev: Int,
+  next_min_epoch: Int,
   update: ManifestUpdate,
 ) -> Result(#(VaultHead, Bool, Option(RotationProofRecord), List(String), Option(#(String, String, String))), StoreError) {
   case update {
-    AutoJoin(_, _) -> {
+    AutoJoin(_, _, rot_proof_opt) -> {
       use _ <- result.try(require_admin_role(actor))
+      use _ <- result.try(case next_min_epoch == head.min_retained_epoch {
+        True -> Ok(Nil)
+        False -> Error(Forbidden)
+      })
       use org_id <- result.try(case head.org_id {
         Some(o) -> Ok(o)
         None -> Error(Forbidden)
@@ -3057,18 +3310,74 @@ fn build_next_manifest_head(
                 True -> Error(Forbidden)
                 False -> Ok(Nil)
               })
-              use _ <- result.try(check_pin(head, new_member))
+              use saved_proof <- result.try(case rot_proof_opt {
+                None -> {
+                  use _ <- result.map(check_pin(head, new_member))
+                  None
+                }
+                Some(proof) -> {
+                  use _ <- result.try(case proof.target_sub == new_member.sub && valid_recovery_pub(proof.new_recovery_pub) && bit_array.byte_size(proof.new_recovery_sign_pk) == mldsa87_pk_bytes {
+                    True -> Ok(Nil)
+                    False -> Error(InvalidInput("invalid_rotation_proof"))
+                  })
+                  use prev_pin <- result.try(dict.get(head.pinned_keys, new_member.sub) |> result.replace_error(InvalidInput("missing_prior_pin")))
+                  let prev_kv = int.max(prev_pin.key_version, dict.get(head.member_key_versions, new_member.sub) |> result.unwrap(1))
+                  use _ <- result.try(case proof.key_version > prev_kv {
+                    True -> Ok(Nil)
+                    False -> Error(RollbackDetected)
+                  })
+                  use new_full <- result.try(
+                    list.find(decoded.full_members, fn(m) { m.sub == new_member.sub })
+                    |> result.replace_error(InvalidInput("manifest_member_mismatch")),
+                  )
+                  use _ <- result.try(case new_full.key_version == proof.key_version {
+                    True -> Ok(Nil)
+                    False -> Error(InvalidInput("manifest_member_mismatch"))
+                  })
+                  use _ <- result.try(case v4_afk_auth.sha256_hex(proof.prev_recovery_sign_pk) == prev_pin.recovery_sign_pk_hash {
+                    True -> Ok(Nil)
+                    False -> Error(PinnedKeyMismatch(new_member.sub))
+                  })
+                  use _ <- result.try(case v4_afk_auth.sha256_hex(proof.new_recovery_sign_pk) == new_full.recovery_sign_pk_hash {
+                    True -> Ok(Nil)
+                    False -> Error(PinnedKeyMismatch(new_member.sub))
+                  })
+                  case
+                    verify_recovery_endorsement(
+                      proof.target_sub, proof.key_version,
+                      new_full.user_sign_pk, new_full.user_enc_pk,
+                      proof.new_recovery_pub, proof.new_recovery_sign_pk,
+                      proof.recovery_endorsement, proof.prev_recovery_sign_pk,
+                    )
+                  {
+                    True -> Ok(Some(proof))
+                    False -> Error(InvalidSignature)
+                  }
+                }
+              })
+              use prev_entry <- result.try(read_manifest_at(storage, head, head.manifest_rev))
+              use prev_key_hashes <- result.try(decode_manifest_epoch_key_hashes(prev_entry.manifest_cbor))
+              use next_key_hashes <- result.try(decode_manifest_epoch_key_hashes(mcbor))
+              use _ <- result.try(verify_non_target_epoch_keys_preserved(
+                prev_key_hashes, next_key_hashes, new_member.sub, head.epoch, head.min_retained_epoch,
+              ))
               use #(captured_seq, intent_entry) <- result.map(begin_org_join_intent(storage, org_id, new_member.sub, head.vault_id))
               let pinned_keys =
                 dict.insert(
                   head.pinned_keys,
                   new_member.sub,
-                  MemberPin(new_member.user_enc_pk_hash, new_member.user_sign_pk_hash, new_member.recovery_sign_pk_hash),
+                  MemberPin(
+                    new_member.user_enc_pk_hash,
+                    new_member.user_sign_pk_hash,
+                    new_member.recovery_sign_pk_hash,
+                    new_member.key_version,
+                  ),
                 )
               let next_pending = list.filter(head.pending_removals, fn(s) { s != new_member.sub })
               let next_head = VaultHead(
                 ..head,
                 seq: next_seq,
+                min_retained_epoch: next_min_epoch,
                 manifest_rev: next_rev,
                 manifest_hash: mhash,
                 rekey_pending: !list.is_empty(next_pending),
@@ -3076,9 +3385,10 @@ fn build_next_manifest_head(
                 removed_members: list.filter(head.removed_members, fn(s) { s != new_member.sub }),
                 pending_removals: next_pending,
                 pinned_keys:,
+                member_key_versions: dict.insert(head.member_key_versions, new_member.sub, new_member.key_version),
                 member_event_seqs: dict.insert(head.member_event_seqs, new_member.sub, captured_seq),
               )
-              #(next_head, False, None, [], Some(#(org_id, new_member.sub, intent_entry)))
+              #(next_head, False, saved_proof, [], Some(#(org_id, new_member.sub, intent_entry)))
             }
             _ -> Error(InvalidInput("invalid_auto_join"))
           }
@@ -3087,6 +3397,10 @@ fn build_next_manifest_head(
     }
     RoleChange(target_sub, new_role, _, _) -> {
       use _ <- result.try(require_admin_role(actor))
+      use _ <- result.try(case next_min_epoch == head.min_retained_epoch {
+        True -> Ok(Nil)
+        False -> Error(Forbidden)
+      })
       use _ <- result.try(case decoded.key_epoch == head.epoch && valid_role(new_role) {
         True -> Ok(Nil)
         False -> Error(InvalidInput("invalid_role_change"))
@@ -3112,9 +3426,24 @@ fn build_next_manifest_head(
         Ok(updated) ->
           case updated.role == new_role && same_member_keys(target, updated) {
             True -> {
-              let next_head =
-                VaultHead(..head, seq: next_seq, manifest_rev: next_rev, manifest_hash: mhash, members: decoded.members)
-              Ok(#(next_head, False, None, [], None))
+              use prev_entry <- result.try(read_manifest_at(storage, head, head.manifest_rev))
+              use prev_key_hashes <- result.try(decode_manifest_epoch_key_hashes(prev_entry.manifest_cbor))
+              use next_key_hashes <- result.try(decode_manifest_epoch_key_hashes(mcbor))
+              case prev_key_hashes == next_key_hashes {
+                False -> Error(Forbidden)
+                True -> {
+                  let next_head =
+                    VaultHead(
+                      ..head,
+                      seq: next_seq,
+                      min_retained_epoch: head.min_retained_epoch,
+                      manifest_rev: next_rev,
+                      manifest_hash: mhash,
+                      members: decoded.members,
+                    )
+                  Ok(#(next_head, False, None, [], None))
+                }
+              }
             }
             False -> Error(InvalidInput("manifest_member_mismatch"))
           }
@@ -3122,6 +3451,10 @@ fn build_next_manifest_head(
       }
     }
     RemoveMemberAndRekey(target_subs, promote_owner_sub, next_epoch, _, _) -> {
+      use _ <- result.try(case actor.role != "owner" && next_min_epoch != head.min_retained_epoch {
+        True -> Error(Forbidden)
+        False -> Ok(Nil)
+      })
       use _ <- result.try(case decoded.key_epoch == next_epoch && next_epoch == head.epoch + 1 {
         True -> Ok(Nil)
         False -> Error(InvalidInput("invalid_rekey"))
@@ -3144,9 +3477,19 @@ fn build_next_manifest_head(
           }
         }),
       )
-      let owner_removed =
-        list.any(head.members, fn(m) { m.role == "owner" && list.contains(target_subs, m.sub) })
+      use prev_entry <- result.try(read_manifest_at(storage, head, head.manifest_rev))
+      use prev_decoded <- result.try(decode_manifest_cbor(prev_entry.manifest_cbor))
       let survivors_prev = list.filter(head.members, fn(m) { !list.contains(target_subs, m.sub) })
+      use _ <- result.try(
+        case list.all(prev_decoded.members, fn(m) {
+          member_has_sub(survivors_prev, m.sub) || list.contains(target_subs, m.sub)
+        }) {
+          True -> Ok(Nil)
+          False -> Error(InvalidInput("missing_pending_removal_targets"))
+        },
+      )
+      let owner_removed =
+        list.any(prev_decoded.members, fn(m) { m.role == "owner" && !member_has_sub(survivors_prev, m.sub) })
       // P0-1: Emergency succession eligibility MUST be computed from current
       // active owners/admins BEFORE subtracting `target_subs` and excluding
       // members already marked in `pending_removals` by AFK ID.
@@ -3221,6 +3564,11 @@ fn build_next_manifest_head(
           }
         }),
       )
+      use prev_key_hashes <- result.try(decode_manifest_epoch_key_hashes(prev_entry.manifest_cbor))
+      use next_key_hashes <- result.try(decode_manifest_epoch_key_hashes(mcbor))
+      use _ <- result.try(verify_survivors_epoch_keys_preserved(
+        prev_key_hashes, next_key_hashes, decoded.members, head.epoch, next_min_epoch,
+      ))
       let next_pending = list.filter(head.pending_removals, fn(s) { !list.contains(target_subs, s) })
       let next_removed =
         list.fold(target_subs, head.removed_members, fn(acc, sub) {
@@ -3233,6 +3581,7 @@ fn build_next_manifest_head(
         ..head,
         seq: next_seq,
         epoch: next_epoch,
+        min_retained_epoch: next_min_epoch,
         manifest_rev: next_rev,
         manifest_hash: mhash,
         rekey_pending: !list.is_empty(next_pending),
@@ -3245,8 +3594,8 @@ fn build_next_manifest_head(
     RotateMemberKeys(
       target_sub, new_kv, new_rec_pub, new_rec_pk_opt, prev_rec_pk, endorsement, next_epoch, _, _,
     ) -> {
-      // Plain member may rotate their own keys; admins/owners may submit for others too (P1-D).
-      use _ <- result.try(case actor.role == "member" && actor.sub != target_sub {
+      // Plain member may rotate their own keys; only owners may raise `min_retained_epoch`.
+      use _ <- result.try(case { actor.role == "member" && actor.sub != target_sub } || { actor.role != "owner" && next_min_epoch != head.min_retained_epoch } {
         True -> Error(Forbidden)
         False -> Ok(Nil)
       })
@@ -3258,7 +3607,11 @@ fn build_next_manifest_head(
         True -> Ok(Nil)
         False -> Error(InvalidInput("invalid_recovery_pub"))
       })
-      let prev_kv = dict.get(head.member_key_versions, target_sub) |> result.unwrap(1)
+      let pin_kv = case dict.get(head.pinned_keys, target_sub) {
+        Ok(pin) -> pin.key_version
+        Error(_) -> 1
+      }
+      let prev_kv = int.max(pin_kv, dict.get(head.member_key_versions, target_sub) |> result.unwrap(1))
       use _ <- result.try(case new_kv > prev_kv {
         True -> Ok(Nil)
         False -> Error(VersionConflict("key_version_conflict"))
@@ -3287,6 +3640,16 @@ fn build_next_manifest_head(
         list.find(decoded.full_members, fn(m) { m.sub == target_sub })
         |> result.replace_error(InvalidInput("manifest_member_mismatch")),
       )
+      use _ <- result.try(case updated_full.key_version == new_kv {
+        True -> Ok(Nil)
+        False -> Error(InvalidInput("manifest_member_mismatch"))
+      })
+      use prev_entry <- result.try(read_manifest_at(storage, head, head.manifest_rev))
+      use prev_key_hashes <- result.try(decode_manifest_epoch_key_hashes(prev_entry.manifest_cbor))
+      use next_key_hashes <- result.try(decode_manifest_epoch_key_hashes(mcbor))
+      use _ <- result.try(verify_non_target_epoch_keys_preserved(
+        prev_key_hashes, next_key_hashes, target_sub, head.epoch, next_min_epoch,
+      ))
       case
         updated_full.role == target.role
         && v4_afk_auth.sha256_hex(next_rec_pk) == updated_full.recovery_sign_pk_hash
@@ -3305,6 +3668,7 @@ fn build_next_manifest_head(
                 updated_full.user_enc_pk_hash,
                 updated_full.user_sign_pk_hash,
                 updated_full.recovery_sign_pk_hash,
+                new_kv,
               ),
             )
           let proof = RotationProofRecord(
@@ -3316,6 +3680,7 @@ fn build_next_manifest_head(
             ..head,
             seq: next_seq,
             epoch: next_epoch,
+            min_retained_epoch: next_min_epoch,
             manifest_rev: next_rev,
             manifest_hash: mhash,
             members: decoded.members,
@@ -3407,7 +3772,7 @@ fn fence_or_remove_cas(
                 dict.insert(
                   head.pinned_keys,
                   m.sub,
-                  MemberPin(m.user_enc_pk_hash, m.user_sign_pk_hash, m.recovery_sign_pk_hash),
+                  MemberPin(m.user_enc_pk_hash, m.user_sign_pk_hash, m.recovery_sign_pk_hash, m.key_version),
                 )
               let next_members = list.filter(head.members, fn(x) { x.sub != sub })
               let next_removed = case list.contains(head.removed_members, sub) {

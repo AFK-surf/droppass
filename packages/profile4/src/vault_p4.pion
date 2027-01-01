@@ -6,6 +6,8 @@ let MANIFEST_TAG : String = "droppass/p4-manifest/v4"
 pub let P4_MANIFEST_SIGN_CTX : String = "droppass/p4-manifest/v4"
 let EPOCH_KEY_AAD_TAG : String = "droppass/p4-epoch-key/v4"
 let COMMIT_SIGN_CTX : String = "droppass/p4-commit/v4"
+// SHA-256 of definite-length CBOR ["droppass/p4-refs/v4", [], []].
+pub let P4_EMPTY_REFS_HASH : String = "f1752a448e0ec72d425088c5cd14054385719fab10f19fc18ecbba644a491ca3"
 
 #derive(Eq)
 pub enum MemberRole {
@@ -39,6 +41,7 @@ pub struct VaultMember {
   pub pinned_enc_hash : String
   pub pinned_sign_hash : String
   pub pinned_recovery_hash : String
+  pub key_version : UInt64
 }
 
 pub struct WrappedEpochKey {
@@ -71,6 +74,7 @@ pub struct VaultHeadP4 {
   pub manifest_rev : UInt64
   pub manifest_hash : String
   pub generation : String
+  pub log_refs_hash : String
 }
 
 #derive(Eq)
@@ -132,8 +136,10 @@ pub struct ClientWatermark {
   pub max_manifest_rev : UInt64
   pub last_manifest_hash : String
   pub last_generation : String
+  pub last_log_refs_hash : String
   pub seen_versions : Array[RecordVerEntry]
   pub seen_tombstones : Array[RecordVerEntry]
+  pub seen_epochs : Array[RecordVerEntry]
 }
 
 pub fn make_vault_member(
@@ -142,8 +148,14 @@ pub fn make_vault_member(
   user_enc_pk : Bytes,
   user_sign_pk : Bytes,
   recovery_sign_pk : Bytes,
+  key_version? : UInt64,
 ) -> Result[VaultMember, Profile4Error] {
+  let kv = match key_version {
+    Some(v) => v
+    None => 1UL
+  }
   if !p4_is_safe_ident(sub) ||
+     kv == 0UL ||
      user_enc_pk.length() != P4_HYBRID_CLIENT_SHARE_BYTES ||
      user_sign_pk.length() != P4_MLDSA87_PK_BYTES ||
      recovery_sign_pk.length() != P4_MLDSA87_PK_BYTES {
@@ -157,6 +169,7 @@ pub fn make_vault_member(
     pinned_enc_hash: p4_pk_hash(user_enc_pk),
     pinned_sign_hash: p4_pk_hash(user_sign_pk),
     pinned_recovery_hash: p4_pk_hash(recovery_sign_pk),
+    key_version: kv,
   })
 }
 
@@ -185,6 +198,7 @@ pub fn encode_manifest(manifest : VaultManifest) -> Result[Bytes, Profile4Error]
       .Text(m.pinned_enc_hash),
       .Text(m.pinned_sign_hash),
       .Text(m.pinned_recovery_hash),
+      .Unsigned(m.key_version),
     ]))
   }
   let keys_val : Array[cbor::CborValue] = []
@@ -226,7 +240,7 @@ pub fn decode_manifest(bytes : Bytes) -> Result[VaultManifest, Profile4Error] {
   let raw_members = p4_expect_var_array(parts[7])?
   let members : Array[VaultMember] = []
   for item in raw_members {
-    let mp = p4_expect_array(item, 7)?
+    let mp = p4_expect_array(item, 8)?
     members.push(VaultMember::{
       sub: p4_expect_text(mp[0])?,
       role: role_from_text(p4_expect_text(mp[1])?)?,
@@ -235,6 +249,7 @@ pub fn decode_manifest(bytes : Bytes) -> Result[VaultManifest, Profile4Error] {
       pinned_enc_hash: p4_expect_text(mp[4])?,
       pinned_sign_hash: p4_expect_text(mp[5])?,
       pinned_recovery_hash: p4_expect_text(mp[6])?,
+      key_version: p4_expect_u64(mp[7])?,
     })
   }
   let raw_keys = p4_expect_var_array(parts[8])?
@@ -283,6 +298,7 @@ pub fn verify_manifest(manifest : VaultManifest) -> Result[Unit, Profile4Error] 
   for i in 0 ..< manifest.members.length() {
     let m = manifest.members[i]
     if !p4_is_safe_ident(m.sub) ||
+       m.key_version == 0UL ||
        m.user_enc_pk.length() != P4_HYBRID_CLIENT_SHARE_BYTES ||
        m.user_sign_pk.length() != P4_MLDSA87_PK_BYTES ||
        m.pinned_enc_hash != p4_pk_hash(m.user_enc_pk) ||
@@ -429,11 +445,16 @@ pub fn p4_create_vault(
   mlkem_rand : Bytes,
   x25519_secret : Bytes,
   nonce : Bytes,
+  creator_key_version? : UInt64,
 ) -> Result[(VaultManifest, VaultHeadP4), Profile4Error] {
   if !p4_is_lower_hex(generation, P4_ID_HEX_LEN) || initial_epoch_key.length() != P4_KEY_BYTES {
     return Err(.InvalidFormat)
   }
-  let creator = make_vault_member(creator_sub, .Owner, creator_enc_pk, creator_sign_pk, creator_recovery_sign_pk)?
+  let kv = match creator_key_version {
+    Some(v) => v
+    None => 1UL
+  }
+  let creator = make_vault_member(creator_sub, .Owner, creator_enc_pk, creator_sign_pk, creator_recovery_sign_pk, key_version=kv)?
   let genesis = VaultManifest::{
     version: PROFILE4_VERSION,
     vault_nonce: generation,
@@ -457,6 +478,7 @@ pub fn p4_create_vault(
     manifest_rev: 1UL,
     manifest_hash: mhash,
     generation,
+    log_refs_hash: P4_EMPTY_REFS_HASH,
   }
   Ok((manifest, head))
 }
@@ -756,8 +778,10 @@ pub fn new_client_watermark(vault_id : String) -> ClientWatermark {
     max_manifest_rev: 0UL,
     last_manifest_hash: "",
     last_generation: "",
+    last_log_refs_hash: "",
     seen_versions: [],
     seen_tombstones: [],
+    seen_epochs: [],
   }
 }
 
@@ -778,12 +802,26 @@ pub fn p4_accept_head(watermark : ClientWatermark, head : VaultHeadP4) -> Result
   }
   // Manifest changes also advance seq. Only a fresh watermark has revision
   // zero: a pinned genesis (seq zero, revision one) already identifies a head.
+  // An unset or genesis-empty refs digest may be replaced once by a non-empty
+  // digest at the same sequence; differing non-empty digests conflict, and
+  // reverting a pinned non-empty digest to the empty digest is rejected.
+  let prev_unset = watermark.last_log_refs_hash == "" || watermark.last_log_refs_hash == P4_EMPTY_REFS_HASH
+  let next_unset = head.log_refs_hash == "" || head.log_refs_hash == P4_EMPTY_REFS_HASH
+  let log_refs_conflict = !prev_unset &&
+    head.log_refs_hash != "" &&
+    head.log_refs_hash != watermark.last_log_refs_hash
   if watermark.max_manifest_rev != 0UL &&
      head.seq == watermark.max_seq &&
      (head.epoch != watermark.max_epoch ||
       head.manifest_rev != watermark.max_manifest_rev ||
-      head.generation != watermark.last_generation) {
+      head.generation != watermark.last_generation ||
+      log_refs_conflict) {
     return Err(.RollbackDetected)
+  }
+  let next_log_refs_hash = if head.seq == watermark.max_seq && next_unset && watermark.last_log_refs_hash != "" {
+    watermark.last_log_refs_hash
+  } else {
+    head.log_refs_hash
   }
   Ok(ClientWatermark::{
     ..watermark,
@@ -792,6 +830,7 @@ pub fn p4_accept_head(watermark : ClientWatermark, head : VaultHeadP4) -> Result
     max_manifest_rev: head.manifest_rev,
     last_manifest_hash: head.manifest_hash,
     last_generation: head.generation,
+    last_log_refs_hash: next_log_refs_hash,
   })
 }
 
@@ -800,9 +839,16 @@ fn p4_record_watermark(
   epoch : UInt64,
   next_versions : Array[RecordVerEntry],
   next_tombstones : Array[RecordVerEntry],
+  next_epochs : Array[RecordVerEntry],
 ) -> ClientWatermark {
   let next_epoch = if epoch > watermark.max_epoch { epoch } else { watermark.max_epoch }
-  ClientWatermark::{ ..watermark, max_epoch: next_epoch, seen_versions: next_versions, seen_tombstones: next_tombstones }
+  ClientWatermark::{
+    ..watermark,
+    max_epoch: next_epoch,
+    seen_versions: next_versions,
+    seen_tombstones: next_tombstones,
+    seen_epochs: next_epochs,
+  }
 }
 
 // A successful read returns the high-water version of the last authenticated
@@ -825,22 +871,70 @@ fn p4_record_version(
   Ok(deleted)
 }
 
-// Accepts records from current or historical epochs (for items not yet rewritten
-// after a rekey) as long as the per-(item_id, field_key) version never regresses
-// and the AEAD authenticates under the matching epoch key.
+fn envelope_in_commit(commit : VaultCommitP4, env : RecordEnvelopeP4) -> Bool {
+  for r in commit.records {
+    if r.vault_id == env.vault_id &&
+       r.epoch == env.epoch &&
+       r.item_id == env.item_id &&
+       r.field_key == env.field_key &&
+       r.ver == env.ver &&
+       r.base_ver == env.base_ver &&
+       p4_ct_eq(r.nonce, env.nonce) &&
+       p4_ct_eq(r.ciphertext, env.ciphertext) {
+      return true
+    }
+  }
+  false
+}
+
+// Accepts records only from a verified, member-signed commit pinned to a
+// matching manifest (blocks removed members from forging high-version records
+// using an old epoch key). Supports current or historical epochs (for items
+// not yet rewritten after a rekey) as long as per-(item_id, field_key)
+// versions never regress and the AEAD authenticates under the epoch key.
 pub fn p4_accept_record(
   watermark : ClientWatermark,
+  manifest : VaultManifest,
+  commit : VaultCommitP4,
   epoch_key : Bytes,
   envelope : RecordEnvelopeP4,
 ) -> Result[(ClientWatermark, RecordKindP4, Bytes), Profile4Error] {
-  if envelope.vault_id != watermark.vault_id || envelope.epoch == 0UL {
+  if envelope.vault_id != watermark.vault_id ||
+     commit.vault_id != watermark.vault_id ||
+     envelope.epoch == 0UL ||
+     commit.records.length() == 0 {
     return Err(.InvalidFormat)
   }
   if envelope.epoch > watermark.max_epoch && watermark.max_epoch > 0UL {
     return Err(.StaleEpoch)
   }
+  if commit.epoch != envelope.epoch || manifest.key_epoch != commit.epoch {
+    return Err(.StaleEpoch)
+  }
+  let mhash = p4_manifest_hash(manifest)?
+  if commit.manifest_rev != manifest.manifest_rev || commit.manifest_hash != mhash {
+    return Err(.VersionConflict)
+  }
+  let author = match find_vault_member(manifest, commit.author_sub) {
+    Some(m) => m
+    None => return Err(.Unauthorized)
+  }
+  let body = commit_body_bytes(
+    commit.vault_id, commit.seq, commit.epoch, commit.manifest_rev,
+    commit.manifest_hash, commit.author_sub, commit.records,
+  )?
+  if !p4_mldsa87_verify(body, commit.author_signature, author.user_sign_pk, COMMIT_SIGN_CTX) {
+    return Err(.InvalidSignature)
+  }
+  if !envelope_in_commit(commit, envelope) {
+    return Err(.InvalidSignature)
+  }
   let seen = p4_get_record_ver(watermark.seen_versions, envelope.item_id, envelope.field_key)
   let tomb_ver = p4_get_record_ver(watermark.seen_tombstones, envelope.item_id, envelope.field_key)
+  let seen_epoch = p4_get_record_ver(watermark.seen_epochs, envelope.item_id, envelope.field_key)
+  if commit.epoch < seen_epoch {
+    return Err(.RollbackDetected)
+  }
   let (kind, payload) = p4_open_record(epoch_key, envelope)?
   let deletion = match p4_record_version(seen, tomb_ver, envelope.ver, kind) {
     Ok(ver) => ver
@@ -855,5 +949,10 @@ pub fn p4_accept_record(
   } else {
     watermark.seen_tombstones
   }
-  Ok((p4_record_watermark(watermark, envelope.epoch, next_versions, next_tombstones), kind, payload))
+  let next_epochs = if envelope.epoch > seen_epoch {
+    set_record_ver(watermark.seen_epochs, envelope.item_id, envelope.field_key, envelope.epoch)
+  } else {
+    watermark.seen_epochs
+  }
+  Ok((p4_record_watermark(watermark, envelope.epoch, next_versions, next_tombstones, next_epochs), kind, payload))
 }

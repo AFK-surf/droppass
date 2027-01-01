@@ -616,6 +616,31 @@ fn check_known_device_keys(current : AccountKeyset, devices : Array[DeviceTarget
   Ok(())
 }
 
+fn has_device_id(envelopes : Array[DeviceEnvelope], device_id : String) -> Bool {
+  for env in envelopes {
+    if env.device_id == device_id {
+      return true
+    }
+  }
+  false
+}
+
+// During lost-device root rotation, reject unknown device IDs supplied outside
+// the signed keyset (except `updated_by_device`, allowing recovery onto a brand-new
+// device when all prior devices were lost).
+fn check_rotation_device_allowlist(
+  current : AccountKeyset,
+  remaining_devices : Array[DeviceTarget],
+  updated_by_device : String,
+) -> Result[Unit, Profile4Error] {
+  for d in remaining_devices {
+    if d.device_id != updated_by_device && !has_device_id(current.device_envelopes, d.device_id) {
+      return Err(.PinnedKeyMismatch(d.device_id))
+    }
+  }
+  Ok(())
+}
+
 // Routine same-key device addition/removal preserving a valid recovery endorsement.
 pub fn update_keyset_devices(
   current : AccountKeyset,
@@ -678,6 +703,9 @@ pub fn rotate_keyset_for_lost_device(
     if rev == updated_by_device {
       return Err(.Unauthorized)
     }
+    if !has_device_id(current.device_envelopes, rev) {
+      return Err(.MemberNotFound)
+    }
     for d in remaining_devices {
       if d.device_id == rev {
         return Err(.InvalidFormat)
@@ -685,6 +713,7 @@ pub fn rotate_keyset_for_lost_device(
     }
   }
   check_known_device_keys(current, remaining_devices)?
+  check_rotation_device_allowlist(current, remaining_devices, updated_by_device)?
   let derived = p4_derive_user_keys_from_root(new_root_key)?
   if p4_ct_eq(derived.user_enc_key.share, current.user_enc_pk) ||
      p4_ct_eq(derived.user_sign_pk, current.user_sign_pk) {
@@ -776,6 +805,27 @@ pub fn validate_keyset_update(current : Option[AccountKeyset], candidate : Accou
       )
     }
   }
+}
+
+// Validates an ordered chain of keyset updates starting from `current` (e.g.
+// catching up across multiple missed routine same-key device edits `[v2, v3]`).
+// Each adjacent step must independently satisfy `validate_keyset_update`, so
+// single-step unendorsed jumps remain strictly rejected.
+pub fn validate_keyset_chain(
+  current : Option[AccountKeyset],
+  chain : Array[AccountKeyset],
+) -> Result[AccountKeyset, Profile4Error] {
+  if chain.length() == 0 {
+    return Err(.InvalidFormat)
+  }
+  let mut cursor = current
+  let mut last = chain[0]
+  for step in chain {
+    validate_keyset_update(cursor, step)?
+    cursor = Some(step)
+    last = step
+  }
+  Ok(last)
 }
 
 pub fn activate_keyset_cas(existing : Option[AccountKeyset], candidate : AccountKeyset) -> Result[AccountKeyset, Profile4Error] {

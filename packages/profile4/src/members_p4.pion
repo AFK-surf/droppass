@@ -3,6 +3,7 @@ pub struct PinnedMemberKey {
   pub enc_pk_hash : String
   pub sign_pk_hash : String
   pub recovery_sign_pk_hash : String
+  pub key_version : UInt64
 }
 
 pub struct HistoricalEpochKey {
@@ -64,6 +65,7 @@ pub fn pin_member(pins : Array[PinnedMemberKey], member : VaultMember) -> Array[
         enc_pk_hash: member.pinned_enc_hash,
         sign_pk_hash: member.pinned_sign_hash,
         recovery_sign_pk_hash: member.pinned_recovery_hash,
+        key_version: member.key_version,
       })
       found = true
     } else {
@@ -76,9 +78,19 @@ pub fn pin_member(pins : Array[PinnedMemberKey], member : VaultMember) -> Array[
       enc_pk_hash: member.pinned_enc_hash,
       sign_pk_hash: member.pinned_sign_hash,
       recovery_sign_pk_hash: member.pinned_recovery_hash,
+      key_version: member.key_version,
     })
   }
   out
+}
+
+fn find_pin_record(pins : Array[PinnedMemberKey], sub : String) -> Option[PinnedMemberKey] {
+  for p in pins {
+    if p.sub == sub {
+      return Some(p)
+    }
+  }
+  None
 }
 
 fn to_kernel_members(members : Array[VaultMember]) -> Array[KernelMember] {
@@ -90,17 +102,36 @@ fn to_kernel_members(members : Array[VaultMember]) -> Array[KernelMember] {
       enc_pk_hash: m.pinned_enc_hash,
       sign_pk_hash: m.pinned_sign_hash,
       recovery_sign_pk_hash: m.pinned_recovery_hash,
+      key_version: m.key_version,
     })
   }
   out
 }
 
-fn to_kernel_epoch_keys(keys : Array[WrappedEpochKey]) -> Array[KernelEpochKeyRef] {
+fn to_kernel_epoch_keys(keys : Array[WrappedEpochKey]) -> Result[Array[KernelEpochKeyRef], Profile4Error] {
   let out : Array[KernelEpochKeyRef] = []
   for wk in keys {
-    out.push(KernelEpochKeyRef::{ sub: wk.sub, epoch: wk.epoch })
+    let boxed_cbor = p4_cbor_encode(hybrid_box_value(wk.boxed))?
+    out.push(KernelEpochKeyRef::{
+      sub: wk.sub,
+      epoch: wk.epoch,
+      boxed_hash: p4_sha256_hex(boxed_cbor),
+    })
   }
-  out
+  Ok(out)
+}
+
+pub fn p4_min_retained_epoch(manifest : VaultManifest) -> UInt64 {
+  if manifest.epoch_keys.length() == 0 {
+    return if manifest.key_epoch == 0UL { 1UL } else { manifest.key_epoch }
+  }
+  let mut lo = manifest.key_epoch
+  for wk in manifest.epoch_keys {
+    if wk.epoch > 0UL && wk.epoch < lo {
+      lo = wk.epoch
+    }
+  }
+  if lo == 0UL { 1UL } else { lo }
 }
 
 pub fn p4_verify_member_pin(
@@ -109,8 +140,10 @@ pub fn p4_verify_member_pin(
   user_enc_pk : Bytes,
   user_sign_pk : Bytes,
   recovery_sign_pk_hash : String,
+  key_version : UInt64,
 ) -> Result[Bool, Profile4Error] {
   if !p4_is_safe_ident(sub) ||
+     key_version == 0UL ||
      user_enc_pk.length() != P4_HYBRID_CLIENT_SHARE_BYTES ||
      user_sign_pk.length() != P4_MLDSA87_PK_BYTES ||
      !p4_is_lower_hex(recovery_sign_pk_hash, P4_HASH_HEX_LEN) {
@@ -118,17 +151,18 @@ pub fn p4_verify_member_pin(
   }
   let enc_hash = p4_pk_hash(user_enc_pk)
   let sign_hash = p4_pk_hash(user_sign_pk)
-  p4k_verify_key_against_pins_and_members([], pins, sub, enc_hash, sign_hash, recovery_sign_pk_hash, false)
+  p4k_verify_key_against_pins_and_members([], pins, sub, enc_hash, sign_hash, recovery_sign_pk_hash, key_version, false)
 }
 
-// Rejects both mismatched pins and unpinned members before wrapping a new epoch
-// key for any member that the caller has not already pinned.
+// Rejects mismatched pins, key_version regressions, and unpinned members before
+// wrapping a new epoch key for any member that the caller has not already pinned.
 fn verify_all_members_pinned(
   pins : Array[PinnedMemberKey],
   members : Array[VaultMember],
 ) -> Result[Unit, Profile4Error] {
   for m in members {
     if !p4_is_safe_ident(m.sub) ||
+       m.key_version == 0UL ||
        m.user_enc_pk.length() != P4_HYBRID_CLIENT_SHARE_BYTES ||
        m.user_sign_pk.length() != P4_MLDSA87_PK_BYTES ||
        !p4_is_lower_hex(m.pinned_recovery_hash, P4_HASH_HEX_LEN) {
@@ -178,11 +212,124 @@ fn has_epoch_key_for(manifest : VaultManifest, sub : String, epoch : UInt64) -> 
   false
 }
 
+fn verify_non_target_epoch_keys_preserved(
+  prev_epoch : UInt64,
+  next_epoch : UInt64,
+  min_retained_epoch : UInt64,
+  prev_keys : Array[KernelEpochKeyRef],
+  next_keys : Array[KernelEpochKeyRef],
+  target_sub : String,
+) -> Result[Unit, Profile4Error] {
+  for pk in prev_keys {
+    if pk.sub != target_sub && pk.epoch >= min_retained_epoch && pk.epoch <= prev_epoch {
+      if p4k_find_epoch_key_exact(next_keys, pk.sub, pk.epoch, pk.boxed_hash) < 0 {
+        return Err(.Unauthorized)
+      }
+    }
+  }
+  for nk in next_keys {
+    if nk.epoch < min_retained_epoch || nk.epoch > next_epoch {
+      return Err(.StaleEpoch)
+    }
+    if nk.sub != target_sub && nk.epoch <= prev_epoch {
+      if p4k_find_epoch_key_exact(prev_keys, nk.sub, nk.epoch, nk.boxed_hash) < 0 {
+        return Err(.Unauthorized)
+      }
+    }
+  }
+  Ok(())
+}
+
+fn verify_all_epoch_keys_exact(
+  prev_keys : Array[KernelEpochKeyRef],
+  next_keys : Array[KernelEpochKeyRef],
+) -> Result[Unit, Profile4Error] {
+  if prev_keys.length() != next_keys.length() {
+    return Err(.Unauthorized)
+  }
+  for pk in prev_keys {
+    if p4k_find_epoch_key_exact(next_keys, pk.sub, pk.epoch, pk.boxed_hash) < 0 {
+      return Err(.Unauthorized)
+    }
+  }
+  for nk in next_keys {
+    if p4k_find_epoch_key_exact(prev_keys, nk.sub, nk.epoch, nk.boxed_hash) < 0 {
+      return Err(.Unauthorized)
+    }
+  }
+  Ok(())
+}
+
+fn verify_survivors_epoch_keys_preserved(
+  prev_epoch : UInt64,
+  next_epoch : UInt64,
+  min_retained_epoch : UInt64,
+  prev_members : Array[VaultMember],
+  next_members : Array[VaultMember],
+  prev_keys : Array[KernelEpochKeyRef],
+  next_keys : Array[KernelEpochKeyRef],
+) -> Result[Unit, Profile4Error] {
+  for pk in prev_keys {
+    if pk.epoch >= min_retained_epoch && pk.epoch <= prev_epoch {
+      let mut survives = false
+      for nm in next_members {
+        if nm.sub == pk.sub { survives = true }
+      }
+      if survives && p4k_find_epoch_key_exact(next_keys, pk.sub, pk.epoch, pk.boxed_hash) < 0 {
+        return Err(.Unauthorized)
+      }
+    }
+  }
+  for nk in next_keys {
+    if nk.epoch < min_retained_epoch || nk.epoch > next_epoch {
+      return Err(.StaleEpoch)
+    }
+    if nk.epoch <= prev_epoch {
+      let mut existed = false
+      for pm in prev_members {
+        if pm.sub == nk.sub { existed = true }
+      }
+      if existed && p4k_find_epoch_key_exact(prev_keys, nk.sub, nk.epoch, nk.boxed_hash) < 0 {
+        return Err(.Unauthorized)
+      }
+    }
+  }
+  Ok(())
+}
+
+fn require_pruning_bounds(
+  actor_role : MemberRole,
+  prev_min_epoch : UInt64,
+  retain_floor : UInt64,
+  max_epoch : UInt64,
+  min_live_epoch : Option[UInt64],
+  allow_prune : Bool,
+) -> Result[Unit, Profile4Error] {
+  if retain_floor == 0UL || retain_floor > max_epoch || retain_floor < prev_min_epoch {
+    return Err(.StaleEpoch)
+  }
+  if retain_floor > prev_min_epoch {
+    if actor_role != .Owner || !allow_prune {
+      return Err(.Unauthorized)
+    }
+    if min_live_epoch is Some(live_floor) {
+      if live_floor == 0UL || retain_floor > live_floor {
+        return Err(.StaleEpoch)
+      }
+    }
+  }
+  Ok(())
+}
+
 // Verifies a server-supplied manifest transition:
 // - Author authorization (including plain member self-rotation and succession on explicit departures)
 // - ML-DSA-87 manifest signature and immutable fields
 // - Current-epoch key coverage for every member
-// - Endorsed pin updates on RotateMemberKeys; hard fail without proof or on contradicting local pin
+// - Monotonic `key_version` checks and endorsed pin updates on rotation or rejoined member
+// - Owner-only `min_retained_epoch` advancement (bounded by optional `min_live_epoch`)
+//   strictly on explicit pruning paths (removal or active-member rotation)
+// - Preservation of `epoch_keys` across all transition paths (AutoJoin, RoleChange,
+//   RemoveMemberAndRekey, RotateMemberKeys)
 // Returns `(next_pins, succession)` so UI displays a prominent banner on succession.
 // Note: removal, succession, and role checks here live outside the extracted Lean kernel proof.
 pub fn p4_verify_manifest_transition(
@@ -195,10 +342,18 @@ pub fn p4_verify_manifest_transition(
   rotation_proof : Option[MemberKeyRotationProof],
   new_recovery_sign_pk_opt : Option[Bytes],
   departed_subs? : Array[String],
+  min_retained_epoch? : UInt64,
+  min_live_epoch? : UInt64,
 ) -> Result[(Array[PinnedMemberKey], Bool), Profile4Error] {
   let departed = match departed_subs { Some(d) => d, None => [] }
+  let prev_min_epoch = p4_min_retained_epoch(prev_manifest)
+  let retain_floor = match min_retained_epoch { Some(e) => e, None => prev_min_epoch }
   require_synced_manifest_head(prev_manifest, prev_head)?
   verify_manifest(next_manifest)?
+  if prev_manifest.manifest_rev == 0xFFFFFFFFFFFFFFFFUL ||
+     prev_manifest.key_epoch == 0xFFFFFFFFFFFFFFFFUL {
+    return Err(.VersionConflict)
+  }
   let author = match find_vault_member(prev_manifest, author_sub) {
     Some(m) => m
     None => return Err(.Unauthorized),
@@ -225,54 +380,114 @@ pub fn p4_verify_manifest_transition(
       return Err(.InvalidFormat)
     }
   }
-  // Validate rotation proof if provided (permits updating one member's pinned keys).
+  let prev_kkeys = to_kernel_epoch_keys(prev_manifest.epoch_keys)?
+  let next_kkeys = to_kernel_epoch_keys(next_manifest.epoch_keys)?
+  // Validate rotation proof if provided (supports active member key rotation and endorsed rejoin).
   let mut rotated_sub : Option[String] = None
+  let mut active_rotation = false
   if rotation_proof is Some(proof) {
-    if next_manifest.key_epoch != prev_manifest.key_epoch + 1UL {
-      return Err(.StaleEpoch)
-    }
-    let prev_target = match find_vault_member(prev_manifest, proof.target_sub) {
-      Some(m) => m
-      None => return Err(.MemberNotFound),
-    }
     let next_target = match find_vault_member(next_manifest, proof.target_sub) {
       Some(m) => m
       None => return Err(.MemberNotFound),
     }
-    let _ = p4k_verify_key_against_pins_and_members(
-      [], pins, proof.target_sub,
-      prev_target.pinned_enc_hash, prev_target.pinned_sign_hash, prev_target.pinned_recovery_hash, false,
-    )?
-    if p4_pk_hash(proof.prev_recovery_sign_pk) != prev_target.pinned_recovery_hash {
-      return Err(.PinnedKeyMismatch(proof.target_sub))
-    }
-    let new_rec_pk = match new_recovery_sign_pk_opt {
-      Some(pk) => pk
-      None => proof.prev_recovery_sign_pk
-    }
-    if p4_pk_hash(new_rec_pk) != next_target.pinned_recovery_hash {
-      return Err(.PinnedKeyMismatch(proof.target_sub))
-    }
-    if !p4_verify_recovery_endorsement(
-      proof.target_sub, proof.key_version,
-      next_target.user_sign_pk, next_target.user_enc_pk,
-      proof.new_recovery_pub, new_rec_pk,
-      proof.recovery_endorsement, proof.prev_recovery_sign_pk,
-    ) {
-      return Err(.InvalidSignature)
-    }
-    // Plain member may only rotate their own keys, and ONLY their own keys may change
-    // (blocks removing admin, self-promotion, or adding strangers).
-    if author.role == .Member {
-      p4k_verify_self_rotation_transition(
-        prev_manifest.key_epoch,
-        next_manifest.key_epoch,
-        to_kernel_members(prev_manifest.members),
-        to_kernel_members(next_manifest.members),
-        author.sub,
-        proof.target_sub,
-        true,
-      )?
+    match find_vault_member(prev_manifest, proof.target_sub) {
+      Some(prev_target) => {
+        active_rotation = true
+        require_pruning_bounds(author.role, prev_min_epoch, retain_floor, next_manifest.key_epoch, min_live_epoch, true)?
+        if next_manifest.key_epoch != prev_manifest.key_epoch + 1UL {
+          return Err(.StaleEpoch)
+        }
+        let _ = p4k_verify_key_against_pins_and_members(
+          [], pins, proof.target_sub,
+          prev_target.pinned_enc_hash, prev_target.pinned_sign_hash, prev_target.pinned_recovery_hash,
+          prev_target.key_version, false,
+        )?
+        if next_target.key_version <= prev_target.key_version || proof.key_version <= prev_target.key_version {
+          return Err(.RollbackDetected)
+        }
+        if next_target.key_version != proof.key_version {
+          return Err(.InvalidFormat)
+        }
+        if p4_pk_hash(proof.prev_recovery_sign_pk) != prev_target.pinned_recovery_hash {
+          return Err(.PinnedKeyMismatch(proof.target_sub))
+        }
+        let new_rec_pk = match new_recovery_sign_pk_opt {
+          Some(pk) => pk
+          None => proof.prev_recovery_sign_pk
+        }
+        if p4_pk_hash(new_rec_pk) != next_target.pinned_recovery_hash {
+          return Err(.PinnedKeyMismatch(proof.target_sub))
+        }
+        if !p4_verify_recovery_endorsement(
+          proof.target_sub, proof.key_version,
+          next_target.user_sign_pk, next_target.user_enc_pk,
+          proof.new_recovery_pub, new_rec_pk,
+          proof.recovery_endorsement, proof.prev_recovery_sign_pk,
+        ) {
+          return Err(.InvalidSignature)
+        }
+        // Plain member may only rotate their own keys, and ONLY their own keys and
+        // epoch_keys entries may change (blocks removing admin, self-promotion,
+        // adding strangers, or deleting/corrupting others' wrapped epoch keys).
+        if author.role == .Member {
+          p4k_verify_self_rotation_transition(
+            prev_manifest.key_epoch,
+            next_manifest.key_epoch,
+            retain_floor,
+            to_kernel_members(prev_manifest.members),
+            to_kernel_members(next_manifest.members),
+            prev_kkeys,
+            next_kkeys,
+            author.sub,
+            proof.target_sub,
+            true,
+          )?
+        } else {
+          verify_non_target_epoch_keys_preserved(
+            prev_manifest.key_epoch, next_manifest.key_epoch, retain_floor,
+            prev_kkeys, next_kkeys, proof.target_sub,
+          )?
+        }
+      }
+      None => {
+        // Endorsed rejoin for a previously departed (pinned) member who rotated keys externally.
+        if author.role == .Member {
+          return Err(.Unauthorized)
+        }
+        require_pruning_bounds(author.role, prev_min_epoch, retain_floor, next_manifest.key_epoch, min_live_epoch, false)?
+        let prev_pin = match find_pin_record(pins, proof.target_sub) {
+          Some(p) => p
+          None => return Err(.MemberNotFound),
+        }
+        if next_target.key_version <= prev_pin.key_version || proof.key_version <= prev_pin.key_version {
+          return Err(.RollbackDetected)
+        }
+        if next_target.key_version != proof.key_version {
+          return Err(.InvalidFormat)
+        }
+        if p4_pk_hash(proof.prev_recovery_sign_pk) != prev_pin.recovery_sign_pk_hash {
+          return Err(.PinnedKeyMismatch(proof.target_sub))
+        }
+        let new_rec_pk = match new_recovery_sign_pk_opt {
+          Some(pk) => pk
+          None => proof.prev_recovery_sign_pk
+        }
+        if p4_pk_hash(new_rec_pk) != next_target.pinned_recovery_hash {
+          return Err(.PinnedKeyMismatch(proof.target_sub))
+        }
+        if !p4_verify_recovery_endorsement(
+          proof.target_sub, proof.key_version,
+          next_target.user_sign_pk, next_target.user_enc_pk,
+          proof.new_recovery_pub, new_rec_pk,
+          proof.recovery_endorsement, proof.prev_recovery_sign_pk,
+        ) {
+          return Err(.InvalidSignature)
+        }
+        verify_non_target_epoch_keys_preserved(
+          prev_manifest.key_epoch, next_manifest.key_epoch, prev_min_epoch,
+          prev_kkeys, next_kkeys, proof.target_sub,
+        )?
+      }
     }
     rotated_sub = Some(proof.target_sub)
   }
@@ -283,7 +498,7 @@ pub fn p4_verify_manifest_transition(
       next_pins = pin_member(next_pins, m)
     } else {
       let _ = p4k_verify_key_against_pins_and_members(
-        prev_members, next_pins, m.sub, m.pinned_enc_hash, m.pinned_sign_hash, m.pinned_recovery_hash, false,
+        prev_members, next_pins, m.sub, m.pinned_enc_hash, m.pinned_sign_hash, m.pinned_recovery_hash, m.key_version, false,
       )?
       if p4k_find_pin_index(next_pins, m.sub) < 0 {
         next_pins = pin_member(next_pins, m)
@@ -311,6 +526,22 @@ pub fn p4_verify_manifest_transition(
       } else if prev_m.role == .Admin {
         remaining_admins = remaining_admins + 1
       }
+    }
+  }
+  if !active_rotation && rotated_sub.is_none() {
+    require_pruning_bounds(author.role, prev_min_epoch, retain_floor, next_manifest.key_epoch, min_live_epoch, removed_any)?
+    if removed_any {
+      verify_survivors_epoch_keys_preserved(
+        prev_manifest.key_epoch, next_manifest.key_epoch, retain_floor,
+        prev_manifest.members, next_manifest.members, prev_kkeys, next_kkeys,
+      )?
+    } else if next_manifest.members.length() == prev_manifest.members.length() {
+      verify_all_epoch_keys_exact(prev_kkeys, next_kkeys)?
+    } else {
+      verify_survivors_epoch_keys_preserved(
+        prev_manifest.key_epoch, next_manifest.key_epoch, prev_min_epoch,
+        prev_manifest.members, next_manifest.members, prev_kkeys, next_kkeys,
+      )?
     }
   }
   if removed_any && next_manifest.key_epoch != prev_manifest.key_epoch + 1UL {
@@ -365,6 +596,9 @@ pub fn p4_change_member_role(
   pins : Array[PinnedMemberKey],
 ) -> Result[(VaultManifest, VaultHeadP4), Profile4Error] {
   require_synced_manifest_head(manifest, head)?
+  if manifest.manifest_rev == 0xFFFFFFFFFFFFFFFFUL || head.seq == 0xFFFFFFFFFFFFFFFFUL {
+    return Err(.VersionConflict)
+  }
   verify_all_members_pinned(pins, manifest.members)?
   let updated_kernel = p4k_change_member_role(
     to_kernel_members(manifest.members),
@@ -392,7 +626,9 @@ pub fn p4_change_member_role(
 }
 
 // Organization auto-join with optional historical epoch key wrapping so
-// newcomers can read un-rewritten historical records immediately.
+// newcomers can read un-rewritten historical records immediately, plus optional
+// recovery-endorsed rejoin (`rejoin_proof`) for previously departed members who
+// rotated keys outside the vault.
 pub fn p4_auto_join_org_member(
   manifest : VaultManifest,
   head : VaultHeadP4,
@@ -408,8 +644,13 @@ pub fn p4_auto_join_org_member(
   mlkem_rands : Array[Bytes],
   x25519_secrets : Array[Bytes],
   nonces : Array[Bytes],
+  new_key_version? : UInt64,
+  rejoin_proof? : MemberKeyRotationProof,
 ) -> Result[(VaultManifest, VaultHeadP4, Array[PinnedMemberKey]), Profile4Error] {
   require_synced_manifest_head(manifest, head)?
+  if manifest.manifest_rev == 0xFFFFFFFFFFFFFFFFUL || head.seq == 0xFFFFFFFFFFFFFFFFUL {
+    return Err(.VersionConflict)
+  }
   verify_all_members_pinned(pins, manifest.members)?
   if manifest.org_id.is_none() {
     return Err(.Unauthorized)
@@ -425,13 +666,49 @@ pub fn p4_auto_join_org_member(
      nonces.length() != total_wraps {
     return Err(.InvalidFormat)
   }
-  let new_rec_hash = p4_pk_hash(new_recovery_sign_pk)
-  let is_new_pin = p4_verify_member_pin(pins, new_sub, new_enc_pk, new_sign_pk, new_rec_hash)?
-  let new_member = make_vault_member(new_sub, new_role, new_enc_pk, new_sign_pk, new_recovery_sign_pk)?
+  let new_kv = match new_key_version { Some(v) => v, None => 1UL }
+  let new_member = make_vault_member(new_sub, new_role, new_enc_pk, new_sign_pk, new_recovery_sign_pk, key_version=new_kv)?
+  let new_rec_hash = new_member.pinned_recovery_hash
+  let mut endorsed_rejoin = false
+  if rejoin_proof is Some(proof) {
+    if find_vault_member(manifest, new_sub).is_some() {
+      return Err(.VersionConflict)
+    }
+    if proof.target_sub != new_sub || proof.key_version != new_kv {
+      return Err(.InvalidFormat)
+    }
+    let prev_pin = match find_pin_record(pins, new_sub) {
+      Some(p) => p
+      None => return Err(.MemberNotFound),
+    }
+    if new_kv <= prev_pin.key_version {
+      return Err(.RollbackDetected)
+    }
+    if p4_pk_hash(proof.prev_recovery_sign_pk) != prev_pin.recovery_sign_pk_hash {
+      return Err(.PinnedKeyMismatch(new_sub))
+    }
+    if !p4_verify_recovery_endorsement(
+      new_sub, new_kv, new_sign_pk, new_enc_pk,
+      proof.new_recovery_pub, new_recovery_sign_pk,
+      proof.recovery_endorsement, proof.prev_recovery_sign_pk,
+    ) {
+      return Err(.InvalidSignature)
+    }
+    endorsed_rejoin = true
+  }
+  let is_new_pin = if endorsed_rejoin {
+    p4k_verify_key_against_pins_and_members(
+      to_kernel_members(manifest.members), pins, new_sub,
+      new_member.pinned_enc_hash, new_member.pinned_sign_hash, new_rec_hash, new_kv, true,
+    )?
+  } else {
+    p4_verify_member_pin(pins, new_sub, new_enc_pk, new_sign_pk, new_rec_hash, new_kv)?
+  }
   if find_vault_member(manifest, new_sub) is Some(existing) {
     if existing.pinned_enc_hash != new_member.pinned_enc_hash ||
        existing.pinned_sign_hash != new_member.pinned_sign_hash ||
-       existing.pinned_recovery_hash != new_member.pinned_recovery_hash {
+       existing.pinned_recovery_hash != new_member.pinned_recovery_hash ||
+       existing.key_version != new_member.key_version {
       return Err(.PinnedKeyMismatch(new_sub))
     }
     return Err(.VersionConflict)
@@ -472,16 +749,17 @@ pub fn p4_auto_join_org_member(
     manifest_rev: next_manifest.manifest_rev,
     manifest_hash: mhash,
   }
-  let next_pins = if is_new_pin { pin_member(pins, new_member) } else { pins }
+  let next_pins = if is_new_pin || endorsed_rejoin { pin_member(pins, new_member) } else { pins }
   Ok((next_manifest, next_head, next_pins))
 }
 
-// Batch removal + single atomic epoch rotation.
+// Batch removal + single atomic epoch rotation with optional `min_retained_epoch` pruning.
 // Supports:
-// - Removing multiple departed members together in one atomic commit.
+// - Removing multiple departed members together in one atomic commit (even if a
+//   departing member's manifest key is unpinned or mismatched—only survivors are pinned).
+// - Rejecting non-Owner attempts to remove an Owner while another Owner survives.
 // - Sole-owner succession by an admin when the removed owners are listed in `departed_subs`.
 // - Emergency no-owner/no-admin succession by any surviving member when listed in `departed_subs`.
-// - Hard rejection of any unpinned member in `manifest.members`.
 pub fn p4_remove_member_and_rekey(
   manifest : VaultManifest,
   head : VaultHeadP4,
@@ -494,10 +772,18 @@ pub fn p4_remove_member_and_rekey(
   x25519_secrets : Array[Bytes],
   nonces : Array[Bytes],
   departed_subs? : Array[String],
+  min_retained_epoch? : UInt64,
+  min_live_epoch? : UInt64,
 ) -> Result[(VaultManifest, VaultHeadP4, Bool), Profile4Error] {
   let departed = match departed_subs { Some(d) => d, None => [] }
+  let prev_min_epoch = p4_min_retained_epoch(manifest)
+  let retain_floor = match min_retained_epoch { Some(e) => e, None => prev_min_epoch }
   require_synced_manifest_head(manifest, head)?
-  verify_all_members_pinned(pins, manifest.members)?
+  if manifest.key_epoch == 0xFFFFFFFFFFFFFFFFUL ||
+     manifest.manifest_rev == 0xFFFFFFFFFFFFFFFFUL ||
+     head.seq == 0xFFFFFFFFFFFFFFFFUL {
+    return Err(.VersionConflict)
+  }
   if target_subs.length() == 0 {
     return Err(.InvalidFormat)
   }
@@ -512,11 +798,34 @@ pub fn p4_remove_member_and_rekey(
       }
     }
   }
+  let survivor_members : Array[VaultMember] = []
   let mut prev_surviving_owners = 0
+  let mut removes_owner = false
   for m in manifest.members {
-    if !p4k_str_in_list(target_subs, m.sub) && m.role == .Owner {
-      prev_surviving_owners = prev_surviving_owners + 1
+    if p4k_str_in_list(target_subs, m.sub) {
+      if m.role == .Owner {
+        removes_owner = true
+      }
+    } else {
+      survivor_members.push(m)
+      if m.role == .Owner {
+        prev_surviving_owners = prev_surviving_owners + 1
+      }
     }
+  }
+  if survivor_members.length() == 0 {
+    return Err(.Unauthorized)
+  }
+  // Pin-verify surviving members only so spoofed/mismatched departed members cannot block eviction.
+  verify_all_members_pinned(pins, survivor_members)?
+  let actor = match find_vault_member(manifest, actor_sub) {
+    Some(m) => m
+    None => return Err(.Unauthorized)
+  }
+  require_pruning_bounds(actor.role, prev_min_epoch, retain_floor, manifest.key_epoch + 1UL, min_live_epoch, true)?
+  // Match verifier & server rules: reject non-Owner removing an Owner while another Owner survives.
+  if removes_owner && prev_surviving_owners > 0 && actor.role != .Owner {
+    return Err(.Unauthorized)
   }
   let (has_promote, promo_sub) = match promote_owner_sub {
     Some(p) => (true, p)
@@ -527,14 +836,16 @@ pub fn p4_remove_member_and_rekey(
   for t in target_subs {
     if p4k_str_in_list(departed, t) { pending_rem.push(t) } else { extra_rem.push(t) }
   }
-  let (plan, final_km, _) = p4k_batch_remove_and_rekey(
+  let prev_kkeys = to_kernel_epoch_keys(manifest.epoch_keys)?
+  let (plan, final_km, kernel_next_keys) = p4k_batch_remove_and_rekey(
     manifest.key_epoch,
     manifest.manifest_rev,
+    retain_floor,
     to_kernel_members(manifest.members),
     pending_rem,
     extra_rem,
     pins,
-    to_kernel_epoch_keys(manifest.epoch_keys),
+    prev_kkeys,
     actor_sub,
     has_promote,
     promo_sub,
@@ -550,15 +861,22 @@ pub fn p4_remove_member_and_rekey(
   let fresh_keys = wrap_epoch_key_for_members(
     head.vault_id, next_epoch, new_epoch_key, survivors, mlkem_rands, x25519_secrets, nonces,
   )?
-  // Retain prior epoch keys strictly for surviving members.
+  // Construct output directly from the verified kernel key schedule.
   let next_keys : Array[WrappedEpochKey] = []
-  for wk in manifest.epoch_keys {
-    if wk.epoch <= manifest.key_epoch && p4k_find_member_index(final_km, wk.sub) >= 0 {
-      next_keys.push(wk)
+  for kref in kernel_next_keys {
+    if kref.epoch == next_epoch {
+      for fk in fresh_keys {
+        if fk.sub == kref.sub {
+          next_keys.push(fk)
+        }
+      }
+    } else {
+      for wk in manifest.epoch_keys {
+        if wk.sub == kref.sub && wk.epoch == kref.epoch {
+          next_keys.push(wk)
+        }
+      }
     }
-  }
-  for wk in fresh_keys {
-    next_keys.push(wk)
   }
   let next_manifest = VaultManifest::{
     ..manifest,
@@ -580,8 +898,9 @@ pub fn p4_remove_member_and_rekey(
 
 // Authorized member key rotation backed by the member's 24-word recovery endorsement.
 // - Plain members may rotate their own keys (`actor_sub == target_sub`).
-// - Preserves historical epoch keys for non-target members and re-wraps
-//   `historical_keys` under `new_user_enc_pk` for `target_sub`.
+// - Enforces strictly increasing `new_key_version` against manifest & pins.
+// - Preserves historical epoch keys in `[min_retained_epoch, manifest.key_epoch]`
+//   for non-target members and re-wraps `historical_keys` under `new_user_enc_pk`.
 // - Endorsement binds `new_user_enc_pk` and supports rotating `recovery_pub` and `recovery_sign_pk`.
 pub fn p4_rotate_member_keys(
   manifest : VaultManifest,
@@ -604,13 +923,24 @@ pub fn p4_rotate_member_keys(
   hist_mlkem_rands : Array[Bytes],
   hist_x25519_secrets : Array[Bytes],
   hist_nonces : Array[Bytes],
+  min_retained_epoch? : UInt64,
+  min_live_epoch? : UInt64,
 ) -> Result[(VaultManifest, VaultHeadP4, Array[PinnedMemberKey]), Profile4Error] {
+  let prev_min_epoch = p4_min_retained_epoch(manifest)
+  let retain_floor = match min_retained_epoch { Some(e) => e, None => prev_min_epoch }
   require_synced_manifest_head(manifest, head)?
+  if manifest.key_epoch == 0xFFFFFFFFFFFFFFFFUL ||
+     manifest.manifest_rev == 0xFFFFFFFFFFFFFFFFUL ||
+     head.seq == 0xFFFFFFFFFFFFFFFFUL {
+    return Err(.VersionConflict)
+  }
   verify_all_members_pinned(pins, manifest.members)?
+  let next_epoch = manifest.key_epoch + 1UL
   let actor = match find_vault_member(manifest, actor_sub) {
     Some(m) => m
     None => return Err(.Unauthorized),
   }
+  require_pruning_bounds(actor.role, prev_min_epoch, retain_floor, next_epoch, min_live_epoch, true)?
   if actor.role == .Member && actor_sub != target_sub {
     return Err(.Unauthorized)
   }
@@ -632,7 +962,15 @@ pub fn p4_rotate_member_keys(
      hist_nonces.length() != historical_keys.length() {
     return Err(.InvalidFormat)
   }
-  let rotated = make_vault_member(target_sub, target.role, new_user_enc_pk, new_user_sign_pk, new_recovery_sign_pk)?
+  let rotated = make_vault_member(
+    target_sub, target.role, new_user_enc_pk, new_user_sign_pk, new_recovery_sign_pk,
+    key_version=new_key_version,
+  )?
+  let _ = p4k_verify_key_against_pins_and_members(
+    to_kernel_members(manifest.members), pins, target_sub,
+    rotated.pinned_enc_hash, rotated.pinned_sign_hash, rotated.pinned_recovery_hash,
+    new_key_version, true,
+  )?
   let next_members : Array[VaultMember] = []
   for m in manifest.members {
     if m.sub == target_sub {
@@ -641,20 +979,19 @@ pub fn p4_rotate_member_keys(
       next_members.push(m)
     }
   }
-  let next_epoch = manifest.key_epoch + 1UL
   let fresh_keys = wrap_epoch_key_for_members(
     head.vault_id, next_epoch, new_epoch_key, next_members, mlkem_rands, x25519_secrets, nonces,
   )?
-  // Retain prior epoch keys for non-target members; re-wrap historical keys for target.
+  // Retain prior epoch keys >= retain_floor for non-target members; re-wrap historical keys for target.
   let next_keys : Array[WrappedEpochKey] = []
   for wk in manifest.epoch_keys {
-    if wk.sub != target_sub {
+    if wk.sub != target_sub && wk.epoch >= retain_floor && wk.epoch <= manifest.key_epoch {
       next_keys.push(wk)
     }
   }
   for i in 0 ..< historical_keys.length() {
     let hk = historical_keys[i]
-    if hk.epoch == 0UL || hk.epoch >= next_epoch || hk.key.length() != P4_KEY_BYTES {
+    if hk.epoch == 0UL || hk.epoch < retain_floor || hk.epoch >= next_epoch || hk.key.length() != P4_KEY_BYTES {
       return Err(.InvalidFormat)
     }
     let haad = p4_epoch_key_aad(head.vault_id, hk.epoch, target_sub)?

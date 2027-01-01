@@ -56,7 +56,8 @@ cancel(ReqId) ->
 
 flush_req(ReqId) ->
     receive
-        {http, {ReqId, _}} -> flush_req(ReqId)
+        {http, {ReqId, _}} -> flush_req(ReqId);
+        {http, {ReqId, _, _}} -> flush_req(ReqId)
     after 0 ->
         ok
     end.

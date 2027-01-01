@@ -3,99 +3,141 @@
 test "Q1 kernel: pinned key mismatch, unpinned injection blocked, admin escalation blocked, and total-leadership-departure liveness" {
   let alice = KernelMember::{
     sub: "alice", role: .Owner,
-    enc_pk_hash: "enc_a", sign_pk_hash: "sig_a", recovery_sign_pk_hash: "rec_a",
+    enc_pk_hash: "enc_a", sign_pk_hash: "sig_a", recovery_sign_pk_hash: "rec_a", key_version: 1UL,
   }
   let bob = KernelMember::{
     sub: "bob", role: .Admin,
-    enc_pk_hash: "enc_b", sign_pk_hash: "sig_b", recovery_sign_pk_hash: "rec_b",
+    enc_pk_hash: "enc_b", sign_pk_hash: "sig_b", recovery_sign_pk_hash: "rec_b", key_version: 1UL,
   }
   let carol = KernelMember::{
     sub: "carol", role: .Member,
-    enc_pk_hash: "enc_c", sign_pk_hash: "sig_c", recovery_sign_pk_hash: "rec_c",
+    enc_pk_hash: "enc_c", sign_pk_hash: "sig_c", recovery_sign_pk_hash: "rec_c", key_version: 1UL,
   }
   let pins = [
-    PinnedMemberKey::{ sub: "alice", enc_pk_hash: "enc_a", sign_pk_hash: "sig_a", recovery_sign_pk_hash: "rec_a" },
-    PinnedMemberKey::{ sub: "bob", enc_pk_hash: "enc_b", sign_pk_hash: "sig_b", recovery_sign_pk_hash: "rec_b" },
-    PinnedMemberKey::{ sub: "carol", enc_pk_hash: "enc_c", sign_pk_hash: "sig_c", recovery_sign_pk_hash: "rec_c" },
-    PinnedMemberKey::{ sub: "former_dave", enc_pk_hash: "enc_d", sign_pk_hash: "sig_d", recovery_sign_pk_hash: "rec_d" },
+    PinnedMemberKey::{ sub: "alice", enc_pk_hash: "enc_a", sign_pk_hash: "sig_a", recovery_sign_pk_hash: "rec_a", key_version: 1UL },
+    PinnedMemberKey::{ sub: "bob", enc_pk_hash: "enc_b", sign_pk_hash: "sig_b", recovery_sign_pk_hash: "rec_b", key_version: 1UL },
+    PinnedMemberKey::{ sub: "carol", enc_pk_hash: "enc_c", sign_pk_hash: "sig_c", recovery_sign_pk_hash: "rec_c", key_version: 1UL },
+    PinnedMemberKey::{ sub: "former_dave", enc_pk_hash: "enc_d", sign_pk_hash: "sig_d", recovery_sign_pk_hash: "rec_d", key_version: 1UL },
   ]
   let members = [alice, bob, carol]
   let hist_keys = [
-    KernelEpochKeyRef::{ sub: "alice", epoch: 1UL },
-    KernelEpochKeyRef::{ sub: "bob", epoch: 1UL },
-    KernelEpochKeyRef::{ sub: "carol", epoch: 1UL },
+    KernelEpochKeyRef::{ sub: "alice", epoch: 1UL, boxed_hash: "bh_a1" },
+    KernelEpochKeyRef::{ sub: "bob", epoch: 1UL, boxed_hash: "bh_b1" },
+    KernelEpochKeyRef::{ sub: "carol", epoch: 1UL, boxed_hash: "bh_c1" },
   ]
 
   // Historical removed member pin mismatch without recovery endorsement MUST return PinnedKeyMismatch.
   debug_assert(
-    p4k_verify_key_against_pins_and_members(members, pins, "former_dave", "evil_enc", "sig_d", "rec_d", false)
+    p4k_verify_key_against_pins_and_members(members, pins, "former_dave", "evil_enc", "sig_d", "rec_d", 1UL, false)
       is Err(.PinnedKeyMismatch("former_dave")),
     "historical removed pin tampering blocked",
   )
   debug_assert(
-    p4k_verify_key_against_pins_and_members(members, pins, "former_dave", "evil_enc", "sig_d", "rec_d", true)
+    p4k_verify_key_against_pins_and_members(members, pins, "former_dave", "evil_enc", "sig_d", "rec_d", 1UL, true)
+      is Err(.RollbackDetected),
+    "recovery-endorsed rotation with non-increasing key_version rejected",
+  )
+  debug_assert(
+    p4k_verify_key_against_pins_and_members(members, pins, "former_dave", "evil_enc", "sig_d", "rec_d", 2UL, true)
       is Ok(false),
-    "recovery-endorsed rotation permitted",
+    "recovery-endorsed rotation with strictly higher key_version permitted",
   )
 
-  // Unpinned unknown member injected into members MUST fail strictly.
+  // Unpinned unknown member injected into surviving members MUST fail strictly;
+  // evicting the spoofed member itself succeeds.
   let evil = KernelMember::{
     sub: "mallory", role: .Member,
-    enc_pk_hash: "enc_m", sign_pk_hash: "sig_m", recovery_sign_pk_hash: "rec_m",
+    enc_pk_hash: "enc_m", sign_pk_hash: "sig_m", recovery_sign_pk_hash: "rec_m", key_version: 1UL,
   }
   debug_assert(
-    p4k_batch_remove_and_rekey(1UL, 1UL, [alice, bob, evil], [], ["bob"], pins, hist_keys, "alice", false, "")
+    p4k_batch_remove_and_rekey(1UL, 1UL, 1UL, [alice, bob, evil], [], ["bob"], pins, hist_keys, "alice", false, "")
       is Err(.PinnedKeyMismatch("mallory")),
-    "unpinned unknown member blocked from rekey",
+    "unpinned surviving member blocked from rekey",
+  )
+  debug_assert(
+    p4k_batch_remove_and_rekey(1UL, 1UL, 1UL, [alice, bob, evil], [], ["mallory"], pins, hist_keys, "alice", false, "")
+      is Ok(_),
+    "unpinned spoofed member can be evicted",
   )
 
   // Self-rotation regression: plain Member with valid self-rotation proof MUST satisfy
-  // `only_self_keys_changed` (cannot remove admin, self-promote to admin, add stranger, or change others' keys).
+  // `only_self_keys_changed` over BOTH members and epoch_keys.
   let carol_rotated = KernelMember::{
     sub: "carol", role: .Member,
-    enc_pk_hash: "enc_c2", sign_pk_hash: "sig_c2", recovery_sign_pk_hash: "rec_c",
+    enc_pk_hash: "enc_c2", sign_pk_hash: "sig_c2", recovery_sign_pk_hash: "rec_c", key_version: 2UL,
   }
+  let valid_next_keys = [
+    KernelEpochKeyRef::{ sub: "alice", epoch: 1UL, boxed_hash: "bh_a1" },
+    KernelEpochKeyRef::{ sub: "bob", epoch: 1UL, boxed_hash: "bh_b1" },
+    KernelEpochKeyRef::{ sub: "carol", epoch: 1UL, boxed_hash: "bh_c1_new" },
+    KernelEpochKeyRef::{ sub: "alice", epoch: 2UL, boxed_hash: "bh_a2" },
+    KernelEpochKeyRef::{ sub: "bob", epoch: 2UL, boxed_hash: "bh_b2" },
+    KernelEpochKeyRef::{ sub: "carol", epoch: 2UL, boxed_hash: "bh_c2" },
+  ]
   debug_assert(
-    p4k_verify_self_rotation_transition(1UL, 2UL, members, [alice, bob, carol_rotated], "carol", "carol", true)
+    p4k_verify_self_rotation_transition(1UL, 2UL, 1UL, members, [alice, bob, carol_rotated], hist_keys, valid_next_keys, "carol", "carol", true)
       is Ok(()),
     "legitimate plain-member self-rotation succeeds",
   )
+  let dropped_alice_hist = [
+    KernelEpochKeyRef::{ sub: "bob", epoch: 1UL, boxed_hash: "bh_b1" },
+    KernelEpochKeyRef::{ sub: "alice", epoch: 2UL, boxed_hash: "bh_a2" },
+    KernelEpochKeyRef::{ sub: "bob", epoch: 2UL, boxed_hash: "bh_b2" },
+    KernelEpochKeyRef::{ sub: "carol", epoch: 2UL, boxed_hash: "bh_c2" },
+  ]
   debug_assert(
-    p4k_verify_self_rotation_transition(1UL, 2UL, members, [alice, carol_rotated], "carol", "carol", true)
+    p4k_verify_self_rotation_transition(1UL, 2UL, 1UL, members, [alice, bob, carol_rotated], hist_keys, dropped_alice_hist, "carol", "carol", true)
+      is Err(.Unauthorized),
+    "self-rotation cannot drop another member's historical epoch key",
+  )
+  let mutated_alice_hist = [
+    KernelEpochKeyRef::{ sub: "alice", epoch: 1UL, boxed_hash: "bh_tampered" },
+    KernelEpochKeyRef::{ sub: "bob", epoch: 1UL, boxed_hash: "bh_b1" },
+    KernelEpochKeyRef::{ sub: "alice", epoch: 2UL, boxed_hash: "bh_a2" },
+    KernelEpochKeyRef::{ sub: "bob", epoch: 2UL, boxed_hash: "bh_b2" },
+    KernelEpochKeyRef::{ sub: "carol", epoch: 2UL, boxed_hash: "bh_c2" },
+  ]
+  debug_assert(
+    p4k_verify_self_rotation_transition(1UL, 2UL, 1UL, members, [alice, bob, carol_rotated], hist_keys, mutated_alice_hist, "carol", "carol", true)
+      is Err(.Unauthorized),
+    "self-rotation cannot mutate another member's wrapped epoch key",
+  )
+  debug_assert(
+    p4k_verify_self_rotation_transition(1UL, 2UL, 1UL, members, [alice, carol_rotated], hist_keys, valid_next_keys, "carol", "carol", true)
       is Err(.Unauthorized),
     "self-rotation cannot remove admin",
   )
   let carol_admin = KernelMember::{ ..carol_rotated, role: .Admin }
   debug_assert(
-    p4k_verify_self_rotation_transition(1UL, 2UL, members, [alice, bob, carol_admin], "carol", "carol", true)
+    p4k_verify_self_rotation_transition(1UL, 2UL, 1UL, members, [alice, bob, carol_admin], hist_keys, valid_next_keys, "carol", "carol", true)
       is Err(.Unauthorized),
     "self-rotation cannot self-promote to admin",
   )
   debug_assert(
-    p4k_verify_self_rotation_transition(1UL, 2UL, members, [alice, bob, carol_rotated, evil], "carol", "carol", true)
+    p4k_verify_self_rotation_transition(1UL, 2UL, 1UL, members, [alice, bob, carol_rotated, evil], hist_keys, valid_next_keys, "carol", "carol", true)
       is Err(.Unauthorized),
     "self-rotation cannot add stranger",
   )
   let bob_swapped = KernelMember::{ ..bob, enc_pk_hash: "evil_bob_enc" }
   debug_assert(
-    p4k_verify_self_rotation_transition(1UL, 2UL, members, [alice, bob_swapped, carol_rotated], "carol", "carol", true)
+    p4k_verify_self_rotation_transition(1UL, 2UL, 1UL, members, [alice, bob_swapped, carol_rotated], hist_keys, valid_next_keys, "carol", "carol", true)
       is Err(.Unauthorized),
     "self-rotation cannot mutate another member's public key",
   )
   debug_assert(
-    p4k_verify_self_rotation_transition(1UL, 2UL, members, [alice, evil, carol_rotated], "carol", "carol", true)
+    p4k_verify_self_rotation_transition(1UL, 2UL, 1UL, members, [alice, evil, carol_rotated], hist_keys, valid_next_keys, "carol", "carol", true)
       is Err(.Unauthorized),
     "self-rotation cannot swap admin for stranger of equal list length",
   )
 
   // Admin cannot promote self while removing Member, nor remove active Owner via extra_removals.
   debug_assert(
-    p4k_batch_remove_and_rekey(1UL, 1UL, members, [], ["carol"], pins, hist_keys, "bob", true, "bob")
+    p4k_batch_remove_and_rekey(1UL, 1UL, 1UL, members, [], ["carol"], pins, hist_keys, "bob", true, "bob")
       is Err(.Unauthorized),
     "admin cannot self-promote when owner survives",
   )
   debug_assert(
-    p4k_batch_remove_and_rekey(1UL, 1UL, members, [], ["alice"], pins, hist_keys, "bob", true, "bob")
+    p4k_batch_remove_and_rekey(1UL, 1UL, 1UL, members, [], ["alice"], pins, hist_keys, "bob", true, "bob")
       is Err(.Unauthorized),
     "admin cannot unilaterally remove active owner via extra_removals",
   )
@@ -118,7 +160,7 @@ test "Q1 kernel: pinned key mismatch, unpinned injection blocked, admin escalati
   let (p1, pins1, rp1) = p4k_mark_member_departed(members, [], pins, false, "alice")
   let (p2, pins2, rp2) = p4k_mark_member_departed(members, p1, pins1, rp1, "bob")
   debug_assert(rp2 && p2.length() == 2, "both owner and admin queued in pending_removals")
-  guard p4k_batch_remove_and_rekey(1UL, 3UL, members, p2, [], pins2, hist_keys, "carol", true, "carol")
+  guard p4k_batch_remove_and_rekey(1UL, 3UL, 1UL, members, p2, [], pins2, hist_keys, "carol", true, "carol")
     is Ok((plan, next_members, next_keys)) else {
     panic("liveness: surviving member recovers after total leadership departure")
   }
@@ -128,6 +170,10 @@ test "Q1 kernel: pinned key mismatch, unpinned injection blocked, admin escalati
   for wk in next_keys {
     debug_assert(wk.sub == "carol", "zero key leakage to removed members")
   }
+  // Pruning with min_retained_epoch=2 drops epoch 1 while emitting epoch 2.
+  guard p4k_batch_remove_and_rekey(1UL, 3UL, 2UL, members, p2, [], pins2, hist_keys, "carol", true, "carol")
+    is Ok((_, _, pruned_keys)) else { panic("pruned rekey ok") }
+  debug_assert(pruned_keys.length() == 1 && pruned_keys[0].epoch == 2UL && pruned_keys[0].sub == "carol", "old epoch pruned")
 }
 
 test "Q2/Q3 kernel: single-commit-point irreversibility, TTL/clock, ephemeral key, and revocation completeness" {
@@ -145,17 +191,19 @@ test "Q2/Q3 kernel: single-commit-point irreversibility, TTL/clock, ephemeral ke
     caller_registered: true,
     caller_sig_valid: true,
   }
-  // Ephemeral key == disk key or non-memory-only or bad TTL or revoked caller/grant rejected.
-  debug_assert(p4k_submit_approval(KernelApprovalRequest::{ ..req, ttl_secs: 0UL }, [], []) is Err(.InvalidFormat), "ttl=0 rejected")
-  debug_assert(p4k_submit_approval(KernelApprovalRequest::{ ..req, ttl_secs: 86401UL }, [], []) is Err(.InvalidFormat), "ttl>86400 rejected")
-  debug_assert(p4k_submit_approval(KernelApprovalRequest::{ ..req, eph_is_memory_only: false }, [], []) is Err(.InvalidFormat), "non-memory eph rejected")
-  debug_assert(p4k_submit_approval(KernelApprovalRequest::{ ..req, req_eph_pk_hash: "disk_hash_1" }, [], []) is Err(.InvalidKey), "disk pk match rejected")
-  debug_assert(p4k_submit_approval(KernelApprovalRequest::{ ..req, caller_registered: false }, [], []) is Err(.Unauthorized), "unregistered rejected")
-  debug_assert(p4k_submit_approval(KernelApprovalRequest::{ ..req, caller_sig_valid: false }, [], []) is Err(.InvalidSignature), "bad sig rejected")
-  debug_assert(p4k_submit_approval(req, ["caller_a"], []) is Err(.Unauthorized), "revoked caller rejected")
-  debug_assert(p4k_submit_approval(req, [], ["grant_slack"]) is Err(.Unauthorized), "revoked grant rejected")
+  // Ephemeral key == disk key or non-memory-only or bad TTL/clock or revoked caller/grant rejected.
+  debug_assert(p4k_submit_approval(KernelApprovalRequest::{ ..req, ttl_secs: 0UL }, 1000UL, [], []) is Err(.InvalidFormat), "ttl=0 rejected")
+  debug_assert(p4k_submit_approval(KernelApprovalRequest::{ ..req, ttl_secs: 86401UL }, 1000UL, [], []) is Err(.InvalidFormat), "ttl>86400 rejected")
+  debug_assert(p4k_submit_approval(req, 999UL, [], []) is Err(.RequestExpired), "future created_at rejected")
+  debug_assert(p4k_submit_approval(req, 87400UL, [], []) is Err(.RequestExpired), "expired submit rejected")
+  debug_assert(p4k_submit_approval(KernelApprovalRequest::{ ..req, eph_is_memory_only: false }, 1000UL, [], []) is Err(.InvalidFormat), "non-memory eph rejected")
+  debug_assert(p4k_submit_approval(KernelApprovalRequest::{ ..req, req_eph_pk_hash: "disk_hash_1" }, 1000UL, [], []) is Err(.InvalidKey), "disk pk match rejected")
+  debug_assert(p4k_submit_approval(KernelApprovalRequest::{ ..req, caller_registered: false }, 1000UL, [], []) is Err(.Unauthorized), "unregistered rejected")
+  debug_assert(p4k_submit_approval(KernelApprovalRequest::{ ..req, caller_sig_valid: false }, 1000UL, [], []) is Err(.InvalidSignature), "bad sig rejected")
+  debug_assert(p4k_submit_approval(req, 1000UL, ["caller_a"], []) is Err(.Unauthorized), "revoked caller rejected")
+  debug_assert(p4k_submit_approval(req, 1000UL, [], ["grant_slack"]) is Err(.Unauthorized), "revoked grant rejected")
 
-  guard p4k_submit_approval(req, [], []) is Ok(pending) else { panic("submit ok") }
+  guard p4k_submit_approval(req, 1000UL, [], []) is Ok(pending) else { panic("submit ok") }
   // Mid-flight revocation blocks approval!
   debug_assert(
     p4k_decide_approval_cas(pending, req, .Approved, "alice", 1100UL, true, ["caller_a"], []) is Err(.Unauthorized),
