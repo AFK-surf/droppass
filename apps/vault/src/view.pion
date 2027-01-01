@@ -1367,6 +1367,45 @@ fn compact_list_button(parent : view::View, label : String, press : () -> Unit, 
 }
 
 #render_thread
+fn p4_security_alert_banner(
+  parent : view::View,
+  security_alert : signals::Signal[Option[P4SecurityAlert]],
+  open_agents : () -> Unit,
+  padded~ : Bool = true,
+  show_action~ : Bool = true,
+) -> Unit {
+  <ui::Show in={parent} when=>{ security_alert.get().is_some() } children={fn(slot : view::View) -> Unit {
+    slot.switch_by(fn() { security_alert.get() }, fn(box : view::View, current : Option[P4SecurityAlert]) -> Unit {
+      if current is Some(alert) {
+        let _ = box.gap(view::Live::Is(desktop_tokens::sp_8))
+        if padded {
+          let _ = box.padding(view::Live::Is((desktop_tokens::sp_12, desktop_tokens::sp_12, desktop_tokens::sp_12, 0.0)))
+        }
+        let _ = desktop_ui::Alert(
+          box,
+          tone=.Danger,
+          title=fn() { p4_alert_title(alert) },
+          description=fn() { p4_alert_message(alert) },
+        )
+        if show_action {
+          let _ = box.box(fn(actions : view::View) -> Unit {
+            let _ = actions.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_8)).align_items(.Middle)
+            let _ = desktop_ui::Button(
+              actions,
+              label=fn() { "查看成员与授权" },
+              style=outline_button_style(),
+              size=.S,
+              on_press=open_agents,
+            )
+            <ui::Spacer in={actions} />
+          })
+        }
+      }
+    })
+  }} />
+}
+
+#render_thread
 fn vault_content(
   parent : view::View, worker : ui::Worker[AppCommand, AppEvent],
   items : signals::Signal[ImmArray[ItemSummary]],
@@ -1385,6 +1424,7 @@ fn vault_content(
   search : ui::Field,
   manage : () -> Unit, settings : () -> Unit, agents : () -> Unit,
   update_banner~ : (view::View) -> Unit = fn(_) {},
+  security_alert~ : signals::Signal[Option[P4SecurityAlert]] = signals::signal(None),
   initial_method~ : String = "",
   initial_import~ : Bool = false,
   on_import_opened~ : () -> Unit = fn() {},
@@ -1488,6 +1528,11 @@ fn vault_content(
                 compact_list_button(cell, "设置", settings)
               }} />
             </ui::Row>
+            <ui::Show when=>{ security_alert.get().is_some() }>
+              <ui::Col ref_view={fn(alert_slot : view::View) -> Unit {
+                p4_security_alert_banner(alert_slot, security_alert, agents, padded=false)
+              }} />
+            </ui::Show>
           </ui::Col>
         </ui::Show>
         // Single-mount search bar + `+` create/import menu (never unmounted on filter or selection changes).
@@ -1550,6 +1595,7 @@ fn vault_content(
             Some(if compact() { parent.window_w() } else { parent.window_w() - desktop_sidebar_width(parent.window_w()) - desktop_list_width(parent.window_w()) })
           })).height(view::Live::By(fn() { Some(parent.window_h()) }))
           let _ = v.box(fn(banner_slot : view::View) -> Unit { update_banner(banner_slot) })
+          let _ = v.box(fn(alert_slot : view::View) -> Unit { p4_security_alert_banner(alert_slot, security_alert, agents) })
           let _ = v.box(fn(detail_area : view::View) -> Unit {
             let _ = detail_area.grow(view::Live::Is(1.0)).min_height(view::Live::Is(Some(0.0)))
             detail_area.switch_by(fn() {
@@ -1739,6 +1785,7 @@ pub fn build_view(
   let ready = signals::signal(false)
   let unlocked = signals::signal(false)
   let sync_status = signals::signal(("LOCAL ONLY", ""))
+  let security_alert : signals::Signal[Option[P4SecurityAlert]] = signals::signal(None)
   let current_sync = fn() { sync_status.get() }
   let error = signals::signal("")
   let managing = signals::signal(false)
@@ -1894,6 +1941,7 @@ pub fn build_view(
   }
   let reset_session_view = fn() -> Unit {
     agents.set([])
+    security_alert.set(None)
     active_item.set("")
     reveal.set(None)
     clear_pending_copies(copy_requests)
@@ -1983,6 +2031,7 @@ pub fn build_view(
           error.set("")
         }
         .SyncStatus(status, message) => sync_status.set((status, message))
+        .SecurityAlert(alert) => security_alert.set(alert)
         .AgentCodeIssued(result) => match result {
           Ok((code, expires, server)) => agent_code.set(.Ready(code, expires, server))
           Err(message) => agent_code.set(.Failed(message))
@@ -2081,6 +2130,7 @@ pub fn build_view(
             "vault" => vault_content(node, worker, items, agents, activity, inspection, draft_inspection, connections,
               reveal, vaults, vault_id, vault_name, pending_count, filter, active_item, search,
               open_manager, open_settings, open_agents, update_banner=render_banner,
+              security_alert=security_alert,
               initial_import=pending_import_open.untracked(),
               on_import_opened=fn() { pending_import_open.set(false) },
               runtime=runtime, copy_requests=copy_requests, on_copy=on_copy),
@@ -2096,6 +2146,7 @@ pub fn build_view(
                 <ui::Col grow={1.0} min_width={0.0} bg_by=>{ tone_surface() } ref_view={fn(pane : view::View) -> Unit {
                   if stage_name != "settings" {
                     let _ = pane.box(fn(banner_slot : view::View) -> Unit { render_banner(banner_slot) })
+                    let _ = pane.box(fn(alert_slot : view::View) -> Unit { p4_security_alert_banner(alert_slot, security_alert, open_agents, show_action=stage_name != "agents") })
                   }
                   let _ = pane.box(fn(body_slot : view::View) -> Unit {
                     let _ = body_slot.grow(view::Live::Is(1.0)).min_height(view::Live::Is(Some(0.0)))

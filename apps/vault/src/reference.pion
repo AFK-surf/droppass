@@ -1,6 +1,7 @@
 import "desktop_tokens"
 import "desktop_ui"
 import "droppass_core" as core
+import "droppass_profile4_client" as p4c
 import "signals"
 import "ui"
 import "view"
@@ -25,7 +26,7 @@ pub fn reference_view(
 fn reference_page(root : view::View, page : String, compact : Bool, runtime : VaultViewRuntime) -> Unit {
   let worker : ui::Worker[AppCommand, AppEvent] = ui::Worker::inline(fn(_, _) {})
   let empty : signals::Signal[ImmArray[ItemSummary]] = signals::signal([])
-  let deterministic_totp = page == "item-detail-totp" || page == "items" || page == "update-banner"
+  let deterministic_totp = page == "item-detail-totp" || page == "items" || page == "update-banner" || page == "p4-pinned-mismatch"
   let runtime = if deterministic_totp {
     VaultViewRuntime::{ ..runtime, now_seconds: fn() { 1234567898L }, now_milliseconds: fn() { 1234567898000L } }
   } else { runtime }
@@ -105,7 +106,7 @@ fn reference_page(root : view::View, page : String, compact : Bool, runtime : Va
   let draft_inspection = draft_inspection_view()
   let connections = provider_connection_view()
   let records : signals::Signal[ImmArray[AgentSummary]] = signals::signal([])
-  if page == "item-detail-authorizations" || page == "items" || page == "update-banner" || page == "agents-populated" || page == "settings" {
+  if page == "item-detail-authorizations" || page == "items" || page == "update-banner" || page == "p4-pinned-mismatch" || page == "agents-populated" || page == "p4-plugin-grants" || page == "settings" {
     let local = core::AuthorizationRecord::{
       wire_tail: None, id: "fixture-timed", name: "Code Helper", item_name: "GitHub 工作账号", description: "本地开发辅助工具",
       device: "Example Mac", caller: "/usr/local/bin/droppass", reason: "读取仓库登录凭据", remote: false, lease_id: None,
@@ -200,6 +201,38 @@ fn reference_page(root : view::View, page : String, compact : Bool, runtime : Va
         sample_vaults, active_vault, vault_name, fn() { 1 }, signals::signal(ItemFilter::All),
         signals::signal(if !compact { "example-item" } else { "" }),
         search, fn() {}, fn() {}, fn() {}, update_banner=render_ready_banner, runtime=runtime)
+    "p4-pinned-mismatch" =>
+      vault_content(root, worker, items, records, activity, inspection, draft_inspection, connections, reveal,
+        sample_vaults, active_vault, vault_name, pending_zero, signals::signal(ItemFilter::All),
+        signals::signal(if !compact { "example-item" } else { "" }),
+        search, fn() {}, fn() {}, fn() {},
+        security_alert=signals::signal(Some(P4SecurityAlert::PinnedKeyMismatch("lin@example.com"))),
+        runtime=runtime)
+    "p4-plugin-grants" => {
+      let plugin_grant = p4c::PluginGrantDto::{
+        grant_id: "grant-fixture-01",
+        vault_id: "0123456789abcdef0123456789abcdef",
+        plugin_id: "monoid-deploy-plugin",
+        grant_scope: "OpenAI 生产密钥 (api_key)",
+        granted_by: "lin@example.com",
+        author_signature: Bytes::new(0),
+        revoked: false,
+        created_at: (fixture_time - 7200L) as UInt64,
+      }
+      let merged_records = signals::signal(p4_merge_agents_with_plugin_grants(records.untracked(), [plugin_grant]))
+      <ui::Row in={root} fill>
+        <ui::Show when=>{ root.window_w() > COMPACT_WIDTH }>
+          <ui::Col ref_view={fn(sidebar : view::View) -> Unit {
+            app_sidebar(sidebar, worker, items, sample_vaults, active_vault, fn() { sample_pending.get().length() },
+              signals::signal(ItemFilter::All), "agents", fn() { false }, fn(_) {}, fn() {}, fn() {}, fn() {})
+          }} />
+        </ui::Show>
+        <ui::Col grow={1.0} min_width={0.0} bg_by=>{ tone_surface() } ref_view={fn(pane : view::View) -> Unit {
+          agents_view(pane, worker, merged_records, sample_pending, fn(_) {}, fn() {}, fn(_) {}, fn() {},
+            show_connect=fn() { true }, runtime=runtime)
+        }} />
+      </ui::Row>
+    }
     "item-detail-totp" =>
       vault_content(root, worker, items, records, activity, inspection, draft_inspection, connections, reveal,
         sample_vaults, active_vault, vault_name, pending_zero, signals::signal(ItemFilter::All),
