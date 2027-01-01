@@ -1,0 +1,763 @@
+import "cbor"
+import "crypto"
+import "mlkem768"
+
+let MANIFEST_TAG : String = "droppass/p4-manifest/v4"
+pub let P4_MANIFEST_SIGN_CTX : String = "droppass/p4-manifest/v4"
+let EPOCH_KEY_AAD_TAG : String = "droppass/p4-epoch-key/v4"
+let COMMIT_SIGN_CTX : String = "droppass/p4-commit/v4"
+
+#derive(Eq)
+pub enum MemberRole {
+  Owner
+  Admin
+  Member
+}
+
+pub fn role_text(role : MemberRole) -> String {
+  match role {
+    .Owner => "owner"
+    .Admin => "admin"
+    .Member => "member"
+  }
+}
+
+pub fn role_from_text(s : String) -> Result[MemberRole, Profile4Error] {
+  match s {
+    "owner" => Ok(.Owner)
+    "admin" => Ok(.Admin)
+    "member" => Ok(.Member)
+    _ => Err(.InvalidFormat)
+  }
+}
+
+pub struct VaultMember {
+  pub sub : String
+  pub role : MemberRole
+  pub user_enc_pk : Bytes
+  pub user_sign_pk : Bytes
+  pub pinned_enc_hash : String
+  pub pinned_sign_hash : String
+  pub pinned_recovery_hash : String
+}
+
+pub struct WrappedEpochKey {
+  pub sub : String
+  pub epoch : UInt64
+  pub boxed : HybridBox
+}
+
+// Separates manifest_rev (role/admin/org membership metadata) from key_epoch (key rotation).
+// vault_nonce (32 lowercase hex chars) guarantees distinct vault_id across multiple vaults
+// created by the same creator or organization.
+// `epoch_keys` holds current-epoch wrapped keys and optional historical epoch keys
+// strictly for active surviving members so records not yet rewritten remain readable.
+pub struct VaultManifest {
+  pub version : UInt64
+  pub vault_nonce : String
+  pub org_id : Option[String]
+  pub manifest_rev : UInt64
+  pub key_epoch : UInt64
+  pub creator_sub : String
+  pub members : Array[VaultMember]
+  pub epoch_keys : Array[WrappedEpochKey]
+}
+
+// Single atomic head object: zero shared signing seed, zero client timestamps.
+pub struct VaultHeadP4 {
+  pub vault_id : String
+  pub seq : UInt64
+  pub epoch : UInt64
+  pub manifest_rev : UInt64
+  pub manifest_hash : String
+  pub generation : String
+}
+
+#derive(Eq)
+pub enum RecordKindP4 {
+  Live
+  BlobRef
+  Tombstone
+}
+
+fn record_kind_text(kind : RecordKindP4) -> String {
+  match kind {
+    .Live => "live"
+    .BlobRef => "blob_ref"
+    .Tombstone => "tombstone"
+  }
+}
+
+fn record_kind_from_text(s : String) -> Result[RecordKindP4, Profile4Error] {
+  match s {
+    "live" => Ok(.Live)
+    "blob_ref" => Ok(.BlobRef)
+    "tombstone" => Ok(.Tombstone)
+    _ => Err(.InvalidFormat)
+  }
+}
+
+pub struct RecordEnvelopeP4 {
+  pub vault_id : String
+  pub epoch : UInt64
+  pub item_id : String
+  pub field_key : String
+  pub ver : UInt64
+  pub base_ver : UInt64
+  pub nonce : Bytes
+  pub ciphertext : Bytes
+}
+
+pub struct VaultCommitP4 {
+  pub vault_id : String
+  pub seq : UInt64
+  pub epoch : UInt64
+  pub manifest_rev : UInt64
+  pub manifest_hash : String
+  pub author_sub : String
+  pub records : Array[RecordEnvelopeP4]
+  pub author_signature : Bytes
+}
+
+pub struct RecordVerEntry {
+  pub item_id : String
+  pub field_key : String
+  pub ver : UInt64
+}
+
+pub struct ClientWatermark {
+  pub vault_id : String
+  pub max_seq : UInt64
+  pub max_epoch : UInt64
+  pub max_manifest_rev : UInt64
+  pub last_manifest_hash : String
+  pub last_generation : String
+  pub seen_versions : Array[RecordVerEntry]
+  pub seen_tombstones : Array[RecordVerEntry]
+}
+
+pub fn make_vault_member(
+  sub : String,
+  role : MemberRole,
+  user_enc_pk : Bytes,
+  user_sign_pk : Bytes,
+  recovery_sign_pk : Bytes,
+) -> Result[VaultMember, Profile4Error] {
+  if !p4_is_safe_ident(sub) ||
+     user_enc_pk.length() != P4_HYBRID_CLIENT_SHARE_BYTES ||
+     user_sign_pk.length() != P4_MLDSA87_PK_BYTES ||
+     recovery_sign_pk.length() != P4_MLDSA87_PK_BYTES {
+    return Err(.InvalidFormat)
+  }
+  Ok(VaultMember::{
+    sub,
+    role,
+    user_enc_pk,
+    user_sign_pk,
+    pinned_enc_hash: p4_pk_hash(user_enc_pk),
+    pinned_sign_hash: p4_pk_hash(user_sign_pk),
+    pinned_recovery_hash: p4_pk_hash(recovery_sign_pk),
+  })
+}
+
+pub fn p4_epoch_key_aad(vault_id : String, epoch : UInt64, sub : String) -> Result[Bytes, Profile4Error] {
+  p4_cbor_encode(.Array([
+    .Unsigned(PROFILE4_VERSION),
+    .Text(EPOCH_KEY_AAD_TAG),
+    .Text(vault_id),
+    .Unsigned(epoch),
+    .Text(sub),
+  ]))
+}
+
+pub fn encode_manifest(manifest : VaultManifest) -> Result[Bytes, Profile4Error] {
+  let org_val : cbor::CborValue = match manifest.org_id {
+    Some(o) => .Text(o)
+    None => .Null
+  }
+  let members_val : Array[cbor::CborValue] = []
+  for m in manifest.members {
+    members_val.push(.Array([
+      .Text(m.sub),
+      .Text(role_text(m.role)),
+      .Bytes(m.user_enc_pk),
+      .Bytes(m.user_sign_pk),
+      .Text(m.pinned_enc_hash),
+      .Text(m.pinned_sign_hash),
+      .Text(m.pinned_recovery_hash),
+    ]))
+  }
+  let keys_val : Array[cbor::CborValue] = []
+  for wk in manifest.epoch_keys {
+    keys_val.push(.Array([
+      .Text(wk.sub),
+      .Unsigned(wk.epoch),
+      hybrid_box_value(wk.boxed),
+    ]))
+  }
+  p4_cbor_encode(.Array([
+    .Unsigned(manifest.version),
+    .Text(MANIFEST_TAG),
+    .Text(manifest.vault_nonce),
+    org_val,
+    .Unsigned(manifest.manifest_rev),
+    .Unsigned(manifest.key_epoch),
+    .Text(manifest.creator_sub),
+    .Array(members_val),
+    .Array(keys_val),
+  ]))
+}
+
+pub fn decode_manifest(bytes : Bytes) -> Result[VaultManifest, Profile4Error] {
+  let parts = p4_expect_array(p4_cbor_decode(bytes)?, 9)?
+  let version = p4_expect_u64(parts[0])?
+  if p4_expect_text(parts[1])? != MANIFEST_TAG {
+    return Err(.InvalidFormat)
+  }
+  let vault_nonce = p4_expect_text(parts[2])?
+  let org_id : Option[String] = match parts[3] {
+    .Null => None
+    .Text(o) => Some(o)
+    _ => return Err(.InvalidFormat)
+  }
+  let manifest_rev = p4_expect_u64(parts[4])?
+  let key_epoch = p4_expect_u64(parts[5])?
+  let creator_sub = p4_expect_text(parts[6])?
+  let raw_members = p4_expect_var_array(parts[7])?
+  let members : Array[VaultMember] = []
+  for item in raw_members {
+    let mp = p4_expect_array(item, 7)?
+    members.push(VaultMember::{
+      sub: p4_expect_text(mp[0])?,
+      role: role_from_text(p4_expect_text(mp[1])?)?,
+      user_enc_pk: p4_expect_bytes(mp[2])?,
+      user_sign_pk: p4_expect_bytes(mp[3])?,
+      pinned_enc_hash: p4_expect_text(mp[4])?,
+      pinned_sign_hash: p4_expect_text(mp[5])?,
+      pinned_recovery_hash: p4_expect_text(mp[6])?,
+    })
+  }
+  let raw_keys = p4_expect_var_array(parts[8])?
+  let epoch_keys : Array[WrappedEpochKey] = []
+  for item in raw_keys {
+    let kp = p4_expect_array(item, 3)?
+    epoch_keys.push(WrappedEpochKey::{
+      sub: p4_expect_text(kp[0])?,
+      epoch: p4_expect_u64(kp[1])?,
+      boxed: hybrid_box_from_value(kp[2])?,
+    })
+  }
+  let manifest = VaultManifest::{
+    version, vault_nonce, org_id, manifest_rev, key_epoch, creator_sub, members, epoch_keys,
+  }
+  verify_manifest(manifest)?
+  Ok(manifest)
+}
+
+pub fn p4_sign_manifest(manifest : VaultManifest, author_sign_sk : Bytes) -> Result[Bytes, Profile4Error] {
+  verify_manifest(manifest)?
+  let body = encode_manifest(manifest)?
+  p4_mldsa87_sign(body, author_sign_sk, P4_MANIFEST_SIGN_CTX)
+}
+
+pub fn p4_verify_manifest_sig(manifest : VaultManifest, signature : Bytes, author_sign_pk : Bytes) -> Bool {
+  match encode_manifest(manifest) {
+    Ok(body) => p4_mldsa87_verify(body, signature, author_sign_pk, P4_MANIFEST_SIGN_CTX)
+    Err(_) => false
+  }
+}
+
+pub fn verify_manifest(manifest : VaultManifest) -> Result[Unit, Profile4Error] {
+  if manifest.version != PROFILE4_VERSION ||
+     !p4_is_lower_hex(manifest.vault_nonce, P4_ID_HEX_LEN) ||
+     manifest.manifest_rev == 0UL ||
+     manifest.key_epoch == 0UL ||
+     !p4_is_safe_ident(manifest.creator_sub) ||
+     manifest.members.length() == 0 {
+    return Err(.InvalidFormat)
+  }
+  if manifest.org_id is Some(org) && !p4_is_safe_ident(org) {
+    return Err(.InvalidFormat)
+  }
+  let mut has_owner = false
+  for i in 0 ..< manifest.members.length() {
+    let m = manifest.members[i]
+    if !p4_is_safe_ident(m.sub) ||
+       m.user_enc_pk.length() != P4_HYBRID_CLIENT_SHARE_BYTES ||
+       m.user_sign_pk.length() != P4_MLDSA87_PK_BYTES ||
+       m.pinned_enc_hash != p4_pk_hash(m.user_enc_pk) ||
+       m.pinned_sign_hash != p4_pk_hash(m.user_sign_pk) ||
+       !p4_is_lower_hex(m.pinned_recovery_hash, P4_HASH_HEX_LEN) {
+      return Err(.InvalidFormat)
+    }
+    if m.role == .Owner {
+      has_owner = true
+    }
+    for j in (i + 1) ..< manifest.members.length() {
+      if manifest.members[j].sub == m.sub {
+        return Err(.InvalidFormat)
+      }
+    }
+  }
+  if !has_owner {
+    return Err(.Unauthorized)
+  }
+  // Allow current and historical epoch keys strictly for current active members,
+  // deduplicated by (sub, epoch).
+  for i in 0 ..< manifest.epoch_keys.length() {
+    let wk = manifest.epoch_keys[i]
+    if wk.epoch == 0UL || wk.epoch > manifest.key_epoch {
+      return Err(.StaleEpoch)
+    }
+    let mut found = false
+    for m in manifest.members {
+      if m.sub == wk.sub {
+        found = true
+      }
+    }
+    if !found {
+      return Err(.MemberNotFound)
+    }
+    for j in (i + 1) ..< manifest.epoch_keys.length() {
+      let other = manifest.epoch_keys[j]
+      if other.sub == wk.sub && other.epoch == wk.epoch {
+        return Err(.InvalidFormat)
+      }
+    }
+  }
+  Ok(())
+}
+
+pub fn p4_manifest_hash(manifest : VaultManifest) -> Result[String, Profile4Error] {
+  verify_manifest(manifest)?
+  Ok(p4_sha256_hex(encode_manifest(manifest)?))
+}
+
+// Vault identity is derived solely from the genesis manifest with `epoch_keys` stripped,
+// so calling it on either the pre-wrap genesis or the output of `p4_create_vault`
+// yields the exact same `vault_id`.
+pub fn p4_vault_id_from_manifest(initial_manifest : VaultManifest) -> Result[String, Profile4Error] {
+  let stripped = VaultManifest::{ ..initial_manifest, epoch_keys: [] }
+  let h = p4_manifest_hash(stripped)?
+  Ok(h.slice(0, P4_ID_HEX_LEN))
+}
+
+pub fn find_vault_member(manifest : VaultManifest, sub : String) -> Option[VaultMember] {
+  for m in manifest.members {
+    if m.sub == sub {
+      return Some(m)
+    }
+  }
+  None
+}
+
+pub fn wrap_epoch_key_for_members(
+  vault_id : String,
+  epoch : UInt64,
+  epoch_key : Bytes,
+  members : Array[VaultMember],
+  mlkem_rands : Array[Bytes],
+  x25519_secrets : Array[Bytes],
+  nonces : Array[Bytes],
+) -> Result[Array[WrappedEpochKey], Profile4Error] {
+  if epoch_key.length() != P4_KEY_BYTES ||
+     epoch == 0UL ||
+     members.length() == 0 ||
+     mlkem_rands.length() != members.length() ||
+     x25519_secrets.length() != members.length() ||
+     nonces.length() != members.length() {
+    return Err(.InvalidFormat)
+  }
+  let out : Array[WrappedEpochKey] = []
+  for i in 0 ..< members.length() {
+    let m = members[i]
+    let aad = p4_epoch_key_aad(vault_id, epoch, m.sub)?
+    let boxed = p4_seal_hybrid(
+      m.user_enc_pk,
+      aad,
+      epoch_key,
+      mlkem_rands[i],
+      x25519_secrets[i],
+      nonces[i],
+    )?
+    out.push(WrappedEpochKey::{ sub: m.sub, epoch, boxed })
+  }
+  Ok(out)
+}
+
+pub fn open_epoch_key_for_epoch(
+  vault_id : String,
+  manifest : VaultManifest,
+  sub : String,
+  epoch : UInt64,
+  user_enc_key : mlkem768::X25519MlKem768ClientKey,
+) -> Result[Bytes, Profile4Error] {
+  verify_manifest(manifest)?
+  let member = match find_vault_member(manifest, sub) {
+    Some(m) => m
+    None => return Err(.MemberNotFound)
+  }
+  if member.pinned_enc_hash != p4_pk_hash(user_enc_key.share) {
+    return Err(.InvalidKey)
+  }
+  for wk in manifest.epoch_keys {
+    if wk.sub == sub && wk.epoch == epoch {
+      let aad = p4_epoch_key_aad(vault_id, epoch, sub)?
+      return p4_open_hybrid(user_enc_key, aad, wk.boxed)
+    }
+  }
+  Err(.MemberNotFound)
+}
+
+pub fn open_epoch_key(
+  vault_id : String,
+  manifest : VaultManifest,
+  sub : String,
+  user_enc_key : mlkem768::X25519MlKem768ClientKey,
+) -> Result[Bytes, Profile4Error] {
+  open_epoch_key_for_epoch(vault_id, manifest, sub, manifest.key_epoch, user_enc_key)
+}
+
+pub fn p4_create_vault(
+  org_id : Option[String],
+  creator_sub : String,
+  creator_enc_pk : Bytes,
+  creator_sign_pk : Bytes,
+  creator_recovery_sign_pk : Bytes,
+  generation : String,
+  initial_epoch_key : Bytes,
+  mlkem_rand : Bytes,
+  x25519_secret : Bytes,
+  nonce : Bytes,
+) -> Result[(VaultManifest, VaultHeadP4), Profile4Error] {
+  if !p4_is_lower_hex(generation, P4_ID_HEX_LEN) || initial_epoch_key.length() != P4_KEY_BYTES {
+    return Err(.InvalidFormat)
+  }
+  let creator = make_vault_member(creator_sub, .Owner, creator_enc_pk, creator_sign_pk, creator_recovery_sign_pk)?
+  let genesis = VaultManifest::{
+    version: PROFILE4_VERSION,
+    vault_nonce: generation,
+    org_id,
+    manifest_rev: 1UL,
+    key_epoch: 1UL,
+    creator_sub,
+    members: [creator],
+    epoch_keys: [],
+  }
+  let vault_id = p4_vault_id_from_manifest(genesis)?
+  let wrapped = wrap_epoch_key_for_members(
+    vault_id, 1UL, initial_epoch_key, [creator], [mlkem_rand], [x25519_secret], [nonce],
+  )?
+  let manifest = VaultManifest::{ ..genesis, epoch_keys: wrapped }
+  let mhash = p4_manifest_hash(manifest)?
+  let head = VaultHeadP4::{
+    vault_id,
+    seq: 0UL,
+    epoch: 1UL,
+    manifest_rev: 1UL,
+    manifest_hash: mhash,
+    generation,
+  }
+  Ok((manifest, head))
+}
+
+// AEAD AAD strictly binds {v=4, vault_id, epoch, item_id, field_key, ver}.
+pub fn p4_record_aad(
+  vault_id : String,
+  epoch : UInt64,
+  item_id : String,
+  field_key : String,
+  ver : UInt64,
+) -> Result[Bytes, Profile4Error] {
+  p4_cbor_encode(.Array([
+    .Unsigned(PROFILE4_VERSION),
+    .Text(vault_id),
+    .Unsigned(epoch),
+    .Text(item_id),
+    .Text(field_key),
+    .Unsigned(ver),
+  ]))
+}
+
+pub fn p4_seal_record(
+  epoch_key : Bytes,
+  vault_id : String,
+  epoch : UInt64,
+  item_id : String,
+  field_key : String,
+  base_ver : UInt64,
+  kind : RecordKindP4,
+  payload : Bytes,
+  nonce : Bytes,
+) -> Result[RecordEnvelopeP4, Profile4Error] {
+  if epoch_key.length() != P4_KEY_BYTES ||
+     nonce.length() != P4_NONCE_BYTES ||
+     epoch == 0UL ||
+     base_ver == 0xFFFFFFFFFFFFFFFFUL ||
+     !p4_is_lower_hex(vault_id, P4_ID_HEX_LEN) ||
+     !p4_is_safe_ident(item_id) ||
+     !p4_is_safe_ident(field_key) {
+    return Err(.InvalidFormat)
+  }
+  let ver = base_ver + 1UL
+  let aad = p4_record_aad(vault_id, epoch, item_id, field_key, ver)?
+  let body = p4_cbor_encode(.Array([.Text(record_kind_text(kind)), .Bytes(payload)]))?
+  match crypto::aes256_gcm_seal(epoch_key, nonce, aad, body) {
+    Ok(ciphertext) => Ok(RecordEnvelopeP4::{
+      vault_id, epoch, item_id, field_key, ver, base_ver, nonce, ciphertext,
+    })
+    Err(_) => Err(.CryptoFailed)
+  }
+}
+
+pub fn p4_open_record(
+  epoch_key : Bytes,
+  envelope : RecordEnvelopeP4,
+) -> Result[(RecordKindP4, Bytes), Profile4Error] {
+  if epoch_key.length() != P4_KEY_BYTES ||
+     envelope.nonce.length() != P4_NONCE_BYTES ||
+     envelope.ciphertext.length() < P4_TAG_BYTES ||
+     envelope.ver == 0UL ||
+     envelope.ver != envelope.base_ver + 1UL {
+    return Err(.InvalidFormat)
+  }
+  let aad = p4_record_aad(envelope.vault_id, envelope.epoch, envelope.item_id, envelope.field_key, envelope.ver)?
+  let plain = match crypto::aes256_gcm_open(epoch_key, envelope.nonce, aad, envelope.ciphertext) {
+    Ok(p) => p
+    Err(_) => return Err(.InvalidSignature)
+  }
+  let parts = p4_expect_array(p4_cbor_decode(plain)?, 2)?
+  let kind = record_kind_from_text(p4_expect_text(parts[0])?)?
+  let data = p4_expect_bytes(parts[1])?
+  Ok((kind, data))
+}
+
+fn commit_body_bytes(
+  vault_id : String,
+  seq : UInt64,
+  epoch : UInt64,
+  manifest_rev : UInt64,
+  manifest_hash : String,
+  author_sub : String,
+  records : Array[RecordEnvelopeP4],
+) -> Result[Bytes, Profile4Error] {
+  let rec_vals : Array[cbor::CborValue] = []
+  for r in records {
+    rec_vals.push(.Array([
+      .Text(r.vault_id),
+      .Unsigned(r.epoch),
+      .Text(r.item_id),
+      .Text(r.field_key),
+      .Unsigned(r.ver),
+      .Unsigned(r.base_ver),
+      .Bytes(r.nonce),
+      .Bytes(r.ciphertext),
+    ]))
+  }
+  p4_cbor_encode(.Array([
+    .Unsigned(PROFILE4_VERSION),
+    .Text(vault_id),
+    .Unsigned(seq),
+    .Unsigned(epoch),
+    .Unsigned(manifest_rev),
+    .Text(manifest_hash),
+    .Text(author_sub),
+    .Array(rec_vals),
+  ]))
+}
+
+pub fn p4_sign_commit(
+  head : VaultHeadP4,
+  author_sub : String,
+  author_sign_sk : Bytes,
+  records : Array[RecordEnvelopeP4],
+) -> Result[VaultCommitP4, Profile4Error] {
+  if records.length() == 0 || !p4_is_safe_ident(author_sub) {
+    return Err(.InvalidFormat)
+  }
+  let next_seq = head.seq + 1UL
+  let body = commit_body_bytes(
+    head.vault_id, next_seq, head.epoch, head.manifest_rev, head.manifest_hash, author_sub, records,
+  )?
+  let sig = p4_mldsa87_sign(body, author_sign_sk, COMMIT_SIGN_CTX)?
+  Ok(VaultCommitP4::{
+    vault_id: head.vault_id,
+    seq: next_seq,
+    epoch: head.epoch,
+    manifest_rev: head.manifest_rev,
+    manifest_hash: head.manifest_hash,
+    author_sub,
+    records,
+    author_signature: sig,
+  })
+}
+
+pub fn p4_get_record_ver(versions : Array[RecordVerEntry], item_id : String, field_key : String) -> UInt64 {
+  for entry in versions {
+    if entry.item_id == item_id && entry.field_key == field_key {
+      return entry.ver
+    }
+  }
+  0UL
+}
+
+fn set_record_ver(versions : Array[RecordVerEntry], item_id : String, field_key : String, ver : UInt64) -> Array[RecordVerEntry] {
+  let out : Array[RecordVerEntry] = []
+  let mut replaced = false
+  for entry in versions {
+    if entry.item_id == item_id && entry.field_key == field_key {
+      out.push(RecordVerEntry::{ item_id, field_key, ver })
+      replaced = true
+    } else {
+      out.push(entry)
+    }
+  }
+  if !replaced {
+    out.push(RecordVerEntry::{ item_id, field_key, ver })
+  }
+  out
+}
+
+pub fn p4_apply_commit(
+  head : VaultHeadP4,
+  manifest : VaultManifest,
+  versions : Array[RecordVerEntry],
+  commit : VaultCommitP4,
+) -> Result[(VaultHeadP4, Array[RecordVerEntry]), Profile4Error] {
+  if commit.vault_id != head.vault_id || commit.records.length() == 0 {
+    return Err(.InvalidFormat)
+  }
+  if commit.epoch != head.epoch || manifest.key_epoch != head.epoch {
+    return Err(.StaleEpoch)
+  }
+  let mhash = p4_manifest_hash(manifest)?
+  if mhash != head.manifest_hash ||
+     commit.seq != head.seq + 1UL ||
+     commit.manifest_rev != head.manifest_rev ||
+     commit.manifest_hash != head.manifest_hash ||
+     manifest.manifest_rev != head.manifest_rev {
+    return Err(.VersionConflict)
+  }
+  let author = match find_vault_member(manifest, commit.author_sub) {
+    Some(m) => m
+    None => return Err(.Unauthorized)
+  }
+  let body = commit_body_bytes(
+    commit.vault_id, commit.seq, commit.epoch, commit.manifest_rev,
+    commit.manifest_hash, commit.author_sub, commit.records,
+  )?
+  if !p4_mldsa87_verify(body, commit.author_signature, author.user_sign_pk, COMMIT_SIGN_CTX) {
+    return Err(.InvalidSignature)
+  }
+  // Reject duplicate (item_id, field_key) mutations in the same commit.
+  for i in 0 ..< commit.records.length() {
+    let r = commit.records[i]
+    for j in (i + 1) ..< commit.records.length() {
+      let o = commit.records[j]
+      if r.item_id == o.item_id && r.field_key == o.field_key {
+        return Err(.InvalidFormat)
+      }
+    }
+  }
+  let mut next_versions = versions
+  for r in commit.records {
+    if r.vault_id != head.vault_id {
+      return Err(.InvalidFormat)
+    }
+    if r.epoch != head.epoch {
+      return Err(.StaleEpoch)
+    }
+    let current = p4_get_record_ver(next_versions, r.item_id, r.field_key)
+    if r.base_ver != current || r.ver != current + 1UL {
+      return Err(.VersionConflict)
+    }
+    next_versions = set_record_ver(next_versions, r.item_id, r.field_key, r.ver)
+  }
+  let next_head = VaultHeadP4::{ ..head, seq: commit.seq }
+  Ok((next_head, next_versions))
+}
+
+pub fn new_client_watermark(vault_id : String) -> ClientWatermark {
+  ClientWatermark::{
+    vault_id,
+    max_seq: 0UL,
+    max_epoch: 0UL,
+    max_manifest_rev: 0UL,
+    last_manifest_hash: "",
+    last_generation: "",
+    seen_versions: [],
+    seen_tombstones: [],
+  }
+}
+
+pub fn p4_accept_head(watermark : ClientWatermark, head : VaultHeadP4) -> Result[ClientWatermark, Profile4Error] {
+  if head.vault_id != watermark.vault_id {
+    return Err(.InvalidFormat)
+  }
+  if head.seq < watermark.max_seq ||
+     head.epoch < watermark.max_epoch ||
+     head.manifest_rev < watermark.max_manifest_rev {
+    return Err(.RollbackDetected)
+  }
+  // Reject forked heads at identical manifest_rev OR identical seq (even if rev/epoch bumped).
+  if watermark.last_manifest_hash != "" &&
+     head.manifest_rev == watermark.max_manifest_rev &&
+     head.manifest_hash != watermark.last_manifest_hash {
+    return Err(.RollbackDetected)
+  }
+  if watermark.last_manifest_hash != "" &&
+     head.seq == watermark.max_seq &&
+     (head.manifest_hash != watermark.last_manifest_hash ||
+      head.generation != watermark.last_generation ||
+      head.manifest_rev != watermark.max_manifest_rev ||
+      head.epoch != watermark.max_epoch) {
+    return Err(.RollbackDetected)
+  }
+  Ok(ClientWatermark::{
+    ..watermark,
+    max_seq: head.seq,
+    max_epoch: head.epoch,
+    max_manifest_rev: head.manifest_rev,
+    last_manifest_hash: head.manifest_hash,
+    last_generation: head.generation,
+  })
+}
+
+// Accepts records from current or historical epochs (for items not yet rewritten
+// after a rekey) as long as the per-(item_id, field_key) version never regresses
+// and the AEAD authenticates under the matching epoch key.
+pub fn p4_accept_record(
+  watermark : ClientWatermark,
+  epoch_key : Bytes,
+  envelope : RecordEnvelopeP4,
+) -> Result[(ClientWatermark, RecordKindP4, Bytes), Profile4Error] {
+  if envelope.vault_id != watermark.vault_id || envelope.epoch == 0UL {
+    return Err(.InvalidFormat)
+  }
+  if envelope.epoch > watermark.max_epoch && watermark.max_epoch > 0UL {
+    return Err(.StaleEpoch)
+  }
+  let seen = p4_get_record_ver(watermark.seen_versions, envelope.item_id, envelope.field_key)
+  if envelope.ver < seen {
+    return Err(.RollbackDetected)
+  }
+  let tomb_ver = p4_get_record_ver(watermark.seen_tombstones, envelope.item_id, envelope.field_key)
+  let (kind, payload) = p4_open_record(epoch_key, envelope)?
+  // Prevent same-version or older Live/BlobRef resurrection after seeing a tombstone
+  // while keeping idempotent re-reads of the same-version tombstone and hiding kind on the wire.
+  if kind != .Tombstone && tomb_ver > 0UL && envelope.ver <= tomb_ver {
+    return Err(.RollbackDetected)
+  }
+  let next_versions = set_record_ver(watermark.seen_versions, envelope.item_id, envelope.field_key, envelope.ver)
+  let next_tombstones = if kind == .Tombstone && envelope.ver >= tomb_ver {
+    set_record_ver(watermark.seen_tombstones, envelope.item_id, envelope.field_key, envelope.ver)
+  } else {
+    watermark.seen_tombstones
+  }
+  let next_epoch = if envelope.epoch > watermark.max_epoch { envelope.epoch } else { watermark.max_epoch }
+  Ok((
+    ClientWatermark::{ ..watermark, max_epoch: next_epoch, seen_versions: next_versions, seen_tombstones: next_tombstones },
+    kind,
+    payload,
+  ))
+}

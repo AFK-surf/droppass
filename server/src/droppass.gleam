@@ -5,9 +5,13 @@ import droppass/sync_events
 import droppass/sync_http
 import droppass/sync_store
 import droppass/sync_compaction
+import droppass/v4_afk_auth
+import droppass/v4_events_dialer
+import droppass/v4_http
 import droppass/web_http
 import envoy
 import gleam/bytes_tree
+import gleam/dict
 import gleam/erlang/process
 import gleam/http.{Get}
 import gleam/http/request
@@ -64,6 +68,36 @@ fn init() -> Result(Nil, String) {
       )
     }
   })
+  // Isolate `/v1/` from malformed `/v4/` AFK ID JWKS configuration:
+  // log and degrade `/v4/auth/afk-id` to 503 instead of aborting server startup.
+  let v4_auth = case envoy.get("DROPPASS_AFK_ID_JWKS") {
+    Error(_) | Ok("") ->
+      Ok(v4_afk_auth.AuthConfig(
+        issuer: envoy.get("DROPPASS_AFK_ID_ISSUER") |> result.unwrap("https://auth.afk.surf"),
+        audience: envoy.get("DROPPASS_AFK_ID_AUDIENCE") |> result.unwrap("https://sync.droppass.ai"),
+        jwks: dict.new(),
+      ))
+    Ok(raw) ->
+      case v4_afk_auth.parse_jwks(raw) {
+        Ok(jwks) ->
+          Ok(v4_afk_auth.AuthConfig(
+            issuer: envoy.get("DROPPASS_AFK_ID_ISSUER") |> result.unwrap("https://auth.afk.surf"),
+            audience: envoy.get("DROPPASS_AFK_ID_AUDIENCE") |> result.unwrap("https://sync.droppass.ai"),
+            jwks:,
+          ))
+        Error(reason) -> {
+          io.println_error("droppass-server: disabling /v4 auth due to invalid DROPPASS_AFK_ID_JWKS: " <> reason)
+          Error(reason)
+        }
+      }
+  }
+  let root = case envoy.get("DROPPASS_AFK_ID_EVENTS_URL") {
+    Ok(url) if url != "" -> {
+      let token = envoy.get("DROPPASS_AFK_ID_EVENTS_TOKEN") |> result.unwrap("")
+      supervisor.add(root, v4_events_dialer.supervised(storage, bus, v4_events_dialer.DialerConfig(url, token)))
+    }
+    _ -> root
+  }
   let http = fn(req) {
     case request.path_segments(req) {
       ["v1", "vaults", vault, "approvals", id, action] ->
@@ -84,6 +118,7 @@ fn init() -> Result(Nil, String) {
   let web_root = envoy.get("DROPPASS_WEB_ROOT") |> result.unwrap("")
   let handler = fn(req: request.Request(mist.Connection)) {
     case req.method, request.path_segments(req) {
+      _, ["v4", ..rest] -> v4_http.handle(req, storage, bus, v4_auth, rest)
       Get, ["v1", "vaults", vault, "events"] ->
         case sync_http.valid_id(vault) {
           False -> plain_error(400, "{\"error\":\"invalid_vault_id\"}")

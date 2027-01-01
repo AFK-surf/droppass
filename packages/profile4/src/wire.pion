@@ -1,0 +1,583 @@
+import "base64"
+import "cbor"
+import "crypto"
+import "mldsa87"
+import "mlkem768"
+
+pub let PROFILE4_VERSION : UInt64 = 4UL
+pub let P4_KEY_BYTES : Int = 32
+pub let P4_NONCE_BYTES : Int = 12
+pub let P4_TAG_BYTES : Int = 16
+pub let P4_SALT_BYTES : Int = 16
+pub let P4_ID_HEX_LEN : Int = 32
+pub let P4_HASH_HEX_LEN : Int = 64
+
+pub let P4_MLDSA87_SEED_BYTES : Int = mldsa87::SEED_BYTES
+pub let P4_MLDSA87_PK_BYTES : Int = mldsa87::PUBLIC_KEY_BYTES
+pub let P4_MLDSA87_SK_BYTES : Int = mldsa87::SECRET_KEY_BYTES
+pub let P4_MLDSA87_SIG_BYTES : Int = mldsa87::SIGNATURE_BYTES
+pub let P4_HYBRID_CLIENT_SHARE_BYTES : Int = mlkem768::x25519_mlkem768_client_share_len
+pub let P4_HYBRID_SERVER_SHARE_BYTES : Int = mlkem768::x25519_mlkem768_server_share_len
+
+let P4_HYBRID_SEAL_INFO : String = "droppass/p4-hybrid-seal/v4"
+let MONOID_SEAL_INFO : String = "stillfail-vault-seal/1"
+let MONOID_HYBRID_SEAL_INFO : String = "stillfail-vault-seal/1/x25519-mlkem768"
+let MONOID_RECOVERY_X_INFO : String = "stillfail-vault-recovery/1"
+let MONOID_RECOVERY_KEM_INFO : String = "stillfail-vault-recovery-mlkem768/1"
+
+pub enum Profile4Error {
+  InvalidFormat
+  InvalidSignature
+  InvalidKey
+  CryptoFailed
+  VersionConflict
+  RollbackDetected
+  StaleEpoch
+  PinnedKeyMismatch(String)
+  MemberNotFound
+  Unauthorized
+  AlreadyDecided
+  RequestExpired
+  PayloadTooLarge
+  InvalidTransition
+}
+
+pub fn p4_zero_bytes(bytes : Bytes) -> Unit {
+  for index in 0 ..< bytes.length() {
+    bytes[index] = 0 as Byte
+  }
+}
+
+pub fn p4_sub_bytes(data : Bytes, start : Int, end : Int) -> Bytes {
+  let len = end - start
+  let out = Bytes::new(len)
+  if len > 0 {
+    data.blit_to(out, start, 0, len)
+  }
+  out
+}
+
+pub fn p4_concat_bytes(parts : Array[Bytes]) -> Bytes {
+  let mut total = 0
+  for part in parts {
+    total = total + part.length()
+  }
+  let out = Bytes::new(total)
+  let mut offset = 0
+  for part in parts {
+    let n = part.length()
+    if n > 0 {
+      part.blit_to(out, 0, offset, n)
+      offset = offset + n
+    }
+  }
+  out
+}
+
+pub fn p4_ct_eq(a : Bytes, b : Bytes) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  crypto::constant_time_eq(a, b)
+}
+
+pub fn p4_sha256_hex(data : Bytes) -> String {
+  crypto::sha256_hex(data)
+}
+
+pub fn p4_hkdf_32(salt : Bytes, ikm : Bytes, info : Bytes) -> Result[Bytes, Profile4Error] {
+  match crypto::hkdf_sha256(salt, ikm, info, P4_KEY_BYTES) {
+    Ok(key) => Ok(key)
+    Err(_) => Err(.CryptoFailed)
+  }
+}
+
+pub fn p4_cbor_encode(value : cbor::CborValue) -> Result[Bytes, Profile4Error] {
+  match cbor::encode(value, cbor::EncodeOptions::deterministic()) {
+    Ok(bytes) => Ok(bytes)
+    Err(_) => Err(.InvalidFormat)
+  }
+}
+
+pub fn p4_cbor_decode(bytes : Bytes) -> Result[cbor::CborValue, Profile4Error] {
+  match cbor::decode_strict(bytes, .CoreDeterministic) {
+    Ok(value) => Ok(value)
+    Err(_) => Err(.InvalidFormat)
+  }
+}
+
+pub fn p4_expect_array(value : cbor::CborValue, expected_len : Int) -> Result[Array[cbor::CborValue], Profile4Error] {
+  match value {
+    .Array(items) if items.length() == expected_len => Ok(items)
+    _ => Err(.InvalidFormat)
+  }
+}
+
+pub fn p4_expect_var_array(value : cbor::CborValue) -> Result[Array[cbor::CborValue], Profile4Error] {
+  match value {
+    .Array(items) => Ok(items)
+    _ => Err(.InvalidFormat)
+  }
+}
+
+pub fn p4_expect_text(value : cbor::CborValue) -> Result[String, Profile4Error] {
+  match value {
+    .Text(s) => Ok(s)
+    _ => Err(.InvalidFormat)
+  }
+}
+
+pub fn p4_expect_bytes(value : cbor::CborValue) -> Result[Bytes, Profile4Error] {
+  match value {
+    .Bytes(b) => Ok(b)
+    _ => Err(.InvalidFormat)
+  }
+}
+
+pub fn p4_expect_u64(value : cbor::CborValue) -> Result[UInt64, Profile4Error] {
+  match value {
+    .Unsigned(n) => Ok(n)
+    _ => Err(.InvalidFormat)
+  }
+}
+
+pub fn p4_expect_bool(value : cbor::CborValue) -> Result[Bool, Profile4Error] {
+  match value {
+    .Bool(b) => Ok(b)
+    _ => Err(.InvalidFormat)
+  }
+}
+
+pub fn p4_is_lower_hex(s : String, expected_len : Int) -> Bool {
+  let bytes = s.to_bytes()
+  if bytes.length() != expected_len {
+    return false
+  }
+  for i in 0 ..< bytes.length() {
+    let b = bytes[i].to_int()
+    let digit = b >= 48 && b <= 57
+    let hex_lo = b >= 97 && b <= 102
+    if !digit && !hex_lo {
+      return false
+    }
+  }
+  true
+}
+
+pub fn p4_is_safe_ident(s : String) -> Bool {
+  let bytes = s.to_bytes()
+  if bytes.length() == 0 || bytes.length() > 128 {
+    return false
+  }
+  for i in 0 ..< bytes.length() {
+    let b = bytes[i].to_int()
+    let upper = b >= 65 && b <= 90
+    let lower = b >= 97 && b <= 122
+    let digit = b >= 48 && b <= 57
+    let special = b == 45 || b == 95
+    if !upper && !lower && !digit && !special {
+      return false
+    }
+  }
+  true
+}
+
+pub fn p4_mldsa87_keygen(seed : Bytes) -> Result[(Bytes, Bytes), Profile4Error] {
+  if seed.length() != P4_MLDSA87_SEED_BYTES {
+    return Err(.InvalidKey)
+  }
+  match mldsa87::keygen(seed) {
+    Ok(pair) => Ok(pair)
+    Err(_) => Err(.CryptoFailed)
+  }
+}
+
+fn p4_domain_message(ctx : String, msg : Bytes) -> Bytes {
+  // OTP 29 `:crypto:verify(mldsa87, none, ...)` does not expose FIPS 204 `ctx` options.
+  // Embed length-prefixed domain separation directly inside the signed message with empty ctx
+  // so Pion (native/wasm32) and OTP 29 verify identical ML-DSA-87 signatures bit-for-bit.
+  let cb = ctx.to_bytes()
+  let prefix = Bytes::new(cb.length() + 1)
+  prefix[0] = cb.length() as Byte
+  cb.blit_to(prefix, 0, 1, cb.length())
+  p4_concat_bytes([prefix, msg])
+}
+
+pub fn p4_mldsa87_sign(msg : Bytes, sk : Bytes, ctx : String) -> Result[Bytes, Profile4Error] {
+  if sk.length() != P4_MLDSA87_SK_BYTES || ctx.to_bytes().length() > 255 {
+    return Err(.InvalidKey)
+  }
+  let framed = p4_domain_message(ctx, msg)
+  match mldsa87::sign_deterministic(framed, sk, ctx=Bytes::new(0)) {
+    Ok(sig) => Ok(sig)
+    Err(_) => Err(.InvalidSignature)
+  }
+}
+
+pub fn p4_mldsa87_verify(msg : Bytes, sig : Bytes, pk : Bytes, ctx : String) -> Bool {
+  if pk.length() != P4_MLDSA87_PK_BYTES ||
+     sig.length() != P4_MLDSA87_SIG_BYTES ||
+     ctx.to_bytes().length() > 255 {
+    return false
+  }
+  let framed = p4_domain_message(ctx, msg)
+  mldsa87::verify(framed, sig, pk, ctx=Bytes::new(0))
+}
+
+pub fn p4_pk_hash(pk : Bytes) -> String {
+  crypto::sha256_hex(pk)
+}
+
+// RFC 10024 X25519MLKEM768 wire order: ek(1184) || x25519_pub(32).
+pub struct HybridBox {
+  pub responder_share : Bytes
+  pub nonce : Bytes
+  pub ciphertext : Bytes
+}
+
+pub fn hybrid_box_value(boxed : HybridBox) -> cbor::CborValue {
+  .Array([.Bytes(boxed.responder_share), .Bytes(boxed.nonce), .Bytes(boxed.ciphertext)])
+}
+
+pub fn hybrid_box_from_value(value : cbor::CborValue) -> Result[HybridBox, Profile4Error] {
+  let items = p4_expect_array(value, 3)?
+  let responder_share = p4_expect_bytes(items[0])?
+  let nonce = p4_expect_bytes(items[1])?
+  let ciphertext = p4_expect_bytes(items[2])?
+  if responder_share.length() != P4_HYBRID_SERVER_SHARE_BYTES ||
+     nonce.length() != P4_NONCE_BYTES ||
+     ciphertext.length() < P4_TAG_BYTES {
+    return Err(.InvalidFormat)
+  }
+  Ok(HybridBox::{ responder_share, nonce, ciphertext })
+}
+
+fn p4_hybrid_box_key(
+  shared : Bytes,
+  aad : Bytes,
+  responder_share : Bytes,
+  recipient_share : Bytes,
+) -> Result[Bytes, Profile4Error] {
+  let salt = crypto::sha256(aad)
+  let info = p4_concat_bytes([
+    P4_HYBRID_SEAL_INFO.to_bytes(),
+    crypto::sha256(p4_concat_bytes([responder_share, recipient_share])),
+  ])
+  p4_hkdf_32(salt, shared, info)
+}
+
+pub fn p4_seal_hybrid(
+  recipient_share : Bytes,
+  aad : Bytes,
+  plaintext : Bytes,
+  mlkem_random : Bytes,
+  x25519_secret : Bytes,
+  nonce : Bytes,
+) -> Result[HybridBox, Profile4Error] {
+  if recipient_share.length() != P4_HYBRID_CLIENT_SHARE_BYTES ||
+     nonce.length() != P4_NONCE_BYTES {
+    return Err(.InvalidKey)
+  }
+  let enc = match mlkem768::x25519_mlkem768_server_encapsulate(recipient_share, mlkem_random, x25519_secret) {
+    Ok(v) => v
+    Err(_) => return Err(.InvalidKey)
+  }
+  let key_res = p4_hybrid_box_key(enc.shared_secret, aad, enc.share, recipient_share)
+  p4_zero_bytes(enc.shared_secret)
+  let key = key_res?
+  let ct_res = crypto::aes256_gcm_seal(key, nonce, aad, plaintext)
+  p4_zero_bytes(key)
+  match ct_res {
+    Ok(ciphertext) => Ok(HybridBox::{ responder_share: enc.share, nonce, ciphertext })
+    Err(_) => Err(.CryptoFailed)
+  }
+}
+
+pub fn p4_open_hybrid(
+  recipient : mlkem768::X25519MlKem768ClientKey,
+  aad : Bytes,
+  boxed : HybridBox,
+) -> Result[Bytes, Profile4Error] {
+  if boxed.responder_share.length() != P4_HYBRID_SERVER_SHARE_BYTES ||
+     boxed.nonce.length() != P4_NONCE_BYTES ||
+     boxed.ciphertext.length() < P4_TAG_BYTES {
+    return Err(.InvalidFormat)
+  }
+  let shared = match mlkem768::x25519_mlkem768_client_decapsulate(recipient, boxed.responder_share) {
+    Ok(v) => v
+    Err(_) => return Err(.InvalidSignature)
+  }
+  let key_res = p4_hybrid_box_key(shared, aad, boxed.responder_share, recipient.share)
+  p4_zero_bytes(shared)
+  let key = key_res?
+  let pt_res = crypto::aes256_gcm_open(key, boxed.nonce, aad, boxed.ciphertext)
+  p4_zero_bytes(key)
+  match pt_res {
+    Ok(plaintext) => Ok(plaintext)
+    Err(_) => Err(.InvalidSignature)
+  }
+}
+
+// --- Monoid 24-word recovery key compatibility ---
+// Monoid wire layout for hybrid keys is `x25519_pub(32) || mlkem768_ek(1184)`
+// (reversed relative to RFC 10024 `ek || x25519_pub`), sealed with ChaCha20-Poly1305
+// and an all-zero 12-byte nonce under a fresh ephemeral key pair.
+
+fn p4_non_zero_32(buf : Bytes) -> Bool {
+  if buf.length() != 32 {
+    return false
+  }
+  let mut acc = 0
+  for i in 0 ..< 32 {
+    acc = acc | buf[i].to_int()
+  }
+  acc != 0
+}
+
+fn p4_is_canonical_x25519(raw : Bytes) -> Bool {
+  if raw.length() != 32 {
+    return false
+  }
+  if (raw[31].to_int() & 0x80) != 0 {
+    return false
+  }
+  if raw[31].to_int() == 0x7f {
+    let mut all_ff = true
+    for i in 1 ..< 31 {
+      if raw[i].to_int() != 0xff {
+        all_ff = false
+      }
+    }
+    if all_ff && raw[0].to_int() >= 0xed {
+      return false
+    }
+  }
+  true
+}
+
+fn p4_parse_monoid_recovery_pub(pub_text : String) -> Result[(Bytes, Option[Bytes]), Profile4Error] {
+  if pub_text.starts_with("x25519:") {
+    let hex = pub_text.slice(7, pub_text.length())
+    if !p4_is_lower_hex(hex, 64) {
+      return Err(.InvalidKey)
+    }
+    return match crypto::hex_to_bytes(hex) {
+      Some(raw) if raw.length() == 32 && p4_is_canonical_x25519(raw) => Ok((raw, None))
+      _ => Err(.InvalidKey)
+    }
+  }
+  if pub_text.starts_with("x25519-mlkem768:") && pub_text.length() == 1638 {
+    let payload = pub_text.slice(16, pub_text.length())
+    let raw = match base64::url_decode_no_pad(payload) {
+      Ok(b) if b.length() == 1216 => b
+      _ => return Err(.InvalidKey)
+    }
+    let x_pub = p4_sub_bytes(raw, 0, 32)
+    let kem_ek = p4_sub_bytes(raw, 32, 1216)
+    if !p4_is_canonical_x25519(x_pub) {
+      return Err(.InvalidKey)
+    }
+    return Ok((x_pub, Some(kem_ek)))
+  }
+  Err(.InvalidKey)
+}
+
+pub fn p4_derive_monoid_recovery_x25519(entropy : Bytes) -> Result[(String, Bytes), Profile4Error] {
+  if entropy.length() != 32 {
+    return Err(.InvalidKey)
+  }
+  let x_priv = p4_hkdf_32(Bytes::new(0), entropy, MONOID_RECOVERY_X_INFO.to_bytes())?
+  match crypto::x25519_public_key(x_priv) {
+    Ok(x_pub) => Ok(("x25519:" + crypto::bytes_to_hex(x_pub), x_priv))
+    Err(_) => {
+      p4_zero_bytes(x_priv)
+      Err(.InvalidKey)
+    }
+  }
+}
+
+pub fn p4_derive_monoid_recovery_hybrid(entropy : Bytes) -> Result[(String, Bytes), Profile4Error] {
+  if entropy.length() != 32 {
+    return Err(.InvalidKey)
+  }
+  let x_priv = p4_hkdf_32(Bytes::new(0), entropy, MONOID_RECOVERY_X_INFO.to_bytes())?
+  let kem_seed = match crypto::hkdf_sha256(Bytes::new(0), entropy, MONOID_RECOVERY_KEM_INFO.to_bytes(), 64) {
+    Ok(k) => k
+    Err(_) => {
+      p4_zero_bytes(x_priv)
+      return Err(.CryptoFailed)
+    }
+  }
+  let x_pub = match crypto::x25519_public_key(x_priv) {
+    Ok(p) => p
+    Err(_) => {
+      p4_zero_bytes(x_priv)
+      p4_zero_bytes(kem_seed)
+      return Err(.InvalidKey)
+    }
+  }
+  let kp = match mlkem768::keygen(kem_seed) {
+    Ok(k) => k
+    Err(_) => {
+      p4_zero_bytes(x_priv)
+      p4_zero_bytes(kem_seed)
+      return Err(.CryptoFailed)
+    }
+  }
+  let priv_key = p4_concat_bytes([x_priv, kem_seed])
+  let pub_raw = p4_concat_bytes([x_pub, kp.encapsulation_key])
+  p4_zero_bytes(x_priv)
+  p4_zero_bytes(kem_seed)
+  p4_zero_bytes(kp.decapsulation_key)
+  Ok(("x25519-mlkem768:" + base64::url_encode_no_pad(pub_raw), priv_key))
+}
+
+pub fn p4_seal_monoid_recovery(
+  pub_text : String,
+  plain : Bytes,
+  context : Bytes,
+  eph_x25519 : Bytes,
+  mlkem_coins : Bytes,
+) -> Result[String, Profile4Error] {
+  let (to_x, kem_ek_opt) = p4_parse_monoid_recovery_pub(pub_text)?
+  let eph_pub = match crypto::x25519_public_key(eph_x25519) {
+    Ok(p) => p
+    Err(_) => return Err(.InvalidKey)
+  }
+  let x_shared = match crypto::x25519(eph_x25519, to_x) {
+    Ok(s) if p4_non_zero_32(s) => s
+    _ => return Err(.InvalidKey)
+  }
+  match kem_ek_opt {
+    None => {
+      let salt = p4_concat_bytes([eph_pub, to_x])
+      let key_res = p4_hkdf_32(salt, x_shared, MONOID_SEAL_INFO.to_bytes())
+      p4_zero_bytes(x_shared)
+      let key = key_res?
+      let ct_res = crypto::chacha20_poly1305_seal(key, Bytes::new(P4_NONCE_BYTES), context, plain)
+      p4_zero_bytes(key)
+      match ct_res {
+        Ok(ct) => Ok(base64::url_encode_no_pad(p4_concat_bytes([eph_pub, ct])))
+        Err(_) => Err(.CryptoFailed)
+      }
+    }
+    Some(to_ek) => {
+      // Reuse mlkem768::encapsulate which validates FIPS 203 Section 7.2 modulus bounds.
+      let enc = match mlkem768::encapsulate(to_ek, mlkem_coins) {
+        Ok(v) => v
+        Err(_) => {
+          p4_zero_bytes(x_shared)
+          return Err(.InvalidKey)
+        }
+      }
+      let ikm = p4_concat_bytes([enc.shared_secret, x_shared])
+      p4_zero_bytes(enc.shared_secret)
+      p4_zero_bytes(x_shared)
+      let salt = p4_concat_bytes([eph_pub, to_x, enc.ciphertext, to_ek])
+      let key_res = p4_hkdf_32(salt, ikm, MONOID_HYBRID_SEAL_INFO.to_bytes())
+      p4_zero_bytes(ikm)
+      let key = key_res?
+      let ct_res = crypto::chacha20_poly1305_seal(key, Bytes::new(P4_NONCE_BYTES), context, plain)
+      p4_zero_bytes(key)
+      match ct_res {
+        Ok(ct) => Ok(base64::url_encode_no_pad(p4_concat_bytes([eph_pub, enc.ciphertext, ct])))
+        Err(_) => Err(.CryptoFailed)
+      }
+    }
+  }
+}
+
+pub fn p4_open_monoid_recovery(
+  priv_key : Bytes,
+  sealed : String,
+  context : Bytes,
+) -> Result[Bytes, Profile4Error] {
+  let raw = match base64::url_decode_no_pad(sealed) {
+    Ok(b) => b
+    Err(_) => return Err(.InvalidFormat)
+  }
+  if priv_key.length() == 32 {
+    if raw.length() < 48 {
+      return Err(.InvalidFormat)
+    }
+    let eph_pub = p4_sub_bytes(raw, 0, 32)
+    let my_pub = match crypto::x25519_public_key(priv_key) {
+      Ok(p) => p
+      Err(_) => return Err(.InvalidKey)
+    }
+    let x_shared = match crypto::x25519(priv_key, eph_pub) {
+      Ok(s) if p4_non_zero_32(s) => s
+      _ => return Err(.InvalidSignature)
+    }
+    let salt = p4_concat_bytes([eph_pub, my_pub])
+    let key_res = p4_hkdf_32(salt, x_shared, MONOID_SEAL_INFO.to_bytes())
+    p4_zero_bytes(x_shared)
+    let key = key_res?
+    let pt_res = crypto::chacha20_poly1305_open(key, Bytes::new(P4_NONCE_BYTES), context, p4_sub_bytes(raw, 32, raw.length()))
+    p4_zero_bytes(key)
+    return match pt_res {
+      Ok(pt) => Ok(pt)
+      Err(_) => Err(.InvalidSignature)
+    }
+  }
+  if priv_key.length() == 96 {
+    if raw.length() < 1136 {
+      return Err(.InvalidFormat)
+    }
+    let eph_pub = p4_sub_bytes(raw, 0, 32)
+    let kem_ct = p4_sub_bytes(raw, 32, 1120)
+    let ct = p4_sub_bytes(raw, 1120, raw.length())
+    let x_priv = p4_sub_bytes(priv_key, 0, 32)
+    let kem_seed = p4_sub_bytes(priv_key, 32, 96)
+    let my_x_pub = match crypto::x25519_public_key(x_priv) {
+      Ok(p) => p
+      Err(_) => {
+        p4_zero_bytes(x_priv)
+        p4_zero_bytes(kem_seed)
+        return Err(.InvalidKey)
+      }
+    }
+    let kp = match mlkem768::keygen(kem_seed) {
+      Ok(k) => k
+      Err(_) => {
+        p4_zero_bytes(x_priv)
+        p4_zero_bytes(kem_seed)
+        return Err(.InvalidKey)
+      }
+    }
+    let x_shared = match crypto::x25519(x_priv, eph_pub) {
+      Ok(s) if p4_non_zero_32(s) => s
+      _ => {
+        p4_zero_bytes(x_priv)
+        p4_zero_bytes(kem_seed)
+        p4_zero_bytes(kp.decapsulation_key)
+        return Err(.InvalidSignature)
+      }
+    }
+    p4_zero_bytes(x_priv)
+    p4_zero_bytes(kem_seed)
+    let kem_ss_res = mlkem768::decapsulate(kp.decapsulation_key, kem_ct)
+    p4_zero_bytes(kp.decapsulation_key)
+    let kem_ss = match kem_ss_res {
+      Ok(s) => s
+      Err(_) => {
+        p4_zero_bytes(x_shared)
+        return Err(.InvalidSignature)
+      }
+    }
+    let ikm = p4_concat_bytes([kem_ss, x_shared])
+    p4_zero_bytes(kem_ss)
+    p4_zero_bytes(x_shared)
+    let salt = p4_concat_bytes([eph_pub, my_x_pub, kem_ct, kp.encapsulation_key])
+    let key_res = p4_hkdf_32(salt, ikm, MONOID_HYBRID_SEAL_INFO.to_bytes())
+    p4_zero_bytes(ikm)
+    let key = key_res?
+    let pt_res = crypto::chacha20_poly1305_open(key, Bytes::new(P4_NONCE_BYTES), context, ct)
+    p4_zero_bytes(key)
+    return match pt_res {
+      Ok(pt) => Ok(pt)
+      Err(_) => Err(.InvalidSignature)
+    }
+  }
+  Err(.InvalidKey)
+}

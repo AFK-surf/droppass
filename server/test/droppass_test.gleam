@@ -22,6 +22,7 @@ import gleam/otp/actor
 import gleam/result
 import gleam/string
 import open_loop/storage/port
+import v4_test
 
 pub fn main() {
   pending_limit()
@@ -35,6 +36,7 @@ pub fn main() {
   reserved_revival()
   legacy_blob()
   lease_halves()
+  v4_test.run()
 }
 
 fn control_limits() {
