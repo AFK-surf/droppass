@@ -1,81 +1,91 @@
+import "desktop_tokens"
+import "desktop_ui"
 import "droppass_core" as core
 import "headless"
+import "hostapi"
+import "invar_icons"
 import "signals"
 import "ui"
 import "view"
-
 
 #render_thread
 fn approval_item_card(
   parent : view::View, item : PromptItem, requested : Bool, selected : () -> Bool, toggle : () -> Unit,
   round~ : Bool = false,
 ) -> Unit {
-  // A checkbox to assistive technology (checked as chosen) and to the eye: the chosen card carries an ink check mark
-  // on its name's line and a stronger edge, so the choice never rests on a fill alone.
   let _ = headless::toggle(parent, .Checkbox, fn() { item.name }, selected, fn(_) { toggle() },
     fn(card : view::View, state : headless::Toggle) -> Unit {
       let _ = card
         .min_height(view::Live::Is(Some(TOUCH_TARGET)))
-        .padding(view::Live::Is((SPACE_3, SPACE_2, SPACE_3, SPACE_2)))
-        .corners(view::Live::Is(Some((RADIUS_CONTROL, RADIUS_CONTROL, RADIUS_CONTROL, RADIUS_CONTROL))))
+        .padding(view::Live::Is((desktop_tokens::sp_12, desktop_tokens::sp_8, desktop_tokens::sp_12, desktop_tokens::sp_8)))
+        .corners(view::Live::Is(Some((desktop_tokens::r_m, desktop_tokens::r_m, desktop_tokens::r_m, desktop_tokens::r_m))))
         .ground(view::Live::By(fn() {
-          if state.on() { tone_selected() } else if state.pressed() { tone_pressed() } else if state.hovered() { tone_soft() } else { tone_clear() }
+          let th = desktop_tokens::theme(card)
+          if state.on() { th.pill_on_well }
+          else if state.pressed() { th.press }
+          else if state.hovered() { th.hover }
+          else { 0L }
         }))
         .edge(view::Live::By(fn() {
-          (1.0, if state.focus_shown() { tone_focus_ring() } else if state.on() { tone_muted() } else { tone_hairline() })
+          let th = desktop_tokens::theme(card)
+          (if state.focus_shown() { desktop_tokens::focus_w } else { desktop_tokens::hair_w },
+           if state.focus_shown() { th.focus } else if state.on() { th.ink2 } else { th.rule })
         }))
-      control_feel(card, fn() { false })
-      <ui::Row in={card} gap={SPACE_3} align={.Middle}>
-        <ui::Col width={32.0} height={32.0} center radius={RADIUS_CONTROL}
-          ref_view={fn(icon : view::View) -> Unit {
-            let _ = icon.shrink(view::Live::Is(0.0))
-            if item.icon == "SquareTerminal" {
-              desktop_icon(icon, item.icon, 28.0, fn() { codex_brand_color(255) })
-            } else {
-              let _ = icon.ground(view::Live::By(tone_well))
-              desktop_icon(icon, item.icon, 18.0, tone_ink)
-            }
-          }} />
-        <ui::Col grow={1.0} min_width={0.0} gap={2.0}>
-          <ui::Row gap={SPACE_2} align={.Middle}>
-            <ui::Col grow={1.0} min_width={0.0}>
-              <DesktopText text={item.name} size={TYPE_BODY} weight={500} lines={1} />
-            </ui::Col>
-            <ui::Col width={20.0} height={20.0} center radius={if round { 10.0 } else { RADIUS_SMALL }}
-              ref_view={fn(mark : view::View) -> Unit {
-                let _ = mark.shrink(view::Live::Is(0.0))
-                  .ground(view::Live::By(fn() { if state.on() { tone_primary_fill() } else { tone_clear() } }))
-                  .edge(view::Live::By(fn() { if state.on() { (0.0, tone_clear()) } else { (1.5, tone_muted()) } }))
-                <ui::Show in={mark} when=>{ state.on() } children={fn(check : view::View) -> Unit {
-                  desktop_icon(check, "Check", 14.0, tone_on_ink)
-                }} />
+      let _ = card.box(fn(row : view::View) -> Unit {
+        let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_12)).align_items(.Start)
+        let _ = row.box(fn(icon : view::View) -> Unit {
+          let _ = icon.fixed(24.0, 24.0).center().shrink(view::Live::Is(0.0)).radius(view::Live::Is(desktop_tokens::r_s))
+          if item.icon == "SquareTerminal" {
+            desktop_icon(icon, item.icon, desktop_tokens::g_24, fn() { codex_brand_color(255) })
+          } else {
+            let _ = icon.ground(view::Live::By(fn() { desktop_tokens::theme(icon).sheet }))
+            desktop_icon(icon, item.icon, desktop_tokens::g_16, fn() { desktop_tokens::theme(icon).ink })
+          }
+        })
+        let _ = row.box(fn(meta : view::View) -> Unit {
+          let _ = meta.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(desktop_tokens::sp_2))
+          let _ = meta.box(fn(top : view::View) -> Unit {
+            let _ = top.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_8)).align_items(.Middle)
+            let _ = top.box(fn(name_slot : view::View) -> Unit {
+              let _ = name_slot.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+              let _ = desktop_ui::Label(name_slot, text=fn() { item.name }, style=.Body, weight=desktop_tokens::w_medium, lines=.One)
+            })
+            let _ = top.box(fn(mark : view::View) -> Unit {
+              let _ = mark.fixed(20.0, 20.0).center().shrink(view::Live::Is(0.0))
+                .radius(view::Live::Is(if round { 10.0 } else { desktop_tokens::r_s }))
+                .ground(view::Live::By(fn() { if state.on() { desktop_tokens::theme(mark).cta } else { 0L } }))
+                .edge(view::Live::By(fn() { if state.on() { (0.0, 0L) } else { (1.5, desktop_tokens::theme(mark).ink2) } }))
+              <ui::Show in={mark} when=>{ state.on() } children={fn(check : view::View) -> Unit {
+                let _ = desktop_ui::Glyph(check, name=invar_icons::check(), size=desktop_tokens::g_14, ink=.OnInk)
               }} />
-          </ui::Row>
+            })
+          })
           if item.caption != "" {
-            <MetaLine text_by=>{ item.caption } tabular />
+            <MetaLine in={meta} text_by=>{ item.caption } tabular />
           }
-          // (on a line of its own: beside a long caption it would be cut short)
           if requested {
-            <ui::Row ref_view={fn(line : view::View) -> Unit {
-              let _ = line.padding(view::Live::Is((0.0, 2.0, 0.0, 0.0)))
-              <StatusBadge in={line} text="Requested" wash_by={tone_warning_wash} ink_by={tone_warning} />
-            }} />
+            let _ = meta.box(fn(line : view::View) -> Unit {
+              let _ = line.row(view::Live::Is(true)).padding(view::Live::Is((0.0, desktop_tokens::sp_2, 0.0, 0.0)))
+              let _ = desktop_ui::Tag(line, text=fn() { "Requested" }, tone=fn() { .Warning }, size=.Regular20, fill=fn() { .Soft }, radius=.Pill)
+            })
           }
-        </ui::Col>
-      </ui::Row>
+        })
+      })
     })
 }
 
-// A label and its value on one line of the request's facts.
 #render_thread
 fn approval_fact(parent : view::View, label : String, value : String, mono~ : Bool = false) -> Unit {
-  <ui::Row in={parent} gap={SPACE_4} align={.Start}>
-    <DesktopText text={label} size={TYPE_CAPTION} color=>{ tone_muted() } />
-    <ui::Spacer />
-    <ui::Col shrink={1.0} min_width={0.0} ref_view={fn(cell : view::View) -> Unit {
-      let _ = DesktopText(cell, text=value, size=TYPE_CAPTION, mono=mono, tabular=mono, wrap=true)
-    }} />
-  </ui::Row>
+  let _ = parent.box(fn(row : view::View) -> Unit {
+    let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_16)).align_items(.Start)
+    let _ = desktop_ui::Label(row, text=fn() { label }, style=.Footnote, ink=.Secondary)
+    <ui::Spacer in={row} />
+    let _ = row.box(fn(cell : view::View) -> Unit {
+      let _ = cell.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      let face : Option[Int] = if mono { Some(hostapi::face_code) } else { None }
+      let _ = desktop_ui::Label(cell, text=fn() { value }, style=.Footnote, tabular=mono, lines=.Wrap, face?=face)
+    })
+  })
 }
 
 #render_thread
@@ -83,112 +93,116 @@ fn approval_dialog(parent : view::View, prompt : Prompt, answer : (Decision) -> 
   let selected : signals::Signal[ImmArray[String]] = signals::signal([prompt.requested])
   let details = signals::signal(false)
   let title = if prompt.field_names == "" { "Authorization Request" } else { "Credential Access" }
-  <ui::Scroll in={parent} children={fn(page : view::View) -> Unit {
-    <ui::Col in={page} center pad={SPACE_5} bg_by={tone_canvas}
-      ref_view={fn(frame : view::View) -> Unit {
-        let _ = frame.min_height(view::Live::By(fn() { Some(parent.window_h()) }))
-      }}>
-      <ui::Col shrink={1.0} radius={RADIUS_PANEL} gap={SPACE_4} pad={SPACE_5} bg_by={tone_elevated}
-        ref_view={fn(v : view::View) -> Unit {
-          let _ = v.width(view::Live::By(fn() { Some(min_d(400.0, parent.window_w() - 2.0 * SPACE_5)) }))
-          floating_panel(v)
-          if prompt.remote { let _ = v.shadow_outside(view::Live::Is(true)) }
-        }}>
-        <ui::Row gap={SPACE_3} align={.Middle}>
-          <ui::Col width={40.0} height={40.0} center radius={RADIUS_CONTROL} bg_by={tone_well}
-            ref_view={fn(v : view::View) -> Unit {
-              let _ = v.shrink(view::Live::Is(0.0))
-              desktop_icon(v, "Shield", 20.0, tone_ink)
-            }} />
-          <DesktopText text={title} size={TYPE_TITLE} weight={600} />
-        </ui::Row>
-        // The facts to check, in one card at the top of the body: who asks, and for what.
-        <ui::Col gap={SPACE_3} pad={SPACE_4} radius={RADIUS_CARD} bg_by={tone_neutral_wash}>
-          <ui::Col gap={SPACE_1}>
-            <SectionLabel text="Agent" />
-            <DesktopText text={prompt.agent} size={TYPE_DISPLAY} weight={600} line_height={1.2} wrap />
-            <DesktopText text={prompt.description} size={TYPE_BODY} line_height={1.5} color=>{ tone_muted() } wrap />
-          </ui::Col>
-          <ui::Col height={1.0} bg_by={tone_hairline_subtle} />
-          <ui::Col gap={SPACE_2}>
-            <SectionLabel text="Request" />
-            <DesktopText text={prompt.reason} size={TYPE_HEADLINE} weight={600} line_height={1.35} wrap />
-            <ui::Col gap={SPACE_2} ref_view={fn(v : view::View) -> Unit {
+  let _ = desktop_ui::ScrollArea(parent, children=fn(page : view::View) -> Unit {
+    let _ = page.box(fn(frame : view::View) -> Unit {
+      let _ = frame.center().padding(view::Live::Is((desktop_tokens::sp_20, desktop_tokens::sp_20, desktop_tokens::sp_20, desktop_tokens::sp_20)))
+        .min_height(view::Live::By(fn() { Some(parent.window_h()) }))
+        .ground(view::Live::By(fn() { desktop_tokens::theme(frame).canvas }))
+      let _ = desktop_ui::Surface(frame, kind=.Dialog, lift=.Overlay, radius=.Step(.Xl), children=fn(v : view::View) -> Unit {
+        let _ = v.shrink(view::Live::Is(1.0))
+          .width(view::Live::By(fn() { Some(min_d(400.0, parent.window_w() - 2.0 * desktop_tokens::sp_20)) }))
+          .padding(view::Live::Is((desktop_tokens::sp_20, desktop_tokens::sp_20, desktop_tokens::sp_20, desktop_tokens::sp_20)))
+          .gap(view::Live::Is(desktop_tokens::sp_16))
+        // Fixed short title header (ui-craft rule #9).
+        let _ = v.box(fn(head : view::View) -> Unit {
+          let _ = head.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_12)).align_items(.Middle)
+          let _ = desktop_ui::Surface(head, kind=.Well, radius=.Step(.Md), children=fn(tile : view::View) -> Unit {
+            let _ = tile.fixed(40.0, 40.0).center().shrink(view::Live::Is(0.0))
+            let _ = desktop_ui::Glyph(tile, name=invar_icons::shield(), size=desktop_tokens::g_20, ink=.Primary)
+          })
+          let _ = desktop_ui::Label(head, text=fn() { title }, style=.Title3, weight=desktop_tokens::w_semibold)
+        })
+        // Top check card holding variable request facts clearly separated from title.
+        let _ = desktop_ui::Surface(v, kind=.Well, radius=.Step(.Lg), children=fn(check : view::View) -> Unit {
+          let _ = check.gap(view::Live::Is(desktop_tokens::sp_12))
+            .padding(view::Live::Is((desktop_tokens::sp_16, desktop_tokens::sp_16, desktop_tokens::sp_16, desktop_tokens::sp_16)))
+          let _ = check.box(fn(agent_block : view::View) -> Unit {
+            let _ = agent_block.gap(view::Live::Is(desktop_tokens::sp_4))
+            let _ = SectionLabel(agent_block, text="Agent")
+            let _ = desktop_ui::Label(agent_block, text=fn() { prompt.agent }, style=.Title22, weight=desktop_tokens::w_semibold, lines=.Wrap)
+            let _ = desktop_ui::Label(agent_block, text=fn() { prompt.description }, style=.Body, ink=.Secondary, lines=.Wrap)
+          })
+          let _ = desktop_ui::Separator(check, tone=.Cut)
+          let _ = check.box(fn(req_block : view::View) -> Unit {
+            let _ = req_block.gap(view::Live::Is(desktop_tokens::sp_8))
+            let _ = SectionLabel(req_block, text="Request")
+            let _ = desktop_ui::Label(req_block, text=fn() { prompt.reason }, style=.Headline, weight=desktop_tokens::w_semibold, lines=.Wrap)
+            let _ = req_block.box(fn(options : view::View) -> Unit {
+              let _ = options.gap(view::Live::Is(desktop_tokens::sp_8))
               if prompt.options.is_empty() {
-                let _ = DesktopText(v, text="Vault item metadata", size=TYPE_BODY, color_by=tone_muted)
+                let _ = desktop_ui::Label(options, text=fn() { "Vault item metadata" }, style=.Body, ink=.Secondary)
               } else if prompt.selection is .Fixed {
-                let _ = DesktopText(v, text=prompt.options[0].name, size=TYPE_BODY, color_by=tone_muted)
+                let _ = desktop_ui::Label(options, text=fn() { prompt.options[0].name }, style=.Body, ink=.Secondary)
               } else {
                 let hint = if prompt.selection is .Multiple { "Select one or more items to allow." } else { "Select the item to allow." }
-                <DesktopText in={v} text={hint} size={TYPE_CAPTION} line_height={1.45} color=>{ tone_muted() } wrap />
+                let _ = desktop_ui::Label(options, text=fn() { hint }, style=.Footnote, ink=.Secondary, lines=.Wrap)
                 for option in prompt.options {
                   let id = option.id
-                  approval_item_card(v, option, id == prompt.requested, fn() { selected.get().contains(id) }, fn() {
+                  approval_item_card(options, option, id == prompt.requested, fn() { selected.get().contains(id) }, fn() {
                     selected.set(core::change_selection(selected.untracked(), id, prompt.selection))
                   }, round=!(prompt.selection is .Multiple))
                 }
               }
-            }} />
-          </ui::Col>
-        </ui::Col>
-        <ui::Col gap={SPACE_2} ref_view={fn(facts : view::View) -> Unit {
+            })
+          })
+        })
+        let _ = v.box(fn(facts : view::View) -> Unit {
+          let _ = facts.gap(view::Live::Is(desktop_tokens::sp_8))
           approval_fact(facts, "App", "Droppass CLI")
           approval_fact(facts, "From", prompt.device_name)
           <ui::Show in={facts} when=>{ prompt.caller_executable != "" || prompt.caller_pid > 0 || prompt.field_names != "" }
             children={fn(section : view::View) -> Unit {
-              let _ = headless::button(section, fn() { "More details" }, fn(_) { details.set(!details.untracked()) },
-                fn(summary : view::View, state : headless::Button) -> Unit {
-                  let _ = summary.min_height(view::Live::By(fn() { Some(if touch_layout(summary) { TOUCH_TARGET } else { CONTROL_HEIGHT_SMALL }) }))
-                    .lies_along(view::Live::Is(.Middle))
-                  control_feel(summary, fn() { false })
-                  <ui::Row in={summary} align={.Middle} gap={SPACE_2}>
-                    <DesktopText text="More details" size={TYPE_CAPTION} weight={500} color=>{ if state.hovered() { tone_ink() } else { tone_muted() } } />
-                    <ui::Spacer />
-                    <ui::Col ref_view={fn(icon : view::View) -> Unit {
-                      icon.switch_by(fn() { details.get() }, fn(slot : view::View, open : Bool) -> Unit {
-                        desktop_icon(slot, if open { "ChevronUp" } else { "ChevronDown" }, 14.0, tone_muted)
-                      })
-                    }} />
-                  </ui::Row>
-                })
+              let words = fn() { if details.get() { "Hide details" } else { "More details" } }
+              let _ = desktop_ui::Pressable(
+                section,
+                label=words,
+                feel=.RowWash,
+                on_press=fn() { details.set(!details.untracked()) },
+                children=fn(row : view::View) -> Unit {
+                  let _ = row.row(view::Live::Is(true)).align_items(.Middle)
+                    .min_height(view::Live::Is(Some(CONTROL_HEIGHT_SMALL)))
+                    .corners(view::Live::Is(Some((desktop_tokens::r_s, desktop_tokens::r_s, desktop_tokens::r_s, desktop_tokens::r_s))))
+                  let _ = desktop_ui::Label(row, text=words, style=.Footnote, ink=.Secondary)
+                  <ui::Spacer in={row} />
+                  let _ = row.box(fn(icon : view::View) -> Unit {
+                    icon.switch_by(fn() { details.get() }, fn(slot : view::View, open : Bool) -> Unit {
+                      let _ = desktop_ui::Glyph(slot,
+                        name=if open { invar_icons::chevron_up() } else { invar_icons::chevron_down() },
+                        size=desktop_tokens::g_14, ink=.Tertiary,
+                      )
+                    })
+                  })
+                },
+              )
             }} />
           <ui::Show in={facts} when=>{ details.get() } children={fn(more : view::View) -> Unit {
-            let _ = more.gap(view::Live::Is(SPACE_2))
+            let _ = more.gap(view::Live::Is(desktop_tokens::sp_8))
             if prompt.caller_executable != "" { approval_fact(more, "Executable", prompt.caller_executable, mono=true) }
             if prompt.caller_pid > 0 { approval_fact(more, "Process ID", prompt.caller_pid.to_string(), mono=true) }
             if prompt.field_names != "" { approval_fact(more, "Fields", prompt.field_names) }
           }} />
-        }} />
+        })
         if prompt.remote {
-          <ui::Col ref_view={fn(note : view::View) -> Unit {
-            let text = DesktopText(note, text="This request came from the cloud relay. Only allow it if you started it.",
-              size=TYPE_CAPTION, line_height=1.45, wrap=true, color_by=tone_muted)
-            let _ = text.words_centered(view::Live::Is(true))
-          }} />
+          let _ = desktop_ui::Label(v,
+            text=fn() { "This request came from the cloud relay. Only allow it if you started it." },
+            style=.Footnote, ink=.Secondary, lines=.Wrap, centered=true,
+          )
         }
-        <ui::Row gap={SPACE_2} align={.Middle}>
-          <ui::Col grow={1.0} ref_view={fn(v : view::View) -> Unit {
-            approval_button(v, "Deny", fn() { answer(.Deny(prompt.request_id)) })
-          }} />
-          <ui::Col grow={1.0} ref_view={fn(v : view::View) -> Unit {
-            approval_button(v, "Allow", fn() {
-              answer(.Allow(prompt.request_id, selected.untracked()))
-            }, primary=true, disabled=fn() { selected.get().is_empty() })
-          }} />
-        </ui::Row>
-      </ui::Col>
-    </ui::Col>
-  }} />
-}
-
-#render_thread
-fn approval_button(
-  parent : view::View, label : String, press : () -> Unit, primary~ : Bool = false,
-  disabled~ : () -> Bool = fn() { false },
-) -> Unit {
-  let _ = headless::button(parent, fn() { label }, fn(_) { press() }, fn(button : view::View, state : headless::Button) -> Unit {
-    let tone = if primary { ControlTone::Primary } else { ControlTone::Secondary }
-    control_skin(button, state, tone, disabled, height=40.0, fill=true)
-    <DesktopText in={button} text={label} size={TYPE_BODY} weight={600} color=>{ control_ink(tone) } />
-  }, disabled=disabled)
+        let _ = v.box(fn(actions : view::View) -> Unit {
+          let _ = actions.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_8)).align_items(.Middle)
+          let _ = actions.box(fn(left : view::View) -> Unit {
+            let _ = left.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0)))
+            let _ = desktop_ui::Button(left, label=fn() { "Deny" }, kind=.Secondary, size=.L, fill=true,
+              on_press=fn() { answer(.Deny(prompt.request_id)) })
+          })
+          let _ = actions.box(fn(right : view::View) -> Unit {
+            let _ = right.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0)))
+            let _ = desktop_ui::Button(right, label=fn() { "Allow" }, kind=.Ink, size=.L, fill=true,
+              disabled=fn() { selected.get().is_empty() },
+              on_press=fn() { answer(.Allow(prompt.request_id, selected.untracked())) })
+          })
+        })
+      })
+    })
+  })
 }

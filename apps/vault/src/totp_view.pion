@@ -1,5 +1,8 @@
-import "headless"
+import "desktop_tokens"
+import "desktop_ui"
+import "hostapi"
 import "http"
+import "invar_icons"
 import "signals"
 import "totp"
 import "ui"
@@ -14,7 +17,6 @@ let TOTP_DEFAULT_DIGITS : Int = 6
 let TOTP_EXPIRING_SECONDS : Int = 5
 let TOTP_REFRESH_INTERVAL_MS : Double = 1000.0
 let TOTP_PROGRESS_WIDTH : Double = 168.0
-let TOTP_PROGRESS_HEIGHT : Double = 3.0
 
 struct TotpConfig {
   secret : Bytes
@@ -204,18 +206,12 @@ fn totp_next_tick_ms(now_ms : Int64) -> Double {
 
 #render_thread
 fn totp_action_button(
-  parent : view::View, label : String, icon : String, press : () -> Unit, secondary~ : Bool = false,
+  parent : view::View, label : String, icon : invar_icons::Icon, press : () -> Unit, secondary~ : Bool = false,
 ) -> Unit {
-  let tone = if secondary { ControlTone::Secondary } else { ControlTone::Quiet }
-  let _ = headless::button(parent, fn() { label }, fn(_) { press() },
-    fn(button : view::View, state : headless::Button) -> Unit {
-      control_skin(button, state, tone, fn() { false }, inset=SPACE_2, height=CONTROL_HEIGHT_SMALL, radius=RADIUS_SMALL)
-      <ui::Row in={button} gap={SPACE_1} align={.Middle} ref_view={fn(row : view::View) -> Unit {
-        let ink = fn() { if secondary { tone_ink() } else { tone_muted() } }
-        if icon != "" { desktop_icon(row, icon, 13.0, ink) }
-        <DesktopText in={row} text={label} size={TYPE_CAPTION} weight={500} color_by={ink} />
-      }} />
-    })
+  let _ = desktop_ui::Button(
+    parent, label=fn() { label }, on_press=press, icon=icon,
+    kind=if secondary { .Secondary } else { .Ghost }, size=.S,
+  )
 }
 
 #render_thread
@@ -259,47 +255,47 @@ fn totp_revealed_value(
         }
       }
 
-      <ui::Col in={parent} gap={SPACE_2} min_width={0.0}>
-        <ui::Row gap={SPACE_2} align={.Middle} ref_view={fn(top : view::View) -> Unit {
-          let _ = top.wraps(view::Live::Is(Some(SPACE_1)))
-          <DesktopText in={top} text_by=>{ current().formatted } size={TYPE_TITLE} weight={600}
-            mono tabular tracking={0.04} color_by={tone_ink} />
-          <ui::Row in={top} radius={RADIUS_PILL} pad_x={SPACE_2} min_height={20.0} shrink={0.0} align={.Middle}
-            bg_by=>{ if current().expiring { tone_warning_wash() } else { tone_neutral_wash() } }
-            ref_view={fn(badge : view::View) -> Unit {
-              let words = DesktopText(badge, text_by=fn() { current().remaining.to_string() + "s" },
-                size=TYPE_CAPTION, weight=500, tabular=true,
-                color_by=fn() { if current().expiring { tone_warning() } else { tone_muted() } })
-              let _ = words.shrink(view::Live::Is(0.0))
-            }} />
-        }} />
-        <ui::Row width={TOTP_PROGRESS_WIDTH} height={TOTP_PROGRESS_HEIGHT} radius={RADIUS_PILL} bg_by={tone_well}
-          ref_view={fn(track : view::View) -> Unit {
-            let _ = track.clips(view::Live::Is(true))
-            <ui::Col in={track} height={TOTP_PROGRESS_HEIGHT} radius={RADIUS_PILL}
-              bg_by=>{ if current().expiring { tone_warning() } else { tone_muted() } }
-              ref_view={fn(bar : view::View) -> Unit {
-                let _ = bar.width(view::Live::By(fn() {
-                  let d = current()
-                  let ratio = if d.period > 0 { d.remaining.to_double() / d.period.to_double() } else { 0.0 }
-                  let clamped = if ratio < 0.0 { 0.0 } else if ratio > 1.0 { 1.0 } else { ratio }
-                  Some(TOTP_PROGRESS_WIDTH * clamped)
-                }))
-              }} />
-          }} />
-      </ui::Col>
+      let _ = parent.box(fn(col : view::View) -> Unit {
+        let _ = col.gap(view::Live::Is(desktop_tokens::sp_8)).min_width(view::Live::Is(Some(0.0)))
+        let _ = col.box(fn(top : view::View) -> Unit {
+          let _ = top.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_8)).align_items(.Middle).wraps(view::Live::Is(Some(desktop_tokens::sp_4)))
+          let _ = desktop_ui::Label(
+            top, text=fn() { current().formatted }, style=.Title3, weight=desktop_tokens::w_semibold,
+            face=hostapi::face_code, tabular=true, tracking=0.04, ink=.Primary,
+          )
+          let _ = desktop_ui::Tag(
+            top, text=fn() { current().remaining.to_string() + "s" },
+            tone=fn() { if current().expiring { .Warning } else { .Neutral } },
+            size=.Regular20, fill=fn() { .Soft }, radius=.Pill, tabular=true,
+          )
+        })
+        let _ = col.box(fn(track : view::View) -> Unit {
+          let _ = track.width(view::Live::Is(Some(TOTP_PROGRESS_WIDTH)))
+          let _ = desktop_ui::ProgressBar(
+            track,
+            value=fn() {
+              let d = current()
+              if d.period > 0 { d.remaining.to_double() / d.period.to_double() } else { 0.0 }
+            },
+            ink=.Secondary,
+            label=fn() { "Code expiry" },
+            live=true,
+          )
+        })
+      })
     }
     .UnsupportedHotp | .Invalid => {
       let notice = match compute_totp_state(raw, runtime.now_seconds()) {
         .Fallback(_, message) => message
         .Code(_) => ""
       }
-      <ui::Col in={parent} gap={SPACE_1} min_width={0.0}>
-        <DesktopText text={raw} mono size={TYPE_BODY} line_height={1.45} color_by={tone_ink} wrap />
+      let _ = parent.box(fn(col : view::View) -> Unit {
+        let _ = col.gap(view::Live::Is(desktop_tokens::sp_4)).min_width(view::Live::Is(Some(0.0)))
+        let _ = desktop_ui::Label(col, text=fn() { raw }, style=.Body, face=hostapi::face_code, ink=.Primary, lines=.Wrap)
         if notice != "" {
-          <DesktopText text={notice} size={TYPE_CAPTION} line_height={1.4} color_by={tone_muted} wrap />
+          let _ = desktop_ui::Label(col, text=fn() { notice }, style=.Footnote, ink=.Secondary, lines=.Wrap)
         }
-      </ui::Col>
+      })
     }
   }
 }
@@ -319,18 +315,17 @@ fn totp_detail_field_value(
       }
     }
   }
-  <ui::Col in={parent} grow={1.0} min_width={0.0} ref_view={fn(slot : view::View) -> Unit {
+  let _ = parent.box(fn(slot : view::View) -> Unit {
+    let _ = slot.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
     slot.switch_by(revealed_raw, fn(node : view::View, state : Option[String]) -> Unit {
       match state {
         Some(raw) => totp_revealed_value(node, raw, runtime)
         None => {
-          let _ = node.words_runs(view::Live::Is([text::span("••••••••••••••••", mono=false)]))
-            .words_look(view::Live::Is(view::WordsLook::of(TYPE_BODY, line= -1.45, tracking=.Points(2.0))))
-            .ink(view::Live::By(tone_muted))
+          let _ = desktop_ui::Label(node, text=fn() { "••••••••••••••••" }, style=.Body, ink=.Secondary, tracking=0.12)
         }
       }
     })
-  }} />
+  })
 }
 
 #render_thread
@@ -340,7 +335,8 @@ fn totp_detail_actions_bar(
   on_copy~ : (String) -> Unit = fn(text) { ui::clipboard_set_then(text, fn(_) {}) },
 ) -> Unit {
   if trashed || field.kind != "totp" { return }
-  <ui::Col in={parent} min_width={0.0} ref_view={fn(slot : view::View) -> Unit {
+  let _ = parent.box(fn(slot : view::View) -> Unit {
+    let _ = slot.min_width(view::Live::Is(Some(0.0)))
     slot.switch_by(fn() { totp_revealed_raw(field, item_id, reveal, trashed) },
       fn(node : view::View, state : Option[String]) -> Unit {
         match state {
@@ -348,40 +344,42 @@ fn totp_detail_actions_bar(
           Some(raw) => match parse_totp_value(raw) {
             .Valid(_) => {
               let show_secret = signals::signal(false)
-              let _ = node.gap(view::Live::Is(SPACE_2)).margin(view::Live::Is((0.0, SPACE_1, 0.0, 0.0)))
-              <ui::Row in={node} gap={SPACE_1} ref_view={fn(actions : view::View) -> Unit {
-                let _ = actions.wraps(view::Live::Is(Some(SPACE_1)))
-                totp_action_button(actions, "Copy code", "Copy", fn() {
+              let _ = node.gap(view::Live::Is(desktop_tokens::sp_8)).margin(view::Live::Is((0.0, desktop_tokens::sp_4, 0.0, 0.0)))
+              let _ = node.box(fn(actions : view::View) -> Unit {
+                let _ = actions.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_4)).wraps(view::Live::Is(Some(desktop_tokens::sp_4)))
+                totp_action_button(actions, "Copy code", invar_icons::copy(), fn() {
                   if totp_clipboard_value(raw, runtime.now_seconds()) is Some(code) {
                     on_copy(code)
                   }
                 }, secondary=true)
-                totp_action_button(actions, "Copy secret", "Key", fn() {
+                totp_action_button(actions, "Copy secret", invar_icons::key(), fn() {
                   on_copy(raw)
                 })
                 actions.switch_by(fn() { show_secret.get() }, fn(toggle : view::View, showing : Bool) -> Unit {
-                  totp_action_button(toggle, if showing { "Hide secret" } else { "Show secret" }, "Eye", fn() {
-                    show_secret.set(!show_secret.untracked())
-                  })
+                  totp_action_button(toggle, if showing { "Hide secret" } else { "Show secret" },
+                    if showing { invar_icons::eye_off() } else { invar_icons::eye() }, fn() {
+                      show_secret.set(!show_secret.untracked())
+                    })
+                })
+              })
+              <ui::Show in={node} when=>{ show_secret.get() } children={fn(reveal_slot : view::View) -> Unit {
+                let _ = desktop_ui::Surface(reveal_slot, kind=.Well, radius=.Step(.Sm), children=fn(box : view::View) -> Unit {
+                  let _ = box.padding(view::Live::Is((desktop_tokens::sp_8, desktop_tokens::sp_8, desktop_tokens::sp_8, desktop_tokens::sp_8)))
+                  let _ = desktop_ui::Label(box, text=fn() { raw }, style=.Footnote, face=hostapi::face_code, ink=.Secondary, lines=.Wrap)
                 })
               }} />
-              <ui::Show in={node} when=>{ show_secret.get() }>
-                <ui::Col pad={SPACE_2} radius={RADIUS_SMALL} bg_by={tone_well} min_width={0.0}>
-                  <DesktopText text={raw} mono size={TYPE_CAPTION} line_height={1.45} color_by={tone_muted} wrap />
-                </ui::Col>
-              </ui::Show>
             }
             .UnsupportedHotp | .Invalid => {
-              let _ = node.gap(view::Live::Is(SPACE_2)).margin(view::Live::Is((0.0, SPACE_1, 0.0, 0.0)))
-              <ui::Row in={node} gap={SPACE_1} ref_view={fn(actions : view::View) -> Unit {
-                let _ = actions.wraps(view::Live::Is(Some(SPACE_1)))
-                totp_action_button(actions, "Copy raw value", "Copy", fn() {
+              let _ = node.gap(view::Live::Is(desktop_tokens::sp_8)).margin(view::Live::Is((0.0, desktop_tokens::sp_4, 0.0, 0.0)))
+              let _ = node.box(fn(actions : view::View) -> Unit {
+                let _ = actions.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_4)).wraps(view::Live::Is(Some(desktop_tokens::sp_4)))
+                totp_action_button(actions, "Copy raw value", invar_icons::copy(), fn() {
                   on_copy(raw)
                 }, secondary=true)
-              }} />
+              })
             }
           }
         }
       })
-  }} />
+  })
 }

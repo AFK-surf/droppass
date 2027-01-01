@@ -1,5 +1,9 @@
+import "desktop_tokens"
+import "desktop_ui"
 import "headless"
+import "hostapi"
 import "http"
+import "invar_icons"
 import "signals"
 import "ui"
 import "view"
@@ -256,15 +260,16 @@ fn editor(
       })
       let _ = card.padding(view::Live::By(fn() {
         if inline() {
-          if compact() { (SPACE_4, SPACE_2, SPACE_4, SPACE_6) } else { (SPACE_6, SPACE_3, SPACE_6, SPACE_6) }
+          if compact() { (desktop_tokens::sp_16, desktop_tokens::sp_8, desktop_tokens::sp_16, desktop_tokens::sp_24) }
+          else { (desktop_tokens::sp_24, desktop_tokens::sp_12, desktop_tokens::sp_24, desktop_tokens::sp_24) }
         } else {
-          let pad = if compact() { SPACE_4 } else { SPACE_6 }
-          (pad, if compact() { SPACE_2 } else { SPACE_5 }, pad, pad)
+          let pad = if compact() { desktop_tokens::sp_16 } else { desktop_tokens::sp_24 }
+          (pad, if compact() { desktop_tokens::sp_8 } else { desktop_tokens::sp_20 }, pad, pad)
         }
       })).clips(view::Live::Is(true)).corners(view::Live::By(fn() {
         if inline() { None }
-        else if compact() { Some((RADIUS_SHEET, RADIUS_SHEET, RADIUS_CARD, RADIUS_CARD)) }
-        else { Some((RADIUS_PANEL, RADIUS_PANEL, RADIUS_PANEL, RADIUS_PANEL)) }
+        else if compact() { Some((desktop_tokens::r_xl, desktop_tokens::r_xl, desktop_tokens::r_l, desktop_tokens::r_l)) }
+        else { Some((desktop_tokens::r_xl, desktop_tokens::r_xl, desktop_tokens::r_xl, desktop_tokens::r_xl)) }
       }))
       if creating {
         let _ = card.over_at(view::Live::By(fn() {
@@ -285,9 +290,15 @@ fn editor(
         })).max_height(view::Live::By(fn() {
           if inline() { None } else { Some(add_modal_max_height(parent.window_h(), compact())) }
         })).edge(view::Live::By(fn() {
-          if inline() { (0.0, tone_clear()) } else { (1.0, tone_rim()) }
+          if inline() { (0.0, 0L) } else {
+            let th = desktop_tokens::theme(card)
+            (th.edge_w, th.rim)
+          }
         })).shadow(view::Live::By(fn() {
-          if inline() { (0.0, 0.0, tone_clear()) } else { (24.0, 12.0, tone_shadow()) }
+          if inline() { (0.0, 0.0, 0L) } else {
+            let s = desktop_tokens::theme(card).shadow_float
+            (s.blur, s.dy, s.ink)
+          }
         })).says(view::Live::By(fn() {
           Some(if inline() { view::said(.Group, label="Secret editor") } else { view::said(.Dialog, label="New Secret") })
         })).on_press(fn() {})
@@ -321,15 +332,11 @@ fn editor(
           <ui::Row in={actions} gap={SPACE_2} align={.Middle} ref_view={fn(group : view::View) -> Unit {
             <ui::Show in={group} when=>{ service.get() == "" && requested.is_none() }>
               <ui::Col ref_view={fn(action : view::View) -> Unit {
-                let _ = headless::button(action, fn() { "Import" }, fn(_) {
+                let _ = desktop_ui::Button(action, label=fn() { "Import" }, kind=.Secondary, size=.S, on_press=fn() {
                   connections.importing.set(.Choose)
                   service.set("Import passwords")
                   template.set("1pux")
-                },
-                  fn(button : view::View, state : headless::Button) -> Unit {
-                    control_skin(button, state, .Secondary, fn() { false }, height=CONTROL_HEIGHT_SMALL)
-                    <DesktopText in={button} text="Import" size={TYPE_CAPTION} weight={500} />
-                  })
+                })
               }} />
             </ui::Show>
             icon_action(group, "Close", "X", 16.0, close)
@@ -383,7 +390,9 @@ fn editor(
                 if catalog_entry.category == group.0 { services.push(catalog_entry) }
               }
               <ui::Col in={list} gap={SPACE_2} ref_view={fn(group_box : view::View) -> Unit {
-                let _ = group_box.padding(view::Live::Is((0.0, 0.0, 0.0, SPACE_4)))
+                let _ = group_box.padding(view::Live::By(fn() {
+                  (0.0, 0.0, 0.0, if compact() { SPACE_2 } else { SPACE_4 })
+                }))
                 <SectionLabel in={group_box} text={group.1} />
               for index in 0 ..< (services.length() + 1) / 2 {
                 <ui::Row in={group_box} gap={SPACE_2} ref_view={fn(row : view::View) -> Unit {
@@ -627,51 +636,47 @@ fn editor(
                       let hint = if kind == "password" { "Enter password" } else { "Enter value" }
                       let sensitive = sensitive_field(kind)
                       let placeholder = if key != "" && sensitive { "••••••••••••" } else { hint }
-                      <ui::Row in={input} align={.Middle} gap={SPACE_1} radius={RADIUS_CONTROL} bg_by={tone_surface} ref_view={fn(value_row : view::View) -> Unit {
-                        settings_subtle_border(value_row)
-                        <ui::Col in={value_row} grow={1.0} min_width={0.0} ref_view={fn(wrapper : view::View) -> Unit {
-                          wrapper.switch_by(fn() { visible.get() }, fn(slot : view::View, shown : Bool) -> Unit {
-                            let _ = ui::field(slot, field, placeholder=placeholder, label=if kind == "password" { hint } else { "Enter " + label },
-                                font_size=TYPE_BODY, line= -1.45, min_lines=1, max_lines=1, mono=true,
-                                secret=sensitive && !shown, colors_by=desktop_field_colors)
-                              .padding(view::Live::Is((SPACE_3, SPACE_2, SPACE_3, SPACE_2)))
-                          })
-                        }} />
-                        if sensitive {
-                          let _ = headless::button(value_row, fn() { if visible.get() { "Hide " + label } else { "Reveal " + label } },
-                            fn(_) {
-                              let showing = !visible.untracked()
-                              visible.set(showing)
-                              if showing && key != "" && item_id != "" && field.text() == "" {
-                                let _ = worker.send(.ReadItemField(item_id, key, .Editor))
-                              } else if !showing { reveal.set(None) }
-                            }, fn(button : view::View, state : headless::Button) -> Unit {
-                              control_skin(button, state, .Quiet, fn() { false }, inset=0.0, height=CONTROL_HEIGHT_SMALL, radius=RADIUS_SMALL)
-                              let _ = button.min_width(view::Live::By(fn() { Some(if touch_layout(button) { TOUCH_TARGET } else { CONTROL_HEIGHT_SMALL }) }))
-                              button.switch_by(fn() { visible.get() }, fn(slot : view::View, shown : Bool) -> Unit {
-                                desktop_icon(slot, if shown { "EyeOff" } else { "Eye" }, 14.0, tone_text_tertiary)
-                              })
-                            })
-                        }
-                      }} />
+                      if sensitive {
+                        let _ = desktop_ui::PasswordField(
+                          input, field=field,
+                          placeholder=fn() { placeholder },
+                          label=fn() { if kind == "password" { hint } else { "Enter " + label } },
+                          show_label=fn() { "Reveal " + label },
+                          hide_label=fn() { "Hide " + label },
+                          size=.M,
+                          on_reveal=fn(showing : Bool) {
+                            visible.set(showing)
+                            if showing && key != "" && item_id != "" && field.text() == "" {
+                              let _ = worker.send(.ReadItemField(item_id, key, .Editor))
+                            } else if !showing {
+                              reveal.set(None)
+                            }
+                          },
+                        )
+                      } else {
+                        touch_tall(desktop_ui::Input(
+                          input, field=field,
+                          placeholder=fn() { placeholder },
+                          label=fn() { "Enter " + label },
+                          size=.M,
+                        ))
+                      }
                     }
                   }} />
                 </ui::Col>
               })
           }} />
           <ui::Row in={section} ref_view={fn(action : view::View) -> Unit {
-            let _ = headless::button(action, fn() { "add another field" }, fn(_) {
-              let (x, y, _, height) = action.rect()
-              let (left, top, _, _) = section.rect()
-              menu_offset.set((x - left, y - top + height + 4.0))
-              menu.set(!menu.untracked())
-            }, fn(button : view::View, state : headless::Button) -> Unit {
-              control_skin(button, state, .Quiet, fn() { false }, inset=SPACE_2)
-              <ui::Row in={button} gap={SPACE_2} align={.Middle} ref_view={fn(label : view::View) -> Unit {
-                desktop_icon(label, "Plus", 14.0, tone_ink)
-                <DesktopText in={label} text="Add another field" size={TYPE_BODY} weight={500} color_by={tone_ink} />
-              }} />
-            })
+            let _ = desktop_ui::Button(
+              action, label=fn() { "Add another field" }, said_by=fn() { "add another field" },
+              icon=invar_icons::plus(), kind=.Ghost, size=.S,
+              on_press=fn() {
+                let (x, y, _, height) = action.rect()
+                let (left, top, _, _) = section.rect()
+                menu_offset.set((x - left, y - top + height + desktop_tokens::sp_4))
+                menu.set(!menu.untracked())
+              },
+            )
           }} />
           <ui::Col in={section} gap={SPACE_2}>
             <SectionLabel text="Primary URL" />
@@ -735,7 +740,11 @@ fn service_picker_card(
 ) -> Unit {
   let name = service.name
   let _ = headless::button(parent, fn() { name }, fn(_) { choose() }, fn(card : view::View, state : headless::Button) -> Unit {
-    let _ = card.min_height(view::Live::Is(Some(68.0))).padding(view::Live::Is((SPACE_3, SPACE_3, SPACE_3, SPACE_3)))
+    let _ = card.min_height(view::Live::By(fn() { Some(if touch_layout(card) { 56.0 } else { 68.0 }) }))
+      .padding(view::Live::By(fn() {
+        let py = if touch_layout(card) { SPACE_2 } else { SPACE_3 }
+        (SPACE_3, py, SPACE_3, py)
+      }))
       .lies_along(view::Live::Is(.Middle))
     choice_surface(card, state, fn() { false }, radius=RADIUS_CARD)
     <ui::Row in={card} gap={SPACE_3} align={.Middle} ref_view={fn(row : view::View) -> Unit {

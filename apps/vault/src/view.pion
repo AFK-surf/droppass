@@ -1,8 +1,11 @@
+import "desktop_tokens"
+import "desktop_ui"
 import "droppass_vault_service" as vault_service
-import "kit"
 import "collections"
 import "headless"
+import "hostapi"
 import "http"
+import "invar_icons"
 import "signals"
 import "text"
 import "ui"
@@ -20,27 +23,30 @@ fn desktop_list_width(window_width : Double) -> Double {
 }
 
 fn desktop_field_colors() -> (Int64, Int64, Int64) {
-  (tone_ink(), tone_text_tertiary(), tone_ink())
+  let th = current_dt_theme()
+  (th.ink, th.ink3, th.ink)
 }
 
 #render_thread
 fn text_input(parent : view::View, fld : ui::Field, hint : String, secret : Bool, submit : (String) -> Unit) -> Unit {
-  desktop_input_frame(parent, fld, hint, submit, 36.0, SPACE_3, secret)
+  desktop_input_frame(parent, fld, hint, submit, 36.0, desktop_tokens::sp_12, secret)
 }
 
-// The look shared by every choosable card (gate modes, vault cards, approval options, method choices): a soft
-// neutral fill with ink text once chosen, a wash under the hand, a subtle hairline otherwise.
+// The look shared by every choosable card (gate modes, vault cards, approval options, method choices):
+// neutral fill when chosen, hover/press washes from `desktop_tokens`, hairline edge and focus ring.
 #render_thread
 fn choice_surface(node : view::View, state : headless::Button, selected : () -> Bool, radius~ : Double = RADIUS_CONTROL) -> Unit {
   let _ = node
     .corners(view::Live::Is(Some((radius, radius, radius, radius))))
     .ground(view::Live::By(fn() {
-      if selected() { tone_selected() } else if state.pressed() { tone_pressed() } else if state.hovered() { tone_soft() } else { tone_clear() }
+      let th = desktop_tokens::theme(node)
+      if selected() { th.pill } else if state.pressed() { th.press } else if state.hovered() { th.hover } else { 0L }
     }))
     .edge(view::Live::By(fn() {
-      (1.0, if state.focus_shown() { tone_focus_ring() } else if selected() { tone_hairline() } else { tone_hairline_subtle() })
+      let th = desktop_tokens::theme(node)
+      (if state.focus_shown() { desktop_tokens::focus_w } else { th.edge_w },
+       if state.focus_shown() { th.focus } else if selected() { th.hair } else { th.rule })
     }))
-  control_feel(node, fn() { false })
 }
 
 #render_thread
@@ -74,15 +80,21 @@ fn nav_icon(label : String) -> String {
 #render_thread
 fn nav_row_skin(node : view::View, state : headless::Button, active : () -> Bool, compact : () -> Bool) -> Unit {
   let _ = node
-    .padding(view::Live::By(fn() { if compact() { (SPACE_3, 0.0, SPACE_3, 0.0) } else { (SPACE_2, 0.0, SPACE_2, 0.0) } }))
+    .padding(view::Live::By(fn() {
+      if compact() { (desktop_tokens::sp_12, 0.0, desktop_tokens::sp_12, 0.0) }
+      else { (desktop_tokens::sp_8, 0.0, desktop_tokens::sp_8, 0.0) }
+    }))
     .min_height(view::Live::By(fn() { Some(if compact() { TOUCH_TARGET } else { CONTROL_HEIGHT }) }))
     .lies_along(view::Live::Is(.Middle))
-    .corners(view::Live::Is(Some((RADIUS_SMALL, RADIUS_SMALL, RADIUS_SMALL, RADIUS_SMALL))))
+    .corners(view::Live::Is(Some((desktop_tokens::r_s, desktop_tokens::r_s, desktop_tokens::r_s, desktop_tokens::r_s))))
     .ground(view::Live::By(fn() {
-      if active() { tone_selected() } else if state.pressed() { tone_pressed() } else if state.hovered() { tone_soft() } else { tone_clear() }
+      let th = desktop_tokens::theme(node)
+      if active() { th.pill } else if state.pressed() { th.press } else if state.hovered() { th.hover } else { 0L }
     }))
-    .edge(view::Live::By(fn() { (1.0, if state.focus_shown() { tone_focus_ring() } else { tone_clear() }) }))
-  control_feel(node, fn() { false })
+    .edge(view::Live::By(fn() {
+      let th = desktop_tokens::theme(node)
+      (if state.focus_shown() { desktop_tokens::focus_w } else { 0.0 }, if state.focus_shown() { th.focus } else { 0L })
+    }))
 }
 
 #render_thread
@@ -90,15 +102,14 @@ fn nav_button(
   parent : view::View, label : String, active : () -> Bool, press : () -> Unit,
   compact~ : () -> Bool = fn() { false },
 ) -> Unit {
-  let _ = headless::button(parent, fn() { label }, fn(_) { press() },
-    fn(node : view::View, state : headless::Button) -> Unit {
-      nav_row_skin(node, state, active, compact)
-      <ui::Row in={node} align={.Middle} gap={SPACE_2} ref_view={fn(row : view::View) -> Unit {
-        let path = nav_icon(label)
-        if path != "" { desktop_icon(row, path, 16.0, fn() { if active() { tone_ink() } else { tone_muted() } }) }
-        <DesktopText in={row} text={label} size={TYPE_BODY} weight={500} color=>{ if active() { tone_ink() } else { tone_muted() } } />
-      }} />
-    })
+  let row = desktop_ui::SidebarRow(
+    parent,
+    label=fn() { label },
+    icon=desktop_icon_named(nav_icon(label)),
+    selected=active,
+    on_press=press,
+  )
+  let _ = row.min_height(view::Live::By(fn() { if compact() { Some(TOUCH_TARGET) } else { None } }))
 }
 
 fn gate_shell_width(w : Double) -> Double {
@@ -113,7 +124,7 @@ fn vault_choices(
   <ui::Col in={parent} gap={SPACE_2} ref_view={fn(list : view::View) -> Unit {
     let _ = list.width(view::Live::By(fn() {
       let width = gate_shell_width(parent.window_w())
-      if gate { Some(if compact() { width } else { (width - SPACE_4) * 0.55 }) } else { None }
+      if gate { Some(if compact() { width } else { (width - SPACE_4) * 0.50 }) } else { None }
     }))
     if gate { <SectionLabel in={list} text="Available vaults" /> }
     list.each(fn() { vaults.get().to_array() }, fn(row : (String, String, Bool)) { row.0 },
@@ -208,8 +219,14 @@ fn vault_gate(
   let compact = fn() -> Bool { touch_layout(parent) }
   let form_width = fn() -> Double {
     let width = gate_shell_width(parent.window_w())
-    if compact() { width } else { (width - 16.0) * (if existing { 0.55 } else { 0.45 }) }
+    if compact() { width } else { (width - SPACE_4) * (if existing { 0.50 } else { 0.45 }) }
   }
+  let card_width = fn() -> Double {
+    let width = gate_shell_width(parent.window_w())
+    if compact() { width } else { (width - SPACE_4) * (if existing { 0.50 } else { 0.55 }) }
+  }
+  // (chosen with the arrows, the keys stay in the group; chosen by hand, they go to the form's first field)
+  let by_keys = signals::ref_new(false)
   let select = fn(next : String) -> Unit {
     master.set("")
     remote_id.set("")
@@ -245,16 +262,19 @@ fn vault_gate(
       </ui::Row>
       <ui::Col gap={SPACE_4} ref_view={fn(panel : view::View) -> Unit {
         let _ = panel.row(view::Live::By(fn() { !compact() })).align_items(.Start)
-          .wraps(view::Live::By(fn() { if compact() { None } else { Some(SPACE_4) } }))
         if existing { vault_choices(panel, worker, vaults, active, idle_minutes, compact) }
       }}>
-        <ui::Col min_width={0.0} shrink={0.0} gap={SPACE_4} pad={SPACE_5} radius={RADIUS_CARD} bg_by={tone_surface}
+        <ui::Col gap={SPACE_4} ref_view={fn(right : view::View) -> Unit {
+          let _ = right.row(view::Live::By(fn() { !existing && !compact() })).align_items(.Start)
+            .width(view::Live::By(fn() {
+              let width = gate_shell_width(parent.window_w())
+              Some(if compact() || !existing { width } else { (width - SPACE_4) * 0.50 })
+            }))
+        }}>
+        <ui::Col min_width={0.0} shrink={0.0} gap={SPACE_4} pad={SPACE_4} radius={RADIUS_CARD} bg_by={tone_surface}
           ref_view={fn(card : view::View) -> Unit {
             settings_subtle_border(card)
-            let _ = card.width(view::Live::By(fn() {
-              let width = gate_shell_width(parent.window_w())
-              Some(if compact() { width } else { (width - SPACE_4) * (if existing { 0.45 } else { 0.55 }) })
-            }))
+            let _ = card.width(view::Live::By(fn() { Some(card_width()) }))
           }}>
           <ui::Col gap={SPACE_2}>
             <ui::Col ref_view={fn(title : view::View) -> Unit {
@@ -272,16 +292,29 @@ fn vault_gate(
               }
             } />
           </ui::Col>
-          <ui::Row gap={SPACE_1} pad={SPACE_1} radius={RADIUS_CARD} bg_by={tone_well}
-            ref_view={fn(tabs : view::View) -> Unit {
-              for tab in [("unlock", "Unlock Vault"), ("create", "Create"), ("connect", "Connect")] {
-                let (key, label) = tab
-                if key == "unlock" && !existing { continue }
-                settings_segment(tabs, label, fn() { mode.get() == key }, fn() { select(key) }, grow=true)
-              }
-            }} />
+          <ui::Col ref_view={fn(tabs : view::View) -> Unit {
+            let tab_keys = if existing { ["unlock", "create", "connect"] } else { ["create", "connect"] }
+            let tab_labels = if existing { ["Unlock Vault", "Create", "Connect"] } else { ["Create", "Connect"] }
+            let _ = desktop_ui::Segmented(
+              tabs,
+              labels=fn() { tab_labels },
+              selected=fn() {
+                let current = mode.get()
+                for i in 0..<tab_keys.length() {
+                  if tab_keys[i] == current { return i }
+                }
+                0
+              },
+              on_select=fn(idx : Int) {
+                by_keys.v = tabs.focus_shown_within()
+                if idx >= 0 && idx < tab_keys.length() { select(tab_keys[idx]) }
+              },
+              label=fn() { "Vault action" },
+              fill=true,
+            )
+          }} />
         </ui::Col>
-        <ui::Col min_width={0.0} shrink={0.0} gap={SPACE_3} pad={SPACE_5} radius={RADIUS_CARD} bg_by={tone_surface}
+        <ui::Col min_width={0.0} shrink={0.0} gap={SPACE_3} pad={SPACE_4} radius={RADIUS_CARD} bg_by={tone_surface}
           ref_view={fn(form : view::View) -> Unit {
             settings_subtle_border(form)
             let _ = form.width(view::Live::By(fn() { Some(form_width()) }))
@@ -289,9 +322,9 @@ fn vault_gate(
               let _ = section.gap(view::Live::Is(SPACE_3))
               if current == "connect" { gate_input(section, remote_id, "Vault ID", false, fn(_) {}) }
               gate_input(section, master, "Master password", true, submit)
-              if current == "connect" { remote_id.focus() } else { master.focus() }
+              if !by_keys.v { if current == "connect" { remote_id.focus() } else { master.focus() } }
               if current == "create" {
-                gate_sync_choices(section, cloud, form_width=if browser { Some(fn() { form_width() - 2.0 * SPACE_5 }) } else { None })
+                gate_sync_choices(section, cloud, form_width=if browser { Some(fn() { form_width() - 2.0 * SPACE_4 }) } else { None })
               }
               if current == "unlock" {
                 <ui::Show in={section} when={touch_id}>
@@ -306,6 +339,7 @@ fn vault_gate(
               </ui::Show>
             })
           }} />
+        </ui::Col>
       </ui::Col>
     </ui::Col>
   </ui::Col>
@@ -405,28 +439,31 @@ fn item_subtitle(item : ItemSummary) -> String {
 
 #render_thread
 fn copy_vault_id(parent : view::View, vault_id : () -> String, size : Double) -> Unit {
+  let _ = size
   let copied = signals::signal(false)
-  let _ = headless::button(parent, fn() { "Copy Vault ID" }, fn(_) {
-    ui::clipboard_set_then(signals::untracked(vault_id), fn(ok) { copied.set(ok) })
-  }, fn(button : view::View, state : headless::Button) -> Unit {
-    let _ = button.min_height(view::Live::By(fn() { Some(if touch_layout(button) { TOUCH_TARGET } else { 20.0 }) }))
-      .lies_along(view::Live::Is(.Middle))
-    control_feel(button, fn() { false })
-    <ui::Row in={button} gap={SPACE_1} align={.Middle} ref_view={fn(row : view::View) -> Unit {
-      <DesktopText in={row} size={size} mono color=>{ if state.hovered() { tone_ink() } else { tone_muted() } } text=>{
-        let id = vault_id()
-        if id.length() <= 8 { id } else { id.slice(0, 8) }
-      } />
-      <ui::Show in={row} when=>{ !copied.get() }>
-        <ui::Col ref_view={fn(icon : view::View) -> Unit {
-          desktop_icon(icon, "Copy", 12.0, fn() { tone_text_tertiary() })
-        }} />
-      </ui::Show>
-      <ui::Show in={row} when=>{ copied.get() }>
-        <DesktopText text="Copied" size={TYPE_CAPTION} weight={500} color=>{ tone_success() } />
-      </ui::Show>
-    }} />
-  })
+  let _ = desktop_ui::Pressable(
+    parent,
+    label=fn() { "Copy Vault ID" },
+    on_press=fn() { ui::clipboard_set_then(signals::untracked(vault_id), fn(ok) { copied.set(ok) }) },
+    feel=.RowWash,
+    children=fn(button : view::View) -> Unit {
+      let _ = button.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_4)).align_items(.Middle)
+        .padding(view::Live::Is((desktop_tokens::sp_4, 0.0, desktop_tokens::sp_4, 0.0)))
+      let _ = desktop_ui::Label(button,
+        text=fn() {
+          let id = vault_id()
+          if id.length() <= 8 { id } else { id.slice(0, 8) }
+        },
+        style=.Footnote, face=hostapi::face_code, ink=.Secondary,
+      )
+      <ui::Show in={button} when=>{ !copied.get() } children={fn(slot : view::View) -> Unit {
+        let _ = desktop_ui::Glyph(slot, name=invar_icons::copy(), size=desktop_tokens::g_12, ink=.Tertiary)
+      }} />
+      <ui::Show in={button} when=>{ copied.get() } children={fn(slot : view::View) -> Unit {
+        let _ = desktop_ui::Label(slot, text=fn() { "Copied" }, style=.Footnote, weight=desktop_tokens::w_medium, ink=.Positive)
+      }} />
+    },
+  )
 }
 
 fn item_count_label(count : Int) -> String {
@@ -822,14 +859,10 @@ fn item_detail(
 // A back button of a navigation bar: a chevron and a short title, at least TOUCH_TARGET tall.
 #render_thread
 fn nav_back_button(parent : view::View, label : String, title : String, press : () -> Unit) -> Unit {
-  let _ = headless::button(parent, fn() { label }, fn(_) { press() },
-    fn(button : view::View, state : headless::Button) -> Unit {
-      control_skin(button, state, .Quiet, fn() { false }, inset=SPACE_2)
-      <ui::Row in={button} gap={SPACE_1} align={.Middle} ref_view={fn(row : view::View) -> Unit {
-        desktop_icon(row, "ChevronLeft", 20.0, tone_ink)
-        <DesktopText in={row} text={title} size={TYPE_CALLOUT} weight={500} color_by={tone_ink} />
-      }} />
-    })
+  let _ = desktop_ui::Button(
+    parent, label=fn() { title }, said_by=fn() { label },
+    icon=invar_icons::chevron_left(), kind=.Ghost, size=.S, on_press=press,
+  )
 }
 
 // One field of the item detail: its label, its value and its actions. The actions show under the pointer, with the
@@ -849,8 +882,8 @@ fn detail_field_row(
     let _ = row.padding(view::Live::Is((SPACE_4, SPACE_3, SPACE_3, SPACE_3)))
     <DesktopText in={row} text={field.label} size={TYPE_CAPTION} weight={500} color_by={tone_muted} />
     <ui::Row in={row} gap={SPACE_2} align={.Start} ref_view={fn(line : view::View) -> Unit {
-      // The value's first line centred on the actions beside it.
-      let control = fn() { if compact() { TOUCH_TARGET } else { CONTROL_HEIGHT_SMALL } }
+      // The value's first line centred on the actions beside it (IconButton .Small is 28pt visually on both layouts).
+      let control = fn() { CONTROL_HEIGHT_SMALL }
       <ui::Col in={line} grow={1.0} min_width={0.0} ref_view={fn(value : view::View) -> Unit {
         if actions {
           let _ = value.padding(view::Live::By(fn() { (0.0, (control() - TYPE_BODY * 1.45) / 2.0, 0.0, 0.0) }))
@@ -866,11 +899,12 @@ fn detail_field_row(
         }
       }} />
       if actions {
-        <ui::Row in={line} gap={SPACE_1} ref_view={fn(controls : view::View) -> Unit {
+        <ui::Row in={line} gap={SPACE_1} align={.Middle} ref_view={fn(controls : view::View) -> Unit {
           let shown = fn() {
             compact() || ui::pointing() is ui::Pointing::Finger || row.pointer_within() || controls.focus_within()
           }
-          let _ = controls.alpha(view::Live::By(fn() { if shown() { 1.0 } else { 0.0 } }))
+          let _ = controls.min_height(view::Live::Is(Some(CONTROL_HEIGHT_SMALL)))
+            .alpha(view::Live::By(fn() { if shown() { 1.0 } else { 0.0 } }))
             .presses(view::Live::By(shown))
           if field.kind == "file" {
             <DesktopButton in={controls} label="Save File" on_press=>{
@@ -1021,28 +1055,28 @@ fn app_sidebar(
           }
         }
         let syncing = fn() { sync_status().0 == "SYNCING" }
-        let _ = headless::button(action, label, fn(_) {
-          let _ = worker.send(if signals::untracked(sync_status).0 == "LOCAL ONLY" { .EnableSync } else { .SyncNow })
-        }, fn(button : view::View, state : headless::Button) -> Unit {
-          control_skin(button, state, .Secondary, syncing, height=CONTROL_HEIGHT_SMALL, fill=true)
-          <DesktopText in={button} text_by={label} size={TYPE_CAPTION} weight={500} />
-        }, disabled=syncing)
+        let _ = desktop_ui::Button(
+          action, label=label, style=desktop_tokens::ButtonStyle::new(.Neutral, .Outline),
+          size=.S, fill=true, disabled=syncing,
+          on_press=fn() {
+            let _ = worker.send(if signals::untracked(sync_status).0 == "LOCAL ONLY" { .EnableSync } else { .SyncNow })
+          },
+        )
       }} />
     </ui::Col>
     <ui::Col ref_view={fn(nav : view::View) -> Unit {
       let trash_selected = fn() { view_name == "vault" && filter.get() == .Trash }
-      let _ = headless::button(nav, fn() { "Trash" }, fn(_) { select_filter(.Trash) },
-        fn(button : view::View, state : headless::Button) -> Unit {
-          nav_row_skin(button, state, trash_selected, compact)
-          <ui::Row in={button} gap={SPACE_2} align={.Middle} ref_view={fn(row : view::View) -> Unit {
-            desktop_icon(row, "Trash2", 16.0, fn() { if trash_selected() { tone_ink() } else { tone_muted() } })
-            <DesktopText in={row} text="Trash" size={TYPE_BODY} weight={500} color=>{ if trash_selected() { tone_ink() } else { tone_muted() } } />
-            <ui::Spacer in={row} />
-            <ui::Show in={row} when=>{ trash_count(items.get()) > 0 }>
-              <StatusBadge text_by=>{ trash_count(items.get()).to_string() } />
-            </ui::Show>
-          }} />
-        })
+      let _ = desktop_ui::SidebarRow(
+        nav,
+        label=fn() { "Trash" },
+        icon=invar_icons::trash(),
+        count=fn() {
+          let n = trash_count(items.get())
+          if n > 0 { n.to_string() } else { "" }
+        },
+        selected=trash_selected,
+        on_press=fn() { select_filter(.Trash) },
+      )
     }} />
   </ui::Col>
 }
@@ -1050,12 +1084,9 @@ fn app_sidebar(
 // The compact list's actions: a grouped row of touch-sized buttons.
 #render_thread
 fn compact_list_button(parent : view::View, label : String, press : () -> Unit, primary~ : Bool = false) -> Unit {
-  let _ = headless::button(parent, fn() { label }, fn(_) { press() },
-    fn(button : view::View, state : headless::Button) -> Unit {
-      let tone = if primary { ControlTone::Primary } else { ControlTone::Secondary }
-      control_skin(button, state, tone, fn() { false }, height=TOUCH_TARGET, radius=RADIUS_CARD, fill=true)
-      <DesktopText in={button} text={label} size={TYPE_CALLOUT} weight={500} color=>{ control_ink(tone) } />
-    })
+  let _ = desktop_ui::Button(
+    parent, label=fn() { label }, kind=if primary { .Ink } else { .Secondary }, size=.L, fill=true, on_press=press,
+  )
 }
 
 #render_thread
@@ -1171,19 +1202,28 @@ fn vault_content(
           new_item_button(button, new_item)
         }} />
       }} />
-      <ui::Row gap={SPACE_2} align={.Middle} radius={RADIUS_CONTROL} ref_view={fn(search_bar : view::View) -> Unit {
-        let touch = fn() { touch_layout(search_bar) }
-        let _ = search_bar.min_height(view::Live::By(fn() { Some(if touch() { TOUCH_TARGET } else { CONTROL_HEIGHT }) }))
-          .padding(view::Live::Is((SPACE_3, 0.0, SPACE_3, 0.0)))
-          .ground(view::Live::By(fn() { if compact() { tone_surface() } else { tone_well() } }))
-          .shadow(view::Live::By(fn() { (2.0, 0.0, if search.focused() { tone_focus_ring() } else { tone_clear() }) }))
-        desktop_icon(search_bar, "Search", 14.0, tone_text_tertiary)
-        let _ = ui::field(search_bar, search, placeholder="Search...", label="Search...", font_size=TYPE_BODY, min_lines=1, max_lines=1, colors_by=desktop_field_colors).grow(view::Live::Is(1.0))
+      <ui::Col ref_view={fn(search_bar : view::View) -> Unit {
+        touch_tall(desktop_ui::SearchField(
+          search_bar,
+          field=search,
+          placeholder=fn() { "Search..." },
+          label=fn() { "Search..." },
+          size=.Regular,
+        ))
       }} />
       <ui::Show when=>{ filtered.get().is_empty() }>
-        <ui::Col pad_y={SPACE_6} pad_x={SPACE_4} center>
-          <DesktopText text="No items found" size={TYPE_BODY} color=>{ tone_muted() } />
-        </ui::Col>
+        <ui::Col pad_y={SPACE_6} pad_x={SPACE_4} center ref_view={fn(empty : view::View) -> Unit {
+          let _ = desktop_ui::EmptyState(
+            empty,
+            glyph=invar_icons::search(),
+            title=fn() { "No items found" },
+            description=fn() {
+              if search.text().trim() != "" { "Try a different search term." }
+              else if filter.get() == .All { "Add an item to get started." }
+              else { "" }
+            },
+          )
+        }} />
       </ui::Show>
       <ui::Col grow={1.0} min_height={0.0} ref_view={fn(window : view::View) -> Unit {
         // Only the rows in sight (and a little past them) are made; scrolled out of sight a row is taken again for the
@@ -1231,8 +1271,8 @@ fn vault_content(
         floating_panel(sheet)
         sheet_grabber(sheet)
         <ui::Row in={sheet} gap={SPACE_3} align={.Middle} ref_view={fn(header : view::View) -> Unit {
-          // (the close button 12 pt in from the 24 pt corner: a 12 pt corner, concentric)
-          let _ = header.padding(view::Live::Is((SPACE_4, SPACE_3, SPACE_3, 0.0)))
+          // (clear air below the grabber, close button 12 pt in from the 24 pt corner)
+          let _ = header.padding(view::Live::Is((SPACE_4, SPACE_5, SPACE_3, 0.0)))
           <ui::Col in={header} grow={1.0}>
             <DesktopText text="Collections & tools" size={TYPE_HEADLINE} weight={600} />
           </ui::Col>
@@ -1280,14 +1320,10 @@ fn vault_content(
 // The list's one main action: the ink button with a plus.
 #render_thread
 fn new_item_button(parent : view::View, press : () -> Unit) -> Unit {
-  let _ = headless::button(parent, fn() { "New Item" }, fn(_) { press() },
-    fn(button : view::View, state : headless::Button) -> Unit {
-      control_skin(button, state, .Primary, fn() { false }, inset=SPACE_3, height=CONTROL_HEIGHT_SMALL)
-      <ui::Row in={button} gap={SPACE_1} align={.Middle} ref_view={fn(row : view::View) -> Unit {
-        desktop_icon(row, "Plus", 14.0, tone_on_ink)
-        <DesktopText in={row} text="New Item" size={TYPE_BODY} weight={500} color_by={tone_on_ink} />
-      }} />
-    })
+  let _ = desktop_ui::Button(
+    parent, label=fn() { "New Item" }, icon=invar_icons::plus(),
+    kind=.Ink, size=.S, on_press=press,
+  )
 }
 
 let ITEM_ROW_HEIGHT : Double = 48.0
@@ -1315,29 +1351,32 @@ fn item_row(
   }, fn(button : view::View, state : headless::Button) -> Unit {
     let _ = button
       .min_height(view::Live::By(fn() { Some(if compact() { ITEM_ROW_HEIGHT_TOUCH } else { ITEM_ROW_HEIGHT }) }))
-      .padding(view::Live::Is((SPACE_2, 0.0, SPACE_2, 0.0)))
+      .padding(view::Live::Is((desktop_tokens::sp_8, 0.0, desktop_tokens::sp_8, 0.0)))
       .lies_along(view::Live::Is(.Middle))
-      .corners(view::Live::Is(Some((RADIUS_CONTROL, RADIUS_CONTROL, RADIUS_CONTROL, RADIUS_CONTROL))))
+      .corners(view::Live::Is(Some((desktop_tokens::r_m, desktop_tokens::r_m, desktop_tokens::r_m, desktop_tokens::r_m))))
       .ground(view::Live::By(fn() {
-        if selected() { tone_selected() } else if state.pressed() { tone_pressed() } else if state.hovered() { tone_soft() } else { tone_clear() }
+        let th = desktop_tokens::theme(button)
+        if selected() { th.pill } else if state.pressed() { th.press } else if state.hovered() { th.hover } else { 0L }
       }))
-      .edge(view::Live::By(fn() { (1.0, if state.focus_shown() { tone_focus_ring() } else { tone_clear() }) }))
-    control_feel(button, fn() { false })
-    <ui::Row in={button} gap={SPACE_3} align={.Middle}>
-      <ui::Col width={32.0} height={32.0} center radius={RADIUS_CONTROL} bg_by=>{ item_icon_color(current(), 26) }
+      .edge(view::Live::By(fn() {
+        let th = desktop_tokens::theme(button)
+        (if state.focus_shown() { desktop_tokens::focus_w } else { 0.0 }, if state.focus_shown() { th.focus } else { 0L })
+      }))
+    <ui::Row in={button} gap={desktop_tokens::sp_12} align={.Middle}>
+      <ui::Col width={32.0} height={32.0} center radius={desktop_tokens::r_m} bg_by=>{ item_icon_color(current(), 26) }
         ref_view={fn(icon : view::View) -> Unit {
           let _ = icon.shrink(view::Live::Is(0.0))
           icon.switch_by(fn() { codex_item_icon(current()) }, fn(slot : view::View, codex : Bool) -> Unit {
             if codex {
-              desktop_icon(slot, "SquareTerminal", 32.0, fn() { item_icon_color(current(), 255) })
+              desktop_icon(slot, "SquareTerminal", desktop_tokens::g_24, fn() { item_icon_color(current(), 255) })
             } else {
               slot.switch_by(fn() { item_icon_service(current()).icon }, fn(glyph : view::View, name : String) -> Unit {
-                desktop_icon(glyph, name, 18.0, fn() { item_icon_color(current(), 255) })
+                desktop_icon(glyph, name, desktop_tokens::g_18, fn() { item_icon_color(current(), 255) })
               })
             }
           })
         }} />
-      <ui::Col grow={1.0} min_width={0.0} gap={2.0}>
+      <ui::Col grow={1.0} min_width={0.0} gap={desktop_tokens::sp_2}>
         <DesktopText text=>{ current().name } size={TYPE_BODY} weight={500} lines={1} />
         <MetaLine text_by=>{ item_subtitle(current()) } />
       </ui::Col>
@@ -1383,10 +1422,12 @@ pub fn build_view(
   let settings = signals::signal(desktop_defaults())
   let appearance = signals::signal(desktop_defaults().appearance)
   appearance.set_broadcast(true)
-  ui::set_tree_theme(fn() {
+  let is_dark = fn() {
     let mode = appearance.get()
-    legacy_theme(if mode == "system" { ui::system_dark_now() } else { mode == "dark" })
-  })
+    if mode == "system" { ui::system_dark_now() } else { mode == "dark" }
+  }
+  ui::set_tree_theme(fn() { legacy_theme(is_dark()) })
+  provide_droppass_suite(root, is_dark)
   let touch = fn() -> Unit {
     if unlocked.untracked() { let _ = worker.send(.Touch) }
   }
@@ -1457,6 +1498,7 @@ pub fn build_view(
   }
   ui::set_window_tree(fn(_ : Int, what : String) -> (view::View) -> Unit {
     fn(window_root : view::View) -> Unit {
+      provide_droppass_suite(window_root, is_dark, zoom_keys=false)
       lend_touch_layout(window_root)
       match prompt.untracked() {
         Some(pending) => if pending.request_id == what { approval_dialog(window_root, pending, answer) }
@@ -1700,9 +1742,9 @@ pub fn build_view(
         desktop_update_notice(modal, worker, update_notice)
       }} />
     <ui::Show when=>{ error.get() != "" && !managing.get() && (unlocked.get() || settings_open.get()) }>
-      <ui::Row gap={SPACE_2} pad={SPACE_3} align={.Start} bg_by={tone_danger_wash}>
-        <DesktopText text={error} size={TYPE_BODY} line_height={1.45} color=>{ tone_danger() } wrap />
-      </ui::Row>
+      <ui::Col pad={SPACE_2} ref_view={fn(slot : view::View) -> Unit {
+        let _ = desktop_ui::Alert(slot, tone=.Danger, title=fn() { error.get() })
+      }} />
     </ui::Show>
   </ui::Col>
   })

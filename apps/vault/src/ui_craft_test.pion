@@ -1,3 +1,4 @@
+import "desktop_audit"
 import "droppass_core"
 import "signals"
 import "ui"
@@ -19,6 +20,7 @@ fn synthetic_items(count : Int) -> ImmArray[ItemSummary] {
 
 fn list_page(items : ImmArray[ItemSummary], active : String) -> (view::View) -> Unit {
   fn(root : view::View) -> Unit {
+    provide_droppass_suite(root, fn() { false }, zoom_keys=false)
     let worker : ui::Worker[AppCommand, AppEvent] = ui::Worker::inline(fn(_, _) {})
     let _ = root.ground(view::Live::By(tone_canvas))
     vault_content(root, worker, signals::signal(items), signals::signal([]), signals::signal(("", [])),
@@ -105,17 +107,24 @@ test "field actions shown under the pointer take no press while hidden" {
 fn audit_page(world : World, page : String, compact : Bool, dark : Bool, script : (ui::Tester) -> Unit) -> Unit {
   io_println(world, "audit " + page + (if compact { " compact" } else { " wide" }) + (if dark { " dark" } else { " light" }))
   let (w, h) = if compact { (390.0, 844.0) } else { (1280.0, 900.0) }
-  let t = ui::Tester::tree(fn(root : view::View) -> Unit { reference_view(root, page, compact) }, w=w, h=h, dark=dark,
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { reference_view(root, page, compact, dark=dark) }, w=w, h=h, dark=dark,
     theme=fn() { legacy_theme(dark) })
   settle(t)
   script(t)
   settle(t)
   let label = page + (if compact { " compact" } else { " wide" }) + (if dark { " dark" } else { " light" })
-  t.assert_ui_craft(label=label)
+  let policy = ui::AuditPolicy::{ ..ui::AuditPolicy::default(), room: false, tree_room: false }
+  let craft = t.audit_with(policy)
+  debug_assert(craft.length() == 0, label + " craft audit:\n  - " + craft.join("\n  - "))
+  desktop_audit::assert_desktop_native(t, label=label)
+  desktop_audit::assert_aligned(t, label=label)
   let scroll = t.scroll_faults()
   debug_assert(scroll.length() == 0, label + ": " + scroll.join("\n"))
-  // At rest nothing asks for another frame.
+  // At rest nothing asks for another frame (checked before hover/pointer probes move the hand).
   t.assert_idle()
+  desktop_audit::assert_idle_quiet(t, label=label)
+  desktop_audit::assert_hover_hygiene(t, label=label)
+  desktop_audit::assert_pointer_shapes(t, label=label)
   t.dispose()
 }
 
@@ -151,9 +160,16 @@ test "an overlay a person opens comes in and stops asking for frames once it res
   settle(t)
   debug_assert(t.query(.Dialog, label="Collections & tools").is_some(), "the sheet is open")
   t.assert_idle()
-  t.click(.Button, label="Dismiss collections")
+  t.tap(195.0, 100.0)
   settle(t)
-  debug_assert(t.query(.Dialog, label="Collections & tools").is_none(), "the sheet has left")
+  debug_assert(t.query(.Dialog, label="Collections & tools").is_none(), "the sheet has left after scrim tap")
+  t.assert_idle()
+  t.click(.Button, label="Collections")
+  settle(t)
+  debug_assert(t.query(.Dialog, label="Collections & tools").is_some(), "the sheet reopened")
+  t.click(.Button, label="Close")
+  settle(t)
+  debug_assert(t.query(.Dialog, label="Collections & tools").is_none(), "the sheet has left after Close")
   t.assert_idle()
   t.dispose()
 }
@@ -173,6 +189,7 @@ fn signal_page(
   reveal : signals::Signal[Option[(FieldReadDestination, String, String, String)]],
 ) -> (view::View) -> Unit {
   fn(root : view::View) -> Unit {
+    provide_droppass_suite(root, fn() { false }, zoom_keys=false)
     lend_touch_layout(root)
     let _ = root.ground(view::Live::By(tone_canvas))
     vault_content(root, worker, items, signals::signal([]), signals::signal(("", [])),
@@ -274,7 +291,10 @@ test "approval options show which items are chosen and Allow sends exactly those
       PromptItem::{ id: "alternate", name: "alt@example.com", icon: "SquareTerminal", caption: "" },
     ],
   }
-  let t = ui::Tester::tree(fn(root : view::View) -> Unit { approval_dialog(root, prompt, fn(d) { decided.push(d) }) },
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+    provide_droppass_suite(root, fn() { false }, zoom_keys=false)
+    approval_dialog(root, prompt, fn(d) { decided.push(d) })
+  },
     w=440.0, h=760.0, theme=fn() { legacy_theme(false) })
   settle(t)
   debug_assert(t.get(.Checkbox, label="lin@example.com").check == Some(view::Check::On), "the requested item starts chosen")

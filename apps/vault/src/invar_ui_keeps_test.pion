@@ -1,0 +1,119 @@
+import "ui"
+import "view"
+
+// What the views kept when they moved to invar-ui: one state at a time in the Vault ID button, the keyboard's place after
+// a press, and rows and fields a finger can hit in the compact layout.
+
+fn kept_page(page : String, compact : Bool) -> ui::Tester {
+  let (w, h) = if compact { (390.0, 844.0) } else { (1280.0, 900.0) }
+  let hand = if compact { ui::Pointing::Finger } else { ui::Pointing::Mouse }
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { reference_view(root, page, compact) }, w=w, h=h,
+    theme=fn() { legacy_theme(false) }, pointing=hand, native=hand)
+  settle(t)
+  t
+}
+
+fn tab_to(t : ui::Tester, label : String) -> Unit {
+  for _ in 0..<60 {
+    t.tab()
+    if focus_name(t) == label { return }
+  }
+  debug_assert(false, "the Tab key reaches " + label)
+}
+
+fn focus_name(t : ui::Tester) -> String {
+  match t.focused() {
+    Some(node) => node.label
+    None => "(nothing)"
+  }
+}
+
+fn marks_in(t : ui::Tester, label : String) -> Int {
+  let (x, y, w, h) = t.get(.Button, label=label).rect
+  let mut count = 0
+  for mark in t.shape_boxes() {
+    if mark.1 >= x && mark.1 + mark.3 <= x + w && mark.2 >= y && mark.2 + mark.4 <= y + h { count += 1 }
+  }
+  count
+}
+
+fn pressed_at(t : ui::Tester, x : Double, y : Double) -> Int {
+  match t.press_target_at(x, y) {
+    .TreePressed(id) => id
+    _ => -1
+  }
+}
+
+// How tall the area is that presses the node, by the tree's own hit test (1 pt steps).
+fn reach_tall(t : ui::Tester, node : ui::SemNode) -> Double {
+  let (x, y, w, h) = node.rect
+  let (cx, cy) = (x + w / 2.0, y + h / 2.0)
+  let target = pressed_at(t, cx, cy)
+  if target < 0 { return 0.0 }
+  let mut up = 0.0
+  while up < 60.0 && pressed_at(t, cx, cy - up - 1.0) == target { up += 1.0 }
+  let mut down = 0.0
+  while down < 60.0 && pressed_at(t, cx, cy + down + 1.0) == target { down += 1.0 }
+  up + down + 1.0
+}
+
+test "a copied Vault ID shows its word in place of the copy mark" {
+  let t = kept_page("items", false)
+  debug_assert(marks_in(t, "Copy Vault ID") == 1, "the copy mark is there: " + marks_in(t, "Copy Vault ID").to_string())
+  t.click(.Button, label="Copy Vault ID")
+  settle(t)
+  debug_assert(marks_in(t, "Copy Vault ID") == 0, "the copy mark left as the word came: " + marks_in(t, "Copy Vault ID").to_string())
+  t.dispose()
+}
+
+test "a button that opens more keeps the keyboard's place" {
+  for how in [ui::key_enter, ui::key_space] {
+    let approval = kept_page("authorization-choice", false)
+    tab_to(approval, "More details")
+    approval.key(how)
+    settle(approval)
+    debug_assert(focus_name(approval) == "Hide details", "approval details: the keys are on " + focus_name(approval))
+    approval.dispose()
+    let agents = kept_page("agents-populated", false)
+    tab_to(agents, "Change expiry")
+    agents.key(how)
+    settle(agents)
+    debug_assert(focus_name(agents) == "Change expiry", "expiry options: the keys are on " + focus_name(agents))
+    agents.dispose()
+  }
+}
+
+test "the arrow keys go through the gate's options" {
+  let t = kept_page("locked-vault", false)
+  for _ in 0..<12 {
+    if focus_name(t) == "Unlock Vault" { break }
+    t.tab(back=true)
+  }
+  for next in ["Create", "Connect"] {
+    t.key(ui::key_code_right)
+    settle(t)
+    debug_assert(focus_name(t) == next, "the keys are on " + focus_name(t) + ", not on " + next)
+  }
+  t.dispose()
+}
+
+test "compact rows and text fields are as tall as a finger needs" {
+  let sheet = kept_page("collections", true)
+  sheet.click(.Button, label="Collections")
+  settle(sheet)
+  for label in ["All Items", "Favorites", "Agents", "Settings", "Example tag"] {
+    let tall = reach_tall(sheet, sheet.get(.Button, label=label))
+    debug_assert(tall >= TOUCH_TARGET, label + " takes a press over " + tall.to_string() + " pt")
+  }
+  sheet.dispose()
+  let edit = kept_page("items", true)
+  edit.click(.Button, label="Example workspace")
+  settle(edit)
+  edit.click(.Button, label="Edit")
+  settle(edit)
+  for label in ["Item name", "https://...", "tag1, tag2, tag3"] {
+    let tall = reach_tall(edit, edit.get(.TextField, label=label))
+    debug_assert(tall >= TOUCH_TARGET, label + " takes a press over " + tall.to_string() + " pt")
+  }
+  edit.dispose()
+}
