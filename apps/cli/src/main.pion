@@ -5,7 +5,7 @@ import "droppass_local_ipc" as ipc
 import "json"
 import "os"
 
-let USAGE : String = "Usage: droppass connect local --agent-name NAME --agent-description DESCRIPTION\n       droppass connect VAULT-ID --backend URL [--code CODE]\n       droppass status\n       droppass list [--provider ID] [--tags TAGS] [--limit N] [--offset N]\n       droppass search QUERY [--provider ID] [--tags TAGS] [--page N] [--limit N]\n       droppass get NAME [--fields FIELD,FIELD]\n       droppass get --id ID [--fields FIELD,FIELD]\n       droppass add [--app PROVIDER] [--secret-name NAME]\n       droppass version\n       droppass verify-release MANIFEST SIGNATURE ARCHIVE"
+let USAGE : String = "Usage: droppass connect local --agent-name NAME --agent-description DESCRIPTION\n       droppass connect VAULT-ID --backend URL [--code CODE]\n       droppass status\n       droppass list [--provider ID] [--tags TAGS] [--limit N] [--offset N]\n       droppass search QUERY [--provider ID] [--tags TAGS] [--page N] [--limit N]\n       droppass get NAME [--fields FIELD,FIELD]\n       droppass get --id ID [--fields FIELD,FIELD]\n       droppass run [--env-file FILE]... [--no-masking] [--socket-path PATH] [--name CALLER] [--] CMD [ARGS...]\n       droppass add [--app PROVIDER] [--secret-name NAME]\n       droppass version\n       droppass verify-release MANIFEST SIGNATURE ARCHIVE"
 let VERSION : String = "0.1.0"
 let DEFAULT_SEARCH_LIMIT : Int = 5
 
@@ -383,6 +383,9 @@ fn run(world : World, flags : Arguments) -> Result[Unit, CliError] {
 
 pub fn main(world : World) -> Int {
   let argv = args_get(world)
+  if argv.length() > 1 && argv[1] == "run" {
+    return run_command(world, argv)
+  }
   let result = if argv.length() > 1 && argv[1] == "verify-release" {
     verify_release_archive(world, argv)
   } else {
@@ -401,24 +404,28 @@ pub fn main(world : World) -> Int {
 }
 
 // Validate Unicode scalar encodings before constructing a String. NUL is
-// binary even though it is a valid scalar.
-fn field_text(bytes : Bytes) -> String {
+// rejected even though it is a valid scalar.
+fn is_valid_env_utf8(bytes : Bytes) -> Bool {
   let mut index = 0
   while index < bytes.length() {
     let first = bytes[index].to_int()
     if first > 0 && first < 128 { index += 1; continue }
-    if first < 194 || first > 244 { break }
+    if first < 194 || first > 244 { return false }
     let width = if first < 224 { 2 } else if first < 240 { 3 } else { 4 }
-    if bytes.length() - index < width { break }
+    if bytes.length() - index < width { return false }
     let second = bytes[index + 1].to_int()
     if (first == 224 && second < 160) || (first == 237 && second >= 160) ||
-       (first == 240 && second < 144) || (first == 244 && second >= 144) { break }
+       (first == 240 && second < 144) || (first == 244 && second >= 144) { return false }
     for offset in 1 ..< width {
-      if (bytes[index + offset].to_int() & 192) != 128 { return "base64:" + base64::encode(bytes) }
+      if (bytes[index + offset].to_int() & 192) != 128 { return false }
     }
     index += width
   }
-  if index == bytes.length() { bytes.to_string() } else { "base64:" + base64::encode(bytes) }
+  true
+}
+
+fn field_text(bytes : Bytes) -> String {
+  if is_valid_env_utf8(bytes) { bytes.to_string() } else { "base64:" + base64::encode(bytes) }
 }
 
 test "hardening CLI positionals binary and exit codes" {
