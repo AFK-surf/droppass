@@ -1,0 +1,247 @@
+///| DropPass Mobile root composition (`mobile_app_view`) and production native entrypoint (`run_mobile`).
+///| Production initializes empty, `Loading`, and locked — never seeding demo entries or demo keys.
+
+import "droppass_core" as core
+import "invar_icons"
+import "mobile_tokens"
+import "mobile_ui"
+import "signals"
+import "ui"
+import "ui_svg"
+import "view"
+
+///| Loading / LoadFailed overlay preventing edits or destructive overwrites before valid load.
+fn load_state_overlay(parent : view::View, state : MobileState) -> Unit {
+  parent.show(fn() { state.load_state.get() != LoadState::Ready }, fn(layer : view::View) -> Unit {
+    let _ = layer
+    .over(view::Live::Is(true))
+    .ground(view::Live::By(fn() { mobile_tokens::theme(layer).canvas }))
+    .padding(view::Live::Is((mobile_tokens::sp_24, dp_safe_top, mobile_tokens::sp_24, dp_safe_bottom)))
+    .center()
+    .gap(view::Live::Is(mobile_tokens::sp_12))
+    layer.switch_by(fn() { state.load_state.get() }, fn(slot : view::View, ls : LoadState) -> Unit {
+      let _ = slot.center().gap(view::Live::Is(mobile_tokens::sp_12))
+      match ls {
+        .Loading => {
+          let _ = icon_tile(slot, invar_icons::lock(), size=56.0, glyph_size=26.0)
+          let _ = mobile_ui::Label(
+            slot,
+            text=fn() { "正在打开保险库" },
+            style=mobile_tokens::TextStyle::Title3,
+            weight=mobile_tokens::w_semibold,
+            centered=true,
+          )
+        }
+        .LoadFailed(err) => {
+          let _ = icon_tile(slot, invar_icons::info(), size=56.0, glyph_size=26.0, ink=mobile_ui::Ink::Danger)
+          let _ = mobile_ui::Label(
+            slot,
+            text=fn() { "无法打开保险库" },
+            style=mobile_tokens::TextStyle::Title3,
+            weight=mobile_tokens::w_semibold,
+            centered=true,
+          )
+          let _ = mobile_ui::Label(
+            slot,
+            text=fn() { err },
+            style=mobile_tokens::TextStyle::Subheadline,
+            ink=mobile_ui::Ink::Secondary,
+            centered=true,
+            wrap=true,
+          )
+          let _ = mobile_ui::Label(
+            slot,
+            text=fn() { "原文件已保留，未做任何覆盖" },
+            style=mobile_tokens::TextStyle::Footnote,
+            ink=mobile_ui::Ink::Secondary,
+            centered=true,
+          )
+        }
+        .Ready => ()
+      }
+    })
+  })
+}
+
+///| Minimal full-screen lock overlay shown while `load_state == Ready && is_locked == true`.
+fn lock_screen_overlay(parent : view::View, state : MobileState) -> Unit {
+  parent.show(fn() { state.load_state.get() == LoadState::Ready && state.is_locked.get() }, fn(layer : view::View) -> Unit {
+    let _ = layer
+    .over(view::Live::Is(true))
+    .ground(view::Live::By(fn() { mobile_tokens::theme(layer).canvas }))
+    .padding(view::Live::Is((mobile_tokens::sp_24, dp_safe_top, mobile_tokens::sp_24, dp_safe_bottom)))
+    .center()
+    .gap(view::Live::Is(mobile_tokens::sp_16))
+    let _ = icon_tile(layer, invar_icons::lock(), size=56.0, glyph_size=26.0)
+    let _ = mobile_ui::Label(
+      layer,
+      text=fn() { "DropPass 已锁定" },
+      style=mobile_tokens::TextStyle::Title3,
+      weight=mobile_tokens::w_semibold,
+      centered=true,
+    )
+    let _ = layer.box(fn(btn_slot : view::View) -> Unit {
+      let _ = btn_slot.width(view::Live::Is(Some(200.0)))
+      let _ = mobile_ui::Button(
+        btn_slot,
+        label=fn() { "解锁" },
+        on_press=fn() { let _ = state.unlock_vault() },
+        kind=mobile_ui::ButtonKind::Ink,
+        size=mobile_ui::ButtonSize::L,
+        icon=invar_icons::lock(),
+        fill=true,
+      )
+    })
+  })
+}
+
+///| On-demand single-shot wakeup scheduler + host foreground/background listener.
+///| Keeps non-TOTP screens at 0 idle frames over `assert_idle_quiet(2000ms)` by waking only at the
+///| exact earliest auto-lock or grant-expiry deadline; on a visible TOTP detail page ticks at 1 Hz
+///| strictly while mounted and unlocked (and cancels immediately on tab switch, lock, or unmount).
+fn mount_clock_scheduler(root : view::View, state : MobileState) -> Unit {
+  let cancel_ref : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+  let arm_fn : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+  let arm = fn() -> Unit {
+    (cancel_ref.v)()
+    cancel_ref.v = fn() { () }
+    if state.next_refresh_delay_ms() is Some(delay_ms) {
+      cancel_ref.v = ui::after(root, delay_ms, fn() -> Unit {
+        state.refresh_clock()
+        // Re-arm for the next exact deadline / 1s TOTP tick if still unlocked.
+        if state.can_mutate_vault() {
+          (arm_fn.v)()
+        }
+      })
+    }
+  }
+  arm_fn.v = arm
+  let trigger_key = fn() -> String {
+    let ls = match state.load_state.get() { .Loading => "L"; .Ready => "R"; .LoadFailed(_) => "F" }
+    let lk = if state.is_locked.get() { "1" } else { "0" }
+    let tab = state.selected_tab.get()
+    let now = state.now_sec.get()
+    let last = state.last_active_sec.get()
+    let mins = state.prefs.get().auto_lock_minutes
+    let route = match state.vault_nav.current() {
+      Some(e) => match e.route { .List => "list"; .Detail(id) => "det:" + id }
+      None => "none"
+    }
+    let mut gsig = ""
+    for g in state.grants.get() {
+      if g.grant.expires_at is Some(dl) { gsig = gsig + dl.to_string() + "," }
+    }
+    "\{ls}|\{lk}|\{tab}|\{now}|\{last}|\{mins}|\{route}|\{gsig}"
+  }
+  root.reacts(trigger_key, at_start=true, fn(_k : String) -> Unit { arm() })
+  ui::on_app_change(fn(shown : Bool, focused : Bool) -> Unit {
+    if shown && focused {
+      state.on_app_foreground()
+      arm()
+    } else if !shown {
+      state.on_app_background()
+    }
+  })
+  let _ = root.owns(fn() {
+    (cancel_ref.v)()
+    cancel_ref.v = fn() { () }
+    arm_fn.v = fn() { () }
+    ui::on_app_change(fn(_, _) { () })
+  })
+}
+
+///| Mount the complete DropPass mobile application into `root`.
+///| When `show_system_bars=true` (offscreen `shots` and tests), provides simulated iOS safe areas
+///| and draws the 9:41 status bar + home indicator. On real iOS/Android hosts, `show_system_bars=false`
+///| lets `InvarEdge` / `dev.invar.edge` supply the true OS safe areas and system bars.
+#render_thread
+pub fn mobile_app_view(root : view::View, state : MobileState) -> Unit {
+  if !ui_svg::is_enabled() {
+    ui_svg::enable()
+  }
+  let _ = root.box(fn(p : view::View) -> Unit {
+    mobile_tokens::provide_preset(p, fn() { droppass_preset(state.effective_dark()) })
+    mobile_tokens::provide_platform(p, state.platform)
+    if state.show_system_bars {
+      mobile_tokens::provide_safe_area(p, dp_safe_top, dp_safe_bottom)
+    }
+    let _ = p.fill().ground(view::Live::By(fn() { mobile_tokens::theme(p).canvas }))
+
+    // Main 3-tab shell (`密钥` / `审批` / `我`) with pure solid floating capsule TabBar + easing gradient
+    let _ = mobile_ui::MobileShell(
+      p,
+      tabs=fn() { droppass_tabs(fn() { state.pending_count() }) },
+      selected=fn() { state.selected_tab.get() },
+      on_select=fn(i) {
+        state.refresh_clock()
+        if state.can_mutate_vault() { state.touch_activity() }
+        state.selected_tab.set(i)
+      },
+      presence=state.sheet_presence,
+      root=fn(page : view::View, i : Int) -> Unit {
+        let _ = mobile_ui::screen(page)
+        if i == 0 {
+          vault_tab_stack(page, state)
+        } else if i == 1 {
+          approvals_tab_content(page, state)
+        } else {
+          account_tab_content(page, state)
+        }
+      },
+    )
+
+    // Global overlays mounted above the tab shell
+    approval_bottom_sheet(p, state)
+    item_editor_sheet(p, state)
+    account_picker_sheet(p, state)
+    let _ = mobile_ui::ContextMenu(p, host=state.detail_menu)
+    let _ = mobile_ui::Alert(p, host=state.alert_host)
+    let _ = mobile_ui::ToastOverlay(p, host=state.toast_host, place=.Top)
+    lock_screen_overlay(p, state)
+    load_state_overlay(p, state)
+    mount_clock_scheduler(p, state)
+
+    if state.show_system_bars {
+      dp_status_bar(p)
+      dp_home_indicator(p)
+    }
+  })
+}
+
+///| Native mobile entrypoint called by iOS / Android host launchers (after `host::install()`).
+///| Requires an explicit device-keystore key bundle and fails closed on invalid keys or unbridged auth.
+///| Runs all persistence I/O on a background `ui::Worker::pair()` thread.
+pub fn run_mobile(
+  world : World,
+  storage_path : String,
+  key_bundle : ImmBytes,
+  auth_check~ : () -> Bool = fn() { false },
+  unlock_key_provider~ : () -> Result[ImmBytes, String] = fn() { Err("原生密钥库认证桥接尚未接入") },
+) -> Int {
+  if key_bundle.length() != core::VAULT_KEY_BUNDLE_BYTES {
+    return 1
+  }
+  scope(world, fn(tasks : Scope) -> Unit {
+    let worker = spawn_file_worker(world, tasks, storage_path, MOBILE_VAULT_ID)
+    let platform = mobile_tokens::detect_platform()
+    let dark = ui::system_dark_now()
+    let state = MobileState::new(
+      worker,
+      platform~,
+      system_dark=dark,
+      show_system_bars=false,
+      clock_sec=real_unix_seconds,
+      auth_check~,
+      unlock_key_provider~,
+    )
+    let _ = state.worker.send(.Load(key_bundle))
+    ui::run(
+      "DropPass",
+      fn(root : view::View) -> Unit { mobile_app_view(root, state) },
+      theme=fn() { if ui::system_dark_now() { ui::Theme::ios_dark() } else { ui::Theme::ios_light() } },
+    )
+    state.lock_vault()
+    state.worker.close()
+  })
+  0
+}

@@ -1,0 +1,345 @@
+///| Persistence & background Worker adapter for DropPass Mobile.
+///| - Zero blocking IO on the render thread: native hosts use `ui::Worker::pair()` + `WorkerCtx::run_loop()`
+///|   + `fs::read_file` / `fs::write_atomic`.
+///| - Tests and offscreen `film` shots use `ui::Worker::inline()` + memory storage via the
+///|   EXACT same `handle_worker_command` helper and AES-256-GCM + deterministic CBOR codec (`droppass_core`).
+///| - Locked state clears `active_keys` from the Worker and refuses any snapshot write until unlocked.
+
+import "cbor"
+import "droppass_core" as core
+import "droppass_vault_service" as vault_service
+import "fs"
+import "rand"
+import "signals"
+import "ui"
+
+let MOBILE_SNAPSHOT_VERSION : UInt64 = 2UL
+
+///| Serialized vault state persisted across launches (encrypted inside `core::Envelope`).
+pub struct MobileSnapshot {
+  pub entries : Array[core::SecretEntry]
+  pub grants : Array[core::AuthorizationRecord]
+  pub logs : Array[AccessLogRow]
+  pub prefs : MobilePreferences
+}
+
+///| Pure immutable command sent from render thread to Worker (`Send`-safe).
+pub enum MobileCommand {
+  Load(ImmBytes)
+  PersistSnapshot(UInt64, ImmBytes)
+  RefreshNow(Int64)
+  Lock
+  Unlock(ImmBytes)
+}
+
+///| Pure immutable event sent from Worker back to render thread (`Send`-safe).
+///| `Loaded` carries `(decrypted_plain_or_none_or_err, fresh_id_entropy_hex)`.
+pub enum MobileEvent {
+  Loaded(Result[Option[ImmBytes], String], String)
+  Persisted(UInt64, Result[Unit, String])
+  Tick(Int64)
+  Locked
+  Error(String)
+}
+
+///| Encode a `MobileSnapshot` into deterministic CBOR using `droppass_core` codecs.
+pub fn encode_snapshot_cbor(snap : MobileSnapshot) -> Result[Bytes, String] {
+  let entry_vals : Array[cbor::CborValue] = []
+  for entry in snap.entries {
+    entry_vals.push(core::entry_value(entry))
+  }
+  let grants_val = core::authorization_records_value(snap.grants)
+  let log_vals : Array[cbor::CborValue] = []
+  let mut kept = 0
+  for row in snap.logs {
+    if kept >= MOBILE_MAX_ACTIVITY_LOGS { break }
+    kept = kept + 1
+    let rec_val = core::item_activity_value(row.record)?
+    log_vals.push(.Array([
+      .Text(row.id),
+      .Text(row.item_id),
+      .Text(row.actor),
+      .Text(row.action),
+      .Text(row.when_label),
+      rec_val,
+    ]))
+  }
+  let prefs_val : cbor::CborValue = .Array([
+    .Text(appearance_to_wire(snap.prefs.appearance)),
+    .Bool(snap.prefs.biometric_unlock),
+    .Unsigned(snap.prefs.auto_lock_minutes as UInt64),
+  ])
+  let root : cbor::CborValue = .Array([
+    .Unsigned(MOBILE_SNAPSHOT_VERSION),
+    .Array(entry_vals),
+    grants_val,
+    .Array(log_vals),
+    prefs_val,
+  ])
+  match core::local_wire_encode(root) {
+    Ok(bytes) => Ok(bytes)
+    Err(_) => Err("无法编码本地保险库快照")
+  }
+}
+
+///| Decode a `MobileSnapshot` from deterministic CBOR, validating preferences via `droppass_vault_service`.
+pub fn decode_snapshot_cbor(bytes : Bytes) -> Result[MobileSnapshot, String] {
+  let root = match core::local_wire_decode(bytes) {
+    Ok(.Array(parts)) if parts.length() == 5 => parts
+    _ => return Err("本地保险库快照格式无效")
+  }
+  match root[0] {
+    .Unsigned(v) if v == MOBILE_SNAPSHOT_VERSION => ()
+    _ => return Err("不支持的快照版本")
+  }
+  let entries : Array[core::SecretEntry] = []
+  let raw_entries = match root[1] { .Array(list) => list; _ => return Err("条目数据无效") }
+  for item in raw_entries {
+    match core::entry_from_value(item) {
+      Ok(entry) => entries.push(entry)
+      Err(_) => return Err("条目解码失败")
+    }
+  }
+  let grants = match core::authorization_records_from_value(root[2]) {
+    Ok(list) => list
+    Err(_) => return Err("授权记录解码失败")
+  }
+  let logs : Array[AccessLogRow] = []
+  let raw_logs = match root[3] { .Array(list) => list; _ => return Err("访问记录无效") }
+  for item in raw_logs {
+    if logs.length() >= MOBILE_MAX_ACTIVITY_LOGS { break }
+    match item {
+      .Array(parts) if parts.length() == 6 => {
+        match (parts[0], parts[1], parts[2], parts[3], parts[4]) {
+          (.Text(id), .Text(item_id), .Text(actor), .Text(action), .Text(when_label)) => {
+            let record = core::item_activity_from_value(parts[5])?
+            logs.push(AccessLogRow::{ id, item_id, actor, action, when_label, record })
+          }
+          _ => return Err("访问记录字段无效")
+        }
+      }
+      _ => return Err("访问记录条目无效")
+    }
+  }
+  let prefs = match root[4] {
+    .Array(parts) if parts.length() == 3 => {
+      match (parts[0], parts[1], parts[2]) {
+        (.Text(app), .Bool(bio), .Unsigned(auto_lock)) => {
+          let mins = auto_lock as Int
+          if (mins as UInt64) != auto_lock { return Err("自动锁定时间无效") }
+          vault_service::validate_preferences(app, vault_service::DEFAULT_TIMEOUT_MINUTES, mins)?
+          MobilePreferences::{
+            appearance: appearance_from_wire(app),
+            biometric_unlock: bio,
+            auto_lock_minutes: mins,
+          }
+        }
+        _ => return Err("偏好设置无效")
+      }
+    }
+    _ => return Err("偏好设置格式无效")
+  }
+  Ok(MobileSnapshot::{ entries, grants, logs, prefs })
+}
+
+///| Encrypt deterministic CBOR snapshot bytes with AES-256-GCM + AAD via `droppass_core::seal_record`.
+pub fn seal_snapshot_bytes(
+  keys : core::VaultKeys,
+  vault_id : String,
+  nonce : Bytes,
+  plain_cbor : Bytes,
+) -> Result[ImmBytes, String] {
+  let envelope = match core::seal_record(keys, vault_id, .Metadata, "mobile-snapshot", "v1", nonce, plain_cbor) {
+    Ok(env) => env
+    Err(_) => return Err("加密本地快照失败")
+  }
+  match core::local_wire_encode(core::envelope_value(envelope)) {
+    Ok(bytes) => Ok(bytes.to_imm())
+    Err(_) => Err("编码加密信封失败")
+  }
+}
+
+///| Decrypt an encrypted snapshot envelope via `droppass_core::open_record`.
+pub fn open_snapshot_bytes(
+  keys : core::VaultKeys,
+  vault_id : String,
+  sealed : ImmBytes,
+) -> Result[Bytes, String] {
+  let value = match core::local_wire_decode(sealed.to_bytes()) {
+    Ok(v) => v
+    Err(_) => return Err("无法解析加密快照")
+  }
+  let envelope = match core::envelope_from_value(value) {
+    Ok(env) => env
+    Err(_) => return Err("加密信封格式无效")
+  }
+  match core::open_record(keys, vault_id, .Metadata, "mobile-snapshot", "v1", envelope) {
+    Ok(plain) => Ok(plain)
+    Err(_) => Err("快照校验失败")
+  }
+}
+
+///| Nonce helper for deterministic in-memory tests/previews (monotonic counter, never reused).
+pub struct CounterNonce {
+  mut seq : UInt64
+}
+
+pub fn CounterNonce::new() -> CounterNonce {
+  CounterNonce::{ seq: 1UL }
+}
+
+pub fn CounterNonce::next(self : CounterNonce) -> Bytes {
+  let out = Bytes::new(core::RECORD_NONCE_BYTES)
+  let mut v = self.seq
+  self.seq = self.seq + 1UL
+  for i in 0 ..< 8 {
+    out[i] = (v & 255UL).to_int().to_byte()
+    v = v >> 8
+  }
+  out
+}
+
+///| Single shared Worker command processor used by BOTH memory and file Workers.
+///| Guarantees identical `Loaded` / `Persisted` / `Lock` / `Unlock` protocol semantics.
+fn handle_worker_command(
+  cmd : MobileCommand,
+  vault_id : String,
+  active_keys : signals::Ref[Option[core::VaultKeys]],
+  read_sealed : () -> Result[Option[ImmBytes], String],
+  write_sealed : (ImmBytes) -> Result[Unit, String],
+  next_nonce : () -> Result[Bytes, String],
+  next_entropy : () -> String,
+  emit : (MobileEvent) -> Unit,
+) -> Unit {
+  match cmd {
+    .Load(key_bundle) | .Unlock(key_bundle) => {
+      let raw = key_bundle.to_bytes()
+      let imported = core::import_vault_keys(raw)
+      core::zero_bytes(raw)
+      let keys = match imported {
+        Ok(k) => k
+        Err(_) => {
+          active_keys.v = None
+          emit(.Loaded(Err("无法读取设备密钥"), next_entropy()))
+          return
+        }
+      }
+      active_keys.v = Some(keys)
+      match read_sealed() {
+        Ok(Some(sealed)) => match open_snapshot_bytes(keys, vault_id, sealed) {
+          Ok(plain) => emit(.Loaded(Ok(Some(plain.to_imm())), next_entropy()))
+          Err(err) => emit(.Loaded(Err(err), next_entropy()))
+        }
+        Ok(None) => emit(.Loaded(Ok(None), next_entropy()))
+        Err(err) => emit(.Loaded(Err(err), next_entropy()))
+      }
+    }
+    .Lock => {
+      active_keys.v = None
+      emit(.Locked)
+    }
+    .PersistSnapshot(seq, plain) => {
+      guard active_keys.v is Some(keys) else {
+        emit(.Persisted(seq, Err("保险库已锁定")))
+        return
+      }
+      let nonce = match next_nonce() {
+        Ok(b) => b
+        Err(err) => {
+          emit(.Persisted(seq, Err(err)))
+          return
+        }
+      }
+      match seal_snapshot_bytes(keys, vault_id, nonce, plain.to_bytes()) {
+        Ok(sealed) => match write_sealed(sealed) {
+          Ok(_) => emit(.Persisted(seq, Ok(())))
+          Err(err) => emit(.Persisted(seq, Err(err)))
+        }
+        Err(err) => emit(.Persisted(seq, Err(err)))
+      }
+    }
+    .RefreshNow(now_sec) => emit(.Tick(now_sec))
+  }
+}
+
+///| In-memory persistence worker using `ui::Worker::inline()` (for `ui::Tester` and `film`).
+///| Runs the EXACT same `handle_worker_command`, AES-256-GCM envelope sealing/opening, and lock rules!
+pub fn inline_memory_worker(
+  vault_id : String,
+  saved_box : signals::Ref[Option[ImmBytes]],
+  save_count : signals::Ref[Int],
+  fail_writes~ : signals::Ref[Bool] = signals::ref_new(false),
+) -> ui::Worker[MobileCommand, MobileEvent] {
+  let nonces = CounterNonce::new()
+  let entropy_seq = signals::ref_new(1)
+  let active_keys : signals::Ref[Option[core::VaultKeys]] = signals::ref_new(None)
+  ui::Worker::inline(fn(cmd : MobileCommand, emit : (MobileEvent) -> Unit) -> Unit {
+    handle_worker_command(
+      cmd,
+      vault_id,
+      active_keys,
+      fn() { Ok(saved_box.v) },
+      fn(sealed : ImmBytes) {
+        if fail_writes.v { return Err("write failed") }
+        saved_box.v = Some(sealed)
+        save_count.v = save_count.v + 1
+        Ok(())
+      },
+      fn() { Ok(nonces.next()) },
+      fn() {
+        let n = entropy_seq.v
+        entropy_seq.v = n + 1
+        "mem\{n}"
+      },
+      emit,
+    )
+  })
+}
+
+///| File-backed persistence loop executed exclusively on a background thread via `ui::Worker::pair()`.
+///| Holds active keys only while unlocked; `.Lock` drops the Worker's active key reference immediately.
+pub fn spawn_file_worker(
+  world : World,
+  tasks : Scope,
+  path : String,
+  vault_id : String,
+) -> ui::Worker[MobileCommand, MobileEvent] {
+  let (worker, ctx) : (ui::Worker[MobileCommand, MobileEvent], ui::WorkerCtx[MobileCommand, MobileEvent]) = ui::Worker::pair()
+  spawn(tasks, fn() -> Unit {
+    let active_keys : signals::Ref[Option[core::VaultKeys]] = signals::ref_new(None)
+    ctx.run_loop(fn(cmd : MobileCommand, emit : (MobileEvent) -> Unit) -> Unit {
+      handle_worker_command(
+        cmd,
+        vault_id,
+        active_keys,
+        fn() {
+          match fs::read_file(world, path) {
+            Ok(bytes) => Ok(Some(bytes.to_imm()))
+            Err(err) if err.kind is .NotFound => Ok(None)
+            Err(err) => Err(err.message)
+          }
+        },
+        fn(sealed : ImmBytes) {
+          match fs::write_atomic(world, path, sealed.to_bytes()) {
+            Ok(_) => Ok(())
+            Err(err) => Err(err.message)
+          }
+        },
+        fn() {
+          match rand::random_bytes(world, core::RECORD_NONCE_BYTES) {
+            Ok(b) => Ok(b)
+            Err(_) => Err("无法生成加密随机数")
+          }
+        },
+        fn() {
+          match rand::random_hex(world, 16) {
+            Ok(hex) => hex
+            Err(_) => ""
+          }
+        },
+        emit,
+      )
+    })
+  })
+  worker
+}

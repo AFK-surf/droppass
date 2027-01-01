@@ -1,0 +1,178 @@
+///| `审批` Tab (minimal 2-block structure):
+///| - `待审批` cards (hidden when empty; in-place `允许` / outlined `拒绝`, or tap header to open Approval Sheet)
+///| - `已授权` list (merges timed and always-allowed grants; trailing shows `剩余 X 分钟` / `始终允许` + text `撤销`)
+///| - Floating 3-tab TabBar (`审批` badge shown strictly when pending > 0)
+
+import "invar_icons"
+import "mobile_tokens"
+import "mobile_ui"
+import "view"
+
+///| Build the `审批` tab's scrollable content and large-title NavBar inside `tab_root`.
+pub fn approvals_tab_content(tab_root : view::View, state : MobileState) -> Unit {
+  let sc = view::Scroll::list()
+  let top = fn(col : view::View) -> Double { mobile_ui::nav_bar_room(col, mode=mobile_ui::TitleMode::Large) }
+  let foot = fn(col : view::View) -> Double { mobile_tokens::page_foot_of(col) + mobile_tokens::sp_24 }
+
+  let _ = mobile_ui::ScrollColumn(tab_root, scroll=sc, top~, foot~, children=fn(col : view::View) -> Unit {
+    let key_fn = fn() -> String {
+      let now = state.now_sec.get()
+      let mut s = now.to_string() + "|p:"
+      for p in state.pending.get() { s = s + p.id + "," }
+      s = s + "|g:"
+      for g in state.grants.get() { s = s + g.id + "," }
+      s
+    }
+
+    let _ = col.box(fn(slot : view::View) -> Unit {
+      slot.switch_by(key_fn, fn(wrap : view::View, _k : String) -> Unit {
+        let now = state.now_sec.untracked()
+        let pending_list = state.pending.untracked()
+        let grants = state.grants.untracked()
+
+        // 1. Pending requests section (hidden when empty so `已授权` rises cleanly)
+        if pending_list.length() > 0 {
+          let pending_count = pending_list.length().to_string()
+          let _ = mobile_ui::SectionHeader(
+            wrap,
+            title=fn() { "待审批" },
+            style=mobile_ui::SectionStyle::Inset,
+            action=mobile_ui::SectionAction::Counter(fn() { pending_count }),
+          )
+          for req in pending_list {
+            let req_copy = req
+            let req_id = req.id
+            let _ = mobile_ui::Surface(
+              wrap,
+              kind=mobile_ui::SurfaceKind::Well,
+              radius=mobile_ui::SurfaceRadius::R(mobile_tokens::r_l),
+              clips=true,
+              children=fn(card : view::View) -> Unit {
+                let _ = card.box(fn(inner : view::View) -> Unit {
+                  let _ = inner
+                  .padding(view::Live::Is((mobile_tokens::sp_16, mobile_tokens::sp_16, mobile_tokens::sp_16, mobile_tokens::sp_16)))
+                  .gap(view::Live::Is(mobile_tokens::sp_12))
+                  // Tappable card header opens full Approval Sheet
+                  let hdr_btn = inner.box(fn(hr : view::View) -> Unit {
+                    let _ = hr
+                    .row(view::Live::Is(true))
+                    .gap(view::Live::Is(mobile_tokens::sp_12))
+                    .lines_up(view::Live::Is(Some(view::Along::Start)))
+                    .min_height(view::Live::Is(Some(48.0)))
+                    .says(view::Live::Is(Some(view::said(view::Role::Button, label="查看授权请求"))))
+                    .on_press(fn() { state.open_approval_sheet(req_copy) })
+                    let _ = card_logo_tile(hr, req.item_brand, invar_icons::key(), size=40.0, glyph_size=22.0)
+                    let _ = hr.box(fn(meta : view::View) -> Unit {
+                      let _ = mobile_ui::gives_way(meta).gap(view::Live::Is(mobile_tokens::sp_2))
+                      let _ = mobile_ui::Label(meta, text=fn() { req.item_name }, style=mobile_tokens::TextStyle::Headline, lines=mobile_ui::Lines::One)
+                      let _ = mobile_ui::Label(meta, text=fn() { req.requester_name + " " + req.requester_detail }, style=mobile_tokens::TextStyle::Subheadline, ink=mobile_ui::Ink::Secondary, lines=mobile_ui::Lines::One)
+                      let _ = mobile_ui::Label(meta, text=fn() { req.device_name + "（" + req.default_minutes.to_string() + " 分钟代签）" }, style=mobile_tokens::TextStyle::Footnote, ink=mobile_ui::Ink::Secondary, lines=mobile_ui::Lines::One)
+                    })
+                    let _ = mobile_ui::Label(hr, text=fn() { req.when_label }, style=mobile_tokens::TextStyle::Footnote, ink=mobile_ui::Ink::Secondary, tabular=true, lines=mobile_ui::Lines::Clip)
+                  })
+                  let _ = hdr_btn
+
+                  // Equal-width inline actions (`允许` / outlined `拒绝`)
+                  let _ = inner.box(fn(btns : view::View) -> Unit {
+                    let _ = btns.row(view::Live::Is(true)).gap(view::Live::Is(mobile_tokens::sp_8))
+                    let _ = btns.box(fn(b1 : view::View) -> Unit {
+                      let _ = mobile_ui::gives_way(b1)
+                      let _ = mobile_ui::Button(
+                        b1,
+                        label=fn() { "允许" },
+                        on_press=fn() { let _ = state.approve_request(req_id, 1) },
+                        kind=mobile_ui::ButtonKind::Ink,
+                        size=mobile_ui::ButtonSize::M,
+                        icon=invar_icons::scan(),
+                        fill=true,
+                      )
+                    })
+                    let _ = btns.box(fn(b2 : view::View) -> Unit {
+                      let _ = mobile_ui::gives_way(b2)
+                      let _ = dp_outline_button(
+                        b2,
+                        label=fn() { "拒绝" },
+                        on_press=fn() { let _ = state.deny_request(req_id) },
+                        size=mobile_ui::ButtonSize::M,
+                        fill=true,
+                      )
+                    })
+                  })
+                })
+              },
+            ).margin(view::Live::By(fn() {
+              let x = mobile_tokens::group_x(col.window_w())
+              (x, 0.0, x, 0.0)
+            }))
+            let _ = mobile_ui::Spacer(wrap, h=fn() { mobile_tokens::sp_8 })
+          }
+        }
+
+        // 2. Unified `已授权` list (timed & always-allowed grants together, right label + text `撤销`)
+        let _ = mobile_ui::SectionHeader(wrap, title=fn() { "已授权" }, style=mobile_ui::SectionStyle::Inset)
+        let active_grants = {
+          let out = []
+          for gr in grants {
+            let live = match gr.grant.expires_at { Some(dl) => now < dl; None => true }
+            if live { out.push(gr) }
+          }
+          out
+        }
+        if active_grants.length() == 0 {
+          let _ = mobile_ui::PageInset(wrap, side=mobile_ui::InsetSide::WellInset, children=fn(i : view::View) -> Unit {
+            let _ = mobile_ui::InlineEmpty(i, text=fn() { "当前没有生效中的授权" })
+          })
+        } else {
+          let _ = mobile_ui::WellGroup(wrap, label=fn() { "已授权" }, children=fn(g : view::View) -> Unit {
+            for gr in active_grants {
+              let gid = gr.id
+              let gname = gr.name
+              let gitem = gr.item_name
+              let gterm = grant_remaining_label(gr, now)
+              match grant_plugin_logo(gr) {
+                Some(pl) => {
+                  let _ = mobile_ui::ListRow(
+                    g,
+                    title=fn() { gname },
+                    subtitle=fn() { gitem },
+                    density=mobile_ui::RowDensity::Well,
+                    leading=fn(l : view::View) -> Unit {
+                      let _ = well_logo_lead(l, pl, size=22.0)
+                    },
+                    trailing=fn(e : view::View) -> Unit {
+                      let _ = e.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(mobile_tokens::sp_8))
+                      let _ = mobile_ui::Label(e, text=fn() { gterm }, style=mobile_tokens::TextStyle::Footnote, ink=mobile_ui::Ink::Secondary, tabular=true, lines=mobile_ui::Lines::Clip)
+                      let _ = text_danger_button(e, label="撤销", on_press=fn() { state.revoke_grant(gid) }, said_by=fn() { "撤销 " + gname + " " + gitem })
+                    },
+                  )
+                }
+                None => {
+                  let _ = mobile_ui::ListRow(
+                    g,
+                    title=fn() { gname },
+                    subtitle=fn() { gitem },
+                    icon=grant_icon(gr),
+                    density=mobile_ui::RowDensity::Well,
+                    trailing=fn(e : view::View) -> Unit {
+                      let _ = e.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(mobile_tokens::sp_8))
+                      let _ = mobile_ui::Label(e, text=fn() { gterm }, style=mobile_tokens::TextStyle::Footnote, ink=mobile_ui::Ink::Secondary, tabular=true, lines=mobile_ui::Lines::Clip)
+                      let _ = text_danger_button(e, label="撤销", on_press=fn() { state.revoke_grant(gid) }, said_by=fn() { "撤销 " + gname + " " + gitem })
+                    },
+                  )
+                }
+              }
+            }
+          })
+        }
+      })
+    })
+  })
+
+  let _ = mobile_ui::NavBar(
+    tab_root,
+    title=fn() { "审批" },
+    mode=mobile_ui::TitleMode::Large,
+    scrolled=fn() { sc.drawn_now() },
+    scroll=fn() { Some(sc) },
+  )
+}

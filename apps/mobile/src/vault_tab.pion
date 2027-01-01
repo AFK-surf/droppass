@@ -1,0 +1,151 @@
+///| `密钥` Tab: native `NavStack` wrapping the Vault list and pushed `ItemDetail`.
+///| - Borderless soft-filled `SearchField` well with live filtering
+///| - Full-track `全部 / 个人 / 团队` segmented switcher with bordered selected pill
+///| - Full-width hairline native list (official `invar_logos` + name + single-line subtitle,
+///|   `x=72pt` aligned rules, zero count noise, no bullet masks)
+///| - Single floating `+` button opening the Create Item bottom sheet
+
+import "invar_icons"
+import "mobile_tokens"
+import "mobile_ui"
+import "signals"
+import "view"
+
+///| Wrap the Vault list and pushed ItemDetail inside a native `mobile_ui::NavStack`.
+pub fn vault_tab_stack(tab_root : view::View, state : MobileState) -> Unit {
+  let _ = mobile_ui::NavStack(
+    tab_root,
+    nav=state.vault_nav,
+    root=fn(page : view::View) -> Unit {
+      let _ = mobile_ui::screen(page)
+      vault_list_content(page, state)
+    },
+    page=fn(page : view::View, route : VaultRoute) -> Unit {
+      match route {
+        .List => vault_list_content(page, state)
+        .Detail(item_id) => item_detail_page(page, state, item_id)
+      }
+    },
+  )
+}
+
+///| Build the scrollable `密钥` list page and large-title NavBar inside `tab_root`.
+pub fn vault_list_content(tab_root : view::View, state : MobileState) -> Unit {
+  let sc = view::Scroll::list()
+  let top = fn(col : view::View) -> Double { mobile_ui::nav_bar_room(col, mode=mobile_ui::TitleMode::Large) }
+  let foot = fn(col : view::View) -> Double { mobile_tokens::page_foot_of(col) + mobile_tokens::sp_24 }
+
+  let _ = mobile_ui::ScrollColumn(tab_root, scroll=sc, top~, foot~, children=fn(col : view::View) -> Unit {
+    // Borderless soft-filled search well
+    let _ = mobile_ui::PageInset(col, side=mobile_ui::InsetSide::Chrome, children=fn(s : view::View) -> Unit {
+      let _ = mobile_ui::SearchField(
+        s,
+        field=state.search_field,
+        placeholder=fn() { "搜索密钥或服务" },
+        label=fn() { "搜索密钥" },
+        on_cancel=fn() {
+          state.search_field.set("")
+          state.search_query.set("")
+        },
+      )
+    })
+    let _ = mobile_ui::Spacer(col, h=fn() { mobile_tokens::sp_12 })
+
+    // `全部 / 个人 / 团队` full-track segmented switcher
+    let _ = mobile_ui::PageInset(col, side=mobile_ui::InsetSide::Chrome, children=fn(seg : view::View) -> Unit {
+      let _ = dp_segmented(
+        seg,
+        labels=fn() { ["全部", "个人", "团队"] },
+        selected=fn() { state.scope_idx.get() },
+        on_select=fn(i) { state.scope_idx.set(i) },
+        label=fn() { "筛选范围" },
+        compact=true,
+      )
+    })
+    let _ = mobile_ui::Spacer(col, h=fn() { mobile_tokens::sp_12 })
+
+    // Reactive filtered list (tracks entries, scope, and live search text)
+    let _ = col.box(fn(list_slot : view::View) -> Unit {
+      let key_fn = fn() -> String {
+        let q = state.search_field.text()
+        let sc_i = state.scope_idx.get()
+        let es = filter_entries(state.entries.get(), match sc_i { 1 => .Personal; 2 => .Team; _ => .All }, q)
+        let mut sig = "\{sc_i}|\{q}|"
+        for e in es {
+          sig = sig + e.id + ":" + e.name + ":" + entry_subtitle(e) + ";"
+        }
+        sig
+      }
+      list_slot.switch_by(key_fn, fn(list : view::View, _key : String) -> Unit {
+        let (q, owner_scope, entries) = signals::untracked(fn() {
+          let q = state.search_field.text()
+          let owner_scope = state.current_scope()
+          let entries = filter_entries(state.entries.get(), owner_scope, q)
+          (q, owner_scope, entries)
+        })
+        let _ = owner_scope
+        if entries.length() == 0 {
+          let _ = mobile_ui::Spacer(list, h=fn() { mobile_tokens::sp_24 })
+          let _ = mobile_ui::EmptyState(
+            list,
+            icon=invar_icons::search(),
+            title=fn() { if q.trim() != "" { "未找到匹配密钥" } else { "暂无密钥" } },
+            message=fn() {
+              if q.trim() != "" { "换个服务名或切换筛选范围试试" } else { "点击右上角添加你的第一条密钥" }
+            },
+            action=if q.trim() != "" {
+              (fn() { "清除搜索" }, fn() {
+                state.search_field.set("")
+                state.search_query.set("")
+              })
+            } else {
+              (fn() { "新建密钥" }, fn() { state.open_create_sheet() })
+            },
+          )
+          return
+        }
+        for i, entry in entries {
+          if i > 0 {
+            vault_hairline(list)
+          }
+          let id = entry.id
+          let name = entry.name
+          let subtitle = entry_subtitle(entry)
+          let brand = entry_brand(entry)
+          let fallback = entry_kind_icon(entry_kind(entry))
+          let _ = mobile_ui::ListRow(
+            list,
+            title=fn() { name },
+            subtitle=fn() { subtitle },
+            lead_centred=true,
+            leading=fn(l : view::View) -> Unit {
+              let _ = entry_logo_tile(l, brand, fallback, size=40.0, glyph_size=22.0)
+            },
+            trailing=fn(r : view::View) -> Unit {
+              let _ = mobile_ui::Glyph(r, name=invar_icons::chevron_right(), size=mobile_tokens::g_16, ink=mobile_ui::Ink::Tertiary, weight=.Semibold)
+            },
+            on_press=fn() { state.open_item(id) },
+          )
+        }
+      })
+    })
+  })
+
+  // Large title NavBar with single floating `+` action button
+  let _ = mobile_ui::NavBar(
+    tab_root,
+    title=fn() { "密钥" },
+    mode=mobile_ui::TitleMode::Large,
+    scrolled=fn() { sc.drawn_now() },
+    scroll=fn() { Some(sc) },
+    trailing=fn(t : view::View) -> Unit {
+      let _ = mobile_ui::IconButton(
+        t,
+        icon=invar_icons::plus(),
+        label=fn() { "添加密钥" },
+        on_press=fn() { state.open_create_sheet() },
+        kind=mobile_ui::IconButtonKind::Floating,
+      )
+    },
+  )
+}

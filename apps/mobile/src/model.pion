@@ -1,0 +1,647 @@
+///| DropPass Mobile domain layer built directly on `droppass_core`, `droppass_vault_service`, and `totp`.
+///| All vault items reuse `core::SecretEntry`, active grants reuse `core::AuthorizationRecord`,
+///| access audit events reuse `core::ItemActivityRecord`, and TOTP uses RFC 6238 via `totp`.
+///| Sample fixture uses strictly fictional names, emails (`lin@example.com`), and test secrets.
+
+import "droppass_core" as core
+import "droppass_vault_service" as vault_service
+import "invar_icons"
+import "invar_logos"
+import "totp"
+
+pub let MOBILE_APP_VERSION : String = "0.1.0"
+pub let MOBILE_VAULT_ID : String = "dp-mobile-local"
+pub let MOBILE_SYNC_STATUS_LABEL : String = "仅本机"
+pub let MOBILE_DEFAULT_NOW_SEC : Int64 = 1798825207L
+pub let MOBILE_MAX_ACTIVITY_LOGS : Int = 200
+pub let MOBILE_MAX_PENDING_APPROVALS : Int = 32
+
+///| Scope filter used on the `密钥` tab.
+#derive(Eq)
+pub enum VaultScope {
+  All
+  Personal
+  Team
+}
+
+///| Item template choices in the `+` Create / Edit bottom sheet.
+#derive(Eq)
+pub enum ItemKind {
+  ApiKey
+  Login
+  Totp
+  Note
+}
+
+pub fn item_kind_label(kind : ItemKind) -> String {
+  match kind {
+    .ApiKey => "API Key"
+    .Login => "登录"
+    .Totp => "验证码"
+    .Note => "笔记"
+  }
+}
+
+pub fn item_kind_index(kind : ItemKind) -> Int {
+  match kind {
+    .ApiKey => 0
+    .Login => 1
+    .Totp => 2
+    .Note => 3
+  }
+}
+
+pub fn item_kind_from_index(idx : Int) -> ItemKind {
+  match idx {
+    0 => .ApiKey
+    1 => .Login
+    2 => .Totp
+    _ => .Note
+  }
+}
+
+pub fn item_kind_tag(kind : ItemKind) -> String {
+  match kind {
+    .ApiKey => "kind:api_key"
+    .Login => "kind:login"
+    .Totp => "kind:totp"
+    .Note => "kind:note"
+  }
+}
+
+pub fn scope_tag(owner_scope : VaultScope) -> String {
+  match owner_scope {
+    .Team => "scope:team"
+    _ => "scope:personal"
+  }
+}
+
+pub fn scope_label(owner_scope : VaultScope) -> String {
+  match owner_scope {
+    .All => "全部"
+    .Personal => "个人"
+    .Team => "团队"
+  }
+}
+
+pub fn entry_scope(entry : core::SecretEntry) -> VaultScope {
+  if entry.tags.contains("scope:team") { .Team } else { .Personal }
+}
+
+pub fn entry_kind(entry : core::SecretEntry) -> ItemKind {
+  if entry.tags.contains("kind:login") { .Login }
+  else if entry.tags.contains("kind:totp") { .Totp }
+  else if entry.tags.contains("kind:note") { .Note }
+  else { .ApiKey }
+}
+
+pub fn entry_brand(entry : core::SecretEntry) -> String {
+  for tag in entry.tags {
+    if tag.starts_with("brand:") {
+      return tag.slice(6, tag.length())
+    }
+  }
+  infer_brand_from_text(entry.name, entry.url)
+}
+
+pub fn entry_subtitle(entry : core::SecretEntry) -> String {
+  for field in entry.fields {
+    if field.key == "subtitle" {
+      if field.value is .Inline(text) && text != "" { return text }
+    }
+  }
+  for field in entry.fields {
+    if field.key == "email" || field.key == "username" {
+      if field.value is .Inline(text) && text != "" { return text }
+    }
+  }
+  if entry_scope(entry) == .Team { "AFK 研发" }
+  else {
+    match entry_kind(entry) {
+      .ApiKey => "个人 API Key"
+      .Login => "个人登录"
+      .Totp => "动态验证码"
+      .Note => "安全笔记"
+    }
+  }
+}
+
+pub fn entry_field_value(entry : core::SecretEntry, key : String) -> String {
+  for field in entry.fields {
+    if field.key == key {
+      if field.value is .Inline(text) { return text }
+    }
+  }
+  ""
+}
+
+pub fn entry_has_totp(entry : core::SecretEntry) -> Bool {
+  entry_field_value(entry, "totp").trim() != ""
+}
+
+///| Last 4 non-space characters for safe secret preview without bullet masks.
+pub fn secret_suffix_preview(value : String) -> String {
+  let clean = value.trim()
+  if clean == "" { return "未设置" }
+  let n = clean.length()
+  if n <= 4 { "已保存" } else { "尾号 " + clean.slice(n - 4, n) }
+}
+
+///| Map a brand key / service name / URL to an official `invar_logos` mark.
+pub fn brand_logo(brand : String) -> Option[invar_logos::Logo] {
+  match ascii_lower(brand.trim()) {
+    "stripe" => Some(invar_logos::stripe_logo())
+    "openai" => Some(invar_logos::openai_logo())
+    "github" => Some(invar_logos::github_logo())
+    "cloudflare" => Some(invar_logos::cloudflare_logo())
+    "aws" => Some(invar_logos::aws_logo())
+    "linear" => Some(invar_logos::linear_logo())
+    "vercel" => Some(invar_logos::vercel_logo())
+    "anthropic" => Some(invar_logos::anthropic_logo())
+    "slack" => Some(invar_logos::slack_logo())
+    "google" => Some(invar_logos::google_logo())
+    "notion" => Some(invar_logos::notion_logo())
+    "sentry" => Some(invar_logos::sentry_logo())
+    "figma" => Some(invar_logos::figma_logo())
+    _ => None
+  }
+}
+
+pub fn infer_brand_from_text(name : String, url : String) -> String {
+  let hay = ascii_lower(name + " " + url)
+  if hay.contains("stripe") { "stripe" }
+  else if hay.contains("openai") { "openai" }
+  else if hay.contains("github") { "github" }
+  else if hay.contains("cloudflare") { "cloudflare" }
+  else if hay.contains("aws") || hay.contains("amazon") { "aws" }
+  else if hay.contains("linear") { "linear" }
+  else if hay.contains("vercel") { "vercel" }
+  else if hay.contains("anthropic") || hay.contains("claude") { "anthropic" }
+  else if hay.contains("slack") { "slack" }
+  else if hay.contains("google") { "google" }
+  else if hay.contains("notion") { "notion" }
+  else if hay.contains("sentry") { "sentry" }
+  else if hay.contains("figma") { "figma" }
+  else { "" }
+}
+
+pub fn entry_kind_icon(kind : ItemKind) -> invar_icons::Icon {
+  match kind {
+    .ApiKey => invar_icons::key()
+    .Login => invar_icons::lock()
+    .Totp => invar_icons::clock()
+    .Note => invar_icons::file_text()
+  }
+}
+
+pub fn ascii_lower(value : String) -> String {
+  let bytes = value.to_bytes()
+  for i in 0 ..< bytes.length() {
+    let code = bytes[i].to_int()
+    if code >= 65 && code <= 90 { bytes[i] = (code + 32).to_byte() }
+  }
+  bytes.to_string()
+}
+
+///| Real RFC 6238 TOTP computation using official `totp` package.
+pub struct TotpCode {
+  pub raw_code : String
+  pub display_code : String
+  pub remaining_sec : Int
+  pub period_sec : Int
+  pub fraction : Double
+  pub expiring : Bool
+}
+
+pub fn validate_totp_input(raw : String) -> Result[Unit, String] {
+  let trimmed = raw.trim()
+  if trimmed == "" { return Ok(()) }
+  if ascii_lower(trimmed).starts_with("otpauth://") {
+    match totp::parse_otpauth_uri(trimmed) {
+      Ok(auth) => match auth.otp_type {
+        totp::OtpType::Totp => Ok(())
+        totp::OtpType::Hotp => Err("仅支持基于时间的动态验证码（TOTP）")
+      }
+      Err(_) => Err("动态验证码 URI 格式无效")
+    }
+  } else {
+    match totp::decode_base32_secret(trimmed) {
+      Ok(_) => Ok(())
+      Err(_) => Err("动态验证码密钥须为有效的 Base32 字符串")
+    }
+  }
+}
+
+fn format_totp_digits(code : String) -> String {
+  let n = code.length()
+  if n == 6 { code.slice(0, 3) + " " + code.slice(3, 6) }
+  else if n == 7 { code.slice(0, 4) + " " + code.slice(4, 7) }
+  else if n == 8 { code.slice(0, 4) + " " + code.slice(4, 8) }
+  else { code }
+}
+
+pub fn compute_totp(raw : String, unix_sec : Int64) -> Option[TotpCode] {
+  let trimmed = raw.trim()
+  if trimmed == "" { return None }
+  let parsed = if ascii_lower(trimmed).starts_with("otpauth://") {
+    match totp::parse_otpauth_uri(trimmed) {
+      Ok(auth) => match auth.otp_type {
+        totp::OtpType::Totp => Some((auth.secret, auth.algorithm, auth.digits, auth.period))
+        totp::OtpType::Hotp => None
+      }
+      Err(_) => None
+    }
+  } else {
+    match totp::decode_base32_secret(trimmed) {
+      Ok(secret) => Some((secret, totp::Algorithm::Sha1, 6, 30))
+      Err(_) => None
+    }
+  }
+  guard parsed is Some((secret, algo, digits, period)) else { return None }
+  if period <= 0 { return None }
+  match totp::totp(secret, unix_sec, period, digits, algo) {
+    Ok(code) => {
+      let p = period.to_int64()
+      let rem_in_window = ((unix_sec % p) + p) % p
+      let remaining = (p - rem_in_window).to_int()
+      let frac = remaining.to_double() / period.to_double()
+      Some(TotpCode::{
+        raw_code: code,
+        display_code: format_totp_digits(code),
+        remaining_sec: remaining,
+        period_sec: period,
+        fraction: frac,
+        expiring: remaining <= 5,
+      })
+    }
+    Err(_) => None
+  }
+}
+
+///| Pending push-to-approve authorization request backed by `vault_service::ApprovalPrincipal`.
+pub struct PendingApproval {
+  pub id : String
+  pub agent_fingerprint : String
+  pub requester_name : String
+  pub requester_detail : String
+  pub item_id : String
+  pub item_name : String
+  pub item_brand : String
+  pub usage_title : String
+  pub device_name : String
+  pub caller_label : String
+  pub when_label : String
+  pub fields : ImmArray[String]
+  pub default_minutes : Int
+  pub remote : Bool
+}
+
+pub fn approval_duration_minutes(idx : Int) -> Option[Int] {
+  match idx {
+    0 => None // 仅本次 (one-time)
+    1 => Some(15) // 15 分钟 (vault_service::supported_timeout)
+    _ => Some(0) // 始终允许 (persistent grant, expires_at = None)
+  }
+}
+
+pub fn approval_duration_label(minutes : Option[Int]) -> String {
+  match minutes {
+    None => "仅本次"
+    Some(5) => "5 分钟"
+    Some(15) => "15 分钟"
+    Some(60) => "1 小时"
+    Some(0) => "始终允许"
+    Some(m) => "\{m} 分钟"
+  }
+}
+
+pub fn grant_item_id(record : core::AuthorizationRecord) -> String {
+  match record.grant.grant_scope {
+    .Metadata(id) => id
+    .Blob(id, _) => id
+    .MetadataList => ""
+  }
+}
+
+pub fn grant_is_plugin(record : core::AuthorizationRecord) -> Bool {
+  record.grant.expires_at.is_none() || record.name.contains("插件")
+}
+
+pub fn grant_remaining_label(record : core::AuthorizationRecord, now_sec : Int64) -> String {
+  match record.grant.expires_at {
+    None => "始终允许"
+    Some(deadline) => {
+      let left_sec = deadline - now_sec
+      if left_sec <= 0L { "已过期" }
+      else {
+        let mins = (left_sec + 59L) / 60L
+        if mins >= 60L {
+          let hrs = mins / 60L
+          "剩余 \{hrs} 小时"
+        } else {
+          "剩余 \{mins} 分钟"
+        }
+      }
+    }
+  }
+}
+
+pub fn grant_icon(record : core::AuthorizationRecord) -> invar_icons::Icon {
+  let hay = ascii_lower(record.name + " " + record.caller)
+  if hay.contains("codex") || hay.contains("cli") || hay.contains("terminal") { invar_icons::terminal() }
+  else if grant_is_plugin(record) { invar_icons::plug() }
+  else { invar_icons::bot() }
+}
+
+pub fn grant_plugin_logo(record : core::AuthorizationRecord) -> Option[invar_logos::Logo] {
+  if grant_is_plugin(record) && ascii_lower(record.name).contains("github") {
+    Some(invar_logos::github_logo())
+  } else {
+    None
+  }
+}
+
+///| Structured access audit event wrapping `core::ItemActivityRecord` (ordered by `vault_service::order_activity`).
+pub struct AccessLogRow {
+  pub id : String
+  pub item_id : String
+  pub actor : String
+  pub action : String
+  pub when_label : String
+  pub record : core::ItemActivityRecord
+}
+
+#derive(Eq)
+pub enum AppearanceMode {
+  System
+  Light
+  Dark
+}
+
+pub fn appearance_to_wire(mode : AppearanceMode) -> String {
+  match mode {
+    .System => "system"
+    .Light => "light"
+    .Dark => "dark"
+  }
+}
+
+pub fn appearance_from_wire(raw : String) -> AppearanceMode {
+  match raw {
+    "light" => .Light
+    "dark" => .Dark
+    _ => .System
+  }
+}
+
+pub fn appearance_label(mode : AppearanceMode) -> String {
+  match mode {
+    .System => "跟随系统"
+    .Light => "浅色"
+    .Dark => "深色"
+  }
+}
+
+pub fn auto_lock_label(minutes : Int) -> String {
+  match minutes {
+    0 => "永不"
+    5 => "5 分钟"
+    15 => "15 分钟"
+    60 => "1 小时"
+    _ => "立即"
+  }
+}
+
+#derive(Eq)
+pub struct MobilePreferences {
+  pub appearance : AppearanceMode
+  pub biometric_unlock : Bool
+  pub auto_lock_minutes : Int
+}
+
+pub fn default_preferences() -> MobilePreferences {
+  MobilePreferences::{
+    appearance: .System,
+    biometric_unlock: true,
+    auto_lock_minutes: vault_service::DEFAULT_TIMEOUT_MINUTES,
+  }
+}
+
+///| Validate preferences using `droppass_vault_service::validate_preferences`.
+pub fn validate_mobile_preferences(prefs : MobilePreferences) -> Result[Unit, String] {
+  vault_service::validate_preferences(
+    appearance_to_wire(prefs.appearance),
+    vault_service::DEFAULT_TIMEOUT_MINUTES,
+    prefs.auto_lock_minutes,
+  )
+}
+
+///| Editable item draft produced by the `+` Create / Edit bottom sheet.
+pub struct ItemFormDraft {
+  pub id : Option[String]
+  pub name : String
+  pub kind : ItemKind
+  pub owner_scope : VaultScope
+  pub subtitle : String
+  pub url : String
+  pub secret_value : String
+  pub username : String
+  pub totp_secret : String
+  pub note : String
+}
+
+pub fn validate_item_draft(draft : ItemFormDraft) -> Result[Unit, String] {
+  if draft.name.trim() == "" {
+    return Err("请输入条目名称")
+  }
+  match draft.kind {
+    .ApiKey => {
+      if draft.secret_value.trim() == "" { return Err("请输入 API Key") }
+    }
+    .Login => {
+      if draft.username.trim() == "" { return Err("请输入账号或邮箱") }
+      if draft.secret_value.trim() == "" { return Err("请输入密码") }
+    }
+    .Totp => {
+      if draft.totp_secret.trim() == "" { return Err("请输入动态验证码密钥") }
+    }
+    .Note => {
+      if draft.note.trim() == "" { return Err("请输入笔记内容") }
+    }
+  }
+  validate_totp_input(draft.totp_secret)
+}
+
+///| Build a real `core::SecretEntry` from a validated `ItemFormDraft`, preserving `wire_tail` when editing.
+///| Only trims structural metadata (`name`, `subtitle`, `url`); preserves exact whitespace inside
+///| `username`, `secret_value`, `totp_secret`, and `note` so user-entered spacing/indentation is never lost.
+pub fn build_entry_from_draft(
+  draft : ItemFormDraft,
+  id : String,
+  now_sec : Int64,
+  previous : Option[core::SecretEntry],
+) -> core::SecretEntry {
+  let name_val = draft.name.trim()
+  let url_val = draft.url.trim()
+  let brand = infer_brand_from_text(name_val, url_val)
+  let tags : Array[String] = [scope_tag(draft.owner_scope), item_kind_tag(draft.kind)]
+  if brand != "" { tags.push("brand:" + brand) }
+  let fields : Array[core::Field] = []
+  let sub = draft.subtitle.trim()
+  if sub != "" {
+    fields.push(inline_field("subtitle", "副标题", "text", sub, sub))
+  }
+  if draft.username.trim() != "" {
+    fields.push(inline_field("email", "账号邮箱", "email", draft.username, draft.username))
+  }
+  if draft.secret_value.trim() != "" {
+    let (key, label, kind_str) = match draft.kind {
+      .Login => ("password", "密码", "password")
+      _ => ("api_key", "API Key", "api_key")
+    }
+    fields.push(inline_field(key, label, kind_str, draft.secret_value, secret_suffix_preview(draft.secret_value)))
+  }
+  let otp = draft.totp_secret.trim()
+  if otp != "" {
+    fields.push(inline_field("totp", "动态验证码", "totp", otp, "TOTP"))
+  }
+  if draft.note.trim() != "" {
+    fields.push(inline_field("note", "安全笔记", "note", draft.note, draft.note))
+  }
+  match previous {
+    Some(before) => {
+      let created = before.created_at
+      let updated = if now_sec < created { created } else { now_sec }
+      core::SecretEntry::{
+        wire_tail: before.wire_tail,
+        id: before.id,
+        name: name_val,
+        auth_method: before.auth_method,
+        fields,
+        url: url_val,
+        tags: tags.to_imm(),
+        favorite: before.favorite,
+        trashed: before.trashed,
+        created_at: created,
+        updated_at: updated,
+      }
+    }
+    None => core::SecretEntry::{
+      wire_tail: None,
+      id,
+      name: name_val,
+      auth_method: None,
+      fields,
+      url: url_val,
+      tags: tags.to_imm(),
+      favorite: false,
+      trashed: false,
+      created_at: now_sec,
+      updated_at: now_sec,
+    }
+  }
+}
+
+pub fn draft_from_entry(entry : core::SecretEntry) -> ItemFormDraft {
+  let kind = entry_kind(entry)
+  let secret = match kind {
+    .Login => entry_field_value(entry, "password")
+    _ => entry_field_value(entry, "api_key")
+  }
+  ItemFormDraft::{
+    id: Some(entry.id),
+    name: entry.name,
+    kind,
+    owner_scope: entry_scope(entry),
+    subtitle: entry_field_value(entry, "subtitle"),
+    url: entry.url,
+    secret_value: secret,
+    username: entry_field_value(entry, "email"),
+    totp_secret: entry_field_value(entry, "totp"),
+    note: entry_field_value(entry, "note"),
+  }
+}
+
+pub fn inline_field(key : String, label : String, kind : String, value : String, preview : String) -> core::Field {
+  core::Field::{
+    wire_tail: None,
+    key,
+    label,
+    kind,
+    value: .Inline(value),
+    preview,
+  }
+}
+
+///| Cap activity logs to `MOBILE_MAX_ACTIVITY_LOGS`, keeping newest entries first.
+pub fn cap_access_logs(logs : Array[AccessLogRow]) -> Array[AccessLogRow] {
+  if logs.length() <= MOBILE_MAX_ACTIVITY_LOGS { return logs }
+  let out : Array[AccessLogRow] = []
+  for i in 0 ..< MOBILE_MAX_ACTIVITY_LOGS {
+    out.push(logs[i])
+  }
+  out
+}
+
+///| Count active (non-expired) grants for a specific item id.
+pub fn active_grant_count_for(grants : Array[core::AuthorizationRecord], item_id : String, now_sec : Int64) -> Int {
+  let mut count = 0
+  for g in grants {
+    let live = match g.grant.expires_at {
+      Some(deadline) => now_sec < deadline
+      None => true
+    }
+    if live && grant_item_id(g) == item_id {
+      count = count + 1
+    }
+  }
+  count
+}
+
+///| Filter vault entries by scope pill + case-insensitive search query.
+pub fn filter_entries(entries : Array[core::SecretEntry], owner_scope : VaultScope, query : String) -> Array[core::SecretEntry] {
+  let q = ascii_lower(query.trim())
+  let out : Array[core::SecretEntry] = []
+  for entry in entries {
+    if entry.trashed { continue }
+    let match_scope = match owner_scope {
+      .All => true
+      .Personal => entry_scope(entry) == .Personal
+      .Team => entry_scope(entry) == .Team
+    }
+    if !match_scope { continue }
+    if q != "" {
+      let hay = ascii_lower(entry.name + " " + entry.url + " " + entry_subtitle(entry) + " " + entry_brand(entry))
+      if !hay.contains(q) { continue }
+    }
+    out.push(entry)
+  }
+  out
+}
+
+///| Order item access logs newest-first using `vault_service::order_activity`.
+pub fn logs_for_item(logs : Array[AccessLogRow], item_id : String, limit : Int) -> Array[AccessLogRow] {
+  let matching : Array[AccessLogRow] = []
+  let core_rows : Array[core::ItemActivityRecord] = []
+  for row in logs {
+    if row.item_id == item_id {
+      matching.push(row)
+      core_rows.push(row.record)
+    }
+  }
+  let ordered_core = vault_service::order_activity(core_rows)
+  let out : Array[AccessLogRow] = []
+  let used : Array[Bool] = []
+  for _ in 0 ..< matching.length() { used.push(false) }
+  for rec in ordered_core {
+    if out.length() >= limit { break }
+    for i in 0 ..< matching.length() {
+      if !used[i] && matching[i].record.time == rec.time && matching[i].record.action == rec.action {
+        used[i] = true
+        out.push(matching[i])
+        break
+      }
+    }
+  }
+  out
+}

@@ -1,0 +1,178 @@
+///| `我` Tab (minimal single-card settings aligned with desktop R10; zero fake Profile 4 placeholders):
+///| - Auto-lock policy picker sheet (`5 分钟 / 15 分钟 / 1 小时 / 永不`, validated via `vault_service`)
+///| - Appearance picker (`跟随系统 / 深色 / 浅色`)
+///| - Sync & share honest local status (`仅本机`)
+///| - Persisted biometric unlock preference toggle (`Face ID 解锁` / `生物识别解锁`)
+///| - Bottom `锁定` action + quiet version footer (`DropPass v0.1.0`)
+
+import "invar_icons"
+import "mobile_tokens"
+import "mobile_ui"
+import "view"
+
+///| Build the `我` tab's minimal scrollable settings and large-title NavBar inside `tab_root`.
+pub fn account_tab_content(tab_root : view::View, state : MobileState) -> Unit {
+  let sc = view::Scroll::list()
+  let top = fn(col : view::View) -> Double { mobile_ui::nav_bar_room(col, mode=mobile_ui::TitleMode::Large) }
+  let foot = fn(col : view::View) -> Double { mobile_tokens::page_foot_of(col) + mobile_tokens::sp_24 }
+
+  let _ = mobile_ui::ScrollColumn(tab_root, scroll=sc, top~, foot~, children=fn(col : view::View) -> Unit {
+    let _ = mobile_ui::Spacer(col, h=fn() { mobile_tokens::sp_8 })
+
+    // Single clean settings card: only real wired preferences and honest local vault status
+    let _ = mobile_ui::WellGroup(col, label=fn() { "设置" }, children=fn(g : view::View) -> Unit {
+      let _ = mobile_ui::MenuRow(
+        g,
+        title=fn() { "自动锁定" },
+        icon=invar_icons::clock(),
+        value=fn() { auto_lock_label(state.prefs.get().auto_lock_minutes) },
+        on_open=fn(_v) {
+          state.picker_kind.set(.AutoLock)
+          state.picker_sheet.open(detent=.Medium)
+        },
+        density=mobile_ui::RowDensity::Well,
+      )
+      let _ = mobile_ui::MenuRow(
+        g,
+        title=fn() { "外观" },
+        icon=invar_icons::sun(),
+        value=fn() { appearance_label(state.prefs.get().appearance) },
+        on_open=fn(_v) {
+          state.picker_kind.set(.Appearance)
+          state.picker_sheet.open(detent=.Medium)
+        },
+        density=mobile_ui::RowDensity::Well,
+      )
+      let _ = mobile_ui::ListRow(
+        g,
+        title=fn() { "同步与共享" },
+        icon=invar_icons::users(),
+        density=mobile_ui::RowDensity::Well,
+        trailing=fn(e : view::View) -> Unit {
+          let _ = mobile_ui::Label(
+            e,
+            text=fn() { MOBILE_SYNC_STATUS_LABEL },
+            style=mobile_tokens::TextStyle::Subheadline,
+            ink=mobile_ui::Ink::Secondary,
+            lines=mobile_ui::Lines::Clip,
+          )
+        },
+      )
+      let _ = mobile_ui::ToggleRow(
+        g,
+        title=fn() { state.biometric_setting_label() },
+        icon=invar_icons::scan(),
+        on=fn() { state.prefs.get().biometric_unlock },
+        on_change=fn(v) { state.set_biometric_unlock(v) },
+        density=mobile_ui::RowDensity::Well,
+      )
+    })
+
+    let _ = mobile_ui::Spacer(col, h=fn() { mobile_tokens::sp_16 })
+
+    // Bottom explicit `锁定` action (outlined button, unmistakable on light and dark canvas)
+    let _ = mobile_ui::PageInset(col, side=mobile_ui::InsetSide::Chrome, children=fn(ins : view::View) -> Unit {
+      let _ = dp_outline_button(
+        ins,
+        label=fn() { "锁定" },
+        on_press=fn() { state.lock_vault() },
+        icon=invar_icons::lock(),
+        size=mobile_ui::ButtonSize::M,
+        fill=true,
+      )
+    })
+
+    let _ = mobile_ui::SectionFooter(
+      col,
+      text=fn() { "DropPass v" + MOBILE_APP_VERSION },
+      style=mobile_ui::SectionStyle::Inset,
+    )
+  })
+
+  let _ = mobile_ui::NavBar(
+    tab_root,
+    title=fn() { "我" },
+    mode=mobile_ui::TitleMode::Large,
+    scrolled=fn() { sc.drawn_now() },
+    scroll=fn() { Some(sc) },
+  )
+}
+
+///| Native bottom picker sheet for Auto-Lock policy and Appearance mode (replaces Web `<select>`).
+pub fn account_picker_sheet(root : view::View, state : MobileState) -> Unit {
+  let _ = mobile_ui::Sheet(
+    root,
+    host=state.picker_sheet,
+    presence=state.sheet_presence,
+    detents=[mobile_ui::Detent::Medium],
+    fit=fn() { true },
+    scroll=false,
+    grabber=true,
+    head=fn(hd : view::View) -> Unit {
+      let _ = hd
+      .padding(view::Live::By(fn() {
+        let x = mobile_tokens::sheet_x(hd.window_w())
+        (x, mobile_tokens::sp_16, x, mobile_tokens::sp_8)
+      }))
+      .row(view::Live::Is(true))
+      .center()
+      let _ = mobile_ui::Label(
+        hd,
+        text=fn() { match state.picker_kind.get() { .AutoLock => "自动锁定"; .Appearance => "外观" } },
+        style=mobile_tokens::TextStyle::Headline,
+        centered=true,
+        lines=mobile_ui::Lines::One,
+      )
+    },
+    content=fn(body : view::View) -> Unit {
+      let _ = body.box(fn(col : view::View) -> Unit {
+        let _ = col.padding(view::Live::By(fn() {
+          let x = mobile_tokens::sheet_x(col.window_w())
+          (x, mobile_tokens::sp_4, x, mobile_tokens::sp_16)
+        }))
+        col.switch_by(fn() { state.picker_kind.get() }, fn(slot : view::View, kind : PickerKind) -> Unit {
+          match kind {
+            .AutoLock => {
+              let cur_mins = state.prefs.untracked().auto_lock_minutes
+              let _ = mobile_ui::WellGroup(slot, label=fn() { "自动锁定选项" }, children=fn(g : view::View) -> Unit {
+                for mins in [5, 15, 60, 0] {
+                  let selected = cur_mins == mins
+                  let _ = mobile_ui::ListRow(
+                    g,
+                    title=fn() { auto_lock_label(mins) },
+                    density=mobile_ui::RowDensity::Well,
+                    trailing=fn(e : view::View) -> Unit {
+                      if selected {
+                        let _ = mobile_ui::Glyph(e, name=invar_icons::check(), size=mobile_tokens::g_16, ink=mobile_ui::Ink::Accent, weight=.Semibold)
+                      }
+                    },
+                    on_press=fn() { state.set_auto_lock_minutes(mins) },
+                  )
+                }
+              })
+            }
+            .Appearance => {
+              let cur_mode = state.prefs.untracked().appearance
+              let _ = mobile_ui::WellGroup(slot, label=fn() { "外观选项" }, children=fn(g : view::View) -> Unit {
+                for mode in [AppearanceMode::System, AppearanceMode::Dark, AppearanceMode::Light] {
+                  let selected = cur_mode == mode
+                  let _ = mobile_ui::ListRow(
+                    g,
+                    title=fn() { appearance_label(mode) },
+                    density=mobile_ui::RowDensity::Well,
+                    trailing=fn(e : view::View) -> Unit {
+                      if selected {
+                        let _ = mobile_ui::Glyph(e, name=invar_icons::check(), size=mobile_tokens::g_16, ink=mobile_ui::Ink::Accent, weight=.Semibold)
+                      }
+                    },
+                    on_press=fn() { state.set_appearance(mode) },
+                  )
+                }
+              })
+            }
+          }
+        })
+      })
+    },
+  )
+}

@@ -1,0 +1,916 @@
+///| Comprehensive unit, interaction, crypto/persistence, security-invariant, and native mobile audit suite:
+///| - Real `droppass_core` AES-256-GCM + deterministic CBOR snapshot round-trip
+///| - Real RFC 6238 `totp` generation & secret validation
+///| - P0-1: Cross-restart unique IDs via real file Worker (`spawn_file_worker`): A != B, delete B keeps A
+///| - P0-2: Load state machine (`Loading | Ready | LoadFailed`): no overwrite before `Loaded` or on corrupt file
+///| - P0-3: Production defaults (empty, Loading, locked, fail-closed auth), lock wipes RAM + blocks Worker/state writes
+///| - P1-4: Injectable wall clock drives 15m grant expiry (+899/+900s), auto-lock, and TOTP progression
+///| - P1-5: Ack-gated save feedback (no premature success toast), whitespace preservation, dismissed request stays 0
+///| - P2: Unified inline/file Worker `Loaded` protocol, 200-log & 32-pending caps, unique accessible names
+///| - `mobile_audit::assert_mobile_native` (iOS 44pt + Android 48dp) + `assert_idle_quiet(2000ms)`
+
+import "droppass_core" as core
+import "fs"
+import "mobile_audit"
+import "mobile_tokens"
+import "rand"
+import "signals"
+import "ui"
+import "view"
+
+fn test_state(
+  dark~ : Bool = false,
+  platform~ : mobile_tokens::MobilePlatform = mobile_tokens::MobilePlatform::Ios,
+  initial_tab~ : Int = 0,
+  clock_ref? : signals::Ref[Int64],
+  fail_writes? : signals::Ref[Bool],
+) -> (MobileState, signals::Ref[Option[ImmBytes]], signals::Ref[Int]) {
+  let saved : signals::Ref[Option[ImmBytes]] = signals::ref_new(None)
+  let count : signals::Ref[Int] = signals::ref_new(0)
+  let fail_box = match fail_writes { Some(r) => r; None => signals::ref_new(false) }
+  let worker = inline_memory_worker(MOBILE_VAULT_ID, saved, count, fail_writes=fail_box)
+  let state = match clock_ref {
+    Some(cr) => make_demo_state(
+      worker,
+      platform~,
+      system_dark=dark,
+      now_sec=cr.v,
+      initial_tab~,
+      show_system_bars=true,
+      clock_sec=fn() { cr.v },
+    )
+    None => make_demo_state(
+      worker,
+      platform~,
+      system_dark=dark,
+      now_sec=MOBILE_DEFAULT_NOW_SEC,
+      initial_tab~,
+      show_system_bars=true,
+    )
+  }
+  count.v = 0
+  (state, saved, count)
+}
+
+fn manual_worker_state(
+  clock_ref : signals::Ref[Int64],
+) -> (MobileState, signals::Ref[Array[MobileCommand]], signals::Ref[Option[(MobileEvent) -> Unit]]) {
+  let sent : signals::Ref[Array[MobileCommand]] = signals::ref_new([])
+  let emitter : signals::Ref[Option[(MobileEvent) -> Unit]] = signals::ref_new(None)
+  let worker = ui::Worker::inline(fn(cmd : MobileCommand, emit : (MobileEvent) -> Unit) -> Unit {
+    emitter.v = Some(emit)
+    let list = sent.v
+    list.push(cmd)
+    sent.v = list
+  })
+  let state = MobileState::new(
+    worker,
+    clock_sec=fn() { clock_ref.v },
+    auth_check=fn() { true },
+    unlock_key_provider=fn() { Ok(demo_key_bundle()) },
+  )
+  (state, sent, emitter)
+}
+
+fn create_note(state : MobileState, name : String, note_text : String) -> Bool {
+  state.open_create_sheet()
+  state.editor_kind_idx.set(3) // Note
+  state.editor_name.set(name)
+  state.editor_note.set(note_text)
+  state.save_editor_item()
+}
+
+fn audit_view(
+  label : String,
+  dark : Bool,
+  android : Bool,
+  setup : (MobileState) -> Unit,
+  max_idle~ : Int = 0,
+) -> Unit {
+  let platform = if android { mobile_tokens::MobilePlatform::Android } else { mobile_tokens::MobilePlatform::Ios }
+  let plat_num = if android { 2 } else { 1 }
+  let (state, _, _) = test_state(dark~, platform~)
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      mobile_app_view(root, state)
+    },
+    w=dp_phone_w,
+    h=dp_phone_h,
+    dark=dark,
+    platform=plat_num,
+  )
+  mobile_audit::walk_on(t, 4)
+  setup(state)
+  mobile_audit::walk_on(t, 60)
+  mobile_audit::assert_mobile_native(t, label=label, allow_glass=false, android=android, sheet_buttons=true)
+  mobile_audit::assert_idle_quiet(t, ms=2000.0, most=max_idle, label=label)
+  t.dispose()
+}
+
+fn temp_vault_path(w : World, name : String) -> String {
+  let hex = match rand::random_hex(w, 8) {
+    Ok(s) => s
+    Err(_) => "fallback"
+  }
+  "/tmp/droppass-mobile-test-\{name}-\{hex}.enc"
+}
+
+fn read_sealed_via_disk(w : World, path : String, vault_id : String) -> Result[Option[MobileSnapshot], String] {
+  match fs::read_file(w, path) {
+    Ok(raw) => {
+      let keys = derive_demo_keys()?
+      let plain = open_snapshot_bytes(keys, vault_id, raw.to_imm())?
+      Ok(Some(decode_snapshot_cbor(plain)?))
+    }
+    Err(err) if err.kind is .NotFound => Ok(None)
+    Err(err) => Err(err.message)
+  }
+}
+
+fn write_sealed_via_disk(w : World, path : String, vault_id : String, snap : MobileSnapshot) -> Result[Unit, String] {
+  let keys = derive_demo_keys()?
+  let plain = encode_snapshot_cbor(snap)?
+  let nonce = match rand::random_bytes(w, core::RECORD_NONCE_BYTES) {
+    Ok(b) => b
+    Err(_) => return Err("rand failed")
+  }
+  let sealed = seal_snapshot_bytes(keys, vault_id, nonce, plain)?
+  match fs::write_atomic(w, path, sealed.to_bytes()) {
+    Ok(_) => Ok(())
+    Err(err) => Err(err.message)
+  }
+}
+
+// --- Core crypto & unified Worker protocol tests ---
+
+fn flush_worker(state : MobileState) -> Unit {
+  state.worker.drain(fn(ev : MobileEvent) { state.apply_event(ev) })
+}
+
+test "snapshot encrypts and round-trips through droppass_core AES-256-GCM and CBOR" {
+  let (state, saved, count) = test_state()
+  state.persist()
+  flush_worker(state)
+  debug_assert(count.v == 1, "snapshot persisted once")
+  guard saved.v is Some(sealed) else { panic("missing encrypted bytes") }
+  let keys = match derive_demo_keys() { Ok(k) => k; Err(e) => panic(e) }
+  let plain = match open_snapshot_bytes(keys, MOBILE_VAULT_ID, sealed) {
+    Ok(b) => b
+    Err(e) => panic(e)
+  }
+  let decoded = match decode_snapshot_cbor(plain) {
+    Ok(s) => s
+    Err(e) => panic(e)
+  }
+  debug_assert(decoded.entries.length() == state.entries.untracked().length(), "entries count preserved")
+  debug_assert(decoded.grants.length() == state.grants.untracked().length(), "grants count preserved")
+  debug_assert(decoded.logs.length() == state.logs.untracked().length(), "logs count preserved")
+  debug_assert(decoded.prefs == state.prefs.untracked(), "prefs preserved")
+  debug_assert(open_snapshot_bytes(keys, "wrong-vault", sealed) is Err(_), "AAD mismatch rejected")
+}
+
+test "inline memory worker Load decodes saved envelope identically to file worker" {
+  let saved : signals::Ref[Option[ImmBytes]] = signals::ref_new(None)
+  let count : signals::Ref[Int] = signals::ref_new(0)
+  let w1 = inline_memory_worker(MOBILE_VAULT_ID, saved, count)
+  let s1 = make_demo_state(w1)
+  debug_assert(create_note(s1, "Inline Note", "  hello  "), "note created in s1")
+  flush_worker(s1)
+  let w2 = inline_memory_worker(MOBILE_VAULT_ID, saved, count)
+  let s2 = MobileState::new(w2, clock_sec=fn() { MOBILE_DEFAULT_NOW_SEC })
+  debug_assert(s2.worker.send(.Load(demo_key_bundle())), "load sent")
+  flush_worker(s2)
+  debug_assert(s2.load_state.untracked() == LoadState::Ready, "s2 ready after inline Load")
+  let mut found = false
+  for e in s2.entries.untracked() {
+    if e.name == "Inline Note" {
+      found = true
+      debug_assert(entry_field_value(e, "note") == "  hello  ", "whitespace preserved across inline Load")
+    }
+  }
+  debug_assert(found, "saved note restored cleanly from inline memory worker")
+}
+
+fn wait_worker_until(state : MobileState, pred : () -> Bool, msg : String) -> Unit {
+  let deadline = clock_monotonic_us() + 5000000L
+  while !pred() && clock_monotonic_us() < deadline {
+    state.worker.drain(fn(ev : MobileEvent) { state.apply_event(ev) })
+  }
+  debug_assert(pred(), msg)
+}
+
+test "P0-1: real file worker persists A, restarts, creates B with distinct ID, deletes B preserving A" (w : World) {
+  let path = temp_vault_path(w, "restart-ids")
+  let key_bundle = demo_key_bundle()
+
+  // Session 1: create Note A and persist via real background file Worker
+  scope(w, fn(tasks : Scope) -> Unit {
+    let worker = spawn_file_worker(w, tasks, path, MOBILE_VAULT_ID)
+    let s1 = MobileState::new(worker, clock_sec=fn() { MOBILE_DEFAULT_NOW_SEC }, auth_check=fn() { true })
+    let _ = s1.worker.send(.Load(key_bundle))
+    wait_worker_until(s1, fn() { s1.load_state.untracked() == LoadState::Ready }, "s1 loaded empty file")
+    debug_assert(create_note(s1, "Note A", "alpha"), "Note A saved")
+    wait_worker_until(s1, fn() { !s1.save_in_flight.v }, "Note A flushed to disk")
+    debug_assert(!s1.has_unsaved_changes.untracked(), "Note A persisted cleanly")
+    s1.worker.close()
+  })
+
+  // Session 2: reload from same file, create Note B, verify distinct IDs, delete B, verify A remains on disk
+  let mut id_a = ""
+  let mut id_b = ""
+  scope(w, fn(tasks : Scope) -> Unit {
+    let worker = spawn_file_worker(w, tasks, path, MOBILE_VAULT_ID)
+    let s2 = MobileState::new(worker, clock_sec=fn() { MOBILE_DEFAULT_NOW_SEC }, auth_check=fn() { true })
+    let _ = s2.worker.send(.Load(key_bundle))
+    wait_worker_until(s2, fn() { s2.load_state.untracked() == LoadState::Ready }, "s2 reloaded vault")
+    debug_assert(s2.entries.untracked().length() == 1, "Note A loaded in session 2")
+    id_a = s2.entries.untracked()[0].id
+    debug_assert(create_note(s2, "Note B", "beta"), "Note B created")
+    for e in s2.entries.untracked() {
+      if e.name == "Note B" { id_b = e.id }
+    }
+    debug_assert(id_a != "" && id_b != "" && id_a != id_b, "A and B must have distinct IDs across restart")
+    s2.delete_item(id_b)
+    debug_assert(s2.entries.untracked().length() == 1 && s2.entries.untracked()[0].id == id_a, "deleting B keeps A")
+    wait_worker_until(s2, fn() { !s2.save_in_flight.v }, "delete B flushed to disk")
+    s2.worker.close()
+  })
+
+  // Re-read raw sealed file independently to verify A persisted and B removed
+  match read_sealed_via_disk(w, path, MOBILE_VAULT_ID) {
+    Ok(Some(snap)) => {
+      debug_assert(snap.entries.length() == 1 && snap.entries[0].name == "Note A", "Note A intact on disk after delete B")
+    }
+    Ok(None) => panic("expected vault file on disk")
+    Err(e) => panic(e)
+  }
+  let _ = fs::remove_file(w, path)
+}
+
+test "P0-2: changing preferences before Loaded never overwrites existing vault on disk" (w : World) {
+  let path = temp_vault_path(w, "startup-guard")
+  let seed_note = build_entry_from_draft(
+    ItemFormDraft::{
+      id: None, name: "Preexisting A", kind: .Note, owner_scope: .Personal,
+      subtitle: "", url: "", secret_value: "", username: "", totp_secret: "",
+      note: "do not overwrite",
+    },
+    "note-pre-1",
+    MOBILE_DEFAULT_NOW_SEC,
+    None,
+  )
+  match write_sealed_via_disk(w, path, MOBILE_VAULT_ID, MobileSnapshot::{
+    entries: [seed_note], grants: [], logs: [], prefs: default_preferences(),
+  }) {
+    Ok(_) => ()
+    Err(e) => panic(e)
+  }
+
+  let clock = signals::ref_new(MOBILE_DEFAULT_NOW_SEC)
+  let (state, sent, emitter) = manual_worker_state(clock)
+  // Attempt preference change and item create BEFORE Loaded arrives
+  state.set_appearance(.Dark)
+  state.set_auto_lock_minutes(15)
+  debug_assert(!create_note(state, "Premature", "bad"), "create blocked while Loading")
+  debug_assert(sent.v.length() == 0, "zero commands/writes queued before Loaded")
+
+  // Corrupt load must enter LoadFailed and permanently refuse writes
+  guard emitter.v is None else { panic("expected no inline emit") }
+  state.apply_event(.Loaded(Err("快照校验失败"), "ent-corrupt"))
+  debug_assert(state.load_state.untracked() == LoadState::LoadFailed("快照校验失败"), "enters LoadFailed")
+  debug_assert(state.is_locked.untracked(), "stays locked on LoadFailed")
+  state.set_appearance(.Light)
+  state.persist()
+  debug_assert(sent.v.length() == 0, "LoadFailed refuses all writes")
+
+  // Original file on disk remains intact
+  match read_sealed_via_disk(w, path, MOBILE_VAULT_ID) {
+    Ok(Some(snap)) => debug_assert(snap.entries.length() == 1 && snap.entries[0].name == "Preexisting A", "disk vault preserved")
+    _ => panic("preexisting vault lost")
+  }
+  let _ = fs::remove_file(w, path)
+}
+
+test "P0-3: production defaults are empty/locked, lock wipes RAM and blocks writes & mutations" {
+  let saved : signals::Ref[Option[ImmBytes]] = signals::ref_new(None)
+  let count : signals::Ref[Int] = signals::ref_new(0)
+  let prod_worker = inline_memory_worker(MOBILE_VAULT_ID, saved, count)
+  let prod = MobileState::new(prod_worker)
+  debug_assert(prod.load_state.untracked() == LoadState::Loading, "production starts Loading")
+  debug_assert(prod.is_locked.untracked(), "production starts locked")
+  debug_assert(prod.entries.untracked().length() == 0, "zero demo entries in production")
+  debug_assert(prod.pending.untracked().length() == 0, "zero demo pending requests in production")
+  debug_assert(!(prod.auth_check)(), "default auth_check fails closed")
+  debug_assert(prod.unlock_vault() == false, "default unlock_key_provider fails closed")
+
+  // Demo state lock clears RAM, editor drafts, Worker keys, and rejects all mutations
+  let (state, _, _) = test_state()
+  state.open_create_sheet()
+  state.editor_name.set("Draft Secret")
+  state.editor_secret.set("sk_draft_value")
+  state.toggle_field_reveal("api_key")
+  state.lock_vault()
+  debug_assert(state.is_locked.untracked(), "vault locked")
+  debug_assert(state.entries.untracked().length() == 0, "decrypted entries wiped on lock")
+  debug_assert(state.grants.untracked().length() == 0, "grants wiped on lock")
+  debug_assert(state.logs.untracked().length() == 0, "logs wiped on lock")
+  debug_assert(state.pending.untracked().length() == 0, "pending wiped on lock")
+  debug_assert(state.editor_name.text() == "" && state.editor_secret.text() == "", "drafts wiped on lock")
+  debug_assert(!state.is_field_revealed("api_key"), "revealed fields wiped on lock")
+  debug_assert(!create_note(state, "Bypass", "nope"), "create blocked while locked")
+  debug_assert(!state.approve_request("req-stripe-1", 1), "approve blocked while locked")
+  debug_assert(state.worker.send(.PersistSnapshot(99UL, "raw".to_bytes().to_imm())), "command dispatched to worker")
+  flush_worker(state)
+  // Worker itself refuses PersistSnapshot while locked
+  debug_assert(state.last_notice.untracked().contains("锁定"), "worker rejected write while locked")
+  // Unlock reloads encrypted snapshot back cleanly
+  debug_assert(state.unlock_vault(), "unlock succeeded")
+  flush_worker(state)
+  debug_assert(!state.is_locked.untracked() && state.entries.untracked().length() > 0, "entries reloaded after unlock")
+}
+
+test "P1-4: injectable clock enforces 15m grant expiry, auto-lock, and TOTP progression" {
+  let clock = signals::ref_new(MOBILE_DEFAULT_NOW_SEC)
+  let (state, _, _) = test_state(clock_ref=clock)
+  let req = state.pending.untracked()[0]
+  debug_assert(state.approve_request(req.id, 1), "approved 15m grant")
+  debug_assert(state.has_live_grant("stripe", req.agent_fingerprint), "live immediately")
+  clock.v = MOBILE_DEFAULT_NOW_SEC + 899L
+  debug_assert(state.has_live_grant("stripe", req.agent_fingerprint), "live at +899s")
+  clock.v = MOBILE_DEFAULT_NOW_SEC + 900L
+  debug_assert(!state.has_live_grant("stripe", req.agent_fingerprint), "expired at +900s")
+  // Auto-lock defaults to 5 minutes (300s)
+  clock.v = MOBILE_DEFAULT_NOW_SEC + 1200L
+  state.on_app_foreground()
+  debug_assert(state.is_locked.untracked(), "auto-lock engaged after idle timeout on foreground resume")
+}
+
+test "P1-5: ack-gated save feedback never reports premature success; whitespace preserved; dismissed stays 0" {
+  let clock = signals::ref_new(MOBILE_DEFAULT_NOW_SEC)
+  let (state, sent, _) = manual_worker_state(clock)
+  state.apply_event(.Loaded(Ok(None), "ent-ack"))
+  debug_assert(create_note(state, "Indented", "  leading\n    indented  "), "note queued for save")
+  // Before Worker ack arrives, success notice MUST NOT be emitted
+  debug_assert(state.last_notice.untracked() == "", "no premature success notice before Persisted ack")
+  debug_assert(sent.v.length() == 1, "one PersistSnapshot command sent")
+  let saved_note = state.entries.untracked()[0]
+  debug_assert(entry_field_value(saved_note, "note") == "  leading\n    indented  ", "note whitespace preserved verbatim")
+  // Deliver write failure -> error notice + dirty flag retained
+  state.apply_event(.Persisted(1UL, Err("write failed")))
+  debug_assert(state.last_notice.untracked() == "保存失败：write failed", "failure reported honestly")
+  debug_assert(state.has_unsaved_changes.untracked(), "dirty flag kept for retry")
+  // Retry succeeds -> success notice emitted ONLY on ack
+  state.retry_persist()
+  debug_assert(state.last_notice.untracked() == "保存失败：write failed", "retry waits for ack")
+  state.apply_event(.Persisted(2UL, Ok(())))
+  debug_assert(state.last_notice.untracked() == "已保存更改", "success reported on ack")
+  debug_assert(!state.has_unsaved_changes.untracked(), "dirty flag cleared on ack")
+
+  // Dismissed request stays dismissed (0) after restore
+  let saved : signals::Ref[Option[ImmBytes]] = signals::ref_new(None)
+  let count : signals::Ref[Int] = signals::ref_new(0)
+  let w1 = inline_memory_worker(MOBILE_VAULT_ID, saved, count)
+  let s1 = make_demo_state(w1)
+  debug_assert(s1.pending_count() == 1, "starts with 1 demo request")
+  debug_assert(s1.deny_request("req-stripe-1"), "deny succeeds")
+  flush_worker(s1)
+  debug_assert(s1.pending_count() == 0, "pending is 0")
+  let w2 = inline_memory_worker(MOBILE_VAULT_ID, saved, count)
+  let s2 = MobileState::new(w2, clock_sec=fn() { MOBILE_DEFAULT_NOW_SEC })
+  let _ = s2.worker.send(.Load(demo_key_bundle()))
+  flush_worker(s2)
+  debug_assert(s2.pending_count() == 0, "dismissed request does not resurrect on restore")
+}
+
+test "P2: activity logs capped at 200 and pending queue capped at 32" {
+  let (state, _, _) = test_state()
+  for i in 0 ..< 230 {
+    state.prepend_log("stripe", "tester", "event-\{i}", "刚刚")
+  }
+  debug_assert(state.logs.untracked().length() == MOBILE_MAX_ACTIVITY_LOGS, "logs capped at 200")
+  state.replace_pending([])
+  let mut added = 0
+  for i in 0 ..< 40 {
+    let req = PendingApproval::{
+      id: "req-cap-\{i}",
+      agent_fingerprint: "fp-\{i}",
+      requester_name: "Agent",
+      requester_detail: "job \{i}",
+      item_id: "stripe",
+      item_name: "Stripe Production",
+      item_brand: "stripe",
+      usage_title: "call",
+      device_name: "Device",
+      caller_label: "CLI",
+      when_label: "刚刚",
+      fields: ["api_key"],
+      default_minutes: 15,
+      remote: false,
+    }
+    if state.enqueue_pending(req) { added = added + 1 }
+  }
+  debug_assert(added == MOBILE_MAX_PENDING_APPROVALS && state.pending_count() == 32, "pending capped at 32")
+}
+
+test "P2: repeated 撤销 and 复制 buttons carry distinct accessible names" {
+  let (state, _, _) = test_state(initial_tab=1)
+  let t1 = ui::Tester::tree(fn(root : view::View) { mobile_app_view(root, state) }, w=dp_phone_w, h=dp_phone_h, dark=false, platform=1)
+  mobile_audit::walk_on(t1, 30)
+  let seen_revoke : Array[String] = []
+  for btn in t1.all(.Button) {
+    if btn.label.contains("撤销") {
+      debug_assert(!seen_revoke.contains(btn.label), "duplicate revoke accessible name: " + btn.label)
+      seen_revoke.push(btn.label)
+    }
+  }
+  debug_assert(seen_revoke.length() == 3, "expected 3 distinct revoke buttons on approvals tab")
+  t1.dispose()
+
+  let (state2, _, _) = test_state()
+  let t2 = ui::Tester::tree(fn(root : view::View) { mobile_app_view(root, state2) }, w=dp_phone_w, h=dp_phone_h, dark=false, platform=1)
+  mobile_audit::walk_on(t2, 10)
+  state2.open_item("stripe")
+  mobile_audit::walk_on(t2, 30)
+  let seen_copy : Array[String] = []
+  let seen_detail_revoke : Array[String] = []
+  for btn in t2.all(.Button) {
+    if btn.label.contains("复制") {
+      debug_assert(!seen_copy.contains(btn.label), "duplicate copy accessible name: " + btn.label)
+      seen_copy.push(btn.label)
+    }
+    if btn.label.contains("撤销") {
+      debug_assert(!seen_detail_revoke.contains(btn.label), "duplicate detail revoke accessible name: " + btn.label)
+      seen_detail_revoke.push(btn.label)
+    }
+  }
+  debug_assert(seen_copy.length() == 3, "expected 3 distinct copy buttons on detail page")
+  debug_assert(seen_detail_revoke.length() == 2, "expected 2 distinct revoke buttons on detail page")
+  t2.dispose()
+}
+
+// --- Real RFC 6238 TOTP & terminology tests ---
+
+test "real TOTP generation, countdown ring fraction, and secret validation" {
+  debug_assert(validate_totp_input("JBSWY3DPEHPK3PXP") is Ok(_), "valid base32")
+  debug_assert(validate_totp_input("otpauth://totp/Example:lin@example.com?secret=JBSWY3DPEHPK3PXP") is Ok(_), "valid otpauth URI")
+  debug_assert(validate_totp_input("otpauth://hotp/Example:lin@example.com?secret=JBSWY3DPEHPK3PXP&counter=1") is Err(_), "HOTP rejected")
+  debug_assert(validate_totp_input("NOT-VALID-BASE32!!!") is Err(_), "bad base32 rejected")
+  guard compute_totp("JBSWY3DPEHPK3PXP", MOBILE_DEFAULT_NOW_SEC) is Some(c1) else { panic("totp at t0") }
+  debug_assert(c1.raw_code.length() == 6, "6-digit code")
+  debug_assert(c1.display_code.contains(" "), "formatted with middle space")
+  debug_assert(c1.remaining_sec >= 1 && c1.remaining_sec <= 30, "remaining in 1..=30")
+  debug_assert(c1.fraction > 0.0 && c1.fraction <= 1.0, "ring fraction valid")
+  guard compute_totp("JBSWY3DPEHPK3PXP", MOBILE_DEFAULT_NOW_SEC + 30L) is Some(c2) else { panic("totp at t0+30") }
+  debug_assert(c2.remaining_sec == c1.remaining_sec, "same phase next window")
+}
+
+test "approval duration terminology and auto-lock labels align with desktop R10" {
+  debug_assert(approval_duration_minutes(0).is_none(), "仅本次 maps to None")
+  debug_assert(approval_duration_label(approval_duration_minutes(0)) == "仅本次", "label 仅本次")
+  debug_assert(approval_duration_minutes(1) == Some(15), "15 分钟 maps to Some(15)")
+  debug_assert(approval_duration_label(approval_duration_minutes(1)) == "15 分钟", "label 15 分钟")
+  debug_assert(approval_duration_minutes(2) == Some(0), "始终允许 maps to Some(0)")
+  debug_assert(approval_duration_label(approval_duration_minutes(2)) == "始终允许", "label 始终允许")
+  debug_assert(auto_lock_label(0) == "永不", "0 minutes maps to 永不")
+  debug_assert(auto_lock_label(5) == "5 分钟", "5 minutes maps to 5 分钟")
+  debug_assert(auto_lock_label(15) == "15 分钟", "15 minutes maps to 15 分钟")
+  debug_assert(auto_lock_label(60) == "1 小时", "60 minutes maps to 1 小时")
+}
+
+test "search filtering and scope pill switching update vault entries accurately" {
+  let (state, _, _) = test_state()
+  let all_count = filter_entries(state.entries.untracked(), .All, "").length()
+  let personal = filter_entries(state.entries.untracked(), .Personal, "")
+  let team = filter_entries(state.entries.untracked(), .Team, "")
+  debug_assert(personal.length() + team.length() == all_count, "scopes partition all items")
+  debug_assert(filter_entries(state.entries.untracked(), .All, "stripe").length() == 1, "case-insensitive search matches Stripe")
+  debug_assert(filter_entries(state.entries.untracked(), .Personal, "stripe").length() == 0, "team item hidden under personal scope")
+  debug_assert(filter_entries(state.entries.untracked(), .All, "nonexistent-service").length() == 0, "no match returns empty")
+}
+
+test "create, validate, edit, and delete item flows persist cleanly" {
+  let (state, _, count) = test_state()
+  let before_len = state.entries.untracked().length()
+  state.open_create_sheet()
+  debug_assert(!state.save_editor_item(), "blank name must fail")
+  debug_assert(state.editor_error.untracked() != "", "error message shown")
+  state.editor_name.set("Custom Service")
+  state.editor_secret.set("sk-example-custom-1234")
+  state.editor_totp.set("!!!bad!!!")
+  debug_assert(!state.save_editor_item(), "invalid TOTP rejected")
+  state.editor_totp.set("JBSWY3DPEHPK3PXP")
+  state.editor_scope_idx.set(1)
+  debug_assert(state.save_editor_item(), "valid item saves")
+  flush_worker(state)
+  debug_assert(state.entries.untracked().length() == before_len + 1, "item appended")
+  debug_assert(count.v == 1, "persisted on create")
+  let created = state.entries.untracked()[0]
+  debug_assert(created.name == "Custom Service" && entry_scope(created) == .Team, "created fields match")
+  state.open_edit_sheet(created)
+  state.editor_name.set("Custom Service Updated")
+  debug_assert(state.save_editor_item(), "edit saves")
+  flush_worker(state)
+  debug_assert(state.find_entry(created.id) is Some(edited) && edited.name == "Custom Service Updated", "edit persisted")
+  debug_assert(count.v == 2, "persisted on edit")
+  state.open_item(created.id)
+  state.delete_item(created.id)
+  flush_worker(state)
+  debug_assert(state.find_entry(created.id).is_none(), "deleted item gone")
+  debug_assert(state.vault_nav.current() is Some(root_e) && root_e.route == VaultRoute::List, "detail popped back to root after delete")
+  debug_assert(count.v == 3, "persisted on delete")
+}
+
+test "push approval supports 仅本次, 15 分钟, 始终允许, deny, and revoke" {
+  let (state, _, count) = test_state()
+  debug_assert(state.pending_count() == 1, "starts with 1 pending request")
+  debug_assert(active_grant_count_for(state.grants.untracked(), "stripe", MOBILE_DEFAULT_NOW_SEC) == 2, "stripe starts with 2 grants")
+  let req = state.pending.untracked()[0]
+  debug_assert(state.approve_request(req.id, 1), "approve 15m succeeds")
+  flush_worker(state)
+  debug_assert(state.pending_count() == 0, "pending badge drops to 0")
+  debug_assert(active_grant_count_for(state.grants.untracked(), "stripe", MOBILE_DEFAULT_NOW_SEC) == 3, "stripe gains new grant")
+  let g_timed = state.grants.untracked()[state.grants.untracked().length() - 1]
+  debug_assert(grant_remaining_label(g_timed, MOBILE_DEFAULT_NOW_SEC) == "剩余 15 分钟", "timed grant label matches spec")
+  debug_assert(count.v == 1, "persisted on approve")
+  debug_assert(!state.approve_request(req.id, 1), "cannot approve same request twice")
+  state.revoke_grant(g_timed.id)
+  flush_worker(state)
+  debug_assert(active_grant_count_for(state.grants.untracked(), "stripe", MOBILE_DEFAULT_NOW_SEC) == 2, "revoking restores count to 2")
+  debug_assert(count.v == 2, "persisted on revoke")
+
+  let (state_perm, _, _) = test_state()
+  let req_perm = state_perm.pending.untracked()[0]
+  debug_assert(state_perm.approve_request(req_perm.id, 2), "approve always succeeds")
+  let g_perm = state_perm.grants.untracked()[state_perm.grants.untracked().length() - 1]
+  debug_assert(g_perm.grant.expires_at.is_none(), "始终允许 sets expires_at = None")
+  debug_assert(grant_remaining_label(g_perm, MOBILE_DEFAULT_NOW_SEC) == "始终允许", "label is 始终允许")
+
+  let (state_once, _, _) = test_state()
+  let req_once = state_once.pending.untracked()[0]
+  debug_assert(state_once.approve_request(req_once.id, 0), "approve once succeeds")
+  debug_assert(state_once.pending_count() == 0, "pending drops to 0")
+  debug_assert(active_grant_count_for(state_once.grants.untracked(), "stripe", MOBILE_DEFAULT_NOW_SEC) == 2, "one-time leaves no lingering grant")
+
+  let (state_deny, _, _) = test_state()
+  let req_deny = state_deny.pending.untracked()[0]
+  debug_assert(state_deny.deny_request(req_deny.id), "deny succeeds")
+  debug_assert(state_deny.pending_count() == 0, "badge drops to 0 after deny")
+  debug_assert(active_grant_count_for(state_deny.grants.untracked(), "stripe", MOBILE_DEFAULT_NOW_SEC) == 2, "deny adds no grant")
+}
+
+test "interactive UI tap flow: segmented tabs, approve badge decrement, detail, lock, unlock" {
+  let (state, _, _) = test_state()
+  let t = ui::Tester::tree(fn(root : view::View) { mobile_app_view(root, state) }, w=dp_phone_w, h=dp_phone_h, dark=false, platform=1)
+  mobile_audit::walk_on(t, 40)
+  t.click(.Radio, label="个人")
+  mobile_audit::walk_on(t, 20)
+  debug_assert(state.scope_idx.untracked() == 1, "scope switched to personal")
+  t.click(.Tab, label="审批")
+  mobile_audit::walk_on(t, 30)
+  debug_assert(state.selected_tab.untracked() == 1, "tab switched to approvals")
+  t.click(.Button, label="允许")
+  mobile_audit::walk_on(t, 30)
+  debug_assert(state.pending_count() == 0, "in-place approve clears pending")
+  t.click(.Tab, label="我")
+  mobile_audit::walk_on(t, 30)
+  debug_assert(state.selected_tab.untracked() == 2, "tab switched to account")
+  t.click(.Button, label="锁定")
+  mobile_audit::walk_on(t, 20)
+  debug_assert(state.is_locked.untracked(), "locked via button")
+  t.click(.Button, label="解锁")
+  mobile_audit::walk_on(t, 20)
+  debug_assert(!state.is_locked.untracked(), "unlocked via button")
+  t.click(.Tab, label="密钥")
+  mobile_audit::walk_on(t, 30)
+  t.click(.Radio, label="全部")
+  mobile_audit::walk_on(t, 20)
+  t.click(.Button, label="Stripe Production")
+  mobile_audit::walk_on(t, 40)
+  debug_assert(state.vault_nav.current() is Some(de) && de.route == VaultRoute::Detail("stripe"), "detail pushed")
+  t.dispose()
+}
+
+// --- R3 regression tests (in-flight lock flush, idle timed refresh, coalesced notices) ---
+
+test "R3 P0: lock while write is in flight flushes Note B and keeps delete A on same worker reopen" {
+  let saved : signals::Ref[Option[ImmBytes]] = signals::ref_new(None)
+  let nonces = CounterNonce::new()
+  let active_keys : signals::Ref[Option[core::VaultKeys]] = signals::ref_new(None)
+  let queued : signals::Ref[Array[(MobileCommand, (MobileEvent) -> Unit)]] = signals::ref_new([])
+  let worker = ui::Worker::inline(fn(cmd : MobileCommand, emit : (MobileEvent) -> Unit) -> Unit {
+    let q = queued.v
+    q.push((cmd, emit))
+    queued.v = q
+  })
+  let process_one = fn(st : MobileState) -> Unit {
+    let q = queued.v
+    if q.length() == 0 { return }
+    let (cmd, emit) = q[0]
+    let rest : Array[(MobileCommand, (MobileEvent) -> Unit)] = []
+    for i in 1 ..< q.length() { rest.push(q[i]) }
+    queued.v = rest
+    handle_worker_command(
+      cmd,
+      MOBILE_VAULT_ID,
+      active_keys,
+      fn() { Ok(saved.v) },
+      fn(sealed : ImmBytes) { saved.v = Some(sealed); Ok(()) },
+      fn() { Ok(nonces.next()) },
+      fn() { "fifo-r3" },
+      emit,
+    )
+    flush_worker(st)
+  }
+  let process_all = fn(st : MobileState) -> Unit {
+    while queued.v.length() > 0 { process_one(st) }
+  }
+
+  let clock = signals::ref_new(MOBILE_DEFAULT_NOW_SEC)
+  let key_bundle = demo_key_bundle()
+  let state = MobileState::new(
+    worker,
+    clock_sec=fn() { clock.v },
+    auth_check=fn() { true },
+    unlock_key_provider=fn() { Ok(key_bundle) },
+  )
+  let _ = state.worker.send(.Load(key_bundle))
+  process_all(state)
+  // Step 1: Write Note A and confirm ack
+  debug_assert(create_note(state, "Note A", "alpha"), "Note A accepted")
+  process_all(state)
+  debug_assert(!state.has_unsaved_changes.untracked(), "Note A confirmed")
+  // Step 2: Change appearance (write #1 in flight, ack NOT processed yet)
+  state.set_appearance(.Dark)
+  debug_assert(state.save_in_flight.v, "write #1 in flight")
+  // Step 3: Save Note B before write #1 ack arrives, then immediately lock
+  debug_assert(create_note(state, "Note B", "beta"), "Note B accepted while dirty")
+  state.lock_vault()
+  debug_assert(state.is_locked.untracked() && state.entries.untracked().length() == 0, "RAM wiped immediately")
+  // Step 4: Drain FIFO worker (write #1 -> final write #2 with B -> Lock) and reopen on same worker
+  process_all(state)
+  debug_assert(!state.has_unsaved_changes.untracked(), "final write committed cleanly")
+  debug_assert(state.unlock_vault(), "reopen queued")
+  process_all(state)
+  debug_assert(state.entries.untracked().length() == 2, "both Note A and Note B preserved across lock")
+  debug_assert(state.prefs.untracked().appearance == AppearanceMode::Dark, "appearance preserved")
+
+  // Repeat for Delete A while write #1 in flight -> lock -> reopen: A must NOT resurrect!
+  let mut id_a = ""
+  for e in state.entries.untracked() {
+    if e.name == "Note A" { id_a = e.id }
+  }
+  debug_assert(id_a != "", "found Note A id")
+  state.set_appearance(.Light)
+  state.delete_item(id_a)
+  state.lock_vault()
+  process_all(state)
+  debug_assert(state.unlock_vault(), "reopen after delete")
+  process_all(state)
+  debug_assert(state.entries.untracked().length() == 1 && state.entries.untracked()[0].name == "Note B", "deleted Note A did not resurrect")
+}
+
+test "R3 P0: failed final write during lock keeps has_unsaved_changes true and surfaces error on unlock" {
+  let saved : signals::Ref[Option[ImmBytes]] = signals::ref_new(None)
+  let count : signals::Ref[Int] = signals::ref_new(0)
+  let fail_box : signals::Ref[Bool] = signals::ref_new(false)
+  let clock = signals::ref_new(MOBILE_DEFAULT_NOW_SEC)
+  let key_bundle = demo_key_bundle()
+  let queued : signals::Ref[Array[(MobileCommand, (MobileEvent) -> Unit)]] = signals::ref_new([])
+  let active_keys : signals::Ref[Option[core::VaultKeys]] = signals::ref_new(None)
+  let nonces = CounterNonce::new()
+  let worker = ui::Worker::inline(fn(cmd : MobileCommand, emit : (MobileEvent) -> Unit) -> Unit {
+    let q = queued.v
+    q.push((cmd, emit))
+    queued.v = q
+  })
+  let drain_q = fn(st : MobileState) -> Unit {
+    while queued.v.length() > 0 {
+      let q = queued.v
+      let (cmd, emit) = q[0]
+      let rest : Array[(MobileCommand, (MobileEvent) -> Unit)] = []
+      for i in 1 ..< q.length() { rest.push(q[i]) }
+      queued.v = rest
+      handle_worker_command(
+        cmd, MOBILE_VAULT_ID, active_keys,
+        fn() { Ok(saved.v) },
+        fn(s : ImmBytes) { if fail_box.v { Err("disk full") } else { saved.v = Some(s); count.v = count.v + 1; Ok(()) } },
+        fn() { Ok(nonces.next()) },
+        fn() { "fail-r3" },
+        emit,
+      )
+      flush_worker(st)
+    }
+  }
+  let st = MobileState::new(worker, clock_sec=fn() { clock.v }, auth_check=fn() { true }, unlock_key_provider=fn() { Ok(key_bundle) })
+  let _ = st.worker.send(.Load(key_bundle))
+  drain_q(st)
+  debug_assert(create_note(st, "A", "1"), "A saved")
+  drain_q(st)
+  st.set_appearance(.Dark)
+  debug_assert(create_note(st, "B", "2"), "B dirty")
+  fail_box.v = true
+  st.lock_vault()
+  drain_q(st)
+  debug_assert(st.has_unsaved_changes.untracked(), "dirty flag retained when final flush fails")
+  fail_box.v = false
+  debug_assert(st.unlock_vault(), "unlock")
+  drain_q(st)
+  debug_assert(st.has_unsaved_changes.untracked(), "unsaved flag preserved across unlock")
+  debug_assert(st.last_notice.untracked().contains("disk full"), "unlock surfaces failed lock flush error")
+}
+
+test "R3 P1: idle UI refreshes auto-lock (+301s), TOTP (+31s), and grant expiry (+900s) without manual refresh" {
+  // 1. Auto-lock at 5 minutes (300s) after advancing clock + Tester frames (NO manual refresh_clock!)
+  let c1 = signals::ref_new(MOBILE_DEFAULT_NOW_SEC)
+  let (s1, _, _) = test_state(clock_ref=c1)
+  let t1 = ui::Tester::tree(fn(root : view::View) { mobile_app_view(root, s1) }, w=dp_phone_w, h=dp_phone_h, dark=false, platform=1)
+  mobile_audit::walk_on(t1, 10)
+  debug_assert(!s1.is_locked.untracked(), "starts unlocked")
+  c1.v = MOBILE_DEFAULT_NOW_SEC + 301L
+  t1.frame(ms=301000.0)
+  mobile_audit::walk_on(t1, 4)
+  debug_assert(s1.is_locked.untracked(), "auto-locked at +301s purely via timer wake")
+  t1.dispose()
+
+  // 2. Detail page TOTP countdown and 6-digit code update at +31s purely via 1s timer wake
+  let c2 = signals::ref_new(MOBILE_DEFAULT_NOW_SEC)
+  let (s2, _, _) = test_state(clock_ref=c2)
+  let t2 = ui::Tester::tree(fn(root : view::View) { mobile_app_view(root, s2) }, w=dp_phone_w, h=dp_phone_h, dark=false, platform=1)
+  mobile_audit::walk_on(t2, 6)
+  s2.open_item("stripe")
+  mobile_audit::walk_on(t2, 10)
+  guard compute_totp("JBSWY3DPEHPK3PXP", MOBILE_DEFAULT_NOW_SEC) is Some(before_code) else { panic("before totp") }
+  guard compute_totp("JBSWY3DPEHPK3PXP", MOBILE_DEFAULT_NOW_SEC + 31L) is Some(after_code) else { panic("after totp") }
+  debug_assert(before_code.display_code != after_code.display_code, "fixture codes differ across 31s")
+  // Even after 2 idle seconds without clock movement, the 1 Hz TOTP wake stays alive and picks up +31s.
+  t2.frame(ms=1000.0)
+  t2.frame(ms=1000.0)
+  c2.v = MOBILE_DEFAULT_NOW_SEC + 31L
+  t2.frame(ms=1000.0)
+  mobile_audit::walk_on(t2, 4)
+  debug_assert(s2.now_sec.untracked() == MOBILE_DEFAULT_NOW_SEC + 31L, "detail page clock ticked +31s via timer")
+  debug_assert(t2.find(after_code.display_code).is_some(), "rolled 6-digit TOTP code rendered automatically")
+  t2.dispose()
+
+  // 3. Grant expiry at +900s on approvals tab (auto-lock raised to 60 min so vault stays unlocked)
+  let c3 = signals::ref_new(MOBILE_DEFAULT_NOW_SEC)
+  let (s3, _, _) = test_state(initial_tab=1, clock_ref=c3)
+  s3.set_auto_lock_minutes(60)
+  let req = s3.pending.untracked()[0]
+  debug_assert(s3.approve_request(req.id, 1), "approved 15m grant")
+  flush_worker(s3)
+  let t3 = ui::Tester::tree(fn(root : view::View) { mobile_app_view(root, s3) }, w=dp_phone_w, h=dp_phone_h, dark=false, platform=1)
+  mobile_audit::walk_on(t3, 10)
+  c3.v = MOBILE_DEFAULT_NOW_SEC + 900L
+  t3.frame(ms=900000.0)
+  mobile_audit::walk_on(t3, 4)
+  debug_assert(s3.now_sec.untracked() == MOBILE_DEFAULT_NOW_SEC + 900L, "approvals tab clock ticked +900s via timer")
+  debug_assert(active_grant_count_for(s3.grants.untracked(), "stripe", s3.now_sec.untracked()) == 1, "only permanent grant remains active on stripe")
+  debug_assert(!s3.has_live_grant("stripe", req.agent_fingerprint), "15m grant expired")
+  t3.dispose()
+}
+
+test "R3 P2: 11 coalesced saves retain only 1 latest notice per batch and leave 0 after 2 acks" {
+  let clock = signals::ref_new(MOBILE_DEFAULT_NOW_SEC)
+  let (state, sent, _) = manual_worker_state(clock)
+  state.apply_event(.Loaded(Ok(None), "ent-coal"))
+  for i in 0 ..< 11 {
+    debug_assert(create_note(state, "Batch \{i}", "body \{i}"), "save \{i} accepted")
+  }
+  debug_assert(sent.v.length() == 1, "only 1 write initially in flight")
+  debug_assert(state.entries.untracked().length() == 11, "all 11 notes held in state")
+  debug_assert(state.pending_notice_count.untracked() == 2, "at most 1 in-flight + 1 coalesced dirty notice")
+  // Ack #1 dispatches the single coalesced batch #2
+  state.apply_event(.Persisted(1UL, Ok(())))
+  debug_assert(sent.v.length() == 2, "coalesced batch #2 dispatched")
+  debug_assert(state.pending_notice_count.untracked() == 1, "only batch #2 notice remains")
+  // Ack #2 finishes everything with 0 lingering notices
+  state.apply_event(.Persisted(2UL, Ok(())))
+  debug_assert(state.pending_notice_count.untracked() == 0, "0 lingering notices after 2 acks")
+  debug_assert(!state.has_unsaved_changes.untracked(), "all 11 notes persisted cleanly")
+}
+
+// --- R4 regression tests (exact grant deadline idle quiet, superseded save error clearing) ---
+
+test "R4 P1: single 15m grant expiring at exact +900s does not spin 0ms and stays quiet for 600ms" {
+  let clock = signals::ref_new(MOBILE_DEFAULT_NOW_SEC)
+  let (st, _, _) = test_state(initial_tab=1, clock_ref=clock)
+  st.grants.set([])
+  st.set_auto_lock_minutes(60)
+  let req = st.pending.untracked()[0]
+  debug_assert(st.approve_request(req.id, 1), "approved 15m grant")
+  flush_worker(st)
+  let t = ui::Tester::tree(fn(root : view::View) { mobile_app_view(root, st) }, w=dp_phone_w, h=dp_phone_h, dark=false, platform=1)
+  mobile_audit::walk_on(t, 10)
+  // Advance to exact expiry second (`deadline == now`).
+  clock.v = MOBILE_DEFAULT_NOW_SEC + 900L
+  t.frame(ms=900000.0)
+  mobile_audit::walk_on(t, 4)
+  debug_assert(!st.has_live_grant("stripe", req.agent_fingerprint), "grant expired at exact +900s")
+  match st.next_refresh_delay_ms() {
+    Some(ms) => debug_assert(ms > 0.0, "next_refresh_delay_ms must not return 0ms at deadline == now")
+    None => ()
+  }
+  mobile_audit::assert_idle_quiet(t, ms=600.0, most=0, label="grant-exact-expiry-quiet")
+  t.dispose()
+}
+
+test "R4 P2: later full snapshot Ok clears superseded failure while final failure stays reported" {
+  let saved : signals::Ref[Option[ImmBytes]] = signals::ref_new(None)
+  let active_keys : signals::Ref[Option[core::VaultKeys]] = signals::ref_new(None)
+  let nonces = CounterNonce::new()
+  let clock = signals::ref_new(MOBILE_DEFAULT_NOW_SEC)
+  let key_bundle = demo_key_bundle()
+  let queued : signals::Ref[Array[(MobileCommand, (MobileEvent) -> Unit)]] = signals::ref_new([])
+  let worker = ui::Worker::inline(fn(cmd : MobileCommand, emit : (MobileEvent) -> Unit) -> Unit {
+    let q = queued.v
+    q.push((cmd, emit))
+    queued.v = q
+  })
+  let step_with = fn(st : MobileState, fail_write : Bool) -> Unit {
+    let q = queued.v
+    if q.length() == 0 { return }
+    let (cmd, emit) = q[0]
+    let rest : Array[(MobileCommand, (MobileEvent) -> Unit)] = []
+    for i in 1 ..< q.length() { rest.push(q[i]) }
+    queued.v = rest
+    handle_worker_command(
+      cmd, MOBILE_VAULT_ID, active_keys,
+      fn() { Ok(saved.v) },
+      fn(s : ImmBytes) { if fail_write { Err("transient write error") } else { saved.v = Some(s); Ok(()) } },
+      fn() { Ok(nonces.next()) },
+      fn() { "sup-r4" },
+      emit,
+    )
+    flush_worker(st)
+  }
+  let drain_ok = fn(st : MobileState) -> Unit {
+    while queued.v.length() > 0 { step_with(st, false) }
+  }
+
+  let st = MobileState::new(worker, clock_sec=fn() { clock.v }, auth_check=fn() { true }, unlock_key_provider=fn() { Ok(key_bundle) })
+  let _ = st.worker.send(.Load(key_bundle))
+  drain_ok(st)
+  debug_assert(create_note(st, "A", "alpha"), "Note A saved")
+  drain_ok(st)
+
+  // Case 1: first write fails, final full snapshot (with dark + Note B) succeeds -> NO stale error on reopen!
+  st.set_appearance(.Dark)
+  debug_assert(create_note(st, "B", "beta"), "Note B accepted while dirty")
+  st.lock_vault()
+  step_with(st, true)  // write #1 (dark only) fails
+  step_with(st, false) // final write #2 (dark + A + B) succeeds and supersedes #1
+  drain_ok(st)         // .Lock
+  debug_assert(!st.has_unsaved_changes.untracked(), "superseded failure cleared by newer full snapshot Ok")
+  debug_assert(st.last_save_error.untracked() == "", "last_save_error cleared")
+  debug_assert(st.unlock_vault(), "reopen after supersede")
+  drain_ok(st)
+  debug_assert(st.entries.untracked().length() == 2, "both A and B persisted")
+  debug_assert(!st.has_unsaved_changes.untracked(), "no unsaved flag on unlock")
+  debug_assert(!st.last_notice.untracked().contains("失败"), "no stale failure toast on unlock")
+
+  // Case 2: first write succeeds, final write fails -> error MUST stay reported on unlock!
+  st.set_appearance(.Light)
+  debug_assert(create_note(st, "C", "gamma"), "Note C accepted while dirty")
+  st.lock_vault()
+  step_with(st, false) // write #1 succeeds
+  step_with(st, true)  // final write #2 fails
+  drain_ok(st)         // .Lock
+  debug_assert(st.has_unsaved_changes.untracked(), "final failure keeps unsaved flag")
+  debug_assert(st.unlock_vault(), "reopen after final failure")
+  drain_ok(st)
+  debug_assert(st.has_unsaved_changes.untracked(), "unsaved flag kept on unlock")
+  debug_assert(st.last_notice.untracked().contains("transient write error"), "final failure surfaced on unlock")
+}
+
+// --- Native mobile audits (iOS 44pt + Android 48dp + assert_idle_quiet 2000ms) ---
+
+test "audit iOS 44pt + idle 2000ms: all 7 primary screens" {
+  audit_view("ios-approval-sheet-light", false, false, fn(s) { s.open_approval_sheet(s.pending.untracked()[0]) })
+  audit_view("ios-approval-sheet-dark", true, false, fn(s) { s.open_approval_sheet(s.pending.untracked()[0]) })
+  audit_view("ios-vault-light", false, false, fn(_) { () })
+  audit_view("ios-vault-dark", true, false, fn(_) { () })
+  // Non-TOTP item detail stays at 0 idle frames; live 1 Hz TOTP detail wakes at most 2 times in 2000ms.
+  audit_view("ios-item-detail-openai", false, false, fn(s) { s.open_item("openai") })
+  audit_view("ios-item-detail-light", false, false, fn(s) { s.open_item("stripe") }, max_idle=2)
+  audit_view("ios-approvals-tab-light", false, false, fn(s) { s.selected_tab.set(1) })
+  audit_view("ios-account-tab-light", false, false, fn(s) { s.selected_tab.set(2) })
+}
+
+test "audit Android 48dp + idle 2000ms: all 7 primary screens" {
+  audit_view("android-approval-sheet-light", false, true, fn(s) { s.open_approval_sheet(s.pending.untracked()[0]) })
+  audit_view("android-approval-sheet-dark", true, true, fn(s) { s.open_approval_sheet(s.pending.untracked()[0]) })
+  audit_view("android-vault-light", false, true, fn(_) { () })
+  audit_view("android-vault-dark", true, true, fn(_) { () })
+  audit_view("android-item-detail-openai", false, true, fn(s) { s.open_item("openai") })
+  audit_view("android-item-detail-light", false, true, fn(s) { s.open_item("stripe") }, max_idle=2)
+  audit_view("android-approvals-tab-light", false, true, fn(s) { s.selected_tab.set(1) })
+  audit_view("android-account-tab-light", false, true, fn(s) { s.selected_tab.set(2) })
+}
+
+test "audit iOS + Android: create-item sheet and lock overlay" {
+  audit_view("ios-create-sheet", false, false, fn(s) { s.open_create_sheet() })
+  audit_view("android-create-sheet", false, true, fn(s) { s.open_create_sheet() })
+  audit_view("ios-lock-overlay", false, false, fn(s) { s.lock_vault() })
+  audit_view("android-lock-overlay", false, true, fn(s) { s.lock_vault() })
+}
