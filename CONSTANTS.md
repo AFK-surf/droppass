@@ -389,3 +389,39 @@ same Node embedder ABI on each platform.
 | --- | --- |
 | CSV parser and batch limits | `CSV_MAX_FILE_BYTES` = 16,777,216 (16 MiB per file), `CSV_MAX_BATCH_FILES` = 64 files, `CSV_MAX_BATCH_ROWS` = 50,000 rows per batch, `CSV_MAX_FIELDS_PER_RECORD` = 64 columns in [csv_import.pion](packages/vault_service/src/csv_import.pion). Bounds untrusted CSV memory and CPU use across desktop and browser Wasm workers while comfortably covering large Apple Passwords (6 columns) and Chrome (4–5 columns) exports. |
 | Skipped invalid-row UI preview | Up to 5 skipped invalid-row locations shown inline in [import_view.pion](apps/vault/src/import_view.pion), with the total count always shown. Keeps the review dialog compact while surfacing file names and 1-based line numbers with zero secret plaintext. |
+
+## Profile 4 `/v4/` server
+
+| Source | Setting | Why |
+| --- | --- | --- |
+| `server/src/droppass/v4_store.gleam` | `max_cbor_depth 8` | Hard CBOR container nesting depth ceiling preventing stack/memory exhaustion from crafted deeply nested payloads. |
+| `server/src/droppass/v4_store.gleam` | `max_cbor_items 65_536` | Global cumulative CBOR decoded item budget defeating flat giant-array and multi-branch DoS payloads before list allocation. |
+| `server/src/droppass/v4_store.gleam` | `max_head_bytes 524_288` | Caps serialized `/v4` `VaultHead` JSON at 512 KiB. Version pointers are bounded to 64 explicit slots (~4.6 KiB worst case); `log_page_hashes` / `manifest_page_hashes` grow by 1 entry per 256 commits/revs (~7,100 pages reaches 512 KiB), and active members embed 2,592-byte ML-DSA-87 `user_sign_pk` (~127 members practical ceiling). |
+| `server/src/droppass/v4_store.gleam` | `ref_page_size 256` | Number of `seq -> commit_hash` or `rev -> entry_hash` entries per immutable content-addressed `.cbor` page pinned in `head`. |
+| `server/src/droppass/v4_store.gleam` | `ver_shard_count 64` | Number of immutable content-addressed `.cbor` version-guard shards (`sha256(item_id:field_key)[0] % 64`); all 64 slots are serialized explicitly (`null` when empty) so dropped pointers fail closed. |
+| `server/src/droppass/v4_store.gleam` | `ver_page_max_rows 1024` | Maximum rows per leaf node in a bucket's immutable binary hash-prefix trie (at most 4,100 CBOR items, well under `max_cbor_items = 65_536`). |
+| `server/src/droppass/v4_store.gleam` | `max_ver_trie_depth 64` | Maximum SHA-256 bit-split depth inside one version-guard shard trie (prevents unbounded recursion on synthetic collisions). |
+| `server/src/droppass/v4_afk_events.gleam` | `max_cursor_retries 8` | Bounds S3 CAS retry attempts when advancing the monotonic AFK ID event cursor. |
+| `server/src/droppass/v4_afk_events.gleam` | `max_retry_queue_retries 8` | Bounds S3 CAS retry attempts when merging drained `retry_vaults` updates back into the retry queue. |
+| `server/src/droppass/v4_afk_events.gleam` | `max_abandoned_create_retries 12` | Bounds retries for a `pending_vaults` removal whose vault `head` never appeared (abandoned create) before clearing the stale intent. |
+| `server/src/droppass/v4_afk_events.gleam` | `retry_backoff_base_seconds 5` | Initial exponential backoff delay (5 s) before retrying a failed per-vault `member.removed` rekey flag. |
+| `server/src/droppass/v4_afk_events.gleam` | `retry_backoff_max_seconds 300` | Maximum exponential backoff delay (5 min) between retries of a failing per-vault `member.removed` rekey flag. |
+| `server/src/droppass/v4_afk_events.gleam` | `max_sse_buffer_bytes 262_144` | Bounds incomplete buffered SSE event frame memory to 256 KiB across chunk boundaries. |
+| `server/src/droppass/v4_afk_auth.gleam` | `max_session_index_retries 8` | Bounds S3 CAS retry attempts when updating per-account session indexes or account status markers under contention. |
+| `server/src/droppass/v4_afk_auth.gleam` | `max_session_ttl_seconds 86_400` | Caps per-device `/v4` DropPass session bearer lifetime at 24 hours before re-exchange is required. |
+| `server/src/droppass/v4_approvals.gleam` | `max_index_cas_retries 8` | Bounds S3 CAS retry attempts when updating per-vault pending approval or plugin grant indexes under contention. |
+| `server/src/droppass/v4_approvals.gleam` | `v4_max_pending_approvals 32` | Caps simultaneous pending approval requests per vault (after expiry pruning) to prevent queue flooding. |
+| `server/src/droppass/v4_approvals.gleam` | `v4_approval_clock_skew_secs 300` | Maximum allowed skew (±5 minutes) between caller-signed `created_at` and server clock on approval submission. |
+| `server/src/droppass/v4_events_dialer.gleam` | `reconnect_delay_ms 5_000` | Backoff interval between SSE stream reconnects to AFK ID `/internal/events/stream`. |
+| `server/src/droppass/v4_events_dialer.gleam` | `sse_poll_timeout_ms 5_000` | Idle SSE receive tick (5 s) ensuring queued `retry_vaults` entries are drained even while the event stream stays open. |
+| `server/src/droppass/v4_events_dialer.gleam` | `sse_liveness_timeout_seconds 90` | Maximum silence (90 s, >3 missed 25 s AFK ID keepalives) before cancelling a black-holed SSE stream and reconnecting from the saved cursor. |
+| `server/src/droppass_v4_sse_ffi.erl` | `timeout 15000` | Initial HTTP response header wait budget (15 s) for the optional AFK ID SSE stream dialer. |
+| `server/src/droppass_v4_sse_ffi.erl` | `connect_timeout 10000` | TCP/TLS connect timeout (10 s) for the optional AFK ID SSE stream dialer. |
+| `server/src/droppass/v4_http.gleam` | `v4_control_max_bytes 262_144` | Caps `/v4` JSON control envelopes (signed keysets, metadata requests, approval records) at 256 KiB; large manifests and encrypted payloads use dedicated upload endpoints. |
+| `server/src/droppass/v4_http.gleam` | `v4_manifest_stage_max_bytes 4_194_304` | Caps raw staged manifest CBOR uploads and genesis vault creation envelopes at 4 MiB so 38+ member manifests never exceed the 256 KiB control envelope limit. |
+| `server/src/droppass/v4_http.gleam` | `v4_commit_max_bytes 2_097_152` | Caps `/v4` commit JSON envelopes at 2 MiB while large encrypted attachments move through `/blobs/:digest`. |
+| `server/src/droppass/v4_http.gleam` | `v4_blob_max_bytes 16_777_216` | Bounds raw `/v4` encrypted vault snapshot, vault blob, and approval blob uploads at 16 MiB (accommodating 64 KiB files and 768 KiB browser login states). |
+| `server/src/droppass/v4_http.gleam` | `v4_read_chunk_bytes 16_384` | One maximum TLS record per chunk when streaming raw `/v4` encrypted blobs. |
+| `server/src/droppass/v4_http.gleam` | `v4_ws_auth_timeout_ms 15_000` | Matches the existing 15-second WebSocket authentication deadline in `sync_events.gleam` so anonymous connections cannot linger. |
+| `server/src/droppass/v4_store.gleam` | `max_index_cas_retries 8` | Bounds S3 CAS retry attempts when updating org vault/member indexes, confirming immutable object writes, or flagging vaults `rekey_pending` after `member.removed`. |
+| `server/src/droppass_v4_crypto_ffi.erl` | `byte_size(Ctx) 255` | FIPS 204 domain-separation context prefix byte limit (0..255) for cross-runtime ML-DSA-87 verification between Pion and OTP 29. |
