@@ -162,10 +162,11 @@ register. Repeated uses of the same setting in one file share a row.
 | `.github/workflows/ci.yml` | `--health-retries 5` | Docker health check retries for the CI Redis service container (`redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe`). |
 | `.github/workflows/ci.yml` | `cgr.dev/chainguard/minio sha256:3eca1c5c75b305c0e37c68409620bfce0b3535927ff0fd948992b238e9edc7c1` | Immutable Chainguard MinIO image digest for the CI S3 fixture. |
 | `.github/workflows/ci.yml` | `redis:7-alpine sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe` | Immutable Redis image digest for the CI pub/sub and approval relay fixture. |
-| `.github/workflows/ci.yml` | `erlef/setup-beam 54075bcc5e249e4758d363f27d099f55d843f124` | Install the build tools from an immutable action revision. |
-| `.github/workflows/ci.yml` | `otp-version 29.1.2` | Same OTP as the native release pipeline. |
-| `.github/workflows/ci.yml` | `gleam-version 1.19.2` | Same compiler as the native release pipeline. |
-| `.github/workflows/ci.yml` | `rebar3-version 3.27.0` | Compile Mist's Erlang hpack dependency with the same rebar3 version as the native build environment. |
+| `.github/workflows/ci.yml` | `docker.io/library/erlang:29.1.2-alpine sha256:0ac9b63db11be156be4e2834546e44aa0d7446aaffb05fedd4aea8c5a33ad998` | Immutable official Erlang/OTP 29.1.2 Alpine image (OpenSSL 3.5.9 with FIPS 204 `mldsa87` and `mlkem768`, plus `rebar3` 3.27.0) matching `AFK-surf/afk-id` CI, replacing `erlef/setup-beam` whose Ubuntu 24.04 OpenSSL 3.0.13 lacks `mldsa87`. |
+| `.github/workflows/ci.yml` | `GLEAM_VERSION 1.19.2` | Same Gleam compiler version as the native release pipeline (`gleam-v1.19.2-x86_64-unknown-linux-musl.tar.gz`). |
+| `.github/workflows/ci.yml` | `GLEAM_SHA256 2ba2afb66ca9f6dcc01a4a6e9169b6942963bad6483bec9571ddc078cfe6f41f` | Official SHA-256 digest verifying the cached/downloaded Gleam 1.19.2 musl release tarball, matching `AFK-surf/afk-id`. |
+| `.github/workflows/ci.yml` | `--retry 3` | Transient network retries when fetching the Gleam release tarball on cache miss. |
+| `.github/workflows/ci.yml` | `--connect-timeout 10` | Ten-second connection deadline when fetching the Gleam release tarball on cache miss, matching `server/scripts/fetch-beamc.sh`. |
 | `pion.toml` | `rev 9f3b5ba8ca6c909c17f4631d00cdef1cecd34fdd` | Shared Invar revision paired with the Pion pin. |
 | `apps/vault/pion.toml` | `rev 5f6137f580d12e805b79a7e98afa1b0dbc975adb` | Existing date/time formatting package revision. |
 | `apps/cli/src/remote.pion` | `REMOTE_QUEUE_RETRIES 3` | Allow three one-second retries for a vault holder to discard invalid requests within the signed deadline. |
