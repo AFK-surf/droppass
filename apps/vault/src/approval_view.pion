@@ -78,6 +78,11 @@ fn approval_fact(parent : view::View, label : String, value : String, mono~ : Bo
   </ui::Row>
 }
 
+fn short_fingerprint(fp : String) -> String {
+  if fp.length() <= 16 { return fp }
+  fp.slice(0, 8) + "…" + fp.slice(fp.length() - 8, fp.length())
+}
+
 #render_thread
 fn approval_dialog(parent : view::View, prompt : Prompt, answer : (Decision) -> Unit) -> Unit {
   let selected : signals::Signal[ImmArray[String]] = signals::signal([prompt.requested])
@@ -105,7 +110,15 @@ fn approval_dialog(parent : view::View, prompt : Prompt, answer : (Decision) -> 
         // The facts to check, in one card at the top of the body: who asks, and for what.
         <ui::Col gap={SPACE_3} pad={SPACE_4} radius={RADIUS_CARD} bg_by={tone_neutral_wash}>
           <ui::Col gap={SPACE_1}>
-            <SectionLabel text="Agent" />
+            <ui::Row gap={SPACE_2} align={.Middle}>
+              <SectionLabel text="Agent" />
+              <ui::Spacer />
+              if prompt.first_seen {
+                <StatusBadge text="First-time agent" wash_by={tone_warning_wash} ink_by={tone_warning} />
+              } else {
+                <StatusBadge text="Previously approved" wash_by={tone_success_wash} ink_by={tone_success} />
+              }
+            </ui::Row>
             <DesktopText text={prompt.agent} size={TYPE_DISPLAY} weight={600} line_height={1.2} wrap />
             <DesktopText text={prompt.description} size={TYPE_BODY} line_height={1.5} color=>{ tone_muted() } wrap />
           </ui::Col>
@@ -134,6 +147,9 @@ fn approval_dialog(parent : view::View, prompt : Prompt, answer : (Decision) -> 
         <ui::Col gap={SPACE_2} ref_view={fn(facts : view::View) -> Unit {
           approval_fact(facts, "App", "Droppass CLI")
           approval_fact(facts, "From", prompt.device_name)
+          if prompt.agent_fingerprint != "" {
+            approval_fact(facts, "Fingerprint", short_fingerprint(prompt.agent_fingerprint), mono=true)
+          }
           <ui::Show in={facts} when=>{ prompt.caller_executable != "" || prompt.caller_pid > 0 || prompt.field_names != "" }
             children={fn(section : view::View) -> Unit {
               let _ = headless::button(section, fn() { "More details" }, fn(_) { details.set(!details.untracked()) },

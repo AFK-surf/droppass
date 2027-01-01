@@ -2,7 +2,7 @@
 -module(droppass_bus_ffi).
 -behaviour(gen_server).
 
--export([start/0, subscribe/2, unsubscribe/1, publish/2, put_once_capped/5, read_value/1, replace_value/5]).
+-export([start/0, subscribe/2, unsubscribe/1, publish/2, put_once_capped/5, read_value/1, replace_value/5, delete_value/3]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, format_status/1]).
 
 -record(state, {members = #{}, approvals = #{}, pending = #{}}).
@@ -29,6 +29,8 @@ put_once_capped(Slot, Key, Value, TtlSeconds, Limit) ->
 read_value(Key) -> call({read_value, Key}).
 replace_value(Key, Previous, Next, Channel, Release) ->
     call({replace_value, Key, Previous, Next, Channel, Release}).
+delete_value(Key, Previous, Release) ->
+    call({delete_value, Key, Previous, Release}).
 
 call(Message) -> gen_server:call(?MODULE, Message, infinity).
 
@@ -59,6 +61,15 @@ handle_call({read_value, Key}, _, State = #state{approvals = Approvals}) ->
         none -> none
     end,
     {reply, {ok, Value}, State};
+handle_call({delete_value, Key, Previous, Release}, _, State = #state{
+    approvals = Approvals
+}) ->
+    case live(Key, Approvals, erlang:monotonic_time(millisecond)) of
+        {some, {Previous, _, Timer}} ->
+            erlang:cancel_timer(Timer),
+            {reply, {ok, true}, release(Release, State#state{approvals = maps:remove(Key, Approvals)})};
+        _ -> {reply, {ok, false}, State}
+    end;
 handle_call({replace_value, Key, Previous, Next, Channel, Release}, _, State = #state{
     approvals = Approvals, members = Members
 }) ->

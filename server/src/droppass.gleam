@@ -31,6 +31,11 @@ pub fn main() -> Nil {
 }
 
 fn init() -> Result(Nil, String) {
+  use _ <- result.try(case remote_relay.mldsa87_supported() {
+    True -> Ok(Nil)
+    False ->
+      Error("OTP crypto does not support mldsa87 (OpenSSL >= 3.5 required)")
+  })
   use storage <- result.try(case envoy.get("DROPPASS_STORAGE") {
     Ok("s3://" <> spec) -> s3.from_env(spec)
     _ -> Error("DROPPASS_STORAGE must be s3://bucket[/prefix]")
@@ -66,6 +71,8 @@ fn init() -> Result(Nil, String) {
   })
   let http = fn(req) {
     case request.path_segments(req) {
+      ["v1", "vaults", vault, "agents", action] ->
+        remote_relay.handle_agents(req, storage, vault, action, bus)
       ["v1", "vaults", vault, "approvals", id, action] ->
         remote_relay.handle(req, storage, vault, id, action, bus)
       ["v1", "vaults", vault, "leases", lease] ->

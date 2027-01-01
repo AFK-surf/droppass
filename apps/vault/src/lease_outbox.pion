@@ -9,15 +9,30 @@ let LEASE_OUTBOX : String = "lease_outbox"
 let LEASE_RETRY_MIN_MS : Int64 = 5000L
 let LEASE_RETRY_MAX_MS : Int64 = 300000L
 
-fn queue_lease_ops(db : Database, ops : Array[vault_service::LeaseOp]) -> Result[Unit, String] {
+// Tag each queued write with a unique nonce so a stale 204 receipt for an
+// earlier DELETE can never match and clear a later re-queued DELETE.
+fn lease_outbox_record_value(world : World, op : vault_service::LeaseOp) -> Result[Bytes, String] {
+  encode(.Array([.Text(random_id(world)?), vault_service::lease_op_value(op)]))
+}
+
+fn decode_lease_outbox_op(id : String, raw : Bytes) -> Result[vault_service::LeaseOp, String] {
+  let value = decode(raw)?
+  match value {
+    .Array(parts) if parts.length() == 2 && parts[0] is .Text(_) && parts[1] is .Array(_) =>
+      vault_service::lease_op_from_value(id, parts[1])
+    _ => vault_service::lease_op_from_value(id, value),
+  }
+}
+
+fn queue_lease_ops(world : World, db : Database, ops : Array[vault_service::LeaseOp]) -> Result[Unit, String] {
   for op in ops {
-    replace_record(db, LEASE_OUTBOX, vault_service::lease_op_id(op), encode(vault_service::lease_op_value(op))?)?
+    replace_record(db, LEASE_OUTBOX, vault_service::lease_op_id(op), lease_outbox_record_value(world, op)?)?
   }
   Ok(())
 }
 
 fn queue_lease_deletion(world : World, dir : String, lease : String) -> Result[Unit, String] {
-  with_db(world, dir, fn(db : Database) -> Result[Unit, String] { queue_lease_ops(db, [.Delete(lease)]) })
+  with_db(world, dir, fn(db : Database) -> Result[Unit, String] { queue_lease_ops(world, db, [.Delete(lease)]) })
 }
 
 fn lease_request(op : vault_service::LeaseOp) -> (String, Option[json::JsonValue]) {
@@ -36,10 +51,7 @@ fn read_lease_outbox(world : World, dir : String) -> Result[Array[(String, Bytes
 
 fn remove_delivered_lease(world : World, dir : String, id : String, raw : Bytes) -> Result[Unit, String] {
   with_db(world, dir, fn(db : Database) -> Result[Unit, String] {
-    match read_record(db, LEASE_OUTBOX, id)? {
-      Some(current) if current == raw => remove_record(db, LEASE_OUTBOX, id)
-      _ => Ok(()),
-    }
+    write_record(db, "DELETE FROM records WHERE collection = ? AND id = ? AND value = ?", LEASE_OUTBOX, id, raw)
   })
 }
 
@@ -55,20 +67,17 @@ fn flush_lease_outbox(world : World, state : Mutex[Session], target : ActiveSync
   let mut first : Option[String] = None
   for row in pending {
     let (id, raw) = row
-    let delivered = match decode(raw) {
-      Ok(value) => match vault_service::lease_op_from_value(id, value) {
-        Ok(op) => {
-          let (method, body) = lease_request(op)
-          match sync_request(world, target.client, method, "/leases/" + id, body) {
-            Ok(_) => true
-            Err(failure) if vault_service::lease_change_settled(failure.status, failure.code) => true
-            Err(failure) => {
-              if first.is_none() { first = Some(failure.message) }
-              false
-            }
+    let delivered = match decode_lease_outbox_op(id, raw) {
+      Ok(op) => {
+        let (method, body) = lease_request(op)
+        match sync_request(world, target.client, method, "/leases/" + id, body) {
+          Ok(_) => true
+          Err(failure) if vault_service::lease_change_settled(failure.status, failure.code) => true
+          Err(failure) => {
+            if first.is_none() { first = Some(failure.message) }
+            false
           }
         }
-        Err(_) => true,
       }
       Err(_) => true,
     }
@@ -163,13 +172,25 @@ fn stored_item_record(world : World, dir : String, item : String) -> Result[Opti
   })
 }
 
-// Issues a two-of-two lease for an approved remote read. The server half
-// is published first. The CLI only receives a bundle whose lease is recorded
-// on the authorizing grant. Every failure path queues deletion of a half
-// that may already be published.
-fn issue_remote_lease(
-  world : World, state : Mutex[Session], target : ActiveSync, candidate : LeaseCandidate, payload : ImmBytes,
-) -> Option[Bytes] {
+struct PreparedLease {
+  id : String
+  verifier : Bytes
+  share : Bytes
+  expires_at : Option[Int64]
+  candidate : LeaseCandidate
+}
+
+fn zero_prepared_lease(lease : PreparedLease) -> Unit {
+  core::zero_bytes(lease.verifier)
+  core::zero_bytes(lease.share)
+}
+
+// Prepares a two-of-two lease locally in memory without publishing to the
+// relay or mutating local grants. The caller publishes only after winning
+// the approval CAS on PUT /approvals/:id/response.
+fn prepare_remote_lease(
+  world : World, vault_id : String, candidate : LeaseCandidate, payload : ImmBytes,
+) -> Option[(PreparedLease, Bytes)] {
   guard random_bytes(world, core::LEASE_SECRET_RANDOM_BYTES) is Ok(random) else { return None }
   guard random_id(world) is Ok(lease_id) else { core::zero_bytes(random); return None }
   let key_end = core::LEASE_KEY_BYTES * 2
@@ -180,7 +201,7 @@ fn issue_remote_lease(
   let nonce = random.slice(token_end, token_end + core::RECORD_NONCE_BYTES)
   core::zero_bytes(random)
   let plain = payload.to_bytes()
-  let bundle = core::seal_lease(target.client.vault, lease_id, candidate.agent, candidate.access_scope,
+  let bundle = core::seal_lease(vault_id, lease_id, candidate.agent, candidate.access_scope,
     candidate.expires_at, k_cli, k_srv, claim, nonce, plain)
   core::zero_bytes(plain)
   core::zero_bytes(k_cli)
@@ -191,53 +212,46 @@ fn issue_remote_lease(
     (Ok(bundle), _) => { core::zero_lease_bundle(bundle); core::zero_bytes(k_srv); return None }
     _ => { core::zero_bytes(k_srv); return None },
   }
-  // The reply carries the result twice with a lease. A result too large for
-  // the relay then gets the plain reply, and no half is published.
-  let bundle_bytes = match core::encode_lease_bundle(bundle) {
-    Ok(bytes) => { let size = bytes.length(); core::zero_bytes(bytes); size }
-    Err(_) => { core::zero_lease_bundle(bundle); core::zero_bytes(k_srv); return None },
-  }
-  if !core::remote_reply_fits(lease_reply_bytes(payload.length(), bundle_bytes)) {
-    core::zero_lease_bundle(bundle)
-    core::zero_bytes(k_srv)
-    return None
-  }
-  let body : json::JsonValue = .JObj([
-    json::field("verifier", .JStr(base64::encode(verifier))), json::field("share", .JStr(base64::encode(k_srv))),
-    json::field("expires", match candidate.expires_at { Some(time) => .JInt(time); None => .JNull }),
-  ])
-  core::zero_bytes(k_srv)
-  match sync_request(world, target.client, "PUT", "/leases/" + lease_id, Some(body)) {
-    Ok(_) => ()
-    Err(failure) => {
-      // An unknown outcome may have stored the half. An old service without
-      // lease routes answers 404 and stored nothing.
-      if failure.status != 404 && failure.status != 400 { let _ = queue_lease_deletion(world, target.dir, lease_id) }
-      core::zero_lease_bundle(bundle)
-      return None
-    }
-  }
-  let recorded = state.with_lock(fn(session : Session) -> Result[Bool, String] {
-    let vault = sync_epoch(session, target)?
-    // The item may have changed while the half was published. The bundle
-    // would then hold content the vault no longer has: erase it instead.
-    if !lease_still_current(world, target.dir, candidate)? {
-      queue_lease_deletion(world, target.dir, lease_id)?
-      return Ok(false)
-    }
-    let (updated, ops, attached) = vault_service::attach_lease(session.access, candidate.record, candidate.agent,
-      candidate.access_scope, candidate.expires_at, lease_id, candidate.item_name)
-    save_grants(world, target.dir, vault, updated, leases=ops)?
-    session.access = updated
-    Ok(attached)
-  })
-  let wire = match recorded {
-    Ok(true) => match core::encode_lease_bundle(bundle) { Ok(bytes) => Some(bytes); Err(_) => None }
-    Ok(false) => None
-    Err(_) => { let _ = queue_lease_deletion(world, target.dir, lease_id); None }
+  let wire = match core::encode_lease_bundle(bundle) {
+    Ok(bytes) => bytes
+    Err(_) => { core::zero_lease_bundle(bundle); core::zero_bytes(k_srv); core::zero_bytes(verifier); return None }
   }
   core::zero_lease_bundle(bundle)
-  wire
+  if !core::remote_reply_fits(lease_reply_bytes(payload.length(), wire.length())) {
+    core::zero_bytes(wire)
+    core::zero_bytes(k_srv)
+    core::zero_bytes(verifier)
+    return None
+  }
+  Some((PreparedLease::{ id: lease_id, verifier, share: k_srv, expires_at: candidate.expires_at, candidate }, wire))
+}
+
+fn publish_prepared_lease(
+  world : World, target : ActiveSync, lease : PreparedLease,
+  relay : (World, SyncClient, String, String, Option[json::JsonValue]) -> Result[json::JsonValue, SyncFailure],
+) -> Bool {
+  let body : json::JsonValue = .JObj([
+    json::field("verifier", .JStr(base64::encode(lease.verifier))),
+    json::field("share", .JStr(base64::encode(lease.share))),
+    json::field("expires", match lease.expires_at { Some(time) => .JInt(time); None => .JNull }),
+  ])
+  match relay(world, target.client, "PUT", "/leases/" + lease.id, Some(body)) {
+    Ok(_) => {
+      match lease_still_current(world, target.dir, lease.candidate) {
+        Ok(true) => true
+        _ => {
+          let _ = queue_lease_deletion(world, target.dir, lease.id)
+          false
+        }
+      }
+    }
+    Err(failure) => {
+      if failure.status != 404 && failure.status != 400 {
+        let _ = queue_lease_deletion(world, target.dir, lease.id)
+      }
+      false
+    }
+  }
 }
 
 // The encoded size of ["ok", result, bundle], at most: an array header, the

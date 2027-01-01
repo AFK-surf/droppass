@@ -251,13 +251,20 @@ pub struct ActivityEvent {
   fields : String
 }
 
-fn append_activity(
-  world : World, db : Database, vault : UnlockedVault, item : String, event : ActivityEvent,
-) -> Result[Unit, String] {
+fn prepare_activity(
+  world : World, vault : UnlockedVault, item : String, event : ActivityEvent,
+) -> Result[(String, Bytes), String] {
   let id = random_id(world)?
   let value = core::item_activity_value(core::ItemActivityRecord::{ time: event.time, action: event.action, fields: event.fields })?
   let record = seal(world, vault, .Activity, item, id, encode(value)?)?
-  insert_record(db, "activity:" + item, id, encode(core::envelope_value(record))?)
+  Ok((id, encode(core::envelope_value(record))?))
+}
+
+fn append_activity(
+  world : World, db : Database, vault : UnlockedVault, item : String, event : ActivityEvent,
+) -> Result[Unit, String] {
+  let (id, bytes) = prepare_activity(world, vault, item, event)?
+  insert_record(db, "activity:" + item, id, bytes)
 }
 
 fn load_activity(world : World, dir : String, vault : UnlockedVault, item : String) -> Result[ImmArray[ActivityEvent], String] {
@@ -390,7 +397,7 @@ fn forget_leases_in(world : World, db : Database, vault : UnlockedVault, items :
   }
   if ops.is_empty() { return Ok(false) }
   let record = seal(world, vault, .Grant, "", "grants", encode(core::authorization_records_value(records))?)?
-  queue_lease_ops(db, ops)?
+  queue_lease_ops(world, db, ops)?
   replace_record(db, "local", "grants", encode(core::envelope_value(record))?)?
   Ok(true)
 }
@@ -399,15 +406,18 @@ fn forget_leases_in(world : World, db : Database, vault : UnlockedVault, items :
 // can never leave its server half without a pending deletion.
 fn save_grants(
   world : World, dir : String, vault : UnlockedVault, grants : Array[core::AuthorizationRecord],
-  activity~ : Option[(String, ActivityEvent)] = None, leases~ : Array[vault_service::LeaseOp] = [],
+  activity~ : Option[(String, ActivityEvent)] = None,
+  raw_activity~ : Option[(String, String, Bytes)] = None,
+  leases~ : Array[vault_service::LeaseOp] = [],
 ) -> Result[Unit, String] {
   let record = seal(world, vault, .Grant, "", "grants", encode(core::authorization_records_value(grants))?)?
   let bytes = encode(core::envelope_value(record))?
   with_db(world, dir, fn(db : Database) -> Result[Unit, String] {
     transaction(db, fn() -> Result[Unit, String] {
-      queue_lease_ops(db, leases)?
+      queue_lease_ops(world, db, leases)?
       replace_record(db, "local", "grants", bytes)?
-      if activity is Some((item, event)) { append_activity(world, db, vault, item, event)? }
+      if raw_activity is Some((item, id, row)) { insert_record(db, "activity:" + item, id, row)? }
+      else if activity is Some((item, event)) { append_activity(world, db, vault, item, event)? }
       Ok(())
     })
   })

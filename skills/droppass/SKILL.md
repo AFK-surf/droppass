@@ -23,14 +23,21 @@ droppass connect local --agent-name 'Example agent' --agent-description 'Reads t
 droppass status --json
 ```
 
-For a synchronized vault, use its vault ID and HTTPS sync origin. Successful
-remote status reports the configured target. A credential request is the
-operation that actually requires a reachable relay and approval.
+For a synchronized vault, use its vault ID and HTTPS sync origin. First-time
+remote agents also need a one-time registration code generated from **Setup
+Agent** in the unlocked desktop or web app. Already-registered agents do not
+need a new code when reconnecting. Successful remote status reports the
+configured target. A credential request is the operation that actually requires
+a reachable relay and approval.
 
 ```sh
-droppass connect '<vault-id>' --backend 'https://sync.example.com' --agent-name 'Example agent' --agent-description 'Reads the credential for this task'
+droppass connect '<vault-id>' --backend 'https://sync.example.com' --code '<CODE>' --agent-name 'Example agent' --agent-description 'Reads the credential for this task'
 droppass status --json
 ```
+
+If a credential request fails with exit code 4 saying the agent is not
+registered, ask the user for a new one-time registration code from **Setup
+Agent** and rerun `droppass connect` with `--code '<CODE>'`.
 
 ## Find and read a credential
 

@@ -5,6 +5,38 @@ import "mldsa87"
 
 pub let REMOTE_APPROVAL_CLOCK_SKEW_SECONDS : UInt64 = 30UL
 pub let REMOTE_APPROVAL_SECONDS : UInt64 = 120UL
+let REMOTE_RELAY_SUBMIT_DOMAIN : String = "droppass/remote-relay-submit/v1"
+
+pub fn remote_relay_submit_message(
+  vault_id : String, request_id : String, expires : Int64, receipt : String, packet : String,
+) -> Bytes {
+  let domain = REMOTE_RELAY_SUBMIT_DOMAIN.to_bytes()
+  let payload = (vault_id + "|" + request_id + "|" + expires.to_string() + "|" + receipt + "|" + crypto::sha256_hex(packet.to_bytes())).to_bytes()
+  let framed = Bytes::new(1 + domain.length() + payload.length())
+  framed[0] = domain.length().to_byte()
+  for i in 0 ..< domain.length() { framed[1 + i] = domain[i] }
+  for i in 0 ..< payload.length() { framed[1 + domain.length() + i] = payload[i] }
+  framed
+}
+
+pub fn sign_remote_relay_submit(
+  vault_id : String, request_id : String, expires : Int64, receipt : String, packet : String, private_key : Bytes,
+) -> Result[Bytes, LocalWireError] {
+  let framed = remote_relay_submit_message(vault_id, request_id, expires, receipt, packet)
+  // OTP 29 crypto:verify(mldsa87, none, Framed, Sig, Pk) uses an empty context
+  // with the 1-byte length-prefixed domain label inside Framed.
+  match mldsa87::sign_deterministic(framed, private_key, ctx=Bytes::new(0)) {
+    Ok(signature) => Ok(signature)
+    Err(_) => Err(.InvalidSignature)
+  }
+}
+
+pub fn verify_remote_relay_submit(
+  vault_id : String, request_id : String, expires : Int64, receipt : String, packet : String, signature : Bytes, public_key : Bytes,
+) -> Bool {
+  let framed = remote_relay_submit_message(vault_id, request_id, expires, receipt, packet)
+  mldsa87::verify(framed, signature, public_key, ctx=Bytes::new(0))
+}
 
 pub struct RemoteTranscript {
   pub vault_id : String

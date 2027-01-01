@@ -236,6 +236,13 @@ register. Repeated uses of the same setting in one file share a row.
 | `server/src/droppass/blob_http.gleam` | `retry-after 1` | Match the sync API retry advice for temporary storage failures. |
 | `server/src/droppass/sync_http.gleam` | `retry-after 1` | Give transient storage failures one second before retry. |
 | `server/src/droppass/remote_relay.gleam` | `max_pending_approvals 16` | Bound anonymous pending requests to 1 MiB of input per vault at 64 KiB each. This limits concurrency per vault, not request rate. Reply, expiry or an authenticated vault holder discarding an invalid packet via `DELETE .../request` frees a slot. |
+| `server/src/droppass/remote_relay.gleam` | `max_pending_per_agent 4` | Cap concurrent pending remote approval requests from a single registered agent key so one agent cannot exhaust a vault's approval queue. |
+| `server/src/droppass/remote_relay.gleam` | `agent_code_seconds 300` | Five-minute expiry for one-time short registration codes issued by an unlocked client. |
+| `server/src/droppass/remote_relay.gleam` | `max_pending_agent_codes 16` | Bound active unredeemed registration codes per vault. |
+| `server/src/droppass/remote_relay.gleam` | `agent_register_max_bytes 8_192` | Bound `POST /agents/register` JSON body size carrying one 2592-byte Base64 ML-DSA-87 public key and a 12-character code. |
+| `server/src/droppass/remote_relay.gleam` | `agent_key_bytes 2592` | FIPS 204 ML-DSA-87 public key byte length enforced on agent registration and approval requests. |
+| `server/src/droppass/remote_relay.gleam` | `agent_sig_bytes 4627` | FIPS 204 ML-DSA-87 signature byte length enforced on remote approval submission. |
+| `server/src/droppass/remote_relay.gleam` | `agent_code_length 12` | Twelve-character Base32 (no ambiguous chars) one-time agent registration code (60 bits of entropy). |
 | `server/src/droppass/remote_relay.gleam` | `retry-after 1` | Allow a retry after one second since a reply can free capacity immediately. |
 | `server/src/droppass/remote_relay.gleam` | `approval_max_bytes 65_536` | Allow signed and encrypted approvals with JSON framing. |
 | `server/src/droppass/lease_http.gleam` | `lease_max_bytes 1024` | Two Base64 32-byte lease values, a deadline and JSON framing. |

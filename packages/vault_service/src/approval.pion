@@ -87,6 +87,43 @@ pub fn approval_grant_index(
   None
 }
 
+fn find_grant(records : Array[core::AuthorizationRecord], id : String) -> Option[core::AuthorizationRecord] {
+  for record in records { if record.id == id { return Some(record) } }
+  None
+}
+
+fn same_grant_state(a : core::AuthorizationRecord, b : core::AuthorizationRecord) -> Bool {
+  a.grant.expires_at == b.grant.expires_at && a.grant.last_used_at == b.grant.last_used_at && a.lease_id == b.lease_id
+}
+
+// Re-applies one staged approval to the grants as they are now. `base` is what
+// staging saw. A grant revoked or edited since then keeps that later decision,
+// and revoking any of the agent's grants meanwhile also drops its new ones.
+pub fn apply_staged_grants(
+  current : Array[core::AuthorizationRecord], base : Array[core::AuthorizationRecord], staged : Array[core::AuthorizationRecord],
+) -> Array[core::AuthorizationRecord] {
+  let merged : Array[core::AuthorizationRecord] = []
+  for record in current { merged.push(record) }
+  for after in staged {
+    match find_grant(base, after.id) {
+      Some(before) => {
+        if same_grant_state(before, after) { continue }
+        for i in 0 ..< merged.length() {
+          if merged[i].id == after.id && same_grant_state(merged[i], before) { merged[i] = after }
+        }
+      }
+      None => {
+        let mut revoked = false
+        for before in base {
+          if before.grant.agent == after.grant.agent && find_grant(current, before.id).is_none() { revoked = true }
+        }
+        if !revoked && approval_grant_index(merged, after.grant.agent, after.grant.grant_scope).is_none() { merged.push(after) }
+      }
+    }
+  }
+  merged
+}
+
 pub fn renew_approval(record : core::AuthorizationRecord, now : Int64, minutes : Int) -> core::AuthorizationRecord {
   core::AuthorizationRecord::{ ..record,
     grant: core::Grant::{ ..record.grant, expires_at: grant_expiry(now, minutes), last_used_at: now },

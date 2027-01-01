@@ -106,13 +106,13 @@ def bootstrap(kdf="1a0001000003041820", key=public_key, vault_id=vault):
     return {"bootstrap": base64.b64encode(wire).decode()}
 
 
-def call(method, path, data=None, headers=None):
+def call(method, path, data=None, headers=None, auth=True):
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
     try:
-        auth = {} if path.endswith("/request") else {"Authorization": "Bearer " + token}
+        base_auth = {} if (not auth or path.endswith("/request")) else {"Authorization": "Bearer " + token}
         if data is not None and not isinstance(data, bytes):
             data = json.dumps(data).encode()
-        conn.request(method, path, data, {"Content-Type": "application/json", **auth, **(headers or {})})
+        conn.request(method, path, data, {"Content-Type": "application/json", **base_auth, **(headers or {})})
         response = conn.getresponse()
         raw = response.read()
         return response.status, raw, response.headers
@@ -125,13 +125,121 @@ def check(label, actual, expected):
     assert actual == expected, (label, actual, expected)
 
 
-def pending(offset):
-    return dict(expires=int(time.time()) + offset, receipt=token, packet="opaque")
+class ErlSigner:
+    """Thin OTP 29 crypto helper for real ML-DSA-87 agent keys and submit signatures."""
+
+    def __init__(self):
+        script = (
+            'Loop = fun F() -> '
+            'case io:get_line("") of '
+            'eof -> ok; '
+            'Line -> '
+            'case string:tokens(string:trim(Line), " ") of '
+            '["GEN"] -> {PK, SK} = crypto:generate_key(mldsa87, []), '
+            'io:format("~s ~s~n", [base64:encode(PK), base64:encode(SK)]); '
+            '["SIGN", SkB64, MsgB64] -> '
+            'Sig = crypto:sign(mldsa87, none, base64:decode(MsgB64), base64:decode(SkB64)), '
+            'io:format("~s~n", [base64:encode(Sig)]) '
+            'end, F() end end, Loop(), halt(0).'
+        )
+        self.proc = subprocess.Popen(
+            ["erl", "-noshell", "-eval", script],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        self.lock = threading.Lock()
+
+    def generate(self):
+        with self.lock:
+            self.proc.stdin.write("GEN\n")
+            self.proc.stdin.flush()
+            pk, sk = self.proc.stdout.readline().strip().split(" ")
+            return pk, sk
+
+    def sign_submit(self, vault_id, req_id, expires, receipt, packet, sk):
+        domain = b"droppass/remote-relay-submit/v1"
+        packet_hash = hashlib.sha256(packet.encode()).hexdigest()
+        payload = f"{vault_id}|{req_id}|{expires}|{receipt}|{packet_hash}".encode()
+        framed = bytes([len(domain)]) + domain + payload
+        with self.lock:
+            self.proc.stdin.write(f"SIGN {sk} {base64.b64encode(framed).decode()}\n")
+            self.proc.stdin.flush()
+            return self.proc.stdout.readline().strip()
+
+    def close(self):
+        if self.proc.stdin and not self.proc.stdin.closed:
+            self.proc.stdin.close()
+        self.proc.wait(timeout=3)
+
+
+signer = None
+
+
+def pending(offset, pk=None, sk=None, vault_id=vault, req_id=approval_id, **extra):
+    expires = int(time.time()) + offset
+    packet = extra.pop("packet", "opaque")
+    receipt = extra.pop("receipt", token)
+    body = dict(expires=expires, receipt=receipt, packet=packet, **extra)
+    if pk is not None:
+        body["agent_pk"] = pk
+    if sk is not None:
+        body["agent_sig"] = signer.sign_submit(vault_id, req_id, expires, receipt, packet, sk)
+    return body
+
+
+default_agent_pk = base64.b64encode(secrets.token_bytes(2592)).decode()
+
+
+def register_agent(base, auth_token=token, pk=None):
+    sk = None
+    if pk is None:
+        pk, sk = signer.generate()
+    status, raw, _ = call("POST", base + "/agents/codes", headers={"Authorization": "Bearer " + auth_token})
+    assert status == 201, (status, raw)
+    code = json.loads(raw)["code"]
+    status, raw, _ = call("POST", base + "/agents/register", {"code": code, "agent_pk": pk}, auth=False)
+    assert status in (200, 201), (status, raw)
+    return code, pk, sk
+
+
+def strip_bootstrap_check(wire):
+    assert wire[0] == 0x86
+    pos = 1
+
+    def skip():
+        nonlocal pos
+        start = pos
+        head = wire[pos]
+        pos += 1
+        major, ai = head >> 5, head & 0x1F
+        val = ai
+        if ai == 24:
+            val = wire[pos]
+            pos += 1
+        elif ai == 25:
+            val = int.from_bytes(wire[pos:pos + 2], "big")
+            pos += 2
+        elif ai == 26:
+            val = int.from_bytes(wire[pos:pos + 4], "big")
+            pos += 4
+        if major in (2, 3):
+            pos += val
+        elif major == 4:
+            for _ in range(val):
+                skip()
+        elif major == 5:
+            for _ in range(val * 2):
+                skip()
+        return wire[start:pos]
+
+    items = [skip() for _ in range(6)]
+    return b"\x85" + b"".join(items[:4]) + items[5]
 
 
 def controls():
     objects[head_key] = json.dumps(dict(deleted=token, generation="f"*32)).encode()
-    check("retired vault", call("PUT", root + approval + "/request", pending(120))[0], 410)
+    check("retired vault", call("PUT", root + approval + "/request", pending(120, default_agent_pk))[0], 410)
     objects.clear()
     for method, route, size in [("PUT", "", 16384), ("PUT", approval + "/request", 65536),
                                 ("POST", approval + "/receive", 65536), ("PUT", approval + "/response", 65536)]:
@@ -139,7 +247,7 @@ def controls():
         status, raw, _ = call(method, root + route, headers={"Content-Length": str(size + 1)})
         check(route + " early rejection", (status, json.loads(raw)), (413, {"error": "payload_too_large"}))
     check("chunked", call("PUT", root, headers={"Transfer-Encoding": "chunked"})[0], 413)
-    check("missing vault", call("PUT", root + approval + "/request", pending(120))[0], 404)
+    check("missing vault", call("PUT", root + approval + "/request", pending(120, default_agent_pk))[0], 404)
     for invalid in [bootstrap("1a0010000103041820"), bootstrap("1920001821041820"),
                     bootstrap("19200003111820"), bootstrap("19200003041821"), bootstrap(key=b"x"*2592)]:
         check("invalid bootstrap", call("PUT", root, invalid)[0], 400)
@@ -231,20 +339,53 @@ def redis(*args):
 
 
 def events():
-    check("register", call("PUT", root, bootstrap())[0], 201)
-    check("same bootstrap", call("PUT", root, bootstrap())[0], 200)
+    full_boot = bootstrap()
+    check("register", call("PUT", root, full_boot)[0], 201)
+    check("same bootstrap", call("PUT", root, full_boot)[0], 200)
+    # Fix 1: bootstrap auth split strips check when unauthenticated and rejects wrong bearer.
+    full_wire = base64.b64decode(full_boot["bootstrap"])
+    pub_expected = base64.b64encode(strip_bootstrap_check(full_wire)).decode()
+    unauth_status, unauth_raw, _ = call("GET", root + "/bootstrap", auth=False)
+    check("public bootstrap status", unauth_status, 200)
+    unauth_wire = base64.b64decode(json.loads(unauth_raw)["bootstrap"])
+    check("public bootstrap strips check", (unauth_wire[0], len(unauth_wire), json.loads(unauth_raw)["bootstrap"]),
+          (0x85, len(full_wire) - 64, pub_expected))
+    wrong_bearer = {"Authorization": "Bearer " + base64.b64encode(secrets.token_bytes(32)).decode()}
+    check("wrong bearer bootstrap", call("GET", root + "/bootstrap", headers=wrong_bearer)[0], 401)
+    auth_status, auth_raw, _ = call("GET", root + "/bootstrap")
+    check("full bootstrap with bearer", (auth_status, json.loads(auth_raw)), (200, full_boot))
+    # Fix 2b: agent short-code issuance requires auth, code is single-use, unregistered pk rejected.
+    check("anonymous agent code", call("POST", root + "/agents/codes", auth=False)[0], 401)
+    check("wrong code register", call("POST", root + "/agents/register",
+          {"code": "AAAAAAAAAAAA", "agent_pk": default_agent_pk}, auth=False)[0], 403)
+    check("unregistered empty pk", call("PUT", root + approval + "/request", pending(120))[0], 403)
+    check("unregistered unknown pk", call("PUT", root + approval + "/request", pending(120, default_agent_pk))[0], 403)
+    used_code, agent_pk, agent_sk = register_agent(root, token)
+    _, other_agent_pk, other_agent_sk = register_agent(root, token)
+    check("reused code register", call("POST", root + "/agents/register",
+          {"code": used_code, "agent_pk": base64.b64encode(secrets.token_bytes(2592)).decode()},
+          auth=False)[0], 403)
+    # Fix 2b PoP: registered agent_pk without or with wrong agent_sig must be rejected with 403.
+    unsigned_status, unsigned_raw, _ = call("PUT", root + approval + "/request", pending(120, agent_pk))
+    check("registered pk without sig", (unsigned_status, json.loads(unsigned_raw)),
+          (403, {"error": "invalid_agent_signature"}))
+    wrong_sig_body = pending(120, agent_pk, other_agent_sk)
+    wrong_sig_status, wrong_sig_raw, _ = call("PUT", root + approval + "/request", wrong_sig_body)
+    check("registered pk with wrong sig", (wrong_sig_status, json.loads(wrong_sig_raw)),
+          (403, {"error": "invalid_agent_signature"}))
     with connect() as ws:
         ws.send(token)
         check("head", json.loads(ws.recv()), {"head": 0})
         ws.send("ping")
         check("pong", json.loads(ws.recv()), {"pong": True})
-        check("clock +35", call("PUT", root + approval + "/request", pending(155))[0], 400)
-        check("clock +15, key still free", call("PUT", root + approval + "/request", pending(135))[0], 201)
+        check("clock +35", call("PUT", root + approval + "/request", pending(155, agent_pk, agent_sk))[0], 400)
+        check("clock +15, key still free", call("PUT", root + approval + "/request", pending(135, agent_pk, agent_sk))[0], 201)
         check("approval", json.loads(ws.recv()), {"approval": approval_id})
         fetched = json.loads(call("GET", root + approval + "/request", headers={"Authorization": "Bearer " + token})[1])
         check("relay lease hint defaults off", fetched["lease"], False)
-        hinted = "/approvals/" + secrets.token_hex(16)
-        check("relay lease hint", call("PUT", root + hinted + "/request", dict(pending(60), lease=True))[0], 201)
+        hinted_id = secrets.token_hex(16)
+        hinted = "/approvals/" + hinted_id
+        check("relay lease hint", call("PUT", root + hinted + "/request", pending(60, agent_pk, agent_sk, req_id=hinted_id, lease=True))[0], 201)
         check("relay lease hint kept", json.loads(call("GET", root + hinted + "/request",
               headers={"Authorization": "Bearer " + token})[1])["lease"], True)
         json.loads(ws.recv())
@@ -255,12 +396,15 @@ def events():
         if redis_url:
             ttl = redis("TTL", f"droppass:approval:{vault}:" + approval_id)
             print("broker TTL", ttl)
-            assert 0 < ttl <= 120
+            # Covers approval_seconds (120) + clock_skew_seconds (30).
+            assert 120 < ttl <= 150
             check("79 byte channel", len(channel), 79)
             check("old untyped payload", redis("PUBLISH", channel, "f"*32), 1)
             check("head publication", redis("PUBLISH", channel, "head:7"), 1)
             check("typed head", json.loads(ws.recv()), {"head": 7})
         check("relay response", call("PUT", root + approval + "/response", {"packet": "answer"})[0], 200)
+        dup_status, dup_raw, _ = call("PUT", root + approval + "/response", {"packet": "second"})
+        check("relay duplicate response 409", (dup_status, json.loads(dup_raw)), (409, {"error": "request_already_answered"}))
         check("relay receive", call("POST", root + approval + "/receive", {"receipt": token})[:2],
               (200, b'{"packet":"answer"}'))
         S3.fault = "LIST"
@@ -282,15 +426,28 @@ def events():
 
 
 def approval_limit():
-    ids = [secrets.token_hex(16) for _ in range(17)]
+    ids = [secrets.token_hex(16) for _ in range(18)]
+    agents = [register_agent(root, token)[1:] for _ in range(5)]
 
-    def request(i, base=root):
-        return call("PUT", f"{base}/approvals/{ids[i]}/request", pending(30 if i == 15 else 120))
+    def request(i, base=root, agent=None):
+        pk, sk = agent if agent is not None else agents[i % 4]
+        return call("PUT", f"{base}/approvals/{ids[i]}/request",
+                    pending(30 if i == 15 else 120, pk, sk, vault_id=base.rsplit("/", 1)[-1], req_id=ids[i]))
 
     with connect() as ws:
         ws.send(token)
         check("approval subscription", json.loads(ws.recv()), {"head": 0})
+        # Fill agent 0 to its per-agent cap (4) before hitting the vault cap (16).
+        for slot in range(4):
+            idx = slot * 4
+            check("pending agent 0", request(idx, agent=agents[0])[0], 201)
+            check("notification agent 0", json.loads(ws.recv()), {"approval": ids[idx]})
+        status, raw, headers = request(16, agent=agents[0])
+        check("per-agent pending limit", (status, json.loads(raw), headers.get("Retry-After")),
+              (429, {"error": "agent_rate_limited"}, "1"))
         for i in range(16):
+            if i % 4 == 0:
+                continue
             check("pending", request(i)[0], 201)
             check("notification", json.loads(ws.recv()), {"approval": ids[i]})
         if redis_url:
@@ -299,14 +456,15 @@ def approval_limit():
             assert redis("PTTL", scope) >= redis("PTTL", f"droppass:approval:{vault}:{ids[0]}") > 0
         status, raw, _ = request(0)
         check("duplicate at capacity", (status, json.loads(raw)), (409, {"error": "request_already_exists"}))
-        status, raw, headers = request(16)
+        status, raw, headers = request(16, agent=agents[4])
         check("pending limit", (status, json.loads(raw), headers.get("Retry-After")),
               (429, {"error": "rate_limited"}, "1"))
         other_key = secrets.token_bytes(2592)
         other = hashlib.sha256(other_key).hexdigest()[:32]
         base = "/v1/vaults/" + other
         check("register other vault", call("PUT", base, bootstrap(key=other_key, vault_id=other))[0], 201)
-        check("independent capacity", request(16, base)[0], 201)
+        other_agent = register_agent(base, token)[1:]
+        check("independent capacity", request(16, base, agent=other_agent)[0], 201)
         ws.send("ping")
         check("no rejected notification", json.loads(ws.recv()), {"pong": True})
         check("release slot", call("PUT", f"{root}/approvals/{ids[0]}/response", {"packet": "answer"})[0], 200)
@@ -317,7 +475,7 @@ def approval_limit():
         check("preserve reply", call("DELETE", answered + "/request", headers=auth)[0], 410)
         check("collect preserved reply", call("POST", answered + "/receive", {"receipt": token})[:2],
               (200, b'{"packet":"answer"}'))
-        check("retry", request(16)[0], 201)
+        check("retry", request(16, agent=agents[0])[0], 201)
         check("retry notification", json.loads(ws.recv()), {"approval": ids[16]})
 
         discard = f"{root}/approvals/{ids[1]}"
@@ -337,8 +495,7 @@ def approval_limit():
             check("discard released slot", redis("ZCARD", scope), 15)
         check("discard replay", request(1)[0], 409)
         check("already consumed", call("DELETE", discard + "/request", headers=auth)[0], 410)
-        ids.append(secrets.token_hex(16))
-        check("after discard", request(17)[0], 201)
+        check("after discard", request(17, agent=agents[1])[0], 201)
         check("after discard notification", json.loads(ws.recv()), {"approval": ids[17]})
 
 
@@ -532,40 +689,44 @@ def broker(enabled):
 
 
 def run():
-    global port
+    global port, signer
     port = free_port()
-    with ThreadingHTTPServer(("127.0.0.1", 0), S3) as s3, tempfile.TemporaryDirectory() as web:
-        threading.Thread(target=s3.serve_forever, daemon=True).start()
-        Path(web, "index.html").write_bytes(b"asset")
-        env = dict(os.environ, DROPPASS_STORAGE="s3://fixture", DROPPASS_PORT=str(port),
-                   DROPPASS_BLOB_RECLAIM_GRACE_SECONDS="1", DROPPASS_BIND="127.0.0.1", DROPPASS_WEB_ROOT=web,
-                   DROPPASS_S3_ENDPOINT=f"http://127.0.0.1:{s3.server_port}",
-                   DROPPASS_S3_REGION="us-east-1", DROPPASS_S3_ACCESS_KEY_ID="fixture",
-                   DROPPASS_S3_SECRET_ACCESS_KEY="fixture", DROPPASS_REDIS_URL=redis_url or "")
-        # Invoke gleam run's generated entry directly so we own the BEAM PID.
-        command = ["erl", "-noshell", "-pa", *map(str, Path("build/dev/erlang").glob("*/ebin")),
-                   "-eval", "droppass@@main:run(droppass)"]
-        with subprocess.Popen(command, env=env) as child:
-            try:
-                deadline = time.monotonic() + 10
-                while time.monotonic() < deadline and child.poll() is None:
-                    try:
-                        if call("GET", "/healthz")[0] == 200:
-                            break
-                    except OSError:
-                        time.sleep(0.05)
-                else:
-                    raise AssertionError("Mist startup")
-                controls()
-                events()
-                approval_limit()
-                compact()
-                reclaim()
-                leases()
-            finally:
-                if child.poll() is None:
-                    child.terminate()
-                s3.shutdown()
+    signer = ErlSigner()
+    try:
+        with ThreadingHTTPServer(("127.0.0.1", 0), S3) as s3, tempfile.TemporaryDirectory() as web:
+            threading.Thread(target=s3.serve_forever, daemon=True).start()
+            Path(web, "index.html").write_bytes(b"asset")
+            env = dict(os.environ, DROPPASS_STORAGE="s3://fixture", DROPPASS_PORT=str(port),
+                       DROPPASS_BLOB_RECLAIM_GRACE_SECONDS="1", DROPPASS_BIND="127.0.0.1", DROPPASS_WEB_ROOT=web,
+                       DROPPASS_S3_ENDPOINT=f"http://127.0.0.1:{s3.server_port}",
+                       DROPPASS_S3_REGION="us-east-1", DROPPASS_S3_ACCESS_KEY_ID="fixture",
+                       DROPPASS_S3_SECRET_ACCESS_KEY="fixture", DROPPASS_REDIS_URL=redis_url or "")
+            # Invoke gleam run's generated entry directly so we own the BEAM PID.
+            command = ["erl", "-noshell", "-pa", *map(str, Path("build/dev/erlang").glob("*/ebin")),
+                       "-eval", "droppass@@main:run(droppass)"]
+            with subprocess.Popen(command, env=env) as child:
+                try:
+                    deadline = time.monotonic() + 10
+                    while time.monotonic() < deadline and child.poll() is None:
+                        try:
+                            if call("GET", "/healthz")[0] == 200:
+                                break
+                        except OSError:
+                            time.sleep(0.05)
+                    else:
+                        raise AssertionError("Mist startup")
+                    controls()
+                    events()
+                    approval_limit()
+                    compact()
+                    reclaim()
+                    leases()
+                finally:
+                    if child.poll() is None:
+                        child.terminate()
+                    s3.shutdown()
+    finally:
+        signer.close()
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()

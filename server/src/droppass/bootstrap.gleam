@@ -18,6 +18,34 @@ pub fn valid(vault: String, bootstrap: BitArray) -> Bool {
   check(vault, bootstrap) == Ok(Nil)
 }
 
+/// Strip the encrypted `check` verification block from a validated profile-3
+/// bootstrap so unauthenticated callers receive only public parameters:
+/// `[3, id, salt, kdf, descriptor]`.
+pub fn public(vault: String, bootstrap: BitArray) -> Result(BitArray, Nil) {
+  use _ <- result.try(check(vault, bootstrap))
+  let total = bit_array.byte_size(bootstrap)
+  // Full layout: 0x86 (1) || [3, id, salt, kdf] || check (64) || descriptor (8448).
+  let prefix_len = total - 1 - 64 - 8448
+  case prefix_len > 0 {
+    False -> Error(Nil)
+    True ->
+      case bootstrap {
+        <<
+          0x86,
+          prefix:bytes-size(prefix_len),
+          0x82,
+          0x4c,
+          _:bytes-size(12),
+          0x58,
+          0x30,
+          _:bytes-size(48),
+          descriptor:bytes-size(8448),
+        >> -> Ok(<<0x85, prefix:bits, descriptor:bits>>)
+        _ -> Error(Nil)
+      }
+  }
+}
+
 fn check(vault: String, bootstrap: BitArray) -> Result(Nil, Nil) {
   use rest <- result.try(expect(bootstrap, array, 6))
   use rest <- result.try(expect(rest, unsigned, 3))

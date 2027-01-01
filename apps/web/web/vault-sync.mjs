@@ -121,9 +121,15 @@ export async function pullVault(db, { id, bearer }, planReplay, { forget = async
   const clockKey = [id, "sync", "clock"];
   while (true) {
     const page = await request(id, "/pull?after=" + cursor, { bearer });
+    if (page?.through < cursor || (page?.snapshot && page.snapshot.through < cursor)) {
+      throw new Error("Remote snapshot rolls back the local vault cursor");
+    }
     const records = await readReplayIndex(db, id, store);
     const clock = readJson(await store.readEncryptedRecord(db, clockKey), 0);
     const replay = await planReplay({ after: cursor, clock, records, page });
+    if (replay.through < cursor) {
+      throw new Error("Remote sync cursor moved backward");
+    }
     const changed = await changedItems(replay.edits, item => store.readEncryptedRecord(db, [id, "items", item]));
     const leases = changed.length ? await forget(changed) : [];
     await store.commitEncryptedRecords(db, [...replay.edits.map(({ key, value }) => ({
@@ -132,6 +138,22 @@ export async function pullVault(db, { id, bearer }, planReplay, { forget = async
     cursor = replay.through;
     if (replay.complete) return cursor;
   }
+}
+
+// Submits an approval response to win the server's single-point CAS before
+// calling `onWin` to commit local grants/audit or publish a lease half.
+export async function submitApprovalResponse({ submit, onWin, readTerminal }) {
+  try {
+    await submit();
+  } catch (error) {
+    if (error?.status === 409) {
+      await readTerminal?.().catch(() => {});
+      return { won: false };
+    }
+    throw error;
+  }
+  await onWin();
+  return { won: true };
 }
 
 // The relay accepts approval bodies up to this size.

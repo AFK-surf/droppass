@@ -221,23 +221,32 @@ fn reference_page(root : view::View, page : String, compact : Bool, runtime : Va
           fn() { DEFAULT_TIMEOUT_MINUTES }, fn() {}, signals::signal(""))
       }
     }
-    "setup-agent" => {
+    "setup-agent" | "setup-agent-code" => {
       let showing = signals::signal(!compact)
+      let cloud_sync = fn() -> (String, String) { ("SYNCED", "") }
+      let code_state : signals::Signal[AgentCodeState] = signals::signal(
+        if page == "setup-agent-code" { .Ready("K7M9P2QX4R8W", fixture_time + 300L, "https://sync.example.com") } else { .Idle }
+      )
       if compact {
         vault_content(root, worker, items, records, activity, inspection, draft_inspection, connections, reveal, fn() { "My Vault" }, fn() { id },
-          signals::signal(ItemFilter::Favorites), signals::signal(""), fn() {}, fn() {}, fn() {}, fn() { showing.set(true) }, local_sync, runtime=runtime)
+          signals::signal(ItemFilter::Favorites), signals::signal(""), fn() {}, fn() {}, fn() {}, fn() { showing.set(true) }, cloud_sync, runtime=runtime)
       } else {
         vault_content(root, worker, trash, records, activity, inspection, draft_inspection, connections, reveal, fn() { "My Vault" }, fn() { id },
-          signals::signal(ItemFilter::Trash), signals::signal("example-item"), fn() {}, fn() {}, fn() {}, fn() {}, local_sync, runtime=runtime)
+          signals::signal(ItemFilter::Trash), signals::signal("example-item"), fn() {}, fn() {}, fn() {}, fn() {}, cloud_sync, runtime=runtime)
       }
       <ui::Show in={root} when=>{ showing.get() } children={fn(modal : view::View) -> Unit {
         let _ = modal.over(view::Live::Is(true))
-        setup_agent_view(modal, id, fn() { showing.set(false) })
+        setup_agent_view(
+          modal, id, fn() { showing.set(false) },
+          sync_status=cloud_sync, sync_server=fn() { "https://sync.example.com" },
+          agent_code=code_state, runtime=runtime,
+        )
       }} />
     }
     "authorization" | "authorization-remote" => approval_dialog(root, Prompt::{
       request_id: "example-request", agent: "Fixture Agent",
-      agent_fingerprint: "example-agent",
+      agent_fingerprint: "9f4b2c71a8e3d5046b1c9e2a7f0d3b8562d91f0a3c8b4e7d2a1f6c5b8e3d9041",
+      first_seen: true,
       device_name: if browser || page == "authorization-remote" { "Cloud relay" } else { "Lin’s MacBook Pro" },
       remote: browser || page == "authorization-remote",
       caller_pid: if browser || page == "authorization-remote" { -1 } else { 12345 },
@@ -249,7 +258,9 @@ fn reference_page(root : view::View, page : String, compact : Bool, runtime : Va
     }, fn(_) {})
     "authorization-choice" | "authorization-details" => approval_dialog(root, Prompt::{
       request_id: "example-request", agent: "Droppass CLI",
-      agent_fingerprint: "example-agent", device_name: if browser { "Cloud relay" } else { "Lin’s MacBook Pro" },
+      agent_fingerprint: "4a1e8b3d6c920f7e5d2a8c4b1e6f9a03b7c2d5e8f1a4b6c9d0e3f2a5b8c1d4e7",
+      first_seen: false,
+      device_name: if browser { "Cloud relay" } else { "Lin’s MacBook Pro" },
       remote: browser, caller_pid: if browser { -1 } else { 12345 },
       caller_executable: if browser { "" } else { "/usr/local/bin/go" },
       description: "This agent needs access to vault items to complete its work.",

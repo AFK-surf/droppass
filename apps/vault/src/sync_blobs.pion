@@ -2,6 +2,7 @@ import "droppass_vault_service" as vault_service
 import "crypto"
 import "fetch"
 import "fs"
+import "json"
 
 struct StagedBlob {
   item : String
@@ -75,13 +76,29 @@ fn digest_ciphertext_stream(world : World, file : fs::File, digest : String) -> 
 // Match a maximum TLS record. This bounds hashing memory, not file size.
 let SYNC_STREAM_READ_BYTES : Int = 16384
 
+// Only a verified {"error":"tombstoned"} JSON body proves the item was deleted.
+// Other 410 responses (such as blob_unavailable after vault deletion) or
+// non-JSON replies must fail the pull without dropping local state.
+// fetch::download sends non-2xx bodies to memory (response.body), not `path`.
+fn is_tombstoned_error_body(body : String) -> Bool {
+  if body.length() > SYNC_STREAM_READ_BYTES { return false }
+  match json::parse(body) {
+    Ok(value) => vault_service::sync_key(value, "error") is .JStr("tombstoned")
+    Err(_) => false,
+  }
+}
+
 fn stage_sync_blob(
   world : World, dir : String, client : SyncClient, item : String, id : String, digest : String,
 ) -> Result[Option[StagedBlob], String] {
   let path = dir + "/sync-stage-" + random_id(world)?
   let req = blob_http_request(client, "GET", item, digest)?
   match fetch::download(world, req, path, fn(_, _) {}) {
-    Ok(response) if response.status == 410 => { let _ = fs::remove_file(world, path); return Ok(None) }
+    Ok(response) if response.status == 410 => {
+      let _ = fs::remove_file(world, path)
+      if is_tombstoned_error_body(response.body.to_string()) { return Ok(None) }
+      return Err("The encrypted blob is unavailable at the sync server")
+    }
     Ok(response) if response.status == 200 => (),
     Ok(response) => {
       let _ = fs::remove_file(world, path)

@@ -1,4 +1,4 @@
-import { openApproval, monitorPorts, attachVault, decodeBase64, encodeBase64, fetchBlob, fieldReadReply, flushLeaseOutbox as flushLeaseChanges, queueItem, sealLeaseReply, randomHex, requestVault, watchVault, syncVault } from "./vault-sync.mjs";
+import { openApproval, monitorPorts, attachVault, decodeBase64, encodeBase64, fetchBlob, fieldReadReply, flushLeaseOutbox as flushLeaseChanges, queueItem, sealLeaseReply, submitApprovalResponse, randomHex, requestVault, watchVault, syncVault } from "./vault-sync.mjs";
 import { createPionRuntime } from "./pion_wasm_rt_web.min.mjs";
 import { claimEncryptedRecord, commitEncryptedRecords, listEncryptedKeys, listEncryptedRecords, openEncryptedStore, readEncryptedRecord } from "./encrypted-store.mjs";
 
@@ -134,6 +134,29 @@ async function setActive(db, vault, cloud, plan) {
   ]);
   sessionEffect("preferences", plan.settings);
   await replaceSession(cloud);
+}
+
+async function derivePublicBootstrapBearer(bootstrap, password, expected) {
+  const encoded = utf8.encode(password);
+  const header = 4 + expected.length;
+  const payload = new Uint8Array(header + bootstrap.length + encoded.length);
+  new DataView(payload.buffer).setInt32(0, bootstrap.length, true);
+  payload.set(utf8.encode(expected), 4);
+  payload.set(bootstrap, header);
+  payload.set(encoded, header + bootstrap.length);
+  encoded.fill(0);
+  const result = await invokeCrypto("derive_public_bootstrap_bearer", payload);
+  return { id: text.decode(result.subarray(0, 32)), bearer: encodeBase64(result.subarray(32)) };
+}
+
+async function openStagedBootstrap(bootstrap, expected) {
+  const header = 4 + expected.length;
+  const payload = new Uint8Array(header + bootstrap.length);
+  new DataView(payload.buffer).setInt32(0, bootstrap.length, true);
+  payload.set(utf8.encode(expected), 4);
+  payload.set(bootstrap, header);
+  const result = await invokeCrypto("open_staged_bootstrap", payload);
+  return { id: text.decode(result.subarray(0, 32)), bearer: encodeBase64(result.subarray(32)), bootstrap };
 }
 
 async function unlockBootstrap(bootstrap, password, expected, cloud) {
@@ -637,41 +660,57 @@ async function answerApproval(db, command, reuse = false) {
   const lease = grantWrite && wire.accepts_lease && session.bearer
     ? await prepareLease(grantWrite, approval, proof, grant) : null;
   const sealing = {};
-  // A lease published but not yet recorded with its grant.
-  let unrecorded = null;
+  let leasePublished = false;
+  let leased = false;
+  let won = false;
   try {
-    const { sealed, leased } = await sealLeaseReply(args,
+    const reply = await sealLeaseReply(args,
       lease && { id: lease.id, expires: lease.expires, random: encodeBase64(lease.random) }, {
         invoke: request => invokeCrypto("answer_approval", utf8.encode(JSON.stringify(request))),
-        // The reply carries the result twice with a lease. A result too large
-        // for the relay gets the plain reply, and no half is published.
-        publish: () => publishLease(db, lease, proof),
+        // Only test relay-size fitting here; publish the server half strictly
+        // after winning the single-point CAS on PUT /approvals/:id/response.
+        publish: async () => true,
         state: sealing,
       });
-    lease?.random.fill(0);
-    if (leased) {
-      unrecorded = lease.id;
-      grantWrite.value = lease.grants;
-      outbox.push(...leaseOutboxWrites(session.id, lease.ops));
-    }
-    if (grantWrite) {
-      const writes = [{ key: grantWrite.key, value: grantWrite.value }, ...outbox];
-      if (audit) writes.push(await activityMutation(audit.item, audit.action, audit.fields));
-      await commitEncryptedRecords(db, writes);
-      unrecorded = null;
-      publishState(await manageAuthorizations(db, { kind: "grant-list" }));
-    }
-    await requestVault(session.id, "/approvals/" + command.id + "/response", {
-      method: "PUT", bearer: session.bearer, body: { packet: encodeBase64(sealed) },
+    const { sealed } = reply;
+    leased = Boolean(reply.leased);
+    // Encrypted before the upload: a reply whose outcome stays unknown may have reached the CLI.
+    const auditWrite = audit ? await activityMutation(audit.item, audit.action, audit.fields) : null;
+    const outcome = await submitApprovalResponse({
+      submit: () => requestVault(session.id, "/approvals/" + command.id + "/response", {
+        method: "PUT", bearer: session.bearer, body: { packet: encodeBase64(sealed) },
+      }),
+      readTerminal: () => requestVault(session.id, "/approvals/" + command.id + "/request", { bearer: session.bearer }),
+      onWin: async () => {
+        won = true;
+        if (leased) {
+          grantWrite.value = lease.grants;
+          outbox.push(...leaseOutboxWrites(session.id, lease.ops));
+        }
+        if (grantWrite) {
+          const writes = [{ key: grantWrite.key, value: grantWrite.value }, ...outbox];
+          if (auditWrite) writes.push(auditWrite);
+          await commitEncryptedRecords(db, writes);
+          publishState(await manageAuthorizations(db, { kind: "grant-list" }));
+        }
+        if (leased) {
+          leasePublished = await publishLease(db, lease, proof);
+        }
+      },
+    }).catch(async error => {
+      const definiteRejection = error?.status === 400 || error?.status === 401 || error?.status === 403 ||
+        error?.status === 404 || error?.status === 409 || error?.status === 410 ||
+        error?.status === 411 || error?.status === 413;
+      if (!won && auditWrite && !definiteRejection) await commitEncryptedRecords(db, [auditWrite]);
+      throw error;
     });
-  } catch (error) {
-    // A half whose grant was never saved could not be erased later.
-    if (unrecorded) await commitEncryptedRecords(db, leaseOutboxWrites(session.id, [{ id: unrecorded, op: "delete" }]));
-    throw error;
+    if (!outcome.won) {
+      throw new Error("Remote approval was already answered");
+    }
   } finally {
     lease?.random.fill(0);
-    // Every queued lease change goes out now or enters the retry backoff.
-    if (outbox.length || sealing.erasing || unrecorded) await flushLeaseOutbox(db);
+    // Flush queued lease changes only when this device won the CAS.
+    if (won && (outbox.length || sealing.erasing || (leased && !leasePublished))) await flushLeaseOutbox(db);
   }
 }
 
@@ -696,8 +735,10 @@ async function openVault(db, command, readActive) {
       vault = await createBootstrap(command.password);
       break;
     case "download": {
-      const { bootstrap } = await requestVault(plan.id, "/bootstrap");
-      vault = await unlockBootstrap(decodeBase64(bootstrap), command.password, plan.id, plan.cloud);
+      const { bootstrap: publicEncoded } = await requestVault(plan.id, "/bootstrap");
+      const derived = await derivePublicBootstrapBearer(decodeBase64(publicEncoded), command.password, plan.id);
+      const { bootstrap } = await requestVault(plan.id, "/bootstrap", { bearer: derived.bearer });
+      vault = await openStagedBootstrap(decodeBase64(bootstrap), plan.id);
       break;
     }
     case "read-local": {
@@ -805,6 +846,15 @@ async function handle(command, onProgress) {
     case "import-discard":
       await useService("vault_one_password_import", { kind: "discard", owner: command.owner });
       return { import_status: { kind: "choose" } };
+    case "agent-code": {
+      const { id, bearer } = currentSession();
+      try {
+        const res = await requestVault(id, "/agents/codes", { method: "POST", bearer });
+        return { agent_code: { code: res.code, expires: res.expires } };
+      } catch (error) {
+        return { agent_code: { error: error.message } };
+      }
+    }
     case "sync":
       break;
     default:

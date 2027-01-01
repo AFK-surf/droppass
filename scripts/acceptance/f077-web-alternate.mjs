@@ -230,7 +230,9 @@ try {
   }
   const cliCall = promisify(execFile);
   const env = {...process.env, DROPPASS_DATA_DIR:cliRoot};
-  await cliCall(cli, ["connect", created.id, "--backend", origin, "--agent-name", "Choice fixture",
+  const {agent_code: issuedCode} = await rpc(first, "agent-code");
+  assert.ok(issuedCode?.code, "expected registration code from web worker");
+  await cliCall(cli, ["connect", created.id, "--backend", origin, "--code", issuedCode.code, "--agent-name", "Choice fixture",
     "--agent-description", "Verifies alternate item approval"], {env, timeout:15000});
   const response = cliCall(cli, ["get", "--id", ids[0], "--json"], {env, timeout:25000});
   response.catch(error => console.log("CLI response failed", error.code, error.stderr));

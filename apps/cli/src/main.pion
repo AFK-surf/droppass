@@ -5,7 +5,7 @@ import "droppass_local_ipc" as ipc
 import "json"
 import "os"
 
-let USAGE : String = "Usage: droppass connect local --agent-name NAME --agent-description DESCRIPTION\n       droppass connect VAULT-ID --backend URL\n       droppass status\n       droppass list [--provider ID] [--tags TAGS] [--limit N] [--offset N]\n       droppass search QUERY [--provider ID] [--tags TAGS] [--page N] [--limit N]\n       droppass get NAME [--fields FIELD,FIELD]\n       droppass get --id ID [--fields FIELD,FIELD]\n       droppass add [--app PROVIDER] [--secret-name NAME]\n       droppass version\n       droppass verify-release MANIFEST SIGNATURE ARCHIVE"
+let USAGE : String = "Usage: droppass connect local --agent-name NAME --agent-description DESCRIPTION\n       droppass connect VAULT-ID --backend URL [--code CODE]\n       droppass status\n       droppass list [--provider ID] [--tags TAGS] [--limit N] [--offset N]\n       droppass search QUERY [--provider ID] [--tags TAGS] [--page N] [--limit N]\n       droppass get NAME [--fields FIELD,FIELD]\n       droppass get --id ID [--fields FIELD,FIELD]\n       droppass add [--app PROVIDER] [--secret-name NAME]\n       droppass version\n       droppass verify-release MANIFEST SIGNATURE ARCHIVE"
 let VERSION : String = "0.1.0"
 let DEFAULT_SEARCH_LIMIT : Int = 5
 
@@ -18,6 +18,7 @@ struct Arguments {
   mut agent_description : String
   mut json : Bool
   mut backend : String
+  mut code : String
   mut socket : String
   mut caller_name : String
   mut provider : String
@@ -38,7 +39,7 @@ fn pagination_arg(value : String) -> Result[Int, CliError] {
 fn parse_args(argv : Array[String]) -> Result[Arguments, CliError] {
   let mut positional = false
   let parsed = Arguments::{ command: "", target: "", id: "", fields: "", agent_name: "", agent_description: "", json: false,
-    backend: "", socket: "", caller_name: "", provider: "", tags: "", limit: None, offset: 0, page: 0, add_name: "" }
+    backend: "", code: "", socket: "", caller_name: "", provider: "", tags: "", limit: None, offset: 0, page: 0, add_name: "" }
   let mut i = 1
   while i < argv.length() {
     let arg = argv[i]
@@ -52,7 +53,7 @@ fn parse_args(argv : Array[String]) -> Result[Arguments, CliError] {
       i += 1
       continue
     }
-    if !positional && ["--id", "--fields", "--agent-name", "--agent-description", "--backend", "--socket-path", "--name", "--provider", "--tags", "--limit", "--offset", "--page", "--app", "--secret-name"].contains(arg) {
+    if !positional && ["--id", "--fields", "--agent-name", "--agent-description", "--backend", "--code", "--socket-path", "--name", "--provider", "--tags", "--limit", "--offset", "--page", "--app", "--secret-name"].contains(arg) {
       i += 1
       if i >= argv.length() || argv[i].starts_with("--") { return Err(cli_error("Missing value for " + arg)) }
       match arg {
@@ -60,6 +61,7 @@ fn parse_args(argv : Array[String]) -> Result[Arguments, CliError] {
         "--fields" => parsed.fields = argv[i]
         "--agent-name" => parsed.agent_name = argv[i]
         "--backend" => parsed.backend = argv[i]
+        "--code" => parsed.code = argv[i]
         "--socket-path" => parsed.socket = argv[i]
         "--name" => parsed.caller_name = argv[i]
         "--provider" | "--app" => parsed.provider = argv[i]
@@ -358,7 +360,7 @@ fn run(world : World, flags : Arguments) -> Result[Unit, CliError] {
     if flags.target != "local" {
       let backend = if flags.backend != "" { flags.backend }
         else { match env_get(world, "DROPPASS_BACKEND") { Some(value) => value; None => return Err(cli_error("Remote connect requires --backend or DROPPASS_BACKEND")) } }
-      return connect_remote_target(world, dir, flags.target, backend)
+      return connect_remote_target(world, dir, flags.target, backend, identity.seed, flags.code)
     }
     let socket = if flags.socket == "" { dir + "/vault.sock" } else { flags.socket }
     let response = exchange(world, dir, identity, request(identity, .Status, "Check vault status"), socket)?

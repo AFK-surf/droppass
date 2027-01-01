@@ -1374,6 +1374,7 @@ pub fn build_view(
   let settings_open = signals::signal(false)
   let agents_open = signals::signal(false)
   let setup_open = signals::signal(false)
+  let agent_code : signals::Signal[AgentCodeState] = signals::signal(.Idle)
   let agents : signals::Signal[ImmArray[AgentSummary]] = signals::signal([])
   let open_agents = fn() -> Unit {
     let _ = worker.send(.LoadAgents)
@@ -1493,6 +1494,7 @@ pub fn build_view(
     settings_open.set(false)
     agents_open.set(false)
     setup_open.set(false)
+    agent_code.set(.Idle)
     managing.set(false)
     connections.importing.set(.Choose)
     for pending in create_requests.untracked() { let _ = worker.send(.Decide(.Deny(pending.0))) }
@@ -1576,6 +1578,10 @@ pub fn build_view(
           error.set("")
         }
         .SyncStatus(status, message) => sync_status.set((status, message))
+        .AgentCodeIssued(result) => match result {
+          Ok((code, expires, server)) => agent_code.set(.Ready(code, expires, server))
+          Err(message) => agent_code.set(.Failed(message))
+        }
         .UpdateAvailable(update) => if update_notice.untracked().is_none() { update_notice.set(Some(.Offer(update))) }
         .UpdateDownloaded(result) => update_notice.set(Some(.Finished(result)))
         .Error(message) => {
@@ -1679,7 +1685,12 @@ pub fn build_view(
       manage_vaults(modal, worker, vaults, active_vault, fn() { settings.get().auto_lock_minutes }, close_manager, error)
     }} />
     <ModalShow when=>{ setup_open.get() } children={fn(modal : view::View) -> Unit {
-      setup_agent_view(modal, active_vault.untracked(), fn() { setup_open.set(false) })
+      setup_agent_view(
+        modal, active_vault.untracked(), fn() { setup_open.set(false) },
+        sync_status=current_sync, sync_server=fn() { settings.get().sync_server },
+        agent_code=agent_code, on_issue_code=fn() { let _ = worker.send(.IssueAgentCode) },
+        runtime=runtime,
+      )
     }} />
     <ui::Col ref_view={fn(slot : view::View) -> Unit {
       let _ = slot.over(view::Live::Is(true))

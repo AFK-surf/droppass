@@ -40,6 +40,90 @@ pub fn create_bootstrap(id : String, signing_seed : Bytes, password : String, sa
   }
 }
 
+pub struct PublicBootstrap {
+  pub id : String
+  pub salt : Bytes
+  pub kdf : VaultKdf
+  pub descriptor : Bytes
+}
+
+fn decode_bootstrap_fields(
+  id_val : cbor::CborValue, salt_val : cbor::CborValue, kdf_val : cbor::CborValue, desc_val : cbor::CborValue,
+  remote_id : Option[String],
+) -> Result[PublicBootstrap, String] {
+  let id = match id_val { .Text(id) => id; _ => return Err("Invalid vault identifier") }
+  let salt = match salt_val { .Bytes(salt) => salt; _ => return Err("Invalid vault salt") }
+  if salt.length() != VAULT_SALT_BYTES { return Err("Invalid vault salt") }
+  let kdf = match vault_kdf_from_value(kdf_val) {
+    Ok(kdf) => kdf
+    Err(_) => return Err("Invalid vault key derivation parameters")
+  }
+  let descriptor = match desc_val { .Bytes(bytes) => bytes; _ => return Err("Invalid vault encryption descriptor") }
+  if verify_vault_request_descriptor(id, descriptor) is Err(_) { return Err("Invalid vault encryption descriptor") }
+  if remote_id is Some(expected) && id != expected {
+    return Err("The sync server returned a different vault")
+  }
+  Ok(PublicBootstrap::{ id, salt, kdf, descriptor })
+}
+
+pub fn decode_public_bootstrap(bytes : Bytes, remote_id : String) -> Result[PublicBootstrap, String] {
+  let values = match local_wire_decode(bytes) {
+    Ok(.Array(values)) => values
+    _ => return Err("Invalid vault bootstrap")
+  }
+  if values.length() != 5 && values.length() != 6 { return Err("Invalid vault bootstrap") }
+  match values[0] {
+    .Unsigned(version) => if version != BOOTSTRAP_PROFILE { return Err("Unsupported vault format") }
+    _ => return Err("Invalid vault bootstrap")
+  }
+  let descriptor_index = if values.length() == 5 { 4 } else { 5 }
+  decode_bootstrap_fields(values[1], values[2], values[3], values[descriptor_index], Some(remote_id))
+}
+
+pub fn derive_public_bootstrap_keys(bytes : Bytes, password : String, remote_id : String) -> Result[(PublicBootstrap, VaultKeys), String] {
+  let public = decode_public_bootstrap(bytes, remote_id)?
+  // The credential derived here leaves the device before `check` is verified,
+  // so the server must not choose a cheaper derivation than vaults are created with.
+  let floor = new_vault_kdf()
+  if public.kdf.memory_kib < floor.memory_kib || public.kdf.passes < floor.passes {
+    return Err("The sync server offered weaker password protection than this vault format allows")
+  }
+  let keys = derive_keys(password, public.salt, public.kdf)?
+  Ok((public, keys))
+}
+
+pub fn open_bootstrap_with_keys(
+  bytes : Bytes, public : PublicBootstrap, keys : VaultKeys,
+) -> Result[String, String] {
+  let values = match local_wire_decode(bytes) {
+    Ok(.Array(values)) => values
+    _ => return Err("Invalid vault bootstrap")
+  }
+  if values.length() != 6 { return Err("Invalid vault bootstrap") }
+  match values[0] {
+    .Unsigned(version) => if version != BOOTSTRAP_PROFILE { return Err("Unsupported vault format") }
+    _ => return Err("Invalid vault bootstrap")
+  }
+  let full = decode_bootstrap_fields(values[1], values[2], values[3], values[5], Some(public.id))?
+  if full.salt != public.salt ||
+     full.kdf.memory_kib != public.kdf.memory_kib ||
+     full.kdf.passes != public.kdf.passes ||
+     full.kdf.lanes != public.kdf.lanes ||
+     full.kdf.output_bytes != public.kdf.output_bytes ||
+     full.descriptor != public.descriptor {
+    return Err("The sync server returned mismatched vault parameters")
+  }
+  let envelope = match envelope_from_value(values[4]) {
+    Ok(envelope) => envelope
+    Err(_) => return Err("Invalid remote vault verifier")
+  }
+  if envelope.nonce.length() != RECORD_NONCE_BYTES || envelope.ciphertext.length() != AGENT_SEED_BYTES + 16 {
+    return Err("Invalid remote vault verifier")
+  }
+  zero_bytes(open_bootstrap_signing_seed(full.id, keys, values[4])?)
+  Ok(full.id)
+}
+
 pub fn unlock_bootstrap(bytes : Bytes, password : String, remote_id : Option[String]) -> Result[(String, VaultKeys), String] {
   let values = match local_wire_decode(bytes) {
     Ok(.Array(values)) => values
@@ -50,15 +134,8 @@ pub fn unlock_bootstrap(bytes : Bytes, password : String, remote_id : Option[Str
     .Unsigned(version) => if version != BOOTSTRAP_PROFILE { return Err("Unsupported vault format") }
     _ => return Err("Invalid vault bootstrap")
   }
-  let id = match values[1] { .Text(id) => id; _ => return Err("Invalid vault identifier") }
-  let salt = match values[2] { .Bytes(salt) => salt; _ => return Err("Invalid vault salt") }
-  let kdf = match vault_kdf_from_value(values[3]) {
-    Ok(kdf) => kdf
-    Err(_) => return Err("Invalid vault key derivation parameters")
-  }
-  let descriptor = match values[5] { .Bytes(bytes) => bytes; _ => return Err("Invalid vault encryption descriptor") }
-  if verify_vault_request_descriptor(id, descriptor) is Err(_) { return Err("Invalid vault encryption descriptor") }
-  if remote_id is Some(expected) {
+  let parsed = decode_bootstrap_fields(values[1], values[2], values[3], values[5], remote_id)?
+  if remote_id is Some(_) {
     let envelope = match envelope_from_value(values[4]) {
       Ok(envelope) => envelope
       Err(_) => return Err("Invalid remote vault verifier")
@@ -66,12 +143,10 @@ pub fn unlock_bootstrap(bytes : Bytes, password : String, remote_id : Option[Str
     if envelope.nonce.length() != RECORD_NONCE_BYTES || envelope.ciphertext.length() != AGENT_SEED_BYTES + 16 {
       return Err("Invalid remote vault verifier")
     }
-    if id != expected { return Err("The sync server returned a different vault") }
-
   }
-  let keys = derive_keys(password, salt, kdf)?
-  zero_bytes(open_bootstrap_signing_seed(id, keys, values[4])?)
-  Ok((id, keys))
+  let keys = derive_keys(password, parsed.salt, parsed.kdf)?
+  zero_bytes(open_bootstrap_signing_seed(parsed.id, keys, values[4])?)
+  Ok((parsed.id, keys))
 }
 
 pub fn open_bootstrap_signing_seed(id : String, keys : VaultKeys, value : cbor::CborValue) -> Result[Bytes, String] {
@@ -88,4 +163,31 @@ pub fn open_bootstrap_signing_seed(id : String, keys : VaultKeys, value : cbor::
     }
     Err(_) => Err("Incorrect master password or damaged vault")
   }
+}
+
+test "public bootstrap accepts 5-element and 6-element profile 3 and validates salt length" {
+  let seed = Bytes::new(AGENT_SEED_BYTES)
+  seed[0] = 7 as Byte
+  let salt = Bytes::new(VAULT_SALT_BYTES)
+  salt[0] = 9 as Byte
+  let nonce = Bytes::new(RECORD_NONCE_BYTES)
+  guard vault_id_for_seed(seed) is Ok(id) else { panic("id") }
+  guard create_bootstrap(id, seed, "fixture-pass", salt, nonce) is Ok((keys, full)) else { panic("bootstrap") }
+  guard local_wire_decode(full) is Ok(.Array(values)) && values.length() == 6 else { panic("full array") }
+  guard local_wire_encode(.Array([values[0], values[1], values[2], values[3], values[5]])) is Ok(pub5) else { panic("pub5") }
+  guard decode_public_bootstrap(pub5, id) is Ok(decoded5) else { panic("decode 5-element public bootstrap") }
+  guard decode_public_bootstrap(full, id) is Ok(decoded6) else { panic("decode 6-element bootstrap as public") }
+  debug_assert(decoded5.salt == salt && decoded6.salt == salt, "salt preserved")
+  debug_assert(decoded5.descriptor == decoded6.descriptor, "descriptor preserved")
+  debug_assert(open_bootstrap_with_keys(full, decoded5, keys) == Ok(id), "open with staged keys succeeds")
+  let bad_salt_pub = PublicBootstrap::{ ..decoded5, salt: Bytes::new(VAULT_SALT_BYTES) }
+  debug_assert(open_bootstrap_with_keys(full, bad_salt_pub, keys) is Err(_), "mismatched salt rejected")
+  let bad_kdf_pub = PublicBootstrap::{ ..decoded5, kdf: VaultKdf::{ ..decoded5.kdf, passes: decoded5.kdf.passes + 1 } }
+  debug_assert(open_bootstrap_with_keys(full, bad_kdf_pub, keys) is Err(_), "mismatched kdf rejected")
+  let bad_desc_pub = PublicBootstrap::{ ..decoded5, descriptor: Bytes::new(decoded5.descriptor.length()) }
+  debug_assert(open_bootstrap_with_keys(full, bad_desc_pub, keys) is Err(_), "mismatched descriptor rejected")
+  guard local_wire_encode(.Array([values[0], values[1], .Bytes(Bytes::new(VAULT_SALT_BYTES - 1)), values[3], values[5]])) is Ok(short_salt) else {
+    panic("short salt")
+  }
+  debug_assert(decode_public_bootstrap(short_salt, id) is Err("Invalid vault salt"), "short salt rejected early")
 }

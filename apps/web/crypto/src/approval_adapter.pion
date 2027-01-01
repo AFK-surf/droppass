@@ -175,10 +175,21 @@ fn browser_approval_dispatch(vault : String, keys : core::VaultKeys, request : j
   ])
   let action = text(plan, "action")
   let (event, answer, reuse) : (json::JsonValue, json::JsonValue, Bool) = if action == "prompt" {
+    let first_seen = if text(request, "grants") == "" {
+      true
+    } else {
+      let records = read_authorizations(vault, keys, text(request, "grants"))?
+      let mut seen = false
+      for record in records {
+        if record.grant.agent == text(signed, "fingerprint") { seen = true; break }
+      }
+      !seen
+    }
     let prompt = match signed {
       .JObj(fields) => {
         fields.push(json::field("requested", .JStr(text(item, "id"))))
         fields.push(json::field("options", .JArr(options)))
+        fields.push(json::field("first_seen", .JBool(first_seen)))
         json::JsonValue::JObj(fields)
       }
       _ => return Err("Invalid signed approval summary"),

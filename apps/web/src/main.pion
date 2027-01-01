@@ -62,6 +62,7 @@ fn apply_reply(reply : json::JsonValue, emit : (vault::AppEvent) -> Unit) -> Uni
       }
       emit(.Prompt(vault::Prompt::{
         request_id: text(prompt, "id"), agent: text(prompt, "agent"), agent_fingerprint: text(prompt, "fingerprint"),
+        first_seen: json::as_bool(property(prompt, "first_seen")).unwrap_or(true),
         device_name: "Cloud relay", remote: true, caller_pid: -1, caller_executable: "",
         description: text(prompt, "description"), reason: text(prompt, "reason"), field_names: fields.join(", "),
         requested, selection: if options.length() > 1 { core::SelectionMode::Multiple } else { core::SelectionMode::Fixed },
@@ -73,6 +74,16 @@ fn apply_reply(reply : json::JsonValue, emit : (vault::AppEvent) -> Unit) -> Uni
   }
   let result = property(reply, "result")
   if property(result, "ignored") is .JBool(true) { return }
+  if property(result, "agent_code") is .JObj(_) {
+    let info = property(result, "agent_code")
+    let err = text(info, "error")
+    if err != "" {
+      emit(.AgentCodeIssued(Err(err)))
+    } else {
+      emit(.AgentCodeIssued(Ok((text(info, "code"), json::as_int(property(info, "expires")).unwrap_or(0L), text(info, "server")))))
+    }
+    return
+  }
   if property(result, "import_status") is .JObj(_) {
     let status = property(result, "import_status")
     let count = fn(key : String) -> Int { json::as_int(property(status, key)).unwrap_or(0L).to_int() }
@@ -216,6 +227,7 @@ fn browser_commands() -> ui::Worker[vault::AppCommand, vault::AppEvent] {
           .ConnectVault(id, password) => ("connect", password, id)
           .EnableSync => ("enable-sync", "", "")
           .SyncNow => ("sync", "", "")
+          .IssueAgentCode => ("agent-code", "", "")
           .Unlock(password) => ("unlock", password, "")
           .Lock => ("lock", "", "")
           .Touch => ("touch", "", "")

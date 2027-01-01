@@ -3,7 +3,7 @@
 -module(open_loop_redis_ffi).
 -behaviour(gen_server).
 
--export([parse_url/1, named/0, start/2, cast_command/2, subscribe/3, unsubscribe/1, put_once_capped/5, read_value/1, replace_value/5]).
+-export([parse_url/1, named/0, start/2, cast_command/2, subscribe/3, unsubscribe/1, put_once_capped/5, read_value/1, replace_value/5, delete_value/3]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, format_status/1]).
 
 -define(COMMAND, open_loop_redis_command).
@@ -102,6 +102,20 @@ replace_value(Key, Previous, Next, Channel, {Scope, Id}) ->
     Args = case {Scope, Id} of
         {<<>>, <<>>} -> [<<"1">>, Key, Previous, Next, Channel];
         _ -> [<<"2">>, Key, Scope, Previous, Next, Channel, Id]
+    end,
+    case command([<<"EVAL">>, Script | Args]) of
+        {ok, {number, 1}} -> {ok, true};
+        {ok, {number, 0}} -> {ok, false};
+        Error -> Error
+    end.
+
+delete_value(Key, Previous, {Scope, Id}) ->
+    Script = <<"if redis.call('GET',KEYS[1]) ~= ARGV[1] then return 0 end "
+               "redis.call('DEL',KEYS[1]) "
+               "if KEYS[2] then redis.call('ZREM',KEYS[2],ARGV[2]) end return 1">>,
+    Args = case {Scope, Id} of
+        {<<>>, <<>>} -> [<<"1">>, Key, Previous];
+        _ -> [<<"2">>, Key, Scope, Previous, Id]
     end,
     case command([<<"EVAL">>, Script | Args]) of
         {ok, {number, 1}} -> {ok, true};

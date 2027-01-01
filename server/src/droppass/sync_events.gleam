@@ -106,6 +106,18 @@ pub fn replace_value(
   }
 }
 
+pub fn delete_value(
+  bus: Bus,
+  key: String,
+  previous: String,
+  release: #(String, String),
+) -> Result(Bool, String) {
+  case bus {
+    Local -> local_delete_value(key, previous, release)
+    Redis -> redis_delete_value(key, previous, release)
+  }
+}
+
 pub fn unsubscribe(bus: Bus, channel: String) -> Nil {
   case bus {
     Local -> unsubscribe_local(channel)
@@ -307,6 +319,20 @@ fn local_replace_value(
   previous: String,
   next: String,
   channel: String,
+  release: #(String, String),
+) -> Result(Bool, String)
+
+@external(erlang, "droppass_bus_ffi", "delete_value")
+fn local_delete_value(
+  key: String,
+  previous: String,
+  release: #(String, String),
+) -> Result(Bool, String)
+
+@external(erlang, "open_loop_redis_ffi", "delete_value")
+fn redis_delete_value(
+  key: String,
+  previous: String,
   release: #(String, String),
 ) -> Result(Bool, String)
 

@@ -360,7 +360,12 @@ def scenario(command, minio_binary, directory, native_vault_repo=None, redis_url
         assert first_registration.result(timeout=20) == (201, {"sequence": 0})
         generation = vault_generation(minio, bucket, vault)
         objects = f"vaults/{vault}/objects/{generation}"
-        assert request(peer, endpoint + "/bootstrap") == (200, bootstrap)
+        unauth_status, unauth_body = request(peer, endpoint + "/bootstrap")
+        assert unauth_status == 200
+        assert len(base64.b64decode(unauth_body["bootstrap"])) == len(base64.b64decode(bootstrap["bootstrap"])) - 64
+        wrong_token = base64.b64encode(secrets.token_bytes(32)).decode()
+        assert request(peer, endpoint + "/bootstrap", token=wrong_token)[0] == 401
+        assert request(peer, endpoint + "/bootstrap", token=token) == (200, bootstrap)
         assert request(peer, endpoint + "/pull?after=0")[0] == 401
 
         if redis_url is not None:
@@ -637,56 +642,109 @@ def approval_relay_invariants(port, endpoint, token, redis_url):
             with stream.makefile("rb") as lines:
                 return [lines.readline() for _ in range(count)]
 
-    def new_request(expiry):
-        path = endpoint + "/approvals/" + secrets.token_hex(16)
-        receipt = base64.b64encode(secrets.token_bytes(32)).decode()
-        return path, {"expires": expiry, "receipt": receipt, "packet": "opaque-request"}
+    def erl_signer():
+        script = (
+            'Loop = fun F() -> '
+            'case io:get_line("") of '
+            'eof -> ok; '
+            'Line -> '
+            'case string:tokens(string:trim(Line), " ") of '
+            '["GEN"] -> {PK, SK} = crypto:generate_key(mldsa87, []), '
+            'io:format("~s ~s~n", [base64:encode(PK), base64:encode(SK)]); '
+            '["SIGN", SkB64, MsgB64] -> '
+            'Sig = crypto:sign(mldsa87, none, base64:decode(MsgB64), base64:decode(SkB64)), '
+            'io:format("~s~n", [base64:encode(Sig)]) '
+            'end, F() end end, Loop(), halt(0).'
+        )
+        return subprocess.Popen(
+            ["erl", "-noshell", "-eval", script],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
 
-    def redis_key(path):
-        return (b"droppass:approval:" + endpoint.rsplit("/", 1)[-1].encode()
-                + b":" + path.rsplit("/", 1)[-1].encode())
+    vault_id = endpoint.rsplit("/", 1)[-1]
+    signer = erl_signer()
+    try:
+        signer.stdin.write("GEN\n")
+        signer.stdin.flush()
+        agent_pk, agent_sk = signer.stdout.readline().strip().split(" ")
 
-    def wait_subscriber(path):
-        channel = b"droppass:wait:" + base64.urlsafe_b64encode(sha256(redis_key(path)).digest())[:32]
-        deadline = time.monotonic() + 5
-        while redis_lines([b"PUBSUB", b"NUMSUB", channel], 4)[-1] != b":1\r\n":
-            assert time.monotonic() < deadline, "collector did not subscribe"
-            time.sleep(0.01)
+        status, code_reply = request(port, endpoint + "/agents/codes", "POST", token=token)
+        assert status == 201, (status, code_reply)
+        assert request(port, endpoint + "/agents/register", "POST", {"code": code_reply["code"], "agent_pk": agent_pk})[0] == 201
 
-    def respond(path):
-        return request(port, path + "/response", "PUT", {"packet": "opaque-result"}, token)
+        def sign_submit(req_id, expiry, receipt, packet, sk):
+            domain = b"droppass/remote-relay-submit/v1"
+            payload = f"{vault_id}|{req_id}|{expiry}|{receipt}|{sha256(packet.encode()).hexdigest()}".encode()
+            framed = bytes([len(domain)]) + domain + payload
+            signer.stdin.write(f"SIGN {sk} {base64.b64encode(framed).decode()}\n")
+            signer.stdin.flush()
+            return signer.stdout.readline().strip()
 
-    def receive(path, body):
-        return request(port, path + "/receive", "POST", {"receipt": body["receipt"]})
+        def new_request(expiry, pk=agent_pk, sk=agent_sk):
+            req_id = secrets.token_hex(16)
+            path = endpoint + "/approvals/" + req_id
+            receipt = base64.b64encode(secrets.token_bytes(32)).decode()
+            packet = "opaque-request"
+            body = {"expires": expiry, "receipt": receipt, "packet": packet, "agent_pk": pk}
+            if sk is not None:
+                body["agent_sig"] = sign_submit(req_id, expiry, receipt, packet, sk)
+            return path, body
 
-    expired, expired_body = new_request(int(time.time()) - 1)
-    assert request(port, expired + "/request", "PUT", expired_body)[0] == 400
-    expiring, expiring_body = new_request(int(time.time()) + 2)
-    assert request(port, expiring + "/request", "PUT", expiring_body)[0] == 201
-    assert receive(expiring, expiring_body)[0] == 410
+        def redis_key(path):
+            return (b"droppass:approval:" + vault_id.encode()
+                    + b":" + path.rsplit("/", 1)[-1].encode())
 
-    with ThreadPoolExecutor() as waiting:
-        path, body = new_request(int(time.time()) + 120)
-        assert request(port, path + "/request", "PUT", body)[0] == 201
-        assert request(port, path + "/request", "PUT", body)[0] == 409
-        assert request(port, path + "/request")[0] == 401
-        first = waiting.submit(receive, path, body)
-        wait_subscriber(path)
-        assert not first.done(), "collector returned before approval"
-        assert respond(path)[0] == 200
-        assert first.result(timeout=5) == (200, {"packet": "opaque-result"})
-        assert receive(path, body)[0] == 410
-        assert respond(path)[0] == 410
+        def wait_subscriber(path):
+            channel = b"droppass:wait:" + base64.urlsafe_b64encode(sha256(redis_key(path)).digest())[:32]
+            deadline = time.monotonic() + 5
+            while redis_lines([b"PUBSUB", b"NUMSUB", channel], 4)[-1] != b":1\r\n":
+                assert time.monotonic() < deadline, "collector did not subscribe"
+                time.sleep(0.01)
 
-        lost, lost_body = new_request(int(time.time()) + 120)
-        assert request(port, lost + "/request", "PUT", lost_body)[0] == 201
-        interrupted = waiting.submit(receive, lost, lost_body)
-        wait_subscriber(lost)
-        assert redis_lines([b"DEL", redis_key(lost)], 1) == [b":1\r\n"]
-        assert int(redis_lines([b"CLIENT", b"KILL", b"TYPE", b"PUBSUB"], 1)[0][1:]) > 0
-        assert interrupted.result(timeout=5) == (503, {"error": "relay_disconnected"})
-        assert respond(lost)[0] == 410
-        assert receive(lost, lost_body)[0] == 410
+        def respond(path):
+            return request(port, path + "/response", "PUT", {"packet": "opaque-result"}, token)
+
+        def receive(path, body):
+            return request(port, path + "/receive", "POST", {"receipt": body["receipt"]})
+
+        unreg, unreg_body = new_request(int(time.time()) + 120, pk=base64.b64encode(secrets.token_bytes(2592)).decode(), sk=None)
+        assert request(port, unreg + "/request", "PUT", unreg_body)[0] == 403
+        unsigned, unsigned_body = new_request(int(time.time()) + 120, pk=agent_pk, sk=None)
+        assert request(port, unsigned + "/request", "PUT", unsigned_body)[0] == 403
+        expired, expired_body = new_request(int(time.time()) - 1)
+        assert request(port, expired + "/request", "PUT", expired_body)[0] == 400
+        expiring, expiring_body = new_request(int(time.time()) + 2)
+        assert request(port, expiring + "/request", "PUT", expiring_body)[0] == 201
+        assert receive(expiring, expiring_body)[0] == 410
+
+        with ThreadPoolExecutor() as waiting:
+            path, body = new_request(int(time.time()) + 120)
+            assert request(port, path + "/request", "PUT", body)[0] == 201
+            assert request(port, path + "/request", "PUT", body)[0] == 409
+            assert request(port, path + "/request")[0] == 401
+            first = waiting.submit(receive, path, body)
+            wait_subscriber(path)
+            assert not first.done(), "collector returned before approval"
+            assert respond(path)[0] == 200
+            assert first.result(timeout=5) == (200, {"packet": "opaque-result"})
+            assert receive(path, body)[0] == 410
+            assert respond(path)[0] == 409
+
+            lost, lost_body = new_request(int(time.time()) + 120)
+            assert request(port, lost + "/request", "PUT", lost_body)[0] == 201
+            interrupted = waiting.submit(receive, lost, lost_body)
+            wait_subscriber(lost)
+            assert redis_lines([b"DEL", redis_key(lost)], 1) == [b":1\r\n"]
+            assert int(redis_lines([b"CLIENT", b"KILL", b"TYPE", b"PUBSUB"], 1)[0][1:]) > 0
+            assert interrupted.result(timeout=5) == (503, {"error": "relay_disconnected"})
+            assert respond(lost)[0] == 410
+            assert receive(lost, lost_body)[0] == 410
+    finally:
+        if signer.stdin and not signer.stdin.closed:
+            signer.stdin.close()
+        signer.wait(timeout=5)
     assert request(port, endpoint + "/bootstrap")[0] == 200
     print("Redis approval long poll woke for an answer, expired, and recovered safely after lost state", flush=True)
 

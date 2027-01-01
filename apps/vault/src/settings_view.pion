@@ -686,25 +686,70 @@ fn grant_expiry_text(deadline : Option[Int64], runtime : VaultViewRuntime) -> St
   }
 }
 
-#render_thread
-fn setup_agent_button(parent : view::View, label : () -> String, height : Double, size : Double, press : () -> Unit) -> Unit {
-  let _ = headless::button(parent, label, fn(_) { press() }, fn(button : view::View, state : headless::Button) -> Unit {
-    control_skin(button, state, .Secondary, fn() { false }, inset=SPACE_3, height=height, radius=RADIUS_CONTROL)
-    <DesktopText in={button} text_by={label} size={size} weight={500} />
-  })
+#derive(Eq)
+pub enum AgentCodeState {
+  Idle
+  Loading
+  Ready(String, Int64, String)
+  Failed(String)
+}
+
+fn agent_code_expiry_text(expires : Int64, runtime : VaultViewRuntime) -> String {
+  let remaining = expires - runtime.now_seconds()
+  if remaining <= 0L { "Expired" }
+  else if remaining < SECONDS_PER_MINUTE { "Expires in <1 min" }
+  else { "Expires in " + (remaining / SECONDS_PER_MINUTE).to_string() + " min" }
 }
 
 #render_thread
-fn setup_agent_view(parent : view::View, vault_id : String, close : () -> Unit) -> Unit {
+fn setup_agent_button(parent : view::View, label : () -> String, height : Double, size : Double, press : () -> Unit, disabled~ : () -> Bool = fn() { false }) -> Unit {
+  let _ = headless::button(parent, label, fn(_) { press() }, fn(button : view::View, state : headless::Button) -> Unit {
+    control_skin(button, state, .Secondary, disabled, inset=SPACE_3, height=height, radius=RADIUS_CONTROL)
+    <DesktopText in={button} text_by={label} size={size} weight={500} />
+  }, disabled=disabled)
+}
+
+#render_thread
+fn setup_agent_view(
+  parent : view::View, vault_id : String, close : () -> Unit,
+  sync_status~ : () -> (String, String) = fn() { ("LOCAL ONLY", "") },
+  sync_server~ : () -> String = fn() { "" },
+  agent_code~ : signals::Signal[AgentCodeState] = signals::signal(.Idle),
+  on_issue_code~ : () -> Unit = fn() {},
+  runtime~ : VaultViewRuntime = desktop_view_runtime(),
+) -> Unit {
   let copied = signals::signal(false)
-  let prompt = [
-    "Install the droppass skill and connect to my vault.",
-    "My vault ID is: " + vault_id,
-    "",
-    "npx skills add AFK-surf/droppass@droppass -g -y",
-    "",
-    "Then follow the skill's first-time setup instructions to connect.",
-  ].join("\n")
+  let code_copied = signals::signal(false)
+  let cloud_enabled = fn() -> Bool { sync_status().0 != "LOCAL ONLY" }
+  let resolved_server = fn(issued_server : String) -> String {
+    let server = if issued_server != "" { issued_server } else { sync_server() }
+    if server != "" { server } else { "https://sync.example.com" }
+  }
+  let build_prompt = fn(with_server : Bool) -> String {
+    let lines = [
+      "Install the droppass skill and connect to my vault.",
+      "My vault ID is: " + vault_id,
+    ]
+    match agent_code.get() {
+      .Ready(code, _, issued_server) => {
+        if with_server { lines.push("Sync server: " + resolved_server(issued_server)) }
+        lines.push("One-time registration code: " + code)
+      }
+      _ => if with_server && cloud_enabled() && sync_server() != "" {
+        lines.push("Sync server: " + sync_server())
+      }
+    }
+    lines.push("")
+    lines.push("npx skills add AFK-surf/droppass@droppass -g -y")
+    lines.push("")
+    lines.push("Then follow the skill's first-time setup instructions to connect.")
+    lines.join("\n")
+  }
+  let prompt_text = fn() -> String { build_prompt(false) }
+  let copy_prompt_text = fn() -> String { build_prompt(true) }
+  let code_command = fn(code : String, issued_server : String) -> String {
+    "droppass connect " + vault_id + " --backend " + resolved_server(issued_server) + " --code " + code + " --agent-name \"My Agent\" --agent-description \"Coding assistant\""
+  }
   desktop_modal(parent, "agent setup", close, fn() { false }, fn(overlay : view::View) -> Unit {
     <ui::Col in={overlay} pad={SPACE_6} gap={SPACE_4} radius={RADIUS_PANEL} bg_by={tone_elevated}
       ref_view={fn(shell : view::View) -> Unit {
@@ -722,15 +767,83 @@ fn setup_agent_view(parent : view::View, vault_id : String, close : () -> Unit) 
         size={TYPE_BODY} line_height={1.5} color=>{ tone_muted() } wrap />
       <ui::Col radius={RADIUS_CARD} bg_by={tone_well} ref_view={fn(code : view::View) -> Unit {
         let _ = code.padding(view::Live::Is((SPACE_4, SPACE_4, 76.0, SPACE_4)))
-        <DesktopText in={code} text={prompt} mono size={TYPE_CAPTION} line_height={1.6} wrap />
+        <DesktopText in={code} text_by={prompt_text} mono size={TYPE_CAPTION} line_height={1.6} wrap />
         <ui::Col in={code} ref_view={fn(copy : view::View) -> Unit {
           // (concentric with the 12 pt card: 4 pt in, an 8 pt corner)
           let _ = copy.over_at(view::Live::Is((None, Some(SPACE_1), Some(SPACE_1), None)))
           setup_agent_button(copy, fn() { if copied.get() { "Copied" } else { "Copy" } }, CONTROL_HEIGHT_SMALL, TYPE_CAPTION, fn() {
-            ui::clipboard_set_then(prompt, fn(ok) { copied.set(ok) })
+            ui::clipboard_set_then(signals::untracked(copy_prompt_text), fn(ok) { copied.set(ok) })
           })
         }} />
       }} />
+      <ui::Show when={cloud_enabled}>
+        <ui::Col gap={SPACE_3}>
+          <ui::Col height={1.0} bg_by={tone_hairline_subtle} />
+          <ui::Col ref_view={fn(header_slot : view::View) -> Unit {
+            let draw_heading = fn(p : view::View, grow : Double) -> Unit {
+              <ui::Col in={p} grow={grow} min_width={0.0} gap={2.0}>
+                <DesktopText text="Cloud registration code" size={TYPE_CAPTION} weight={600} />
+                <DesktopText text="Required once for each new remote agent." size={TYPE_CAPTION} color_by={tone_muted} wrap />
+              </ui::Col>
+            }
+            let draw_button = fn(p : view::View) -> Unit {
+              <ui::Col in={p} ref_view={fn(slot : view::View) -> Unit {
+                setup_agent_button(slot, fn() {
+                  match agent_code.get() {
+                    .Loading => "Generating…"
+                    .Ready(_, _, _) => "Generate new code"
+                    _ => "Generate registration code"
+                  }
+                }, CONTROL_HEIGHT_SMALL, TYPE_CAPTION, fn() {
+                  code_copied.set(false)
+                  copied.set(false)
+                  agent_code.set(.Loading)
+                  on_issue_code()
+                }, disabled=fn() { agent_code.get() is .Loading })
+              }} />
+            }
+            header_slot.switch_by(fn() { parent.window_w() > COMPACT_WIDTH }, fn(row : view::View, wide : Bool) -> Unit {
+              if wide {
+                <ui::Row in={row} gap={SPACE_3} align={.Middle} ref_view={fn(r : view::View) -> Unit {
+                  draw_heading(r, 1.0)
+                  draw_button(r)
+                }} />
+              } else {
+                <ui::Col in={row} gap={SPACE_2} align={.Start} ref_view={fn(c : view::View) -> Unit {
+                  draw_heading(c, 0.0)
+                  draw_button(c)
+                }} />
+              }
+            })
+          }} />
+          <ui::Col ref_view={fn(box : view::View) -> Unit {
+            box.switch_by(fn() { agent_code.get() }, fn(slot : view::View, state : AgentCodeState) -> Unit {
+              match state {
+                .Ready(code, expires, server) => {
+                  <ui::Col in={slot} gap={SPACE_2} pad={SPACE_3} radius={RADIUS_CARD} bg_by={tone_well}>
+                    <ui::Row align={.Middle} gap={SPACE_2}>
+                      <ui::Col grow={1.0} min_width={0.0}>
+                        <DesktopText text={code} mono size={TYPE_CALLOUT} weight={600} />
+                      </ui::Col>
+                      <ui::Col ref_view={fn(btn : view::View) -> Unit {
+                        setup_agent_button(btn, fn() { if code_copied.get() { "Copied" } else { "Copy code" } }, CONTROL_HEIGHT_SMALL, TYPE_CAPTION, fn() {
+                          ui::clipboard_set_then(code, fn(ok) { code_copied.set(ok) })
+                        })
+                      }} />
+                    </ui::Row>
+                    <DesktopText text={agent_code_expiry_text(expires, runtime) + ". Single use."} size={TYPE_CAPTION} color_by={tone_muted} wrap />
+                    <DesktopText text={code_command(code, server)} mono size={TYPE_CAPTION} line_height={1.45} color_by={tone_muted} wrap />
+                  </ui::Col>
+                }
+                .Failed(message) => {
+                  <DesktopText in={slot} text={message} size={TYPE_CAPTION} color_by={tone_danger} wrap />
+                }
+                _ => ()
+              }
+            })
+          }} />
+        </ui::Col>
+      </ui::Show>
     </ui::Col>
   })
 }
