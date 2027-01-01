@@ -1,0 +1,189 @@
+// Pure, Lean-4-extractable decision kernel for lossless Profile 4 migration:
+// 1. Injective 3-class (Personal / Workspace / Shared) deterministic ID framing
+// 2. Order-preserving, non-escalating legacy member subset & role mapping
+// 3. Tombstone-dominating concurrent merge & strict 7-step migration state machine
+
+#derive(Eq)
+pub enum LegacyVaultKindP4 {
+  Personal
+  Workspace
+  Shared
+}
+
+#derive(Eq)
+pub enum LegacyRoleP4 {
+  LegacyOwner
+  LegacyAdmin
+  LegacyEditor
+  LegacyViewer
+}
+
+pub struct LegacyMemberP4 {
+  pub sub : String
+  pub legacy_role : LegacyRoleP4
+}
+
+pub struct MigratedMemberP4 {
+  pub sub : String
+  pub role : MemberRole
+}
+
+pub fn p4k_legacy_vault_kind_tag(kind : LegacyVaultKindP4) -> Int {
+  match kind {
+    .Personal => 0
+    .Workspace => 1
+    .Shared => 2
+  }
+}
+
+pub fn p4k_legacy_vault_kind_text(kind : LegacyVaultKindP4) -> String {
+  match kind {
+    .Personal => "personal"
+    .Workspace => "workspace"
+    .Shared => "shared"
+  }
+}
+
+// Length-prefixed canonical integer framing for 3-class deterministic ID mapping:
+// `[kind_tag, ws.len, ...ws, vault.len, ...vault, item.len, ...item]`.
+// Provably strictly injective over `(kind, ws, vault, item)`: zero cross-class
+// and zero concatenation-boundary collisions.
+pub fn p4k_encode_tagged_id_preimage(
+  kind : LegacyVaultKindP4,
+  ws : Array[Int],
+  vault : Array[Int],
+  item : Array[Int],
+) -> Array[Int] {
+  let out : Array[Int] = []
+  out.push(p4k_legacy_vault_kind_tag(kind))
+  let wn = ws.length()
+  out.push(wn)
+  let mut i = 0
+  while i < wn {
+    out.push(ws[i])
+    i = i + 1
+  }
+  let vn = vault.length()
+  out.push(vn)
+  let mut j = 0
+  while j < vn {
+    out.push(vault[j])
+    j = j + 1
+  }
+  let itn = item.length()
+  out.push(itn)
+  let mut k = 0
+  while k < itn {
+    out.push(item[k])
+    k = k + 1
+  }
+  out
+}
+
+pub fn p4k_legacy_role_rank(r : LegacyRoleP4) -> Int {
+  match r {
+    .LegacyViewer => 0
+    .LegacyEditor => 1
+    .LegacyAdmin => 2
+    .LegacyOwner => 3
+  }
+}
+
+pub fn p4k_member_role_rank(r : MemberRole) -> Int {
+  match r {
+    .Member => 0
+    .Admin => 1
+    .Owner => 2
+  }
+}
+
+pub fn p4k_map_legacy_role(r : LegacyRoleP4) -> MemberRole {
+  match r {
+    .LegacyOwner => .Owner
+    .LegacyAdmin => .Admin
+    .LegacyEditor => .Member
+    .LegacyViewer => .Member
+  }
+}
+
+pub fn p4k_migrated_member_exists(members : Array[MigratedMemberP4], sub : String) -> Bool {
+  let n = members.length()
+  let mut i = 0
+  while i < n {
+    if members[i].sub == sub {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+// Migrates the selected subset of legacy members into Profile 4 roles:
+// - Personal vault requires exactly one LegacyOwner.
+// - Output is strictly a deduplicated subset of `legacy_members` restricted to `selected_subs`.
+// - Every role is mapped via `p4k_map_legacy_role` (monotone, never escalates privileges).
+// - Output MUST contain at least one Owner (else `Err(.Unauthorized)`).
+pub fn p4k_migrate_members(
+  kind : LegacyVaultKindP4,
+  legacy_members : Array[LegacyMemberP4],
+  selected_subs : Array[String],
+) -> Result[Array[MigratedMemberP4], Profile4Error] {
+  let n = legacy_members.length()
+  if kind == .Personal {
+    if n != 1 {
+      return Err(.Unauthorized)
+    }
+    if legacy_members[0].legacy_role != .LegacyOwner {
+      return Err(.Unauthorized)
+    }
+  }
+  let out : Array[MigratedMemberP4] = []
+  let mut has_owner = false
+  let mut i = 0
+  while i < n {
+    let m = legacy_members[i]
+    if p4k_str_in_list(selected_subs, m.sub) && !p4k_migrated_member_exists(out, m.sub) {
+      let mapped = p4k_map_legacy_role(m.legacy_role)
+      if mapped == .Owner {
+        has_owner = true
+      }
+      out.push(MigratedMemberP4::{ sub: m.sub, role: mapped })
+    }
+    i = i + 1
+  }
+  if !has_owner || out.length() == 0 {
+    return Err(.Unauthorized)
+  }
+  Ok(out)
+}
+
+// Pure merge rule for concurrent dual-device migration:
+// - Tombstone at >= version ALWAYS dominates live data (zero resurrection).
+// - Strictly monotonic in version.
+pub fn p4k_merge_migrated_record(
+  has_existing : Bool,
+  cur : MigratedRecordState,
+  incoming : MigratedRecordState,
+  incoming_id_valid : Bool,
+) -> Result[MigratedRecordState, Profile4Error] {
+  if !incoming_id_valid || incoming.ver == 0UL {
+    return Err(.InvalidFormat)
+  }
+  if !has_existing {
+    return Ok(incoming)
+  }
+  if cur.item_id != incoming.item_id {
+    return Err(.InvalidFormat)
+  }
+  if cur.is_tombstone && cur.ver >= incoming.ver {
+    return Ok(cur)
+  }
+  if incoming.is_tombstone && incoming.ver >= cur.ver {
+    return Ok(incoming)
+  }
+  if incoming.ver > cur.ver {
+    Ok(incoming)
+  } else {
+    Ok(cur)
+  }
+}

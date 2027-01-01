@@ -1,0 +1,164 @@
+import "crypto"
+
+let ITEM_ID_DOMAIN : String = "droppass/p4-item-id/v1\u{0000}"
+let TYPED_ITEM_ID_DOMAIN : String = "droppass/p4-typed-item-id/v1\u{0000}"
+
+fn write_u64_be(n : UInt64) -> Bytes {
+  let out = Bytes::new(8)
+  for i in 0 ..< 8 {
+    let shift = (7 - i) * 8
+    out[i] = ((n >> shift) & 255UL).to_int() as Byte
+  }
+  out
+}
+
+fn len_prefixed(text : String) -> Bytes {
+  let raw = text.to_bytes()
+  p4_concat_bytes([write_u64_be(raw.length() as UInt64), raw])
+}
+
+// Pure deterministic item ID derived solely from (ws, vault, item).
+// Zero dependence on root keys so key rotation never drifts migrated IDs.
+pub fn p4_deterministic_item_id(ws : String, vault : String, item : String) -> String {
+  let input = p4_concat_bytes([
+    ITEM_ID_DOMAIN.to_bytes(),
+    len_prefixed(ws),
+    len_prefixed(vault),
+    len_prefixed(item),
+  ])
+  crypto::sha256_hex(input).slice(0, P4_ID_HEX_LEN)
+}
+
+pub struct MigratedRecordState {
+  pub item_id : String
+  pub ver : UInt64
+  pub is_tombstone : Bool
+}
+
+fn str_to_int_bytes(text : String) -> Array[Int] {
+  let raw = text.to_bytes()
+  let out : Array[Int] = []
+  for i in 0 ..< raw.length() {
+    out.push(raw[i].to_int())
+  }
+  out
+}
+
+fn int_frame_to_bytes(frame : Array[Int]) -> Bytes {
+  let out = Bytes::new(frame.length() * 8)
+  for i in 0 ..< frame.length() {
+    let encoded = write_u64_be(frame[i] as UInt64)
+    encoded.blit_to(out, 0, i * 8, 8)
+  }
+  out
+}
+
+// 3-class (Personal / Workspace / Shared) deterministic item ID derived through
+// the Lean-verified injective `p4k_encode_tagged_id_preimage` framing.
+pub fn p4_deterministic_typed_item_id(
+  kind : LegacyVaultKindP4,
+  ws : String,
+  vault : String,
+  item : String,
+) -> String {
+  let frame = p4k_encode_tagged_id_preimage(
+    kind,
+    str_to_int_bytes(ws),
+    str_to_int_bytes(vault),
+    str_to_int_bytes(item),
+  )
+  let input = p4_concat_bytes([TYPED_ITEM_ID_DOMAIN.to_bytes(), int_frame_to_bytes(frame)])
+  crypto::sha256_hex(input).slice(0, P4_ID_HEX_LEN)
+}
+
+// Concurrent dual-device migration merge rule:
+// identical deterministic_item_id collapses duplicates; a tombstone at equal or higher
+// version dominates live data so deleted items can never resurrect.
+// Delegates directly to the Lean-verified `p4k_merge_migrated_record` kernel.
+pub fn p4_merge_migrated_record(
+  existing : Option[MigratedRecordState],
+  incoming : MigratedRecordState,
+) -> Result[MigratedRecordState, Profile4Error] {
+  let id_ok = p4_is_lower_hex(incoming.item_id, P4_ID_HEX_LEN)
+  match existing {
+    None => p4k_merge_migrated_record(false, incoming, incoming, id_ok)
+    Some(cur) => p4k_merge_migrated_record(true, cur, incoming, id_ok)
+  }
+}
+
+#derive(Eq)
+pub enum MigrationStepP4 {
+  NotStarted
+  ShadowSnapshot
+  DeterministicIdMap
+  DualWriteShadow
+  ParityVerify
+  CutoverHead
+  Completed
+}
+
+pub fn migration_step_index(step : MigrationStepP4) -> Int {
+  match step {
+    .NotStarted => 0
+    .ShadowSnapshot => 1
+    .DeterministicIdMap => 2
+    .DualWriteShadow => 3
+    .ParityVerify => 4
+    .CutoverHead => 5
+    .Completed => 6
+  }
+}
+
+pub struct MigrationStateP4 {
+  pub ws : String
+  pub vault_id : String
+  pub step : MigrationStepP4
+  pub total_items : Int
+  pub mapped_items : Int
+  pub verified_items : Int
+  pub mismatches : Int
+  pub tombstones_preserved : Int
+}
+
+pub fn new_migration_state(ws : String, vault_id : String) -> MigrationStateP4 {
+  MigrationStateP4::{
+    ws,
+    vault_id,
+    step: .NotStarted,
+    total_items: 0,
+    mapped_items: 0,
+    verified_items: 0,
+    mismatches: 0,
+    tombstones_preserved: 0,
+  }
+}
+
+pub fn p4_advance_migration(
+  state : MigrationStateP4,
+  target : MigrationStepP4,
+) -> Result[MigrationStateP4, Profile4Error] {
+  match (state.step, target) {
+    (.NotStarted, .ShadowSnapshot) => Ok(MigrationStateP4::{ ..state, step: target })
+    (.ShadowSnapshot, .DeterministicIdMap) => {
+      if state.total_items < 0 {
+        return Err(.InvalidTransition)
+      }
+      Ok(MigrationStateP4::{ ..state, step: target })
+    }
+    (.DeterministicIdMap, .DualWriteShadow) => {
+      if state.mapped_items != state.total_items {
+        return Err(.InvalidTransition)
+      }
+      Ok(MigrationStateP4::{ ..state, step: target })
+    }
+    (.DualWriteShadow, .ParityVerify) => Ok(MigrationStateP4::{ ..state, step: target })
+    (.ParityVerify, .CutoverHead) => {
+      if state.verified_items != state.total_items || state.mismatches != 0 {
+        return Err(.InvalidTransition)
+      }
+      Ok(MigrationStateP4::{ ..state, step: target })
+    }
+    (.CutoverHead, .Completed) => Ok(MigrationStateP4::{ ..state, step: target })
+    _ => Err(.InvalidTransition)
+  }
+}

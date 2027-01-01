@@ -1,0 +1,239 @@
+// Pure, Lean-4-extractable decision kernel for Profile 4 approvals and standing plugin grants.
+// Zero cryptographic or I/O dependencies: callers pass verification booleans and key hashes
+// explicitly. Wrapper status: `p4_decide_approval_cas` in `approvals_p4.pion` currently checks
+// only signature length and passes hardcoded `true` for registration/caller/approver signatures
+// and `""` for `caller_disk_pk_hash`; `p4_seal_approval_response` does not yet accept clock,
+// revocation, or plugin-grant inputs. Wiring those checks is required before enabling `/v4/`.
+
+pub let P4K_APPROVAL_MAX_TTL_SECS : UInt64 = 86400UL
+
+#derive(Eq)
+pub enum KernelApprovalStatus {
+  Pending
+  Approved
+  Denied
+  Expired
+  Cancelled
+}
+
+pub struct KernelApprovalRequest {
+  pub req_id : String
+  pub vault_id : String
+  pub caller_id : String
+  pub has_plugin_grant : Bool
+  pub plugin_grant_id : String
+  pub created_at : UInt64
+  pub ttl_secs : UInt64
+  pub req_eph_pk_hash : String
+  pub caller_disk_pk_hash : String
+  pub eph_is_memory_only : Bool
+  pub caller_registered : Bool
+  pub caller_sig_valid : Bool
+}
+
+pub struct KernelApprovalState {
+  pub req_id : String
+  pub vault_id : String
+  pub caller_id : String
+  pub has_plugin_grant : Bool
+  pub plugin_grant_id : String
+  pub created_at : UInt64
+  pub ttl_secs : UInt64
+  pub status : KernelApprovalStatus
+  pub decided_by : String
+}
+
+pub fn p4k_is_terminal_approval_status(status : KernelApprovalStatus) -> Bool {
+  status != .Pending
+}
+
+pub fn p4k_approval_ttl_valid(ttl_secs : UInt64) -> Bool {
+  ttl_secs >= 1UL && ttl_secs <= P4K_APPROVAL_MAX_TTL_SECS
+}
+
+// Server-clock expiry adjudication (overflow-safe subtraction).
+pub fn p4k_approval_is_expired(created_at : UInt64, ttl_secs : UInt64, server_now : UInt64) -> Bool {
+  server_now < created_at || (server_now - created_at) >= ttl_secs
+}
+
+// Validates and creates a Pending approval request.
+// Enforces:
+// - Hard TTL bounds: `1 <= ttl_secs <= 86400`
+// - Ephemeral memory-only key: `eph_is_memory_only == true` and `req_eph_pk_hash != caller_disk_pk_hash`
+// - Registered caller + valid caller signature
+// - Revocation completeness: rejects any revoked `caller_id` or revoked `plugin_grant_id`
+pub fn p4k_submit_approval(
+  req : KernelApprovalRequest,
+  revoked_callers : Array[String],
+  revoked_grants : Array[String],
+) -> Result[KernelApprovalState, Profile4Error] {
+  if !p4k_approval_ttl_valid(req.ttl_secs) {
+    return Err(.InvalidFormat)
+  }
+  if !req.eph_is_memory_only {
+    return Err(.InvalidFormat)
+  }
+  if req.req_eph_pk_hash == "" || req.req_eph_pk_hash == req.caller_disk_pk_hash {
+    return Err(.InvalidKey)
+  }
+  if !req.caller_registered {
+    return Err(.Unauthorized)
+  }
+  if !req.caller_sig_valid {
+    return Err(.InvalidSignature)
+  }
+  if p4k_str_in_list(revoked_callers, req.caller_id) {
+    return Err(.Unauthorized)
+  }
+  if req.has_plugin_grant {
+    if req.plugin_grant_id == "" {
+      return Err(.InvalidFormat)
+    }
+    if p4k_str_in_list(revoked_grants, req.plugin_grant_id) {
+      return Err(.Unauthorized)
+    }
+  }
+  Ok(KernelApprovalState::{
+    req_id: req.req_id,
+    vault_id: req.vault_id,
+    caller_id: req.caller_id,
+    has_plugin_grant: req.has_plugin_grant,
+    plugin_grant_id: req.plugin_grant_id,
+    created_at: req.created_at,
+    ttl_secs: req.ttl_secs,
+    status: .Pending,
+    decided_by: "",
+  })
+}
+
+// Single-commit-point CAS decision machine.
+// Guarantees:
+// 1. Any terminal state (`Approved`/`Denied`/`Expired`/`Cancelled`) is irreversible:
+//    every subsequent decision returns `Err(.AlreadyDecided)` and leaves state unchanged.
+// 2. Server clock (`server_now`) enforces expiry; expired requests can NEVER be approved.
+// 3. Approval requires `1 <= ttl_secs <= 86400`, `eph_is_memory_only`, non-disk ephemeral key,
+//    and the caller-supplied booleans `caller_registered`, `caller_sig_valid`, `approver_sig_valid`,
+//    plus non-revoked caller and plugin grant. Actual signature/registration verification is the
+//    caller's responsibility (`p4_decide_approval_cas` currently hardcodes those booleans).
+pub fn p4k_decide_approval_cas(
+  state : KernelApprovalState,
+  req : KernelApprovalRequest,
+  decision : ApprovalDecisionP4,
+  decided_by : String,
+  server_now : UInt64,
+  approver_sig_valid : Bool,
+  revoked_callers : Array[String],
+  revoked_grants : Array[String],
+) -> Result[KernelApprovalState, Profile4Error] {
+  if state.status != .Pending {
+    return Err(.AlreadyDecided)
+  }
+  if req.req_id != state.req_id ||
+     req.vault_id != state.vault_id ||
+     req.caller_id != state.caller_id ||
+     req.created_at != state.created_at ||
+     req.ttl_secs != state.ttl_secs ||
+     req.has_plugin_grant != state.has_plugin_grant ||
+     req.plugin_grant_id != state.plugin_grant_id {
+    return Err(.InvalidFormat)
+  }
+  if !p4k_approval_ttl_valid(state.ttl_secs) {
+    return Err(.InvalidFormat)
+  }
+  let expired = p4k_approval_is_expired(state.created_at, state.ttl_secs, server_now)
+  match decision {
+    .Expired => {
+      if !expired {
+        return Err(.InvalidTransition)
+      }
+      Ok(KernelApprovalState::{
+        req_id: state.req_id,
+        vault_id: state.vault_id,
+        caller_id: state.caller_id,
+        has_plugin_grant: state.has_plugin_grant,
+        plugin_grant_id: state.plugin_grant_id,
+        created_at: state.created_at,
+        ttl_secs: state.ttl_secs,
+        status: .Expired,
+        decided_by: "",
+      })
+    }
+    .Cancelled => {
+      if expired {
+        return Err(.RequestExpired)
+      }
+      if !req.caller_sig_valid && !approver_sig_valid {
+        return Err(.InvalidSignature)
+      }
+      Ok(KernelApprovalState::{
+        req_id: state.req_id,
+        vault_id: state.vault_id,
+        caller_id: state.caller_id,
+        has_plugin_grant: state.has_plugin_grant,
+        plugin_grant_id: state.plugin_grant_id,
+        created_at: state.created_at,
+        ttl_secs: state.ttl_secs,
+        status: .Cancelled,
+        decided_by,
+      })
+    }
+    .Denied => {
+      if expired {
+        return Err(.RequestExpired)
+      }
+      if !approver_sig_valid {
+        return Err(.InvalidSignature)
+      }
+      Ok(KernelApprovalState::{
+        req_id: state.req_id,
+        vault_id: state.vault_id,
+        caller_id: state.caller_id,
+        has_plugin_grant: state.has_plugin_grant,
+        plugin_grant_id: state.plugin_grant_id,
+        created_at: state.created_at,
+        ttl_secs: state.ttl_secs,
+        status: .Denied,
+        decided_by,
+      })
+    }
+    .Approved => {
+      if expired {
+        return Err(.RequestExpired)
+      }
+      if !req.eph_is_memory_only {
+        return Err(.InvalidFormat)
+      }
+      if req.req_eph_pk_hash == "" || req.req_eph_pk_hash == req.caller_disk_pk_hash {
+        return Err(.InvalidKey)
+      }
+      if !req.caller_registered {
+        return Err(.Unauthorized)
+      }
+      if !req.caller_sig_valid || !approver_sig_valid {
+        return Err(.InvalidSignature)
+      }
+      if p4k_str_in_list(revoked_callers, state.caller_id) {
+        return Err(.Unauthorized)
+      }
+      if state.has_plugin_grant {
+        if state.plugin_grant_id == "" {
+          return Err(.InvalidFormat)
+        }
+        if p4k_str_in_list(revoked_grants, state.plugin_grant_id) {
+          return Err(.Unauthorized)
+        }
+      }
+      Ok(KernelApprovalState::{
+        req_id: state.req_id,
+        vault_id: state.vault_id,
+        caller_id: state.caller_id,
+        has_plugin_grant: state.has_plugin_grant,
+        plugin_grant_id: state.plugin_grant_id,
+        created_at: state.created_at,
+        ttl_secs: state.ttl_secs,
+        status: .Approved,
+        decided_by,
+      })
+    }
+  }
+}

@@ -1,0 +1,89 @@
+// Signature and constant-time byte comparisons are computed by account_keyset.
+// The policy only receives their results. Equality on a Bytes handle is never
+// used as evidence of equality of its contents.
+fn p4_keyset_integrity(
+  ks : AccountKeyset,
+  signature_ok : Bool,
+  endorsement_ok : Bool,
+) -> Result[Unit, Profile4Error] {
+  let at_version = ks.recovery_envelope.endorsed_key_version
+  if ks.version != PROFILE4_VERSION || at_version == 0UL || at_version > ks.key_version {
+    return Err(.InvalidFormat)
+  }
+  if !signature_ok || !endorsement_ok {
+    return Err(.InvalidSignature)
+  }
+  Ok(())
+}
+
+fn p4_activate_checked(
+  existing : Option[AccountKeyset],
+  candidate : AccountKeyset,
+  verification : Result[Unit, Profile4Error],
+) -> Result[AccountKeyset, Profile4Error] {
+  if existing is Some(_) || candidate.key_version != 1UL {
+    return Err(.VersionConflict)
+  }
+  verification?
+  Ok(candidate)
+}
+
+// A fresh endorsement is always verified under the candidate recovery key.
+// When that key changes, require an additional transfer signed by the prior
+// recovery key, on the same complete tuple at the same candidate version.
+fn p4_update_checked(
+  current : AccountKeyset,
+  candidate : AccountKeyset,
+  verification : Result[Unit, Profile4Error],
+  same_sign : Bool,
+  same_enc : Bool,
+  same_recovery_sign : Bool,
+  same_proofs : Bool,
+  transfer_ok : Bool,
+) -> Result[Unit, Profile4Error] {
+  verification?
+  if candidate.sub != current.sub {
+    return Err(.InvalidFormat)
+  }
+  if candidate.key_version < current.key_version {
+    return Err(.RollbackDetected)
+  }
+  if candidate.key_version == current.key_version {
+    return Err(.VersionConflict)
+  }
+  let prev = current.recovery_envelope
+  let next = candidate.recovery_envelope
+  if next.endorsed_key_version == candidate.key_version {
+    if !same_recovery_sign && !transfer_ok {
+      return Err(.InvalidSignature)
+    }
+    return Ok(())
+  }
+  // Only a single same-key device edit can retain the exact old envelope.
+  if candidate.key_version != current.key_version + 1UL ||
+  !same_sign || !same_enc || !same_recovery_sign ||
+  next.recovery_pub != prev.recovery_pub ||
+  next.endorsed_key_version != prev.endorsed_key_version ||
+  next.sealed_root != prev.sealed_root || !same_proofs {
+    return Err(.InvalidSignature)
+  }
+  Ok(())
+}
+
+fn p4_recovery_access(
+  verification : Result[Unit, Profile4Error],
+  expected_key_matches : Bool,
+) -> Result[Unit, Profile4Error] {
+  verification?
+  if !expected_key_matches {
+    return Err(.InvalidSignature)
+  }
+  Ok(())
+}
+
+fn p4_check_root_keys(enc_matches : Bool, sign_matches : Bool) -> Result[Unit, Profile4Error] {
+  if !enc_matches || !sign_matches {
+    return Err(.InvalidKey)
+  }
+  Ok(())
+}

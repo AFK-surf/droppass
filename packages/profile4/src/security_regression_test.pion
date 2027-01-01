@@ -1,0 +1,309 @@
+import "crypto"
+import "mlkem768"
+
+struct RegBob {
+  u1 : DerivedUserKeys
+  u2 : DerivedUserKeys
+  rec_pub : String
+  rec_pk : Bytes
+  rec_sk : Bytes
+  ks1 : AccountKeyset
+  ks2 : AccountKeyset
+}
+
+fn reg_rands(n : Int, len : Int, seed : Int) -> Array[Bytes] {
+  let out : Array[Bytes] = []
+  for i in 0 ..< n {
+    out.push(fill_bytes(len, seed + i))
+  }
+  out
+}
+
+fn reg_bob(seed : Int) -> RegBob {
+  let root1 = fill_bytes(P4_KEY_BYTES, seed)
+  let root2 = fill_bytes(P4_KEY_BYTES, seed + 1)
+  let entropy = fill_bytes(32, seed + 2)
+  let dev_key = make_hybrid_key(seed + 3)
+  guard p4_derive_user_keys_from_root(root1) is Ok(u1) else { panic("setup u1") }
+  guard p4_derive_user_keys_from_root(root2) is Ok(u2) else { panic("setup u2") }
+  guard p4_derive_monoid_recovery_hybrid(entropy) is Ok((rec_pub, _)) else { panic("setup rec pub") }
+  guard p4_derive_recovery_sign_key(entropy) is Ok((rec_pk, rec_sk)) else { panic("setup rec sign") }
+  guard p4_sign_recovery_endorsement("bob", 1UL, u1.user_sign_pk, u1.user_enc_key.share, rec_pub, rec_pk, rec_sk) is Ok(end1) else {
+    panic("setup endorsement 1")
+  }
+  let dev = DeviceTarget::{ device_id: "bob_laptop", device_enc_pk: dev_key.share }
+  guard create_account_keyset(
+    "bob", 1UL, root1, u1.user_enc_key.share, u1.user_sign_pk, u1.user_sign_sk, rec_pub, rec_pk, end1,
+    [dev], "bob_laptop", [fill_bytes(32, seed + 4)], [fill_bytes(32, seed + 5)], [fill_bytes(12, seed + 6)],
+    fill_bytes(32, seed + 7), fill_bytes(32, seed + 8),
+  ) is Ok(ks1) else { panic("setup ks1") }
+  guard rotate_keyset_for_lost_device(
+    ks1, ["bob_phone"], root2, rec_sk, rec_pub, rec_pk, [dev], "bob_laptop",
+    [fill_bytes(32, seed + 9)], [fill_bytes(32, seed + 10)], [fill_bytes(12, seed + 11)],
+    fill_bytes(32, seed + 12), fill_bytes(32, seed + 13),
+  ) is Ok(ks2) else { panic("setup ks2") }
+  RegBob::{ u1, u2, rec_pub, rec_pk, rec_sk, ks1, ks2 }
+}
+
+struct RegTeam {
+  alice_enc : mlkem768::X25519MlKem768ClientKey
+  alice_pk : Bytes
+  alice_sk : Bytes
+  adam_sk : Bytes
+  manifest : VaultManifest
+  head : VaultHeadP4
+  pins : Array[PinnedMemberKey]
+  key1 : Bytes
+}
+
+fn reg_team(seed : Int, bob : RegBob) -> RegTeam {
+  let alice_enc = make_hybrid_key(seed)
+  let (alice_pk, alice_sk) = make_sign_pair(seed + 1)
+  let (alice_rec, _) = make_sign_pair(seed + 2)
+  let adam_enc = make_hybrid_key(seed + 3)
+  let (adam_pk, adam_sk) = make_sign_pair(seed + 4)
+  let (adam_rec, _) = make_sign_pair(seed + 5)
+  let key1 = fill_bytes(P4_KEY_BYTES, seed + 6)
+  let gen = crypto::sha256_hex(("reg-" + seed.to_string()).to_bytes()).slice(0, P4_ID_HEX_LEN)
+  guard p4_create_vault(
+    Some("org_reg"), "alice", alice_enc.share, alice_pk, alice_rec, gen, key1,
+    fill_bytes(32, seed + 7), fill_bytes(32, seed + 8), fill_bytes(12, seed + 9),
+  ) is Ok((m0, h0)) else { panic("setup vault") }
+  guard p4_auto_join_org_member(
+    m0, h0, pin_member([], m0.members[0]), "alice", key1, [], "adam", .Admin, adam_enc.share, adam_pk, adam_rec,
+    [fill_bytes(32, seed + 10)], [fill_bytes(32, seed + 11)], [fill_bytes(12, seed + 12)],
+  ) is Ok((m1, h1, p1)) else { panic("setup adam") }
+  guard p4_auto_join_org_member(
+    m1, h1, p1, "alice", key1, [], "bob", .Member, bob.u1.user_enc_key.share, bob.u1.user_sign_pk, bob.rec_pk,
+    [fill_bytes(32, seed + 13)], [fill_bytes(32, seed + 14)], [fill_bytes(12, seed + 15)],
+  ) is Ok((manifest, head, pins)) else { panic("setup bob") }
+  RegTeam::{ alice_enc, alice_pk, alice_sk, adam_sk, manifest, head, pins, key1 }
+}
+
+fn reg_alt_bob(seed : Int) -> VaultMember {
+  let enc = make_hybrid_key(seed)
+  let (pk, _) = make_sign_pair(seed + 1)
+  let (rec, _) = make_sign_pair(seed + 2)
+  guard make_vault_member("bob", .Member, enc.share, pk, rec) is Ok(m) else { panic("setup alt bob") }
+  m
+}
+
+test "known device key hashes are enforced on device edits and lost-device rotations" {
+  let bob = reg_bob(14400)
+  let root2 = fill_bytes(P4_KEY_BYTES, 14401)
+  let root3 = fill_bytes(P4_KEY_BYTES, 14402)
+  let laptop = make_hybrid_key(14403)
+  let phone = make_hybrid_key(14500)
+  let tablet = make_hybrid_key(14501)
+  let evil = make_hybrid_key(14502)
+  let dl = DeviceTarget::{ device_id: "bob_laptop", device_enc_pk: laptop.share }
+  let dp = DeviceTarget::{ device_id: "bob_phone2", device_enc_pk: phone.share }
+  let dt = DeviceTarget::{ device_id: "bob_tablet", device_enc_pk: tablet.share }
+  guard update_keyset_devices(
+    bob.ks2, root2, bob.u2.user_sign_sk, None, [dl, dp, dt], "bob_laptop",
+    reg_rands(3, 32, 14510), reg_rands(3, 32, 14520), reg_rands(3, 12, 14530),
+    fill_bytes(32, 14540), fill_bytes(32, 14541),
+  ) is Ok(v3) else { panic("v3") }
+  debug_assert(
+    update_keyset_devices(
+      v3, root2, bob.u2.user_sign_sk, None,
+      [dl, DeviceTarget::{ device_id: "bob_phone2", device_enc_pk: evil.share }], "bob_laptop",
+      reg_rands(2, 32, 14550), reg_rands(2, 32, 14560), reg_rands(2, 12, 14570),
+      fill_bytes(32, 14580), fill_bytes(32, 14581),
+    ) is Err(.PinnedKeyMismatch("bob_phone2")),
+    "device edit rejects substituted key for enrolled device",
+  )
+  debug_assert(
+    rotate_keyset_for_lost_device(
+      v3, ["bob_phone2"], root3, bob.rec_sk, bob.rec_pub, bob.rec_pk,
+      [dl, DeviceTarget::{ device_id: "bob_tablet", device_enc_pk: evil.share }], "bob_laptop",
+      reg_rands(2, 32, 14590), reg_rands(2, 32, 14600), reg_rands(2, 12, 14610),
+      fill_bytes(32, 14620), fill_bytes(32, 14621),
+    ) is Err(.PinnedKeyMismatch("bob_tablet")),
+    "lost-device rotation rejects substituted key for enrolled device",
+  )
+}
+
+test "open_device_envelope rejects an invalidly signed account keyset" {
+  let bob = reg_bob(11300)
+  let dev = make_hybrid_key(11303)
+  let evil_root = fill_bytes(P4_KEY_BYTES, 11400)
+  debug_assert(open_device_envelope(bob.ks2, "bob_laptop", dev) is Ok(_), "valid keyset opens")
+  let hash = p4_pk_hash(dev.share)
+  guard device_envelope_aad("bob", bob.ks2.key_version, "bob_laptop", hash) is Ok(aad) else { panic("aad") }
+  guard p4_seal_hybrid(dev.share, aad, evil_root, fill_bytes(32, 11401), fill_bytes(32, 11402), fill_bytes(12, 11403)) is Ok(boxed) else {
+    panic("box")
+  }
+  let forged = AccountKeyset::{
+    ..bob.ks2,
+    device_envelopes: [DeviceEnvelope::{ device_id: "bob_laptop", device_enc_pk_hash: hash, wrapped_root: boxed }],
+  }
+  debug_assert(open_device_envelope(forged, "bob_laptop", dev) is Err(.InvalidSignature), "forged keyset refused")
+}
+
+test "auto-join and role change reject manifests holding an unpinned member" {
+  let bob = reg_bob(12000)
+  let team = reg_team(12100, bob)
+  let mal_enc = make_hybrid_key(12200)
+  let (mal_pk, _) = make_sign_pair(12201)
+  let (mal_rec, _) = make_sign_pair(12202)
+  let carol_enc = make_hybrid_key(12210)
+  let (carol_pk, _) = make_sign_pair(12211)
+  let (carol_rec, _) = make_sign_pair(12212)
+  guard make_vault_member("mallory", .Member, mal_enc.share, mal_pk, mal_rec) is Ok(mallory) else { panic("mallory") }
+  guard p4_epoch_key_aad(team.head.vault_id, 1UL, "mallory") is Ok(aad) else { panic("aad") }
+  guard p4_seal_hybrid(mal_enc.share, aad, fill_bytes(P4_KEY_BYTES, 12203), fill_bytes(32, 12204), fill_bytes(32, 12205), fill_bytes(12, 12206)) is Ok(junk) else {
+    panic("junk")
+  }
+  let members = team.manifest.members.copy()
+  members.push(mallory)
+  let keys = team.manifest.epoch_keys.copy()
+  keys.push(WrappedEpochKey::{ sub: "mallory", epoch: 1UL, boxed: junk })
+  let fake = VaultManifest::{ ..team.manifest, members, epoch_keys: keys }
+  guard p4_manifest_hash(fake) is Ok(fake_hash) else { panic("hash") }
+  let fake_head = VaultHeadP4::{ ..team.head, manifest_hash: fake_hash }
+  debug_assert(
+    p4_auto_join_org_member(
+      fake, fake_head, team.pins, "adam", team.key1, [], "carol", .Member, carol_enc.share, carol_pk, carol_rec,
+      [fill_bytes(32, 12340)], [fill_bytes(32, 12341)], [fill_bytes(12, 12342)],
+    ) is Err(.PinnedKeyMismatch("mallory")),
+    "auto-join rejects unpinned existing member",
+  )
+  debug_assert(
+    p4_change_member_role(fake, fake_head, "adam", "bob", .Admin, team.pins) is Err(.PinnedKeyMismatch("mallory")),
+    "role change rejects unpinned existing member",
+  )
+}
+
+test "removals require explicit departures and prohibit self-removal by author" {
+  let bob = reg_bob(8000)
+  let team = reg_team(8100, bob)
+  let k2 = fill_bytes(P4_KEY_BYTES, 8200)
+  // Without explicit departures, admin cannot evict sole active owner.
+  debug_assert(
+    p4_remove_member_and_rekey(
+      team.manifest, team.head, team.pins, "adam", ["alice"], Some("adam"), k2,
+      reg_rands(2, 32, 8210), reg_rands(2, 32, 8220), reg_rands(2, 12, 8230),
+    ) is Err(.Unauthorized),
+    "admin cannot evict sole owner without departed_subs",
+  )
+  // Without explicit departures, admin cannot evict all active owners.
+  guard p4_change_member_role(team.manifest, team.head, "alice", "bob", .Owner, team.pins) is Ok((m_two_owners, h_two_owners)) else {
+    panic("promote bob")
+  }
+  debug_assert(
+    p4_remove_member_and_rekey(
+      m_two_owners, h_two_owners, team.pins, "adam", ["alice", "bob"], Some("adam"), k2,
+      reg_rands(1, 32, 8240), reg_rands(1, 32, 8250), reg_rands(1, 12, 8260),
+    ) is Err(.Unauthorized),
+    "admin cannot evict all owners without departed_subs",
+  )
+  // Without explicit departures, plain member cannot evict active owner and admin.
+  let carol_enc = make_hybrid_key(8300)
+  let (carol_pk, _) = make_sign_pair(8301)
+  let (carol_rec, _) = make_sign_pair(8302)
+  guard p4_auto_join_org_member(
+    team.manifest, team.head, team.pins, "alice", team.key1, [], "carol", .Member, carol_enc.share, carol_pk, carol_rec,
+    [fill_bytes(32, 8303)], [fill_bytes(32, 8304)], [fill_bytes(12, 8305)],
+  ) is Ok((m_carol, h_carol, pins_carol)) else { panic("join carol") }
+  debug_assert(
+    p4_remove_member_and_rekey(
+      m_carol, h_carol, pins_carol, "bob", ["alice", "adam"], Some("bob"), k2,
+      reg_rands(2, 32, 8310), reg_rands(2, 32, 8320), reg_rands(2, 12, 8330),
+    ) is Err(.Unauthorized),
+    "plain member cannot evict active owner and admin without departed_subs",
+  )
+  // Verifier also rejects owner eviction signed by admin unless listed in departed_subs.
+  guard p4_remove_member_and_rekey(
+    team.manifest, team.head, team.pins, "adam", ["alice"], Some("adam"), k2,
+    reg_rands(2, 32, 8340), reg_rands(2, 32, 8350), reg_rands(2, 12, 8360), departed_subs=["alice"],
+  ) is Ok((m_succ, _, true)) else { panic("explicit departure succeeds") }
+  guard p4_sign_manifest(m_succ, team.adam_sk) is Ok(succ_sig) else { panic("sign succ") }
+  debug_assert(
+    p4_verify_manifest_transition(team.head, team.manifest, team.pins, m_succ, "adam", succ_sig, None, None) is Err(.Unauthorized),
+    "verifier rejects owner eviction without departed_subs",
+  )
+  debug_assert(
+    p4_verify_manifest_transition(team.head, team.manifest, team.pins, m_succ, "adam", succ_sig, None, None, departed_subs=["alice"]) is Ok((_, true)),
+    "verifier accepts owner eviction with explicit departed_subs",
+  )
+  // Verifier rejects self-removal signed by the removed member who chose the next epoch key.
+  guard p4_remove_member_and_rekey(
+    team.manifest, team.head, team.pins, "alice", ["adam"], None, k2,
+    reg_rands(2, 32, 8370), reg_rands(2, 32, 8380), reg_rands(2, 12, 8390),
+  ) is Ok((m_no_adam, _, false)) else { panic("remove adam") }
+  guard p4_sign_manifest(m_no_adam, team.adam_sk) is Ok(self_sig) else { panic("self sig") }
+  debug_assert(
+    p4_verify_manifest_transition(team.head, team.manifest, team.pins, m_no_adam, "adam", self_sig, None, None) is Err(.Unauthorized),
+    "verifier rejects author self-removal",
+  )
+}
+
+test "manifest transition checks prev_manifest keys for unpinned members and blocks contradicting rotation pins" {
+  let bob = reg_bob(9000)
+  let team = reg_team(9100, bob)
+  let evil_enc = make_hybrid_key(9200)
+  let (evil_pk, _) = make_sign_pair(9201)
+  let (evil_rec, _) = make_sign_pair(9202)
+  guard make_vault_member("bob", .Member, evil_enc.share, evil_pk, evil_rec) is Ok(evil_bob) else { panic("evil bob") }
+  let next = VaultManifest::{
+    ..team.manifest,
+    manifest_rev: team.manifest.manifest_rev + 1UL,
+    members: [team.manifest.members[0], team.manifest.members[1], evil_bob],
+  }
+  guard p4_sign_manifest(next, team.adam_sk) is Ok(sig) else { panic("sign") }
+  let partial = pin_member([], team.manifest.members[0])
+  debug_assert(
+    p4_verify_manifest_transition(team.head, team.manifest, partial, next, "adam", sig, None, None) is Err(.PinnedKeyMismatch("bob")),
+    "unpinned member key change compared against prev_manifest is refused",
+  )
+  // Rotation proof must not silently overwrite a contradicting local pin.
+  let alice_pins = pin_member(team.pins, reg_alt_bob(9300))
+  guard p4_rotation_proof_from_keyset(bob.rec_pk, bob.ks2) is Ok(proof) else { panic("proof") }
+  guard p4_rotate_member_keys(
+    team.manifest, team.head, team.pins, "bob", "bob", proof.key_version,
+    bob.ks2.user_enc_pk, bob.ks2.user_sign_pk, proof.new_recovery_pub, bob.rec_pk, bob.rec_pk,
+    proof.recovery_endorsement, fill_bytes(P4_KEY_BYTES, 9400), [],
+    reg_rands(3, 32, 9410), reg_rands(3, 32, 9420), reg_rands(3, 12, 9430), [], [], [],
+  ) is Ok((m_rot, _, _)) else { panic("rotate") }
+  guard p4_sign_manifest(m_rot, bob.u1.user_sign_sk) is Ok(rot_sig) else { panic("rot sig") }
+  debug_assert(
+    p4_verify_manifest_transition(team.head, team.manifest, alice_pins, m_rot, "bob", rot_sig, Some(proof), Some(bob.rec_pk)) is Err(.PinnedKeyMismatch("bob")),
+    "rotation proof cannot overwrite contradicting local pin",
+  )
+}
+
+test "typed and untyped migration item IDs use disjoint domain tags" {
+  let z7 = "\u{0000}\u{0000}\u{0000}\u{0000}\u{0000}\u{0000}\u{0000}"
+  let typed = p4_deterministic_typed_item_id(.Personal, "aPcdefgh", "v", "i")
+  let rest = z7 + "c" + z7 + "d" + z7 + "e" + z7 + "f" + z7 + "g" + z7 + "h" + z7 + "\u{0001}" + z7 + "v" + z7 + "\u{0001}" + z7 + "i"
+  let untyped = p4_deterministic_item_id("", z7 + "a", rest)
+  debug_assert(typed != untyped, "typed and untyped migration IDs never collide")
+}
+
+test "non-approved approval responses reject non-empty secret payloads" {
+  let bob = reg_bob(14000)
+  let team = reg_team(14100, bob)
+  let eph = make_hybrid_key(14200)
+  let (caller_pk, caller_sk) = make_sign_pair(14201)
+  let disk_hash = p4_pk_hash(fill_bytes(P4_HYBRID_CLIENT_SHARE_BYTES, 14202))
+  guard p4_sign_caller_registration(team.head.vault_id, "caller_1", disk_hash, caller_pk, "alice", team.alice_sk) is Ok(cred) else {
+    panic("cred")
+  }
+  let unsigned = ApprovalRequestP4::{
+    req_id: "req_refusal", vault_id: team.head.vault_id, caller_id: "caller_1",
+    source: .MonoidChat, grant_kind: .Once, request_envelope: "prompt".to_bytes(),
+    created_at: 1000UL, ttl_secs: 600UL, req_eph_pk: eph.share,
+    eph_is_memory_only: true, caller_signature: Bytes::new(0),
+  }
+  guard p4_sign_approval_request(unsigned, caller_sk) is Ok(req) else { panic("req") }
+  for decision in [ApprovalDecisionP4::Denied, .Cancelled, .Expired] {
+    debug_assert(
+      p4_seal_approval_response(
+        req, cred, team.manifest, team.pins, decision, "alice", team.alice_sk, "secret".to_bytes(),
+        None, None, None, fill_bytes(32, 14300), fill_bytes(32, 14301), fill_bytes(12, 14302),
+      ) is Err(.InvalidFormat),
+      "non-approved response rejects non-empty payload",
+    )
+  }
+}
