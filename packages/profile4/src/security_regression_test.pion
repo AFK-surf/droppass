@@ -32,9 +32,14 @@ fn reg_bob(seed : Int) -> RegBob {
     panic("setup endorsement 1")
   }
   let dev = DeviceTarget::{ device_id: "bob_laptop", device_enc_pk: dev_key.share }
+  let phone_key = make_hybrid_key(seed + 14)
+  let phone = DeviceTarget::{ device_id: "bob_phone", device_enc_pk: phone_key.share }
   guard create_account_keyset(
     "bob", 1UL, root1, u1.user_enc_key.share, u1.user_sign_pk, u1.user_sign_sk, rec_pub, rec_pk, end1,
-    [dev], "bob_laptop", [fill_bytes(32, seed + 4)], [fill_bytes(32, seed + 5)], [fill_bytes(12, seed + 6)],
+    [dev, phone], "bob_laptop",
+    [fill_bytes(32, seed + 4), fill_bytes(32, seed + 15)],
+    [fill_bytes(32, seed + 5), fill_bytes(32, seed + 16)],
+    [fill_bytes(12, seed + 6), fill_bytes(12, seed + 17)],
     fill_bytes(32, seed + 7), fill_bytes(32, seed + 8),
   ) is Ok(ks1) else { panic("setup ks1") }
   guard rotate_keyset_for_lost_device(
@@ -300,10 +305,537 @@ test "non-approved approval responses reject non-empty secret payloads" {
   for decision in [ApprovalDecisionP4::Denied, .Cancelled, .Expired] {
     debug_assert(
       p4_seal_approval_response(
-        req, cred, team.manifest, team.pins, decision, "alice", team.alice_sk, "secret".to_bytes(),
-        None, None, None, fill_bytes(32, 14300), fill_bytes(32, 14301), fill_bytes(12, 14302),
+        req, cred, team.head, team.manifest, team.pins, decision, "alice", team.alice_sk, 1010UL, [], [], None,
+        "secret".to_bytes(), None, None, None, fill_bytes(32, 14300), fill_bytes(32, 14301), fill_bytes(12, 14302),
       ) is Err(.InvalidFormat),
       "non-approved response rejects non-empty payload",
     )
   }
+}
+
+test "member key_version rejects silent rollback, replay, and zero version" {
+  let bob = reg_bob(15000)
+  let team = reg_team(15100, bob)
+  guard p4_rotation_proof_from_keyset(bob.rec_pk, bob.ks2) is Ok(proof2) else { panic("proof2") }
+  guard p4_rotate_member_keys(
+    team.manifest, team.head, team.pins, "bob", "bob", proof2.key_version,
+    bob.ks2.user_enc_pk, bob.ks2.user_sign_pk, proof2.new_recovery_pub, bob.rec_pk, bob.rec_pk,
+    proof2.recovery_endorsement, fill_bytes(P4_KEY_BYTES, 15200), [],
+    reg_rands(3, 32, 15210), reg_rands(3, 32, 15220), reg_rands(3, 12, 15230), [], [], [],
+  ) is Ok((m2, h2, p2)) else { panic("rotate v2") }
+  guard p4_sign_manifest(m2, bob.u1.user_sign_sk) is Ok(sig2) else { panic("sig2") }
+  guard p4_verify_manifest_transition(team.head, team.manifest, team.pins, m2, "bob", sig2, Some(proof2), Some(bob.rec_pk)) is Ok((vp2, false)) else {
+    panic("verify v2")
+  }
+  // Old version pin check rejected with RollbackDetected.
+  debug_assert(
+    p4_verify_member_pin(vp2, "bob", bob.u1.user_enc_key.share, bob.u1.user_sign_pk, p4_pk_hash(bob.rec_pk), 1UL) is Err(.RollbackDetected),
+    "old key_version rejected as rollback",
+  )
+  // Replaying key_version=2 rotation proof rejected.
+  debug_assert(
+    p4_rotate_member_keys(
+      m2, h2, p2, "bob", "bob", 2UL,
+      bob.ks2.user_enc_pk, bob.ks2.user_sign_pk, proof2.new_recovery_pub, bob.rec_pk, bob.rec_pk,
+      proof2.recovery_endorsement, fill_bytes(P4_KEY_BYTES, 15240), [],
+      reg_rands(3, 32, 15250), reg_rands(3, 32, 15260), reg_rands(3, 12, 15270), [], [], [],
+    ) is Err(.RollbackDetected),
+    "replayed key_version rejected",
+  )
+  // Zero key_version rejected in manifest decode.
+  let bad_members = [VaultMember::{ ..team.manifest.members[0], key_version: 0UL }, team.manifest.members[1], team.manifest.members[2]]
+  debug_assert(verify_manifest(VaultManifest::{ ..team.manifest, members: bad_members }) is Err(.InvalidFormat), "zero key_version rejected")
+}
+
+test "approvals enforce real signatures, vault binding, clock window, standing grants, and revocations" {
+  let bob = reg_bob(16000)
+  let team = reg_team(16100, bob)
+  let eph = make_hybrid_key(16200)
+  let (caller_pk, caller_sk) = make_sign_pair(16201)
+  let (_, attacker_sk) = make_sign_pair(16202)
+  let disk_hash = p4_pk_hash(fill_bytes(P4_HYBRID_CLIENT_SHARE_BYTES, 16203))
+  guard p4_sign_caller_registration(team.head.vault_id, "cli_1", disk_hash, caller_pk, "alice", team.alice_sk) is Ok(cred) else {
+    panic("cred")
+  }
+  guard p4_sign_plugin_grant("g_stand", team.head.vault_id, "slack_bot", "read:secret", "alice", team.alice_sk) is Ok(grant) else {
+    panic("grant")
+  }
+  let unsigned = ApprovalRequestP4::{
+    req_id: "req_real_1", vault_id: team.head.vault_id, caller_id: "cli_1",
+    source: .DropPassCli, grant_kind: .PluginStanding("slack_bot", "read:secret"),
+    request_envelope: "prompt".to_bytes(), created_at: 1000UL, ttl_secs: 600UL,
+    req_eph_pk: eph.share, eph_is_memory_only: true, caller_signature: Bytes::new(0),
+  }
+  guard p4_sign_approval_request(unsigned, caller_sk) is Ok(req) else { panic("req") }
+  // Valid ShortLived bounds check.
+  guard p4_sign_approval_request(ApprovalRequestP4::{ ..unsigned, grant_kind: .ShortLived(86401UL) }, caller_sk) is Err(.InvalidFormat) else {
+    panic("short_lived > 86400 rejected")
+  }
+  // Missing / invalid standing grant rejected by seal.
+  debug_assert(
+    p4_seal_approval_response(
+      req, cred, team.head, team.manifest, team.pins, .Approved, "alice", team.alice_sk, 1010UL, [], [], None,
+      "secret".to_bytes(), None, None, None, fill_bytes(32, 16210), fill_bytes(32, 16211), fill_bytes(12, 16212),
+    ) is Err(.InvalidFormat),
+    "missing plugin grant rejected",
+  )
+  // Revoked plugin_id blocks approval even when grant_id itself is not listed.
+  debug_assert(
+    p4_seal_approval_response(
+      req, cred, team.head, team.manifest, team.pins, .Approved, "alice", team.alice_sk, 1010UL, [], ["slack_bot"], Some(grant),
+      "secret".to_bytes(), None, None, None, fill_bytes(32, 16210), fill_bytes(32, 16211), fill_bytes(12, 16212),
+    ) is Err(.Unauthorized),
+    "revoked plugin_id rejected",
+  )
+  // Expired and future requests rejected by seal.
+  debug_assert(
+    p4_seal_approval_response(
+      req, cred, team.head, team.manifest, team.pins, .Approved, "alice", team.alice_sk, 999UL, [], [], Some(grant),
+      "secret".to_bytes(), None, None, None, fill_bytes(32, 16210), fill_bytes(32, 16211), fill_bytes(12, 16212),
+    ) is Err(.RequestExpired),
+    "future request rejected at seal",
+  )
+  debug_assert(
+    p4_seal_approval_response(
+      req, cred, team.head, team.manifest, team.pins, .Approved, "alice", team.alice_sk, 1600UL, [], [], Some(grant),
+      "secret".to_bytes(), None, None, None, fill_bytes(32, 16210), fill_bytes(32, 16211), fill_bytes(12, 16212),
+    ) is Err(.RequestExpired),
+    "expired request rejected at seal",
+  )
+  // Wrong vault head rejected.
+  debug_assert(
+    p4_seal_approval_response(
+      req, cred, VaultHeadP4::{ ..team.head, vault_id: "ffffffffffffffffffffffffffffffff" }, team.manifest, team.pins,
+      .Approved, "alice", team.alice_sk, 1010UL, [], [], Some(grant),
+      "secret".to_bytes(), None, None, None, fill_bytes(32, 16210), fill_bytes(32, 16211), fill_bytes(12, 16212),
+    ) is Err(.InvalidFormat),
+    "mismatched vault head rejected",
+  )
+  // Valid seal succeeds, then 4627 zero-byte signature fails p4_decide_approval_cas.
+  guard p4_seal_approval_response(
+    req, cred, team.head, team.manifest, team.pins, .Approved, "alice", team.alice_sk, 1010UL, [], [], Some(grant),
+    "secret".to_bytes(), None, None, None, fill_bytes(32, 16210), fill_bytes(32, 16211), fill_bytes(12, 16212),
+  ) is Ok((valid_env, None)) else { panic("valid seal") }
+  let zero_sig_env = ApprovalResponseEnvelopeP4::{ ..valid_env, approver_signature: Bytes::new(P4_MLDSA87_SIG_BYTES) }
+  debug_assert(
+    p4_decide_approval_cas(
+      .Pending(req), cred, team.head, team.manifest, team.pins, Some(grant),
+      .Approved, "alice", 1010UL, [], [], zero_sig_env,
+    ) is Err(.InvalidSignature),
+    "4627 zero-byte signature rejected by CAS",
+  )
+  // Forged signature from attacker rejected.
+  debug_assert(
+    p4_seal_approval_response(
+      req, cred, team.head, team.manifest, team.pins, .Approved, "alice", attacker_sk, 1010UL, [], [], Some(grant),
+      "secret".to_bytes(), None, None, None, fill_bytes(32, 16210), fill_bytes(32, 16211), fill_bytes(12, 16212),
+    ) is Err(.InvalidSignature),
+    "attacker signature rejected at seal",
+  )
+  // Valid CAS succeeds.
+  debug_assert(
+    p4_decide_approval_cas(
+      .Pending(req), cred, team.head, team.manifest, team.pins, Some(grant),
+      .Approved, "alice", 1010UL, [], [], valid_env,
+    ) is Ok(_),
+    "valid approval accepted by CAS",
+  )
+}
+
+test "self-rotation protects other members epoch_keys, owner evicts spoofed member, and admin cannot remove co-owner" {
+  let bob = reg_bob(17000)
+  let team = reg_team(17100, bob)
+  // Two owners: alice and adam -> admin (carol? promote bob to admin and adam to owner) cannot remove alice.
+  guard p4_change_member_role(team.manifest, team.head, "alice", "adam", .Owner, team.pins) is Ok((m_co, h_co)) else { panic("co-owner") }
+  guard p4_change_member_role(m_co, h_co, "alice", "bob", .Admin, team.pins) is Ok((m_co2, h_co2)) else { panic("bob admin") }
+  debug_assert(
+    p4_remove_member_and_rekey(
+      m_co2, h_co2, team.pins, "bob", ["alice"], None, fill_bytes(P4_KEY_BYTES, 17200),
+      reg_rands(2, 32, 17210), reg_rands(2, 32, 17220), reg_rands(2, 12, 17230), departed_subs=["alice"],
+    ) is Err(.Unauthorized),
+    "admin cannot remove one owner while another owner survives",
+  )
+
+  // Spoofed/mismatched member pin does not block owner from evicting both spoofed member and malicious admin.
+  let evil_enc = make_hybrid_key(17300)
+  let (evil_pk, _) = make_sign_pair(17301)
+  let (evil_rec, _) = make_sign_pair(17302)
+  guard make_vault_member("bob", .Member, evil_enc.share, evil_pk, evil_rec) is Ok(fake_bob) else { panic("fake bob") }
+  let fake_m = VaultManifest::{ ..team.manifest, members: [team.manifest.members[0], team.manifest.members[1], fake_bob] }
+  guard p4_manifest_hash(fake_m) is Ok(fake_hash) else { panic("fake hash") }
+  let fake_h = VaultHeadP4::{ ..team.head, manifest_hash: fake_hash }
+  debug_assert(
+    p4_remove_member_and_rekey(
+      fake_m, fake_h, team.pins, "alice", ["adam", "bob"], None, fill_bytes(P4_KEY_BYTES, 17310),
+      reg_rands(1, 32, 17320), reg_rands(1, 32, 17330), reg_rands(1, 12, 17340),
+    ) is Ok(_),
+    "owner can evict mismatched member and malicious admin",
+  )
+
+  // Plain member self-rotation cannot drop or mutate owner's wrapped epoch key.
+  guard p4_rotation_proof_from_keyset(bob.rec_pk, bob.ks2) is Ok(proof) else { panic("proof") }
+  guard p4_rotate_member_keys(
+    team.manifest, team.head, team.pins, "bob", "bob", proof.key_version,
+    bob.ks2.user_enc_pk, bob.ks2.user_sign_pk, proof.new_recovery_pub, bob.rec_pk, bob.rec_pk,
+    proof.recovery_endorsement, fill_bytes(P4_KEY_BYTES, 17400), [],
+    reg_rands(3, 32, 17410), reg_rands(3, 32, 17420), reg_rands(3, 12, 17430), [], [], [],
+  ) is Ok((m_rot, _, _)) else { panic("rot") }
+  let dropped_keys : Array[WrappedEpochKey] = []
+  let mutated_keys : Array[WrappedEpochKey] = []
+  for wk in m_rot.epoch_keys {
+    if !(wk.sub == "alice" && wk.epoch == 1UL) {
+      dropped_keys.push(wk)
+    }
+    if wk.sub == "alice" && wk.epoch == 1UL {
+      let bad_nonce = wk.boxed.nonce.slice(0, wk.boxed.nonce.length())
+      bad_nonce[0] = (bad_nonce[0] ^ (1 as Byte)) as Byte
+      mutated_keys.push(WrappedEpochKey::{ ..wk, boxed: HybridBox::{ ..wk.boxed, nonce: bad_nonce } })
+    } else {
+      mutated_keys.push(wk)
+    }
+  }
+  let m_drop = VaultManifest::{ ..m_rot, epoch_keys: dropped_keys }
+  guard p4_sign_manifest(m_drop, bob.u1.user_sign_sk) is Ok(sig_drop) else { panic("sig drop") }
+  debug_assert(
+    p4_verify_manifest_transition(team.head, team.manifest, team.pins, m_drop, "bob", sig_drop, Some(proof), Some(bob.rec_pk)) is Err(.Unauthorized),
+    "self-rotation dropping owner historical epoch key rejected",
+  )
+  let m_mut = VaultManifest::{ ..m_rot, epoch_keys: mutated_keys }
+  guard p4_sign_manifest(m_mut, bob.u1.user_sign_sk) is Ok(sig_mut) else { panic("sig mut") }
+  debug_assert(
+    p4_verify_manifest_transition(team.head, team.manifest, team.pins, m_mut, "bob", sig_mut, Some(proof), Some(bob.rec_pk)) is Err(.Unauthorized),
+    "self-rotation mutating owner wrapped epoch key rejected",
+  )
+}
+
+test "lost-device rotation rejects unknown devices and missing revocations, chain catch-up works" {
+  let bob = reg_bob(18000)
+  let root2 = fill_bytes(P4_KEY_BYTES, 18001)
+  let root3 = fill_bytes(P4_KEY_BYTES, 18002)
+  let laptop = make_hybrid_key(18003)
+  let stranger = make_hybrid_key(18050)
+  let dl = DeviceTarget::{ device_id: "bob_laptop", device_enc_pk: laptop.share }
+  let ds = DeviceTarget::{ device_id: "rogue_device", device_enc_pk: stranger.share }
+  // Non-existent revoked device id rejected.
+  debug_assert(
+    rotate_keyset_for_lost_device(
+      bob.ks1, ["typo_phone"], root2, bob.rec_sk, bob.rec_pub, bob.rec_pk, [dl], "bob_laptop",
+      reg_rands(1, 32, 18060), reg_rands(1, 32, 18070), reg_rands(1, 12, 18080),
+      fill_bytes(32, 18090), fill_bytes(32, 18091),
+    ) is Err(.MemberNotFound),
+    "missing revoked device id rejected",
+  )
+  // Unknown extra device id rejected during lost-device rotation.
+  debug_assert(
+    rotate_keyset_for_lost_device(
+      bob.ks1, ["bob_phone"], root2, bob.rec_sk, bob.rec_pub, bob.rec_pk, [dl, ds], "bob_laptop",
+      reg_rands(2, 32, 18060), reg_rands(2, 32, 18070), reg_rands(2, 12, 18080),
+      fill_bytes(32, 18090), fill_bytes(32, 18091),
+    ) is Err(.PinnedKeyMismatch("rogue_device")),
+    "unknown device id rejected on lost-device rotation",
+  )
+  // Recovering onto a brand-new updated_by_device is permitted.
+  let fresh_dev = DeviceTarget::{ device_id: "new_laptop", device_enc_pk: stranger.share }
+  debug_assert(
+    rotate_keyset_for_lost_device(
+      bob.ks1, ["bob_phone"], root2, bob.rec_sk, bob.rec_pub, bob.rec_pk, [fresh_dev], "new_laptop",
+      reg_rands(1, 32, 18060), reg_rands(1, 32, 18070), reg_rands(1, 12, 18080),
+      fill_bytes(32, 18090), fill_bytes(32, 18091),
+    ) is Ok(_),
+    "brand-new updated_by_device allowed during recovery",
+  )
+  // Multi-step carried routine device edits catch up via validate_keyset_chain while single-step jump fails.
+  guard update_keyset_devices(
+    bob.ks2, root2, bob.u2.user_sign_sk, None, [dl, fresh_dev], "bob_laptop",
+    reg_rands(2, 32, 18100), reg_rands(2, 32, 18110), reg_rands(2, 12, 18120),
+    fill_bytes(32, 18130), fill_bytes(32, 18131),
+  ) is Ok(v3) else { panic("v3") }
+  guard update_keyset_devices(
+    v3, root2, bob.u2.user_sign_sk, None, [dl], "bob_laptop",
+    reg_rands(1, 32, 18140), reg_rands(1, 32, 18150), reg_rands(1, 12, 18160),
+    fill_bytes(32, 18170), fill_bytes(32, 18171),
+  ) is Ok(v4) else { panic("v4") }
+  debug_assert(validate_keyset_update(Some(bob.ks2), v4) is Err(.InvalidSignature), "single-step unendorsed jump still rejected")
+  debug_assert(validate_keyset_chain(Some(bob.ks2), [v3, v4]) is Ok(_), "chain catch-up verifies each adjacent step")
+  let _ = root3
+}
+
+test "accept_record rejects forged removed-member commit, log_refs locked at same seq, endorsed rejoin and epoch pruning" {
+  let bob = reg_bob(19000)
+  let team = reg_team(19100, bob)
+  // Remove bob -> bob tries to forge a record using old epoch-1 key.
+  guard p4_remove_member_and_rekey(
+    team.manifest, team.head, team.pins, "alice", ["bob"], None, fill_bytes(P4_KEY_BYTES, 19200),
+    reg_rands(2, 32, 19210), reg_rands(2, 32, 19220), reg_rands(2, 12, 19230),
+  ) is Ok((m_no_bob, h_no_bob, false)) else { panic("remove bob") }
+  guard p4_seal_record(team.key1, team.head.vault_id, 1UL, "it1", "pw", 9UL, .Live, "evil".to_bytes(), fill_bytes(12, 19240)) is Ok(evil_r) else {
+    panic("evil rec")
+  }
+  guard p4_sign_commit(team.head, "bob", bob.u1.user_sign_sk, [evil_r]) is Ok(bob_old_c) else { panic("bob commit") }
+  let wm0 = new_client_watermark(team.head.vault_id)
+  debug_assert(p4_accept_record(wm0, m_no_bob, bob_old_c, team.key1, evil_r) is Err(.StaleEpoch), "old epoch commit rejected against new manifest")
+  let k2 = fill_bytes(P4_KEY_BYTES, 19200)
+  guard p4_seal_record(k2, team.head.vault_id, 2UL, "it1", "pw", 9UL, .Live, "evil".to_bytes(), fill_bytes(12, 19241)) is Ok(evil_r2) else {
+    panic("evil rec2")
+  }
+  guard p4_sign_commit(h_no_bob, "bob", bob.u1.user_sign_sk, [evil_r2]) is Ok(bob_e2_c) else { panic("bob e2 commit") }
+  debug_assert(p4_accept_record(wm0, m_no_bob, bob_e2_c, k2, evil_r2) is Err(.Unauthorized), "removed member commit rejected")
+
+  // Same-seq changed log_refs rejected by p4_read_committed.
+  let logs1 : Map[UInt64, String] = Map::new()
+  let logs2 : Map[UInt64, String] = Map::new()
+  let raw_entry = "entry-a".to_bytes()
+  let raw_other = "entry-b".to_bytes()
+  logs1.set(1UL, p4_sha256_hex(raw_entry))
+  logs2.set(1UL, p4_sha256_hex(raw_other))
+  let h_read = VaultHeadP4::{ ..team.head, seq: 1UL, log_refs_hash: "" }
+  guard p4_read_committed(wm0, VaultReadHeadP4::{ summary: h_read, log_refs: logs1, manifest_refs: Map::new() }, .Log(1UL), raw_entry) is Ok((wm_pinned, _)) else {
+    panic("read log1")
+  }
+  debug_assert(
+    p4_read_committed(wm_pinned, VaultReadHeadP4::{ summary: h_read, log_refs: logs2, manifest_refs: Map::new() }, .Log(1UL), raw_other) is Err(.RollbackDetected),
+    "same seq with different log_refs rejected",
+  )
+
+  // Departed bob rotated externally -> rejoins with valid recovery endorsement & key_version=2.
+  guard p4_rotation_proof_from_keyset(bob.rec_pk, bob.ks2) is Ok(rejoin_proof) else { panic("rejoin proof") }
+  let k2 = fill_bytes(P4_KEY_BYTES, 19200)
+  debug_assert(
+    p4_auto_join_org_member(
+      m_no_bob, h_no_bob, team.pins, "alice", k2, [], "bob", .Member,
+      bob.ks2.user_enc_pk, bob.ks2.user_sign_pk, bob.rec_pk,
+      [fill_bytes(32, 19300)], [fill_bytes(32, 19301)], [fill_bytes(12, 19302)],
+      new_key_version=2UL,
+    ) is Err(.PinnedKeyMismatch("bob")),
+    "rejoin without proof rejected",
+  )
+  debug_assert(
+    p4_auto_join_org_member(
+      m_no_bob, h_no_bob, team.pins, "alice", k2, [], "bob", .Member,
+      bob.ks2.user_enc_pk, bob.ks2.user_sign_pk, bob.rec_pk,
+      [fill_bytes(32, 19300)], [fill_bytes(32, 19301)], [fill_bytes(12, 19302)],
+      new_key_version=1UL, rejoin_proof=MemberKeyRotationProof::{ ..rejoin_proof, key_version: 1UL },
+    ) is Err(.RollbackDetected),
+    "rejoin with stale key_version rejected",
+  )
+  guard p4_auto_join_org_member(
+    m_no_bob, h_no_bob, team.pins, "alice", k2, [], "bob", .Member,
+    bob.ks2.user_enc_pk, bob.ks2.user_sign_pk, bob.rec_pk,
+    [fill_bytes(32, 19300)], [fill_bytes(32, 19301)], [fill_bytes(12, 19302)],
+    new_key_version=2UL, rejoin_proof=rejoin_proof,
+  ) is Ok((m_rejoin, _, rejoin_pins)) else { panic("endorsed rejoin") }
+  guard p4_sign_manifest(m_rejoin, team.alice_sk) is Ok(rj_sig) else { panic("rj sig") }
+  guard p4_verify_manifest_transition(h_no_bob, m_no_bob, team.pins, m_rejoin, "alice", rj_sig, Some(rejoin_proof), Some(bob.rec_pk)) is Ok((v_rj_pins, false)) else {
+    panic("verify endorsed rejoin")
+  }
+  debug_assert(p4_verify_member_pin(v_rj_pins, "bob", bob.ks2.user_enc_pk, bob.ks2.user_sign_pk, p4_pk_hash(bob.rec_pk), 2UL) is Ok(false), "rejoin pin updated")
+  let _ = rejoin_pins
+
+  // Epoch pruning keeps min_retained_epoch floor and rejects historical_keys older than floor.
+  let k3 = fill_bytes(P4_KEY_BYTES, 19310)
+  debug_assert(
+    p4_rotate_member_keys(
+      m_no_bob, h_no_bob, team.pins, "alice", "alice", 2UL,
+      bob.ks2.user_enc_pk, bob.ks2.user_sign_pk, rejoin_proof.new_recovery_pub, bob.rec_pk,
+      team.manifest.members[0].user_sign_pk, Bytes::new(P4_MLDSA87_SIG_BYTES), k3,
+      [HistoricalEpochKey::{ epoch: 1UL, key: team.key1 }],
+      reg_rands(2, 32, 19320), reg_rands(2, 32, 19330), reg_rands(2, 12, 19340),
+      [fill_bytes(32, 19350)], [fill_bytes(32, 19360)], [fill_bytes(12, 19370)],
+      min_retained_epoch=2UL,
+    ) is Err(.PinnedKeyMismatch("alice")),
+    "rotate rejects wrong prev_recovery_sign_pk",
+  )
+  guard p4_remove_member_and_rekey(
+    m_no_bob, h_no_bob, team.pins, "alice", ["adam"], None, k3,
+    [fill_bytes(32, 19400)], [fill_bytes(32, 19410)], [fill_bytes(12, 19420)],
+    min_retained_epoch=3UL,
+  ) is Ok((m_pruned, _, false)) else { panic("pruned remove") }
+  debug_assert(m_pruned.epoch_keys.length() == 1 && p4_min_retained_epoch(m_pruned) == 3UL, "epoch_keys pruned to floor 3")
+}
+
+test "owner-only pruning, min_live_epoch, seen_epochs, refs digest, co-owner removal and overflow guards" {
+  let bob = reg_bob(20000)
+  let team = reg_team(20100, bob)
+  // Optional creator_key_version parameter.
+  let gen_kv = p4_sha256_hex("gen-kv".to_bytes()).slice(0, P4_ID_HEX_LEN)
+  let (c_pk, _) = make_sign_pair(20150)
+  let (c_rec, _) = make_sign_pair(20151)
+  let c_enc = make_hybrid_key(20152)
+  let k_kv = fill_bytes(P4_KEY_BYTES, 20153)
+  guard p4_create_vault(None, "creator", c_enc.share, c_pk, c_rec, gen_kv, k_kv, fill_bytes(32, 20154), fill_bytes(32, 20155), fill_bytes(12, 20156), creator_key_version=3UL) is Ok((m_kv, h_kv)) else {
+    panic("create with kv=3")
+  }
+  debug_assert(m_kv.members[0].key_version == 3UL, "creator key_version=3 preserved")
+  debug_assert(h_kv.log_refs_hash == P4_EMPTY_REFS_HASH, "genesis sets canonical empty refs digest")
+  debug_assert(
+    p4_create_vault(None, "creator", c_enc.share, c_pk, c_rec, gen_kv, k_kv, fill_bytes(32, 20154), fill_bytes(32, 20155), fill_bytes(12, 20156), creator_key_version=0UL) is Err(.InvalidFormat),
+    "creator key_version=0 rejected",
+  )
+
+  // p4_accept_head on genesis followed by p4_read_committed with manifest_refs succeeds,
+  // and swapping manifest_refs or reverting to P4_EMPTY_REFS_HASH at same seq fails closed.
+  guard p4_accept_head(new_client_watermark(h_kv.vault_id), h_kv) is Ok(wm_gen) else { panic("accept gen") }
+  let raw_m1 = "manifest-1".to_bytes()
+  let raw_m1_evil = "manifest-1-evil".to_bytes()
+  let man1 : Map[UInt64, String] = Map::new()
+  let man1_evil : Map[UInt64, String] = Map::new()
+  man1.set(1UL, p4_sha256_hex(raw_m1))
+  man1_evil.set(1UL, p4_sha256_hex(raw_m1_evil))
+  guard p4_read_committed(
+    wm_gen,
+    VaultReadHeadP4::{ summary: h_kv, log_refs: Map::new(), manifest_refs: man1 },
+    .Manifest(1UL),
+    raw_m1,
+  ) is Ok((wm_refs, _)) else { panic("first read_committed fills genesis empty refs digest") }
+  debug_assert(
+    p4_read_committed(
+      wm_refs,
+      VaultReadHeadP4::{ summary: h_kv, log_refs: Map::new(), manifest_refs: man1_evil },
+      .Manifest(1UL),
+      raw_m1_evil,
+    ) is Err(.RollbackDetected),
+    "same seq with altered manifest_refs rejected",
+  )
+  debug_assert(
+    p4_accept_head(wm_refs, h_kv) is Err(.RollbackDetected),
+    "cannot revert pinned refs digest back to empty digest",
+  )
+  // Empty summary.log_refs_hash keeps the pinned digest without self-conflict.
+  let h_kv_empty_str = VaultHeadP4::{ ..h_kv, log_refs_hash: "" }
+  guard p4_accept_head(wm_refs, h_kv_empty_str) is Ok(wm_kept) else { panic("empty summary keeps pin") }
+  debug_assert(wm_kept.last_log_refs_hash == wm_refs.last_log_refs_hash, "pin retained")
+
+  // Owner-only pruning bounded by min_live_epoch, and symmetric epoch_keys checks.
+  let carol_enc = make_hybrid_key(20200)
+  let (carol_pk, carol_sk) = make_sign_pair(20201)
+  let (carol_rec_pk, _) = make_sign_pair(20202)
+  guard p4_auto_join_org_member(
+    team.manifest, team.head, team.pins, "alice", team.key1, [], "carol", .Admin,
+    carol_enc.share, carol_pk, carol_rec_pk,
+    [fill_bytes(32, 20210)], [fill_bytes(32, 20211)], [fill_bytes(12, 20212)],
+  ) is Ok((m_carol, h_carol, p_carol)) else { panic("join carol admin") }
+  let k2 = fill_bytes(P4_KEY_BYTES, 20220)
+  // Admin cannot raise min_retained_epoch on removal.
+  debug_assert(
+    p4_remove_member_and_rekey(
+      m_carol, h_carol, p_carol, "carol", ["bob"], None, k2,
+      reg_rands(3, 32, 20230), reg_rands(3, 32, 20240), reg_rands(3, 12, 20250),
+      min_retained_epoch=2UL,
+    ) is Err(.Unauthorized),
+    "admin cannot raise min_retained_epoch on removal",
+  )
+  // Owner cannot prune past min_live_epoch=1.
+  debug_assert(
+    p4_remove_member_and_rekey(
+      m_carol, h_carol, p_carol, "alice", ["bob"], None, k2,
+      reg_rands(3, 32, 20230), reg_rands(3, 32, 20240), reg_rands(3, 12, 20250),
+      min_retained_epoch=2UL, min_live_epoch=1UL,
+    ) is Err(.StaleEpoch),
+    "owner cannot prune above min_live_epoch",
+  )
+  // Owner keeps epoch-1 keys first, then verifies RoleChange cannot alter epoch_keys
+  // and AutoJoin cannot drop existing members' epoch_keys.
+  guard p4_remove_member_and_rekey(
+    m_carol, h_carol, p_carol, "alice", ["bob"], None, k2,
+    reg_rands(3, 32, 20230), reg_rands(3, 32, 20240), reg_rands(3, 12, 20250),
+  ) is Ok((m_e2, h_e2, false)) else { panic("owner rekey keeping epoch 1") }
+  guard p4_change_member_role(m_e2, h_e2, "alice", "carol", .Member, p_carol) is Ok((m_rc, _)) else { panic("role change") }
+  let dropped_e1 : Array[WrappedEpochKey] = []
+  for wk in m_rc.epoch_keys {
+    if wk.epoch == 2UL { dropped_e1.push(wk) }
+  }
+  let m_rc_tampered = VaultManifest::{ ..m_rc, epoch_keys: dropped_e1 }
+  guard p4_sign_manifest(m_rc_tampered, team.alice_sk) is Ok(rc_bad_sig) else { panic("sign bad rc") }
+  debug_assert(
+    p4_verify_manifest_transition(h_e2, m_e2, p_carol, m_rc_tampered, "alice", rc_bad_sig, None, None) is Err(.Unauthorized),
+    "RoleChange dropping epoch_keys rejected",
+  )
+  debug_assert(
+    p4_verify_manifest_transition(h_e2, m_e2, p_carol, m_rc_tampered, "alice", rc_bad_sig, None, None, min_retained_epoch=2UL) is Err(.Unauthorized),
+    "RoleChange cannot raise min_retained_epoch",
+  )
+  // Owner remove with min_retained_epoch=2 succeeds when min_live_epoch=2, fails if min_live_epoch=1,
+  // and fails if verified as admin.
+  let k3 = fill_bytes(P4_KEY_BYTES, 20260)
+  guard p4_remove_member_and_rekey(
+    m_e2, h_e2, p_carol, "alice", ["adam"], None, k3,
+    reg_rands(2, 32, 20261), reg_rands(2, 32, 20262), reg_rands(2, 12, 20263),
+    min_retained_epoch=2UL, min_live_epoch=2UL,
+  ) is Ok((m_pr2, _, false)) else { panic("owner prune to 2 with min_live_epoch=2") }
+  guard p4_sign_manifest(m_pr2, team.alice_sk) is Ok(pr2_sig) else { panic("sign pr2") }
+  debug_assert(
+    p4_verify_manifest_transition(h_e2, m_e2, p_carol, m_pr2, "alice", pr2_sig, None, None, min_retained_epoch=2UL, min_live_epoch=1UL) is Err(.StaleEpoch),
+    "verify transition enforces min_live_epoch",
+  )
+  debug_assert(
+    p4_verify_manifest_transition(h_e2, m_e2, p_carol, m_pr2, "alice", pr2_sig, None, None) is Err(.Unauthorized),
+    "verify transition rejects dropped epoch_keys without explicit pruning floor",
+  )
+  debug_assert(
+    p4_verify_manifest_transition(h_e2, m_e2, p_carol, m_pr2, "alice", pr2_sig, None, None, min_retained_epoch=2UL, min_live_epoch=2UL) is Ok(_),
+    "verify transition accepts authorized owner prune",
+  )
+
+  // Co-owner departure still blocks admin even when departed_subs lists the co-owner.
+  guard p4_change_member_role(m_carol, h_carol, "alice", "adam", .Owner, p_carol) is Ok((m_co, h_co)) else { panic("promote adam owner") }
+  guard p4_remove_member_and_rekey(
+    m_co, h_co, p_carol, "alice", ["adam"], None, k2,
+    reg_rands(3, 32, 20270), reg_rands(3, 32, 20271), reg_rands(3, 12, 20272),
+    departed_subs=["adam"],
+  ) is Ok((m_co_rm, _, false)) else { panic("owner removes co-owner") }
+  guard p4_sign_manifest(m_co_rm, carol_sk) is Ok(carol_co_sig) else { panic("carol sign co-owner rm") }
+  debug_assert(
+    p4_verify_manifest_transition(h_co, m_co, p_carol, m_co_rm, "carol", carol_co_sig, None, None, departed_subs=["adam"]) is Err(.Unauthorized),
+    "admin cannot remove departed co-owner while another owner survives",
+  )
+
+  // p4_accept_record rejects older-epoch record once a newer epoch was accepted for the same field.
+  guard p4_seal_record(k2, h_e2.vault_id, 2UL, "it_ep", "pw", 0UL, .Live, "v2".to_bytes(), fill_bytes(12, 20280)) is Ok(rec_e2) else { panic("seal e2") }
+  guard p4_sign_commit(h_e2, "alice", team.alice_sk, [rec_e2]) is Ok(com_e2) else { panic("sign e2") }
+  guard p4_accept_record(new_client_watermark(h_e2.vault_id), m_e2, com_e2, k2, rec_e2) is Ok((wm_e2, .Live, _)) else { panic("accept e2") }
+  guard p4_seal_record(team.key1, team.head.vault_id, 1UL, "it_ep", "pw", 1UL, .Live, "v1_high_ver".to_bytes(), fill_bytes(12, 20281)) is Ok(rec_e1_high) else { panic("seal e1") }
+  guard p4_sign_commit(team.head, "alice", team.alice_sk, [rec_e1_high]) is Ok(com_e1_high) else { panic("sign e1") }
+  debug_assert(
+    p4_accept_record(wm_e2, team.manifest, com_e1_high, team.key1, rec_e1_high) is Err(.RollbackDetected),
+    "older epoch record rejected after newer epoch accepted for same field",
+  )
+
+  // Overflow guard on manifest_rev / key_epoch / head.seq.
+  let m_max = VaultManifest::{ ..m_e2, manifest_rev: 0xFFFFFFFFFFFFFFFFUL }
+  guard p4_manifest_hash(m_max) is Ok(m_max_h) else { panic("max hash") }
+  let h_max = VaultHeadP4::{ ..h_e2, manifest_rev: 0xFFFFFFFFFFFFFFFFUL, manifest_hash: m_max_h }
+  debug_assert(
+    p4_change_member_role(m_max, h_max, "alice", "carol", .Member, p_carol) is Err(.VersionConflict),
+    "role change blocks manifest_rev overflow",
+  )
+  debug_assert(
+    p4_remove_member_and_rekey(
+      m_max, h_max, p_carol, "alice", ["carol"], None, k3,
+      reg_rands(2, 32, 20290), reg_rands(2, 32, 20291), reg_rands(2, 12, 20292),
+    ) is Err(.VersionConflict),
+    "remove blocks manifest_rev overflow",
+  )
+  // .Cancelled where decided_by matches a member's sub accepts member's user_sign_pk.
+  let eph_c = make_hybrid_key(20300)
+  let (c_call_pk, c_call_sk) = make_sign_pair(20301)
+  guard p4_sign_caller_registration(team.head.vault_id, "alice", p4_pk_hash(fill_bytes(P4_HYBRID_CLIENT_SHARE_BYTES, 20302)), c_call_pk, "alice", team.alice_sk) is Ok(alice_caller_cred) else {
+    panic("alice caller cred")
+  }
+  let cancel_u = ApprovalRequestP4::{
+    req_id: "req_cancel_member", vault_id: team.head.vault_id, caller_id: "alice",
+    source: .DropPassCli, grant_kind: .Once, request_envelope: "prompt".to_bytes(),
+    created_at: 1000UL, ttl_secs: 600UL, req_eph_pk: eph_c.share, eph_is_memory_only: true,
+    caller_signature: Bytes::new(0),
+  }
+  guard p4_sign_approval_request(cancel_u, c_call_sk) is Ok(cancel_req) else { panic("sign cancel req") }
+  debug_assert(
+    p4_seal_approval_response(
+      cancel_req, alice_caller_cred, team.head, team.manifest, team.pins, .Cancelled, "alice", team.alice_sk, 1010UL,
+      ["alice"], [], None, Bytes::new(0), None, None, None,
+      fill_bytes(32, 20310), fill_bytes(32, 20311), fill_bytes(12, 20312),
+    ) is Ok((_, None)),
+    "cancelled accepts pinned member user_sign_pk even when caller_id matches member sub and caller is revoked",
+  )
+  p4_zero_bytes(c_call_sk); eph_c.zeroize()
+  p4_zero_bytes(carol_sk); carol_enc.zeroize(); c_enc.zeroize()
 }

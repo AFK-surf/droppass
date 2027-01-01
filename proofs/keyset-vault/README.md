@@ -40,7 +40,7 @@ any Pion change and for the final axiom report.
 | `p4_verify_recovery_endorsement` | [Endorsement](DropPass/Endorsement.lean) proves byte-level binding to the subject, endorsed version, user signing and encryption keys, recovery public key and recovery signing key. It resolves byte handles by contents across heaps. |
 | `open_recovery_envelope` | [Authority](DropPass/Authority.lean) requires the locally expected signing key, the self-endorsement at the sealed version and both public keys derived from the recovered root. A carried envelope still opens with the original kit. |
 | `p4_read_committed` | [Committed](DropPass/Committed.lean) follows the extracted head check and Pion map load. A successful read returns the supplied buffer and the accepted watermark. Its digest must occur at the requested in-range index in the correct reference map. An unreferenced candidate cannot be returned. |
-| `p4_accept_head`, `p4_apply_commit` and `p4_accept_record` | [Vault](DropPass/Vault.lean) proves monotone head counters over interleaved histories, same-sequence pinning, exact base and nonwrapping successor, and retention of deletion versions. Neither an old write nor a live value or blob at the deleted version can revive a field. |
+| `p4_accept_head`, `p4_apply_commit` and `p4_accept_record` | [Vault](DropPass/Vault.lean) proves monotone head counters over interleaved histories, same-sequence pinning (with monotonic pinning of `log_refs_hash` once set past empty or `P4_EMPTY_REFS_HASH`, covering both `log_refs` and `manifest_refs`), exact base and nonwrapping successor, and retention of deletion versions. Neither an old write nor a live value or blob at the deleted version can revive a field. |
 | `p4_seal_record` and `p4_open_record` | [Aad](DropPass/Aad.lean) and [Cbor](DropPass/Cbor.lean) prove injectivity in the domain, vault, epoch, item, field and version. The authenticated domain must agree with the encrypted kind. |
 
 ## Wire and state rules
@@ -59,8 +59,13 @@ any Pion change and for the final axiom report.
   Several successive signer changes can require intermediate authorizations.
   An earlier receipt alone cannot authorize a jump.
 * `max_manifest_rev = 0` denotes an unpinned watermark. The first accepted
-  head pins the manifest hash and generation even at sequence zero.
-  Historical records may use earlier epochs without lowering the head pin.
+  head pins the manifest hash and generation even at sequence zero. An empty or
+  genesis `P4_EMPTY_REFS_HASH` refs digest may be replaced once at the same
+  sequence by the canonical digest of both `log_refs` and `manifest_refs`
+  (`droppass/p4-refs/v4`); once pinned, conflicting digests or reverting to
+  `P4_EMPTY_REFS_HASH` are rejected. Historical records may use earlier epochs
+  without lowering the head pin, while per-field `seen_epochs` blocks accepting
+  an older epoch for a field after a newer epoch was already accepted.
   The encrypted record version is per `(vault_id, item_id, field_key)`.
   A deliberate new write based on the current deletion version remains possible.
 * Live values and blob references retain the six-element CBOR AAD

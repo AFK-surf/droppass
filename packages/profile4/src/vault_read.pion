@@ -1,5 +1,7 @@
 // One decoded head snapshot. The maps index the original immutable entry
 // bytes (including author metadata), not the decoded manifest CBOR.
+import "cbor"
+
 pub struct VaultReadHeadP4 {
   pub summary : VaultHeadP4
   pub log_refs : Map[UInt64, String]
@@ -9,6 +11,48 @@ pub struct VaultReadHeadP4 {
 pub enum VaultObjectP4 {
   Log(UInt64)
   Manifest(UInt64)
+}
+
+fn p4_sorted_ref_entries(refs : Map[UInt64, String]) -> Array[cbor::CborValue] {
+  let keys : Array[UInt64] = []
+  for k in refs.keys() {
+    keys.push(k)
+  }
+  // Insertion sort keeps the digest independent of map iteration order and Lean-free.
+  let n = keys.length()
+  let mut i = 1
+  while i < n {
+    let cur = keys[i]
+    let mut j = i
+    while j > 0 && keys[j - 1] > cur {
+      keys[j] = keys[j - 1]
+      j = j - 1
+    }
+    keys[j] = cur
+    i = i + 1
+  }
+  let entries : Array[cbor::CborValue] = []
+  for k in keys {
+    match refs.get(k) {
+      Some(d) => entries.push(.Array([.Unsigned(k), .Text(d)]))
+      None => ()
+    }
+  }
+  entries
+}
+
+fn p4_refs_digest(
+  log_refs : Map[UInt64, String],
+  manifest_refs : Map[UInt64, String],
+) -> Result[String, Profile4Error] {
+  let log_entries = p4_sorted_ref_entries(log_refs)
+  let man_entries = p4_sorted_ref_entries(manifest_refs)
+  let encoded = p4_cbor_encode(.Array([
+    .Text("droppass/p4-refs/v4"),
+    .Array(log_entries),
+    .Array(man_entries),
+  ]))?
+  Ok(p4_sha256_hex(encoded))
 }
 
 fn p4_match_object(
@@ -44,11 +88,23 @@ fn p4_read_from_head(
 
 // Validate a raw entry from storage or a cache before returning it to a
 // decoder. Never advance the watermark if the entry does not match.
+// Pins the canonical digest of both `head.log_refs` and `head.manifest_refs`
+// in the watermark so a same-sequence head cannot substitute historical objects.
 pub fn p4_read_committed(
   watermark : ClientWatermark,
   head : VaultReadHeadP4,
   object : VaultObjectP4,
   raw : Bytes,
 ) -> Result[(ClientWatermark, Bytes), Profile4Error] {
-  p4_read_from_head(watermark, head, object, p4_sha256_hex(raw), raw)
+  let actual_refs_hash = p4_refs_digest(head.log_refs, head.manifest_refs)?
+  if head.summary.log_refs_hash != "" &&
+     head.summary.log_refs_hash != P4_EMPTY_REFS_HASH &&
+     head.summary.log_refs_hash != actual_refs_hash {
+    return Err(.InvalidSignature)
+  }
+  let pinned_head = VaultReadHeadP4::{
+    ..head,
+    summary: VaultHeadP4::{ ..head.summary, log_refs_hash: actual_refs_hash },
+  }
+  p4_read_from_head(watermark, pinned_head, object, p4_sha256_hex(raw), raw)
 }

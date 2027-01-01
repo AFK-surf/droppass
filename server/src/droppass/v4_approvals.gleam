@@ -181,7 +181,7 @@ fn grant_kind_cbor(grant_kind: String) -> Result(BitArray, ApprovalError) {
     "once" -> Ok(bit_array.concat([cbor_head(4, 1), cbor_text("once")]))
     "short_lived:" <> raw ->
       case int.parse(raw) {
-        Ok(secs) if secs > 0 ->
+        Ok(secs) if secs > 0 && secs <= max_ttl_seconds ->
           Ok(bit_array.concat([cbor_head(4, 2), cbor_text("short_lived"), cbor_head(0, secs)]))
         _ -> Error(InvalidRequest("invalid_grant_kind"))
       }
@@ -711,7 +711,7 @@ fn check_standing_grant_if_needed(storage: Storage, req: ApprovalRecord) -> Resu
                 list.any(grants, fn(g) {
                   g.plugin_id == plugin_id
                   && !g.revoked
-                  && { g.grant_scope == "*" || g.grant_scope == grant_scope }
+                  && g.grant_scope == grant_scope
                 })
               {
                 True -> Ok(Nil)

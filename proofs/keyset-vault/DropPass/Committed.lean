@@ -51,8 +51,8 @@ theorem no_reads_on_error (error : Profile4Error) (atMap : Addr) (entries : Refs
 
 theorem head_returns (w : ClientWatermark) (h : VaultHeadP4) :
     ∃ result, p4_accept_head w h = pure result := by
-  unfold p4_accept_head
-  repeat' first | split | exact ⟨_, rfl⟩
+  unfold p4_accept_head P4_EMPTY_REFS_HASH
+  repeat' first | split | exact ⟨_, rfl⟩ | simp only [pure_bind]
 
 theorem object_match_iff (pinned after : ClientWatermark) (i high : U64) (ref : Option Str) (digest : Str) (raw returned : Addr) :
     p4_match_object pinned i high ref digest raw = pure (.inl (after, returned)) ↔

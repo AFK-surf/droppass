@@ -8,6 +8,7 @@ test "an observed head fixes the entire revision at its sequence, including gene
     manifest_rev: 1UL,
     manifest_hash: "first",
     generation: "original",
+    log_refs_hash: "logs-0",
   }
   let empty = new_client_watermark(genesis.vault_id)
   guard p4_accept_head(empty, genesis) is Ok(wm) else { panic("pin genesis") }
@@ -36,28 +37,39 @@ test "stale bases cannot revive encrypted deletions, including at the UInt64 bou
 }
 
 test "a replay at the encrypted tombstone version cannot supply a live value" {
+  let alice_enc = make_hybrid_key(104)
+  let (alice_pk, alice_sk) = make_sign_pair(105)
+  let (alice_rec_pk, _) = make_sign_pair(106)
   let key = fill_bytes(P4_KEY_BYTES, 103)
-  let vault_id = "0123456789abcdef0123456789abcdef"
+  let gen = crypto::sha256_hex("gen-tomb".to_bytes()).slice(0, P4_ID_HEX_LEN)
+  guard p4_create_vault(None, "alice", alice_enc.share, alice_pk, alice_rec_pk, gen, key, fill_bytes(32, 1), fill_bytes(32, 2), fill_bytes(12, 3)) is Ok((manifest, head)) else {
+    panic("vault")
+  }
+  let vault_id = head.vault_id
   guard p4_seal_record(
     key, vault_id, 1UL, "item", "field", 1UL, .Tombstone, Bytes::new(0), fill_bytes(P4_NONCE_BYTES, 1),
   ) is Ok(tomb) else { panic("seal deletion") }
+  guard p4_sign_commit(head, "alice", alice_sk, [tomb]) is Ok(tomb_c) else { panic("sign tomb") }
   guard p4_seal_record(
     key, vault_id, 1UL, "item", "field", 1UL, .Live, "value".to_bytes(), fill_bytes(P4_NONCE_BYTES, 2),
   ) is Ok(live) else { panic("seal live") }
-  guard p4_accept_record(new_client_watermark(vault_id), key, tomb) is Ok((wm, _, _)) else {
+  guard p4_sign_commit(head, "alice", alice_sk, [live]) is Ok(live_c) else { panic("sign live") }
+  guard p4_accept_record(new_client_watermark(vault_id), manifest, tomb_c, key, tomb) is Ok((wm, _, _)) else {
     panic("accept deletion")
   }
-  debug_assert(p4_accept_record(wm, key, tomb) is Ok(_), "same deletion is idempotent")
-  debug_assert(p4_accept_record(wm, key, live) is Err(.RollbackDetected), "equal-version live rejected")
+  debug_assert(p4_accept_record(wm, manifest, tomb_c, key, tomb) is Ok(_), "same deletion is idempotent")
+  debug_assert(p4_accept_record(wm, manifest, live_c, key, live) is Err(.RollbackDetected), "equal-version live rejected")
   guard p4_seal_record(
     key, vault_id, 1UL, "item", "field", 1UL, .BlobRef, "blob".to_bytes(), fill_bytes(P4_NONCE_BYTES, 3),
   ) is Ok(blob) else { panic("seal blob") }
-  debug_assert(p4_accept_record(wm, key, blob) is Err(.RollbackDetected), "equal-version blob rejected")
+  guard p4_sign_commit(head, "alice", alice_sk, [blob]) is Ok(blob_c) else { panic("sign blob") }
+  debug_assert(p4_accept_record(wm, manifest, blob_c, key, blob) is Err(.RollbackDetected), "equal-version blob rejected")
   guard p4_seal_record(
     key, vault_id, 1UL, "item", "other", 0UL, .Live, "x".to_bytes(), fill_bytes(P4_NONCE_BYTES, 4),
   ) is Ok(other) else { panic("other field") }
-  guard p4_accept_record(wm, key, other) is Ok((wm2, .Live, _)) else { panic("independent field") }
-  debug_assert(p4_accept_record(wm2, key, live) is Err(.RollbackDetected), "retained across other fields")
+  guard p4_sign_commit(head, "alice", alice_sk, [other]) is Ok(other_c) else { panic("sign other") }
+  guard p4_accept_record(wm, manifest, other_c, key, other) is Ok((wm2, .Live, _)) else { panic("independent field") }
+  debug_assert(p4_accept_record(wm2, manifest, live_c, key, live) is Err(.RollbackDetected), "retained across other fields")
 }
 
 test "read log and manifest objects only through the correct head reference" {
@@ -68,6 +80,7 @@ test "read log and manifest objects only through the correct head reference" {
     manifest_rev: 2UL,
     manifest_hash: "hash",
     generation: "gen",
+    log_refs_hash: "",
   }
   let empty = new_client_watermark(summary.vault_id)
   let logs : Map[UInt64, String] = Map::new()

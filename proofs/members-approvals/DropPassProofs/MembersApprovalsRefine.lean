@@ -81,10 +81,26 @@ theorem _root_.Px.droppass_profile4.p4k_find_pin_index.ref {H : Heap} {F_p : Loc
   prefine
 
 theorem _root_.Px.droppass_profile4.p4k_pin_matches.ref {H : Heap}
-    {pin : Pt.droppass_profile4.PinnedMemberKey} {enc_hash sign_hash rec_hash : Str} :
-    Refines Γ H (_root_.droppass_profile4.p4k_pin_matches pin enc_hash sign_hash rec_hash)
-      (Px.droppass_profile4.p4k_pin_matches pin enc_hash sign_hash rec_hash) (Ok .none .none H) := by
+    {pin : Pt.droppass_profile4.PinnedMemberKey} {enc_hash sign_hash rec_hash : Str} {key_version : U64} :
+    Refines Γ H (_root_.droppass_profile4.p4k_pin_matches pin enc_hash sign_hash rec_hash key_version)
+      (Px.droppass_profile4.p4k_pin_matches pin enc_hash sign_hash rec_hash key_version) (Ok .none .none H) := by
   unfold _root_.droppass_profile4.p4k_pin_matches Px.droppass_profile4.p4k_pin_matches
+  prefine
+
+theorem _root_.Px.droppass_profile4.p4k_find_epoch_key_exact.ref {H : Heap} {F_k : Locs}
+    {keys : Pion.Array Pt.droppass_profile4.KernelEpochKeyRef} {keys' : Arr Pt.droppass_profile4.KernelEpochKeyRef}
+    {sub : Str} {epoch : U64} {boxed_hash : Str} (h_k : H.rep F_k keys keys') :
+    Refines Γ H (_root_.droppass_profile4.p4k_find_epoch_key_exact keys sub epoch boxed_hash)
+      (Px.droppass_profile4.p4k_find_epoch_key_exact keys' sub epoch boxed_hash) (Ok .none .none H) := by
+  unfold _root_.droppass_profile4.p4k_find_epoch_key_exact Px.droppass_profile4.p4k_find_epoch_key_exact
+  prefine
+
+theorem _root_.Px.droppass_profile4.p4k_has_epoch_key_for_sub_epoch.ref {H : Heap} {F_k : Locs}
+    {keys : Pion.Array Pt.droppass_profile4.KernelEpochKeyRef} {keys' : Arr Pt.droppass_profile4.KernelEpochKeyRef}
+    {sub : Str} {epoch : U64} (h_k : H.rep F_k keys keys') :
+    Refines Γ H (_root_.droppass_profile4.p4k_has_epoch_key_for_sub_epoch keys sub epoch)
+      (Px.droppass_profile4.p4k_has_epoch_key_for_sub_epoch keys' sub epoch) (Ok .none .none H) := by
+  unfold _root_.droppass_profile4.p4k_has_epoch_key_for_sub_epoch Px.droppass_profile4.p4k_has_epoch_key_for_sub_epoch
   prefine
 
 theorem _root_.Px.droppass_profile4.p4k_count_owners.ref {H : Heap} {F_m : Locs}
@@ -163,11 +179,11 @@ theorem _root_.Px.droppass_profile4.p4k_approval_ttl_valid.ref {H : Heap} {ttl_s
 theorem _root_.Px.droppass_profile4.p4k_verify_key_against_pins_and_members.ref {H : Heap} {F_m F_p : Locs}
     {members : Pion.Array Pt.droppass_profile4.KernelMember} {members' : Arr Pt.droppass_profile4.KernelMember}
     {pins : Pion.Array Pt.droppass_profile4.PinnedMemberKey} {pins' : Arr Pt.droppass_profile4.PinnedMemberKey}
-    {sub enc_hash sign_hash rec_hash : Str} {recovery_endorsed : Bool}
+    {sub enc_hash sign_hash rec_hash : Str} {key_version : U64} {recovery_endorsed : Bool}
     (h_m : H.rep F_m members members') (h_p : H.rep F_p pins pins') :
     Refines Γ H
-      (_root_.droppass_profile4.p4k_verify_key_against_pins_and_members members pins sub enc_hash sign_hash rec_hash recovery_endorsed)
-      (Px.droppass_profile4.p4k_verify_key_against_pins_and_members members' pins' sub enc_hash sign_hash rec_hash recovery_endorsed)
+      (_root_.droppass_profile4.p4k_verify_key_against_pins_and_members members pins sub enc_hash sign_hash rec_hash key_version recovery_endorsed)
+      (Px.droppass_profile4.p4k_verify_key_against_pins_and_members members' pins' sub enc_hash sign_hash rec_hash key_version recovery_endorsed)
       (Ok .none .none H) := by
   unfold _root_.droppass_profile4.p4k_verify_key_against_pins_and_members
     _root_.droppass_profile4.p4k_verify_key_pin_tail
@@ -196,15 +212,18 @@ theorem _root_.Px.droppass_profile4.p4k_all_subs_in_members.ref {H : Heap} {F_n 
   unfold _root_.droppass_profile4.p4k_all_subs_in_members Px.droppass_profile4.p4k_all_subs_in_members
   prefine
 
-theorem _root_.Px.droppass_profile4.p4k_verify_self_rotation_transition.ref {H : Heap} {F_p F_n : Locs}
-    {prev_epoch next_epoch : U64}
+theorem _root_.Px.droppass_profile4.p4k_verify_self_rotation_transition.ref {H : Heap} {F_p F_n F_pk F_nk : Locs}
+    {prev_epoch next_epoch min_retained_epoch : U64}
     {prev_members : Pion.Array Pt.droppass_profile4.KernelMember} {prev_members' : Arr Pt.droppass_profile4.KernelMember}
     {next_members : Pion.Array Pt.droppass_profile4.KernelMember} {next_members' : Arr Pt.droppass_profile4.KernelMember}
+    {prev_epoch_keys : Pion.Array Pt.droppass_profile4.KernelEpochKeyRef} {prev_epoch_keys' : Arr Pt.droppass_profile4.KernelEpochKeyRef}
+    {next_epoch_keys : Pion.Array Pt.droppass_profile4.KernelEpochKeyRef} {next_epoch_keys' : Arr Pt.droppass_profile4.KernelEpochKeyRef}
     {actor_sub rotated_sub : Str} {rotation_proof_valid : Bool}
-    (h_p : H.rep F_p prev_members prev_members') (h_n : H.rep F_n next_members next_members') :
+    (h_p : H.rep F_p prev_members prev_members') (h_n : H.rep F_n next_members next_members')
+    (h_pk : H.rep F_pk prev_epoch_keys prev_epoch_keys') (h_nk : H.rep F_nk next_epoch_keys next_epoch_keys') :
     Refines Γ H
-      (_root_.droppass_profile4.p4k_verify_self_rotation_transition prev_epoch next_epoch prev_members next_members actor_sub rotated_sub rotation_proof_valid)
-      (Px.droppass_profile4.p4k_verify_self_rotation_transition prev_epoch next_epoch prev_members' next_members' actor_sub rotated_sub rotation_proof_valid)
+      (_root_.droppass_profile4.p4k_verify_self_rotation_transition prev_epoch next_epoch min_retained_epoch prev_members next_members prev_epoch_keys next_epoch_keys actor_sub rotated_sub rotation_proof_valid)
+      (Px.droppass_profile4.p4k_verify_self_rotation_transition prev_epoch next_epoch min_retained_epoch prev_members' next_members' prev_epoch_keys' next_epoch_keys' actor_sub rotated_sub rotation_proof_valid)
       (Ok .none .none H) := by
   unfold _root_.droppass_profile4.p4k_verify_self_rotation_transition Px.droppass_profile4.p4k_verify_self_rotation_transition
   prefine
@@ -265,14 +284,14 @@ theorem _root_.Px.droppass_profile4.p4k_migrate_members.ref {H : Heap} {F_l F_s 
   prefine
 
 theorem _root_.Px.droppass_profile4.p4k_submit_approval.ref {H : Heap} {F_rc F_rg : Locs}
-    {req : Pt.droppass_profile4.KernelApprovalRequest}
+    {req : Pt.droppass_profile4.KernelApprovalRequest} {server_now : U64}
     {revoked_callers : Pion.Array Str} {revoked_callers' : Arr Str}
     {revoked_grants : Pion.Array Str} {revoked_grants' : Arr Str}
     (h_rc : H.rep F_rc revoked_callers revoked_callers')
     (h_rg : H.rep F_rg revoked_grants revoked_grants') :
     Refines Γ H
-      (_root_.droppass_profile4.p4k_submit_approval req revoked_callers revoked_grants)
-      (Px.droppass_profile4.p4k_submit_approval req revoked_callers' revoked_grants')
+      (_root_.droppass_profile4.p4k_submit_approval req server_now revoked_callers revoked_grants)
+      (Px.droppass_profile4.p4k_submit_approval req server_now revoked_callers' revoked_grants')
       (Ok .none .none H) := by
   unfold _root_.droppass_profile4.p4k_submit_approval Px.droppass_profile4.p4k_submit_approval
   prefine
@@ -295,7 +314,7 @@ theorem _root_.Px.droppass_profile4.p4k_decide_approval_cas.ref {H : Heap} {F_rc
 
 theorem _root_.Px.droppass_profile4.p4k_batch_remove_and_rekey.ref {H : Heap}
     {F_m F_pr F_er F_p F_ek : Locs}
-    {key_epoch manifest_rev : U64}
+    {key_epoch manifest_rev min_retained_epoch : U64}
     {members : Pion.Array Pt.droppass_profile4.KernelMember} {members' : Arr Pt.droppass_profile4.KernelMember}
     {pending_removals : Pion.Array Str} {pending_removals' : Arr Str}
     {extra_removals : Pion.Array Str} {extra_removals' : Arr Str}
@@ -308,8 +327,8 @@ theorem _root_.Px.droppass_profile4.p4k_batch_remove_and_rekey.ref {H : Heap}
     (h_p : H.rep F_p pins pins')
     (h_ek : H.rep F_ek epoch_keys epoch_keys') :
     Refines Γ H
-      (_root_.droppass_profile4.p4k_batch_remove_and_rekey key_epoch manifest_rev members pending_removals extra_removals pins epoch_keys actor_sub has_promote promote_owner_sub)
-      (Px.droppass_profile4.p4k_batch_remove_and_rekey key_epoch manifest_rev members' pending_removals' extra_removals' pins' epoch_keys' actor_sub has_promote promote_owner_sub)
+      (_root_.droppass_profile4.p4k_batch_remove_and_rekey key_epoch manifest_rev min_retained_epoch members pending_removals extra_removals pins epoch_keys actor_sub has_promote promote_owner_sub)
+      (Px.droppass_profile4.p4k_batch_remove_and_rekey key_epoch manifest_rev min_retained_epoch members' pending_removals' extra_removals' pins' epoch_keys' actor_sub has_promote promote_owner_sub)
       (Ok .none .none H) := by
   unfold _root_.droppass_profile4.p4k_batch_remove_and_rekey Px.droppass_profile4.p4k_batch_remove_and_rekey
   prefine

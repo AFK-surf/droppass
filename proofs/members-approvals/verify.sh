@@ -3,13 +3,13 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+PION_REV="052cf6d59dfa2d7e75afd29a7776168c477fe9b7"
+AENEAS_REV="2e3d4488280bb8a95411db81019a7854a784861f"
 PIONC="${PIONC:-$(command -v pionc || true)}"
 if [ -z "$PIONC" ]; then
   echo "FAIL: pionc not found; set PIONC to a pionc build at $PION_REV" >&2
   exit 1
 fi
-PION_REV="052cf6d59dfa2d7e75afd29a7776168c477fe9b7"
-AENEAS_REV="2e3d4488280bb8a95411db81019a7854a784861f"
 if ! "$PIONC" version | grep -q "git_rev=$PION_REV"; then
   echo "FAIL: expected pionc at $PION_REV" >&2
   exit 1
@@ -40,6 +40,9 @@ elif [ -f "$AENEAS_RESOLVED/../../../aeneas-rev" ]; then
     echo "FAIL: expected Aeneas at $AENEAS_REV" >&2
     exit 1
   fi
+else
+  echo "FAIL: cannot verify Aeneas revision at $AENEAS_RESOLVED (expected git checkout or aeneas-rev file at $AENEAS_REV)" >&2
+  exit 1
 fi
 
 if [ -n "${PION_SRC:-}" ]; then
@@ -56,6 +59,11 @@ else
     git -C "$SCRIPT_DIR/.deps/pion-repo" sparse-checkout set lean
     git -C "$SCRIPT_DIR/.deps/pion-repo" checkout --detach "$PION_REV"
   fi
+  if [ "$(git -C "$SCRIPT_DIR/.deps/pion-repo" rev-parse HEAD)" != "$PION_REV" ]; then
+    echo "FAIL: expected cached Pion checkout at $PION_REV" >&2
+    exit 1
+  fi
+  git -C "$SCRIPT_DIR/.deps/pion-repo" diff --quiet HEAD -- lean
   PION_LEAN_SRC="$SCRIPT_DIR/.deps/pion-repo/lean/PionLean"
 fi
 if [ -L "$SCRIPT_DIR/PionLean" ] || [ ! -d "$SCRIPT_DIR/PionLean" ] || ! diff -rq "$PION_LEAN_SRC" "$SCRIPT_DIR/PionLean" >/dev/null 2>&1; then
@@ -66,10 +74,12 @@ fi
 echo "[1/5] Running native Pion tests on packages/profile4..."
 (cd "$REPO_ROOT" && "$PIONC" test packages/profile4 --json)
 
-echo "[2/5] Extracting 28 pure kernel items to Lean 4 via pionc extract-lean --only..."
+echo "[2/5] Extracting 30 pure kernel items to Lean 4 via pionc extract-lean --only..."
 (cd "$REPO_ROOT" && "$PIONC" extract-lean \
   --only droppass_profile4::p4k_str_in_list \
   --only droppass_profile4::p4k_pin_matches \
+  --only droppass_profile4::p4k_find_epoch_key_exact \
+  --only droppass_profile4::p4k_has_epoch_key_for_sub_epoch \
   --only droppass_profile4::p4k_find_pin_index \
   --only droppass_profile4::p4k_find_member_index \
   --only droppass_profile4::p4k_count_owners \

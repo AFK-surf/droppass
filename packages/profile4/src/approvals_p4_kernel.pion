@@ -1,9 +1,9 @@
 // Pure, Lean-4-extractable decision kernel for Profile 4 approvals and standing plugin grants.
 // Zero cryptographic or I/O dependencies: callers pass verification booleans and key hashes
-// explicitly. Wrapper status: `p4_decide_approval_cas` in `approvals_p4.pion` currently checks
-// only signature length and passes hardcoded `true` for registration/caller/approver signatures
-// and `""` for `caller_disk_pk_hash`; `p4_seal_approval_response` does not yet accept clock,
-// revocation, or plugin-grant inputs. Wiring those checks is required before enabling `/v4/`.
+// explicitly. Both `p4_seal_approval_response` and `p4_decide_approval_cas` in
+// `approvals_p4.pion` compute all booleans and hashes from real cryptographic verification
+// against `manifest`, `head`, `pins`, `caller_cred`, and `plugin_grant_opt` before invoking
+// these functions.
 
 pub let P4K_APPROVAL_MAX_TTL_SECS : UInt64 = 86400UL
 
@@ -59,16 +59,21 @@ pub fn p4k_approval_is_expired(created_at : UInt64, ttl_secs : UInt64, server_no
 // Validates and creates a Pending approval request.
 // Enforces:
 // - Hard TTL bounds: `1 <= ttl_secs <= 86400`
+// - Validity window: `created_at <= server_now < created_at + ttl_secs`
 // - Ephemeral memory-only key: `eph_is_memory_only == true` and `req_eph_pk_hash != caller_disk_pk_hash`
 // - Registered caller + valid caller signature
 // - Revocation completeness: rejects any revoked `caller_id` or revoked `plugin_grant_id`
 pub fn p4k_submit_approval(
   req : KernelApprovalRequest,
+  server_now : UInt64,
   revoked_callers : Array[String],
   revoked_grants : Array[String],
 ) -> Result[KernelApprovalState, Profile4Error] {
   if !p4k_approval_ttl_valid(req.ttl_secs) {
     return Err(.InvalidFormat)
+  }
+  if p4k_approval_is_expired(req.created_at, req.ttl_secs, server_now) {
+    return Err(.RequestExpired)
   }
   if !req.eph_is_memory_only {
     return Err(.InvalidFormat)
@@ -112,9 +117,8 @@ pub fn p4k_submit_approval(
 //    every subsequent decision returns `Err(.AlreadyDecided)` and leaves state unchanged.
 // 2. Server clock (`server_now`) enforces expiry; expired requests can NEVER be approved.
 // 3. Approval requires `1 <= ttl_secs <= 86400`, `eph_is_memory_only`, non-disk ephemeral key,
-//    and the caller-supplied booleans `caller_registered`, `caller_sig_valid`, `approver_sig_valid`,
-//    plus non-revoked caller and plugin grant. Actual signature/registration verification is the
-//    caller's responsibility (`p4_decide_approval_cas` currently hardcodes those booleans).
+//    verified `caller_registered`, `caller_sig_valid`, `approver_sig_valid`,
+//    plus non-revoked caller and plugin grant.
 pub fn p4k_decide_approval_cas(
   state : KernelApprovalState,
   req : KernelApprovalRequest,

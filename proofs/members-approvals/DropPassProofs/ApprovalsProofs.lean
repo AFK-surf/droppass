@@ -150,16 +150,25 @@ theorem approval_dual_end_cas_single_winner
   have hterm := (approval_decide_ok_is_terminal state winner req1 d1 by1 t1 sig1 rc1 rg1 hwin).1
   exact approval_terminal_irreversible winner req2 d2 by2 t2 sig2 rc2 rg2 hterm
 
--- 6. Hard TTL bounds on submission and approval
+-- 6. Hard TTL bounds and submission clock window on submission and approval
 theorem approval_submit_rejects_bad_ttl
-    (req : KernelApprovalRequest) (rc rg : Pion.Array Str)
+    (req : KernelApprovalRequest) (server_now : U64) (rc rg : Pion.Array Str)
     (hbad : req.ttl_secs.val = 0 ∨ req.ttl_secs.val > 86400) :
-    p4k_submit_approval req rc rg = ok (.Err .InvalidFormat) := by
+    p4k_submit_approval req server_now rc rg = ok (.Err .InvalidFormat) := by
   unfold p4k_submit_approval
   rw [approval_ttl_valid_iff, b_ok]
   have hf : decide (1 ≤ req.ttl_secs.val ∧ req.ttl_secs.val ≤ 86400) = false :=
     decide_eq_false (by omega)
   rw [hf, Bool.not_false, ite_eq_left rfl]
+
+theorem approval_submit_rejects_expired_or_future
+    (req : KernelApprovalRequest) (server_now : U64) (rc rg : Pion.Array Str)
+    (httl : 1 ≤ req.ttl_secs.val ∧ req.ttl_secs.val ≤ 86400)
+    (hexp : server_now.val < req.created_at.val ∨ server_now.val - req.created_at.val ≥ req.ttl_secs.val) :
+    p4k_submit_approval req server_now rc rg = ok (.Err .RequestExpired) := by
+  unfold p4k_submit_approval
+  rw [approval_ttl_valid_iff, b_ok, decide_eq_true httl, Bool.not_true, ite_eq_right Bool.false_ne_true]
+  rw [approval_is_expired_iff, b_ok, decide_eq_true hexp, ite_eq_left rfl]
 
 theorem approval_decide_rejects_bad_ttl
     (state : KernelApprovalState) (req : KernelApprovalRequest)
@@ -214,11 +223,12 @@ theorem approval_expired_cannot_be_approved
   rw [decide_eq_true hexp, ite_eq_left rfl]
   exact ⟨.RequestExpired, rfl, fun _ _ _ _ _ _ _ _ _ => rfl⟩
 
--- 8. Memory-only ephemeral key, registration, and dual-signature mandatory constraints
+-- 8. Memory-only ephemeral key, registration, clock window, and dual-signature mandatory constraints
 theorem approval_submit_requires_memory_ephemeral_and_auth
-    (req : KernelApprovalRequest) (rc rg : Pion.Array Str) (next : KernelApprovalState)
-    (hok : p4k_submit_approval req rc rg = ok (.Ok next)) :
+    (req : KernelApprovalRequest) (server_now : U64) (rc rg : Pion.Array Str) (next : KernelApprovalState)
+    (hok : p4k_submit_approval req server_now rc rg = ok (.Ok next)) :
     1 ≤ req.ttl_secs.val ∧ req.ttl_secs.val ≤ 86400 ∧
+    req.created_at.val ≤ server_now.val ∧ server_now.val - req.created_at.val < req.ttl_secs.val ∧
     req.eph_is_memory_only = true ∧
     req.req_eph_pk_hash ≠ Str.lit "" ∧
     req.req_eph_pk_hash ≠ req.caller_disk_pk_hash ∧
@@ -230,35 +240,39 @@ theorem approval_submit_requires_memory_ephemeral_and_auth
   split at hok; · exact (ok_err_ne_ok hok).elim
   next httl =>
     simp only [Bool.not_eq_true', decide_eq_false_iff_not, not_not] at httl
+    rw [approval_is_expired_iff, b_ok] at hok
     split at hok; · exact (ok_err_ne_ok hok).elim
-    next heph =>
+    next hnexp =>
+      simp only [decide_eq_true_eq, not_or] at hnexp
       split at hok; · exact (ok_err_ne_ok hok).elim
-      next hpk =>
-        simp only [Bool.or_eq_true, not_or] at hpk
-        have hne_empty : req.req_eph_pk_hash ≠ Str.lit "" :=
-          fun he => hpk.1 ((rt_eq_true_iff _ _).2 he)
-        have hne_disk : req.req_eph_pk_hash ≠ req.caller_disk_pk_hash :=
-          fun he => hpk.2 ((rt_eq_true_iff _ _).2 he)
+      next heph =>
         split at hok; · exact (ok_err_ne_ok hok).elim
-        next hreg =>
+        next hpk =>
+          simp only [Bool.or_eq_true, not_or] at hpk
+          have hne_empty : req.req_eph_pk_hash ≠ Str.lit "" :=
+            fun he => hpk.1 ((rt_eq_true_iff _ _).2 he)
+          have hne_disk : req.req_eph_pk_hash ≠ req.caller_disk_pk_hash :=
+            fun he => hpk.2 ((rt_eq_true_iff _ _).2 he)
           split at hok; · exact (ok_err_ne_ok hok).elim
-          next hcsig =>
-            obtain ⟨brc, _, hok⟩ := bind_eq_ok hok
+          next hreg =>
             split at hok; · exact (ok_err_ne_ok hok).elim
-            cases hg : req.has_plugin_grant
-            · rw [hg] at hok; simp only [Bool.false_eq_true, ↓reduceIte] at hok
-              have hEq := ok_ok_inj hok; subst hEq
-              exact ⟨httl.1, httl.2, by cases h : req.eph_is_memory_only <;> simp_all,
-                hne_empty, hne_disk, by cases h : req.caller_registered <;> simp_all,
-                by cases h : req.caller_sig_valid <;> simp_all, rfl⟩
-            · rw [hg] at hok; simp only [↓reduceIte] at hok
+            next hcsig =>
+              obtain ⟨brc, _, hok⟩ := bind_eq_ok hok
               split at hok; · exact (ok_err_ne_ok hok).elim
-              obtain ⟨brg, _, hok⟩ := bind_eq_ok hok
-              split at hok; · exact (ok_err_ne_ok hok).elim
-              have hEq := ok_ok_inj hok; subst hEq
-              exact ⟨httl.1, httl.2, by cases h : req.eph_is_memory_only <;> simp_all,
-                hne_empty, hne_disk, by cases h : req.caller_registered <;> simp_all,
-                by cases h : req.caller_sig_valid <;> simp_all, rfl⟩
+              cases hg : req.has_plugin_grant
+              · rw [hg] at hok; simp only [Bool.false_eq_true, ↓reduceIte] at hok
+                have hEq := ok_ok_inj hok; subst hEq
+                exact ⟨httl.1, httl.2, by omega, by omega, by cases h : req.eph_is_memory_only <;> simp_all,
+                  hne_empty, hne_disk, by cases h : req.caller_registered <;> simp_all,
+                  by cases h : req.caller_sig_valid <;> simp_all, rfl⟩
+              · rw [hg] at hok; simp only [↓reduceIte] at hok
+                split at hok; · exact (ok_err_ne_ok hok).elim
+                obtain ⟨brg, _, hok⟩ := bind_eq_ok hok
+                split at hok; · exact (ok_err_ne_ok hok).elim
+                have hEq := ok_ok_inj hok; subst hEq
+                exact ⟨httl.1, httl.2, by omega, by omega, by cases h : req.eph_is_memory_only <;> simp_all,
+                  hne_empty, hne_disk, by cases h : req.caller_registered <;> simp_all,
+                  by cases h : req.caller_sig_valid <;> simp_all, rfl⟩
 
 theorem approval_approve_enforces_all_security_invariants
     (state next : KernelApprovalState) (req : KernelApprovalRequest)
@@ -352,13 +366,15 @@ theorem approval_approve_enforces_all_security_invariants
 
 -- 9. Revocation completeness corollaries
 theorem approval_revoked_caller_always_rejected_submit
-    (req : KernelApprovalRequest) (rc rg : Pion.Array Str)
+    (req : KernelApprovalRequest) (server_now : U64) (rc rg : Pion.Array Str)
     (hrc_len : rc.val.length ≤ 2147483647)
     (hrev : req.caller_id ∈ rc.val) :
-    ∀ next, p4k_submit_approval req rc rg ≠ ok (.Ok next) := by
+    ∀ next, p4k_submit_approval req server_now rc rg ≠ ok (.Ok next) := by
   intro next hok
   unfold p4k_submit_approval at hok
   rw [approval_ttl_valid_iff, b_ok] at hok
+  split at hok; · exact ok_err_ne_ok hok
+  rw [approval_is_expired_iff, b_ok] at hok
   split at hok; · exact ok_err_ne_ok hok
   split at hok; · exact ok_err_ne_ok hok
   split at hok; · exact ok_err_ne_ok hok
@@ -371,13 +387,15 @@ theorem approval_revoked_caller_always_rejected_submit
   exact ok_err_ne_ok hok
 
 theorem approval_revoked_grant_always_rejected_submit
-    (req : KernelApprovalRequest) (rc rg : Pion.Array Str)
+    (req : KernelApprovalRequest) (server_now : U64) (rc rg : Pion.Array Str)
     (hrc_len : rc.val.length ≤ 2147483647) (hrg_len : rg.val.length ≤ 2147483647)
     (hhas : req.has_plugin_grant = true) (hrev : req.plugin_grant_id ∈ rg.val) :
-    ∀ next, p4k_submit_approval req rc rg ≠ ok (.Ok next) := by
+    ∀ next, p4k_submit_approval req server_now rc rg ≠ ok (.Ok next) := by
   intro next hok
   unfold p4k_submit_approval at hok
   rw [approval_ttl_valid_iff, b_ok] at hok
+  split at hok; · exact ok_err_ne_ok hok
+  rw [approval_is_expired_iff, b_ok] at hok
   split at hok; · exact ok_err_ne_ok hok
   split at hok; · exact ok_err_ne_ok hok
   split at hok; · exact ok_err_ne_ok hok

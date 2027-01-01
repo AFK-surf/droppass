@@ -121,8 +121,61 @@ def p4k_find_pin_index (pins : Pion.Array PinnedMemberKey) (sub : Str) : Result 
   | .inl r => ok r
   | .inr _ => ok (-1)#i32
 
-def p4k_pin_matches (pin : PinnedMemberKey) (enc_hash sign_hash rec_hash : Str) : Result Bool :=
-  ok (((Rt.eq pin.enc_pk_hash enc_hash) && (Rt.eq pin.sign_pk_hash sign_hash)) && (Rt.eq pin.recovery_sign_pk_hash rec_hash))
+def p4k_pin_matches (pin : PinnedMemberKey) (enc_hash sign_hash rec_hash : Str) (key_version : U64) : Result Bool :=
+  ok ((((Rt.eq pin.enc_pk_hash enc_hash) && (Rt.eq pin.sign_pk_hash sign_hash)) && (Rt.eq pin.recovery_sign_pk_hash rec_hash)) && (pin.key_version == key_version))
+
+def p4k_find_epoch_key_exact_loop0.body (n : I32) (keys : Pion.Array KernelEpochKeyRef) (sub : Str) (epoch : U64) (boxed_hash : Str) (i : I32) :
+    Result (ControlFlow I32 (Sum I32 I32)) := do
+  if i < n then
+    let k ← Pion.Array.get keys i
+    if (((Rt.eq k.sub sub) && (k.epoch == epoch)) && (Rt.eq k.boxed_hash boxed_hash)) then
+      ok (.done (.inl i))
+    else
+      let i1 := Pion.I32.add i 1#i32
+      ok (.cont i1)
+  else
+    ok (.done (.inr i))
+
+def p4k_find_epoch_key_exact_loop0 (n : I32) (keys : Pion.Array KernelEpochKeyRef) (sub : Str) (epoch : U64) (boxed_hash : Str) (i : I32) :
+    Result (Sum I32 I32) :=
+  Aeneas.Std.loop (fun i => p4k_find_epoch_key_exact_loop0.body n keys sub epoch boxed_hash i) i
+
+def p4k_find_epoch_key_exact (keys : Pion.Array KernelEpochKeyRef) (sub : Str) (epoch : U64) (boxed_hash : Str) : Result I32 := do
+  let n ← Pion.Array.length keys
+  let i := 0#i32
+  let __s ← p4k_find_epoch_key_exact_loop0 n keys sub epoch boxed_hash i
+  match __s with
+  | .inl r => ok r
+  | .inr _ => ok (-1)#i32
+
+def p4k_has_epoch_key_for_sub_epoch_loop0.body (n : I32) (keys : Pion.Array KernelEpochKeyRef) (sub : Str) (epoch : U64) (i : I32) :
+    Result (ControlFlow I32 (Sum Bool I32)) := do
+  if i < n then
+    let __t_1 ← Pion.Array.get keys i
+    let __t_3 ← if Rt.eq __t_1.sub sub then do
+        let __t_2 ← Pion.Array.get keys i
+        ok (__t_2.epoch == epoch)
+      else
+        ok false
+    if __t_3 then
+      ok (.done (.inl true))
+    else
+      let i1 := Pion.I32.add i 1#i32
+      ok (.cont i1)
+  else
+    ok (.done (.inr i))
+
+def p4k_has_epoch_key_for_sub_epoch_loop0 (n : I32) (keys : Pion.Array KernelEpochKeyRef) (sub : Str) (epoch : U64) (i : I32) :
+    Result (Sum Bool I32) :=
+  Aeneas.Std.loop (fun i => p4k_has_epoch_key_for_sub_epoch_loop0.body n keys sub epoch i) i
+
+def p4k_has_epoch_key_for_sub_epoch (keys : Pion.Array KernelEpochKeyRef) (sub : Str) (epoch : U64) : Result Bool := do
+  let n ← Pion.Array.length keys
+  let i := 0#i32
+  let __s ← p4k_has_epoch_key_for_sub_epoch_loop0 n keys sub epoch i
+  match __s with
+  | .inl r => ok r
+  | .inr _ => ok false
 
 def p4k_count_owners_loop0.body (n : I32) (members : Pion.Array KernelMember) (i count : I32) :
     Result (ControlFlow (I32 × I32) (I32 × I32)) := do
@@ -256,19 +309,25 @@ def p4k_approval_ttl_valid (ttl_secs : U64) : Result Bool := do
 
 def p4k_verify_key_pin_tail
     (pins : Pion.Array PinnedMemberKey) (m_idx : I32)
-    (sub enc_hash sign_hash rec_hash : Str) (recovery_endorsed : Bool) :
+    (sub enc_hash sign_hash rec_hash : Str) (key_version : U64) (recovery_endorsed : Bool) :
     Result (Pion.Res Bool Profile4Error) := do
   let p_idx ← p4k_find_pin_index pins sub
   if decide (p_idx >= 0#i32) then
     let pin ← Pion.Array.get pins p_idx
-    let __t_4 ← p4k_pin_matches pin enc_hash sign_hash rec_hash
-    if !__t_4 then
-      if !recovery_endorsed then
-        ok (.Err (.PinnedKeyMismatch sub))
+    if recovery_endorsed then
+      if decide (key_version <= pin.key_version) then
+        ok (.Err .RollbackDetected)
       else
         ok (.Ok false)
     else
-      ok (.Ok false)
+      if decide (key_version < pin.key_version) then
+        ok (.Err .RollbackDetected)
+      else
+        let __t_4 ← p4k_pin_matches pin enc_hash sign_hash rec_hash key_version
+        if !__t_4 then
+          ok (.Err (.PinnedKeyMismatch sub))
+        else
+          ok (.Ok false)
   else if decide (m_idx >= 0#i32) then
     ok (.Ok false)
   else
@@ -276,18 +335,30 @@ def p4k_verify_key_pin_tail
 
 def p4k_verify_key_against_pins_and_members
     (members : Pion.Array KernelMember) (pins : Pion.Array PinnedMemberKey)
-    (sub enc_hash sign_hash rec_hash : Str) (recovery_endorsed : Bool) :
+    (sub enc_hash sign_hash rec_hash : Str) (key_version : U64) (recovery_endorsed : Bool) :
     Result (Pion.Res Bool Profile4Error) := do
-  let m_idx ← p4k_find_member_index members sub
-  if decide (m_idx >= 0#i32) then
-    let m ← Pion.Array.get members m_idx
-    let same := ((Rt.eq m.enc_pk_hash enc_hash) && (Rt.eq m.sign_pk_hash sign_hash)) && (Rt.eq m.recovery_sign_pk_hash rec_hash)
-    if (!same) && (!recovery_endorsed) then
-      ok (.Err (.PinnedKeyMismatch sub))
-    else
-      p4k_verify_key_pin_tail pins m_idx sub enc_hash sign_hash rec_hash recovery_endorsed
+  if key_version == 0#u64 then
+    ok (.Err .InvalidFormat)
   else
-    p4k_verify_key_pin_tail pins m_idx sub enc_hash sign_hash rec_hash recovery_endorsed
+    let m_idx ← p4k_find_member_index members sub
+    if decide (m_idx >= 0#i32) then
+      let m ← Pion.Array.get members m_idx
+      if recovery_endorsed then
+        if decide (key_version <= m.key_version) then
+          ok (.Err .RollbackDetected)
+        else
+          p4k_verify_key_pin_tail pins m_idx sub enc_hash sign_hash rec_hash key_version recovery_endorsed
+      else
+        if decide (key_version < m.key_version) then
+          ok (.Err .RollbackDetected)
+        else
+          let same := ((((Rt.eq m.enc_pk_hash enc_hash) && (Rt.eq m.sign_pk_hash sign_hash)) && (Rt.eq m.recovery_sign_pk_hash rec_hash)) && (m.key_version == key_version))
+          if !same then
+            ok (.Err (.PinnedKeyMismatch sub))
+          else
+            p4k_verify_key_pin_tail pins m_idx sub enc_hash sign_hash rec_hash key_version recovery_endorsed
+    else
+      p4k_verify_key_pin_tail pins m_idx sub enc_hash sign_hash rec_hash key_version recovery_endorsed
 
 def p4k_all_members_strictly_pinned_loop0.body
     (n : I32) (pins : Pion.Array PinnedMemberKey) (members : Pion.Array KernelMember) (i : I32) :
@@ -299,7 +370,7 @@ def p4k_all_members_strictly_pinned_loop0.body
       ok (.done (.inl (.Err (.PinnedKeyMismatch m.sub))))
     else
       let pin ← Pion.Array.get pins p_idx
-      let __t_4 ← p4k_pin_matches pin m.enc_pk_hash m.sign_pk_hash m.recovery_sign_pk_hash
+      let __t_4 ← p4k_pin_matches pin m.enc_pk_hash m.sign_pk_hash m.recovery_sign_pk_hash m.key_version
       if !__t_4 then
         ok (.done (.inl (.Err (.PinnedKeyMismatch m.sub))))
       else
@@ -353,7 +424,8 @@ def p4k_all_subs_in_members
   | .inr _ => ok true
 
 def p4k_verify_self_rotation_loop0.body
-    (pn : I32) (prev_members next_members : Pion.Array KernelMember) (actor_sub : Str) (i : I32) :
+    (pn : I32) (next_epoch : U64) (prev_members next_members : Pion.Array KernelMember)
+    (next_epoch_keys : Pion.Array KernelEpochKeyRef) (actor_sub : Str) (i : I32) :
     Result (ControlFlow I32 (Sum (Pion.Res Unit Profile4Error) I32)) := do
   if i < pn then
     let pm ← Pion.Array.get prev_members i
@@ -365,28 +437,106 @@ def p4k_verify_self_rotation_loop0.body
       if !Rt.eq nm.role pm.role then
         ok (.done (.inl (.Err .Unauthorized)))
       else
-        if (!Rt.eq pm.sub actor_sub) && (((!Rt.eq nm.enc_pk_hash pm.enc_pk_hash) || (!Rt.eq nm.sign_pk_hash pm.sign_pk_hash)) || (!Rt.eq nm.recovery_sign_pk_hash pm.recovery_sign_pk_hash)) then
-          ok (.done (.inl (.Err .Unauthorized)))
+        if Rt.eq pm.sub actor_sub then
+          if decide (nm.key_version <= pm.key_version) then
+            ok (.done (.inl (.Err .RollbackDetected)))
+          else
+            let __t_6 ← p4k_has_epoch_key_for_sub_epoch next_epoch_keys nm.sub next_epoch
+            if !__t_6 then
+              ok (.done (.inl (.Err .InvalidFormat)))
+            else
+              let i1 := Pion.I32.add i 1#i32
+              ok (.cont i1)
         else
-          let i1 := Pion.I32.add i 1#i32
-          ok (.cont i1)
+          if ((((!Rt.eq nm.enc_pk_hash pm.enc_pk_hash) || (!Rt.eq nm.sign_pk_hash pm.sign_pk_hash)) || (!Rt.eq nm.recovery_sign_pk_hash pm.recovery_sign_pk_hash)) || (nm.key_version != pm.key_version)) then
+            ok (.done (.inl (.Err .Unauthorized)))
+          else
+            let __t_6 ← p4k_has_epoch_key_for_sub_epoch next_epoch_keys nm.sub next_epoch
+            if !__t_6 then
+              ok (.done (.inl (.Err .InvalidFormat)))
+            else
+              let i1 := Pion.I32.add i 1#i32
+              ok (.cont i1)
   else
     ok (.done (.inr i))
 
 def p4k_verify_self_rotation_loop0
-    (pn : I32) (prev_members next_members : Pion.Array KernelMember) (actor_sub : Str) (i : I32) :
+    (pn : I32) (next_epoch : U64) (prev_members next_members : Pion.Array KernelMember)
+    (next_epoch_keys : Pion.Array KernelEpochKeyRef) (actor_sub : Str) (i : I32) :
     Result (Sum (Pion.Res Unit Profile4Error) I32) :=
-  Aeneas.Std.loop (fun i => p4k_verify_self_rotation_loop0.body pn prev_members next_members actor_sub i) i
+  Aeneas.Std.loop (fun i => p4k_verify_self_rotation_loop0.body pn next_epoch prev_members next_members next_epoch_keys actor_sub i) i
+
+def p4k_verify_self_rotation_loop1.body
+    (pekn : I32) (prev_epoch min_retained_epoch : U64)
+    (prev_epoch_keys next_epoch_keys : Pion.Array KernelEpochKeyRef) (actor_sub : Str) (j : I32) :
+    Result (ControlFlow I32 (Sum (Pion.Res Unit Profile4Error) I32)) := do
+  if j < pekn then
+    let pek ← Pion.Array.get prev_epoch_keys j
+    if (((!Rt.eq pek.sub actor_sub) && decide (pek.epoch >= min_retained_epoch)) && decide (pek.epoch <= prev_epoch)) then
+      let __t_9 ← p4k_find_epoch_key_exact next_epoch_keys pek.sub pek.epoch pek.boxed_hash
+      if decide (__t_9 < 0#i32) then
+        ok (.done (.inl (.Err .Unauthorized)))
+      else
+        let j1 := Pion.I32.add j 1#i32
+        ok (.cont j1)
+    else
+      let j1 := Pion.I32.add j 1#i32
+      ok (.cont j1)
+  else
+    ok (.done (.inr j))
+
+def p4k_verify_self_rotation_loop1
+    (pekn : I32) (prev_epoch min_retained_epoch : U64)
+    (prev_epoch_keys next_epoch_keys : Pion.Array KernelEpochKeyRef) (actor_sub : Str) (j : I32) :
+    Result (Sum (Pion.Res Unit Profile4Error) I32) :=
+  Aeneas.Std.loop (fun j => p4k_verify_self_rotation_loop1.body pekn prev_epoch min_retained_epoch prev_epoch_keys next_epoch_keys actor_sub j) j
+
+def p4k_verify_self_rotation_loop2.body
+    (nekn : I32) (prev_epoch next_epoch min_retained_epoch : U64)
+    (next_members : Pion.Array KernelMember)
+    (prev_epoch_keys next_epoch_keys : Pion.Array KernelEpochKeyRef) (actor_sub : Str) (k : I32) :
+    Result (ControlFlow I32 (Sum (Pion.Res Unit Profile4Error) I32)) := do
+  if k < nekn then
+    let nek ← Pion.Array.get next_epoch_keys k
+    if decide (nek.epoch < min_retained_epoch) || decide (nek.epoch > next_epoch) then
+      ok (.done (.inl (.Err .StaleEpoch)))
+    else
+      let __t_12 ← p4k_find_member_index next_members nek.sub
+      if decide (__t_12 < 0#i32) then
+        ok (.done (.inl (.Err .Unauthorized)))
+      else
+        if (!Rt.eq nek.sub actor_sub) && decide (nek.epoch <= prev_epoch) then
+          let __t_13 ← p4k_find_epoch_key_exact prev_epoch_keys nek.sub nek.epoch nek.boxed_hash
+          if decide (__t_13 < 0#i32) then
+            ok (.done (.inl (.Err .Unauthorized)))
+          else
+            let k1 := Pion.I32.add k 1#i32
+            ok (.cont k1)
+        else
+          let k1 := Pion.I32.add k 1#i32
+          ok (.cont k1)
+  else
+    ok (.done (.inr k))
+
+def p4k_verify_self_rotation_loop2
+    (nekn : I32) (prev_epoch next_epoch min_retained_epoch : U64)
+    (next_members : Pion.Array KernelMember)
+    (prev_epoch_keys next_epoch_keys : Pion.Array KernelEpochKeyRef) (actor_sub : Str) (k : I32) :
+    Result (Sum (Pion.Res Unit Profile4Error) I32) :=
+  Aeneas.Std.loop (fun k => p4k_verify_self_rotation_loop2.body nekn prev_epoch next_epoch min_retained_epoch next_members prev_epoch_keys next_epoch_keys actor_sub k) k
 
 def p4k_verify_self_rotation_transition
-    (prev_epoch next_epoch : U64)
+    (prev_epoch next_epoch min_retained_epoch : U64)
     (prev_members next_members : Pion.Array KernelMember)
+    (prev_epoch_keys next_epoch_keys : Pion.Array KernelEpochKeyRef)
     (actor_sub rotated_sub : Str) (rotation_proof_valid : Bool) :
     Result (Pion.Res Unit Profile4Error) := do
   if (!rotation_proof_valid) || (!Rt.eq rotated_sub actor_sub) then
     ok (.Err .Unauthorized)
   else if (prev_epoch == 18446744073709551615#u64) || (next_epoch != Pion.U64.add prev_epoch 1#u64) then
     ok (.Err .StaleEpoch)
+  else if (min_retained_epoch == 0#u64) || decide (min_retained_epoch > next_epoch) then
+    ok (.Err .InvalidFormat)
   else
     let pn ← Pion.Array.length prev_members
     let nn ← Pion.Array.length next_members
@@ -397,11 +547,20 @@ def p4k_verify_self_rotation_transition
       if !__t_2 then
         ok (.Err .Unauthorized)
       else
-        let i := 0#i32
-        let __s0 ← p4k_verify_self_rotation_loop0 pn prev_members next_members actor_sub i
+        let __s0 ← p4k_verify_self_rotation_loop0 pn next_epoch prev_members next_members next_epoch_keys actor_sub 0#i32
         match __s0 with
         | .inl r => ok r
-        | .inr _ => ok (.Ok ())
+        | .inr _ =>
+          let pekn ← Pion.Array.length prev_epoch_keys
+          let __s1 ← p4k_verify_self_rotation_loop1 pekn prev_epoch min_retained_epoch prev_epoch_keys next_epoch_keys actor_sub 0#i32
+          match __s1 with
+          | .inl r => ok r
+          | .inr _ =>
+            let nekn ← Pion.Array.length next_epoch_keys
+            let __s2 ← p4k_verify_self_rotation_loop2 nekn prev_epoch next_epoch min_retained_epoch next_members prev_epoch_keys next_epoch_keys actor_sub 0#i32
+            match __s2 with
+            | .inl r => ok r
+            | .inr _ => ok (.Ok ())
 
 def p4k_change_member_role_loop0.body
     (n : I32) (members : Pion.Array KernelMember) (target_sub : Str) (new_role : MemberRole)
@@ -410,7 +569,7 @@ def p4k_change_member_role_loop0.body
   if i < n then
     let m ← Pion.Array.get members i
     let out1 := if Rt.eq m.sub target_sub then
-      Pion.Array.push out (Pt.droppass_profile4.KernelMember.mk m.sub new_role m.enc_pk_hash m.sign_pk_hash m.recovery_sign_pk_hash)
+      Pion.Array.push out (Pt.droppass_profile4.KernelMember.mk m.sub new_role m.enc_pk_hash m.sign_pk_hash m.recovery_sign_pk_hash m.key_version)
     else
       Pion.Array.push out m
     let i1 := Pion.I32.add i 1#i32
@@ -511,7 +670,7 @@ def p4k_mark_member_departed
     let pin_found := false
     let (next_pins1, _, pin_found1) ← p4k_mark_member_departed_loop1 kn pins departed_sub next_pins j pin_found
     let next_pins2 := if !pin_found1 then
-      Pion.Array.push next_pins1 (Pt.droppass_profile4.PinnedMemberKey.mk m.sub m.enc_pk_hash m.sign_pk_hash m.recovery_sign_pk_hash)
+      Pion.Array.push next_pins1 (Pt.droppass_profile4.PinnedMemberKey.mk m.sub m.enc_pk_hash m.sign_pk_hash m.recovery_sign_pk_hash m.key_version)
     else
       next_pins1
     ok (next_pending2, next_pins2, true)
@@ -609,39 +768,43 @@ def p4k_migrate_members
     p4k_migrate_members_tail n legacy_members selected_subs
 
 def p4k_submit_approval
-    (req : KernelApprovalRequest) (revoked_callers revoked_grants : Pion.Array Str) :
+    (req : KernelApprovalRequest) (server_now : U64) (revoked_callers revoked_grants : Pion.Array Str) :
     Result (Pion.Res KernelApprovalState Profile4Error) := do
   let __t ← p4k_approval_ttl_valid req.ttl_secs
   if !__t then
     ok (.Err .InvalidFormat)
-  else if !req.eph_is_memory_only then
-    ok (.Err .InvalidFormat)
-  else if (Rt.eq req.req_eph_pk_hash (Str.lit "")) || (Rt.eq req.req_eph_pk_hash req.caller_disk_pk_hash) then
-    ok (.Err .InvalidKey)
-  else if !req.caller_registered then
-    ok (.Err .Unauthorized)
-  else if !req.caller_sig_valid then
-    ok (.Err .InvalidSignature)
   else
-    let __t_1 ← p4k_str_in_list revoked_callers req.caller_id
+    let __t_1 ← p4k_approval_is_expired req.created_at req.ttl_secs server_now
     if __t_1 then
+      ok (.Err .RequestExpired)
+    else if !req.eph_is_memory_only then
+      ok (.Err .InvalidFormat)
+    else if (Rt.eq req.req_eph_pk_hash (Str.lit "")) || (Rt.eq req.req_eph_pk_hash req.caller_disk_pk_hash) then
+      ok (.Err .InvalidKey)
+    else if !req.caller_registered then
       ok (.Err .Unauthorized)
+    else if !req.caller_sig_valid then
+      ok (.Err .InvalidSignature)
     else
-      if req.has_plugin_grant then
-        if Rt.eq req.plugin_grant_id (Str.lit "") then
-          ok (.Err .InvalidFormat)
-        else
-          let __t_2 ← p4k_str_in_list revoked_grants req.plugin_grant_id
-          if __t_2 then
-            ok (.Err .Unauthorized)
-          else
-            ok (.Ok (Pt.droppass_profile4.KernelApprovalState.mk
-              req.req_id req.vault_id req.caller_id req.has_plugin_grant req.plugin_grant_id
-              req.created_at req.ttl_secs .Pending (Str.lit "")))
+      let __t_2 ← p4k_str_in_list revoked_callers req.caller_id
+      if __t_2 then
+        ok (.Err .Unauthorized)
       else
-        ok (.Ok (Pt.droppass_profile4.KernelApprovalState.mk
-          req.req_id req.vault_id req.caller_id req.has_plugin_grant req.plugin_grant_id
-          req.created_at req.ttl_secs .Pending (Str.lit "")))
+        if req.has_plugin_grant then
+          if Rt.eq req.plugin_grant_id (Str.lit "") then
+            ok (.Err .InvalidFormat)
+          else
+            let __t_3 ← p4k_str_in_list revoked_grants req.plugin_grant_id
+            if __t_3 then
+              ok (.Err .Unauthorized)
+            else
+              ok (.Ok (Pt.droppass_profile4.KernelApprovalState.mk
+                req.req_id req.vault_id req.caller_id req.has_plugin_grant req.plugin_grant_id
+                req.created_at req.ttl_secs .Pending (Str.lit "")))
+        else
+          ok (.Ok (Pt.droppass_profile4.KernelApprovalState.mk
+            req.req_id req.vault_id req.caller_id req.has_plugin_grant req.plugin_grant_id
+            req.created_at req.ttl_secs .Pending (Str.lit "")))
 
 def p4k_decide_approval_cas
     (state : KernelApprovalState) (req : KernelApprovalRequest)
@@ -756,7 +919,7 @@ def p4k_batch_rekey_loop1.body
     let s ← Pion.Array.get survivors j
     let (fm1, pf1, fo1) ←
       if has_promote && Rt.eq s.sub promote_owner_sub then
-        ok (Pion.Array.push final_members (Pt.droppass_profile4.KernelMember.mk s.sub .Owner s.enc_pk_hash s.sign_pk_hash s.recovery_sign_pk_hash),
+        ok (Pion.Array.push final_members (Pt.droppass_profile4.KernelMember.mk s.sub .Owner s.enc_pk_hash s.sign_pk_hash s.recovery_sign_pk_hash s.key_version),
           true, Pion.I32.add final_owners 1#i32)
       else do
         let fo' ← if Rt.eq s.role .Owner then ok (Pion.I32.add final_owners 1#i32) else ok final_owners
@@ -775,12 +938,12 @@ def p4k_batch_rekey_loop1
     (final_members, promo_found, final_owners, j)
 
 def p4k_batch_rekey_loop2.body
-    (ekn : I32) (epoch_keys : Pion.Array KernelEpochKeyRef) (key_epoch : U64) (final_members : Pion.Array KernelMember)
+    (ekn : I32) (epoch_keys : Pion.Array KernelEpochKeyRef) (min_retained_epoch key_epoch : U64) (final_members : Pion.Array KernelMember)
     (next_keys : Pion.Array KernelEpochKeyRef) (k : I32) :
     Result (ControlFlow (Pion.Array KernelEpochKeyRef × I32) (Pion.Array KernelEpochKeyRef × I32)) := do
   if k < ekn then
     let wk ← Pion.Array.get epoch_keys k
-    let keep ← if decide (wk.epoch <= key_epoch) then do
+    let keep ← if decide (wk.epoch >= min_retained_epoch) && decide (wk.epoch <= key_epoch) then do
         let idx ← p4k_find_member_index final_members wk.sub
         ok (decide (idx >= 0#i32))
       else ok false
@@ -791,11 +954,11 @@ def p4k_batch_rekey_loop2.body
     ok (.done (next_keys, k))
 
 def p4k_batch_rekey_loop2
-    (ekn : I32) (epoch_keys : Pion.Array KernelEpochKeyRef) (key_epoch : U64) (final_members : Pion.Array KernelMember)
+    (ekn : I32) (epoch_keys : Pion.Array KernelEpochKeyRef) (min_retained_epoch key_epoch : U64) (final_members : Pion.Array KernelMember)
     (next_keys : Pion.Array KernelEpochKeyRef) (k : I32) :
     Result (Pion.Array KernelEpochKeyRef × I32) :=
   Aeneas.Std.loop
-    (fun (nk, k) => p4k_batch_rekey_loop2.body ekn epoch_keys key_epoch final_members nk k)
+    (fun (nk, k) => p4k_batch_rekey_loop2.body ekn epoch_keys min_retained_epoch key_epoch final_members nk k)
     (next_keys, k)
 
 def p4k_batch_rekey_loop3.body
@@ -804,7 +967,7 @@ def p4k_batch_rekey_loop3.body
     Result (ControlFlow (Pion.Array KernelEpochKeyRef × I32) (Pion.Array KernelEpochKeyRef × I32)) := do
   if m_i < fn_len then
     let m ← Pion.Array.get final_members m_i
-    let nk1 := Pion.Array.push next_keys (Pt.droppass_profile4.KernelEpochKeyRef.mk m.sub next_epoch)
+    let nk1 := Pion.Array.push next_keys (Pt.droppass_profile4.KernelEpochKeyRef.mk m.sub next_epoch (Str.lit ""))
     let mi1 := Pion.I32.add m_i 1#i32
     ok (.cont (nk1, mi1))
   else
@@ -819,7 +982,7 @@ def p4k_batch_rekey_loop3
     (next_keys, m_i)
 
 def p4k_batch_remove_and_rekey
-    (key_epoch manifest_rev : U64)
+    (key_epoch manifest_rev min_retained_epoch : U64)
     (members : Pion.Array KernelMember)
     (pending_removals extra_removals : Pion.Array Str)
     (pins : Pion.Array PinnedMemberKey)
@@ -829,10 +992,11 @@ def p4k_batch_remove_and_rekey
   if (key_epoch == 18446744073709551615#u64) || (manifest_rev == 18446744073709551615#u64) then
     ok (.Err .InvalidTransition)
   else
-    let pin_res ← p4k_all_members_strictly_pinned pins members
-    match pin_res with
-    | .Err e => ok (.Err e)
-    | .Ok () =>
+    let next_epoch := Pion.U64.add key_epoch 1#u64
+    let next_rev := Pion.U64.add manifest_rev 1#u64
+    if (min_retained_epoch == 0#u64) || decide (min_retained_epoch > next_epoch) then
+      ok (.Err .InvalidTransition)
+    else
       let n ← Pion.Array.length members
       let (survivors, removed_any, extra_removed_owner, surviving_owners, surviving_admins, actor_found, actor_role, _) ←
         p4k_batch_rekey_loop0 n members pending_removals extra_removals actor_sub
@@ -843,41 +1007,44 @@ def p4k_batch_remove_and_rekey
         let surv_len ← Pion.Array.length survivors
         if surv_len == 0#i32 then
           ok (.Err .Unauthorized)
-        else if !actor_found then
-          ok (.Err .Unauthorized)
         else
-          let extra_len ← Pion.Array.length extra_removals
-          let extra_err :=
-            if decide (extra_len > 0#i32) then
-              Rt.eq actor_role .Member || (Rt.eq actor_role .Admin && extra_removed_owner)
-            else false
-          if extra_err then
-            ok (.Err .Unauthorized)
-          else
-            let tier_err :=
-              if decide (surviving_owners > 0#i32) then
-                Rt.eq actor_role .Member || has_promote
-              else
-                (decide (surviving_admins > 0#i32) && Rt.eq actor_role .Member) || !has_promote
-            if tier_err then
+          let pin_res ← p4k_all_members_strictly_pinned pins survivors
+          match pin_res with
+          | .Err e => ok (.Err e)
+          | .Ok () =>
+            if !actor_found then
               ok (.Err .Unauthorized)
             else
-              let sn ← Pion.Array.length survivors
-              let (final_members, promo_found, final_owners, _) ←
-                p4k_batch_rekey_loop1 sn survivors has_promote promote_owner_sub
-                  (Pion.Array.ofList [] : Pion.Array KernelMember) false 0#i32 0#i32
-              if has_promote && !promo_found then
-                ok (.Err .MemberNotFound)
-              else if final_owners == 0#i32 then
+              let extra_len ← Pion.Array.length extra_removals
+              let extra_err :=
+                if decide (extra_len > 0#i32) then
+                  Rt.eq actor_role .Member || (Rt.eq actor_role .Admin && extra_removed_owner)
+                else false
+              if extra_err then
                 ok (.Err .Unauthorized)
               else
-                let next_epoch := Pion.U64.add key_epoch 1#u64
-                let next_rev := Pion.U64.add manifest_rev 1#u64
-                let ekn ← Pion.Array.length epoch_keys
-                let (next_keys1, _) ← p4k_batch_rekey_loop2 ekn epoch_keys key_epoch final_members
-                  (Pion.Array.ofList [] : Pion.Array KernelEpochKeyRef) 0#i32
-                let fn_len ← Pion.Array.length final_members
-                let (next_keys2, _) ← p4k_batch_rekey_loop3 fn_len final_members next_epoch next_keys1 0#i32
-                ok (.Ok (Pt.droppass_profile4.KernelBatchRekeyPlan.mk next_epoch next_rev false, final_members, next_keys2))
+                let tier_err :=
+                  if decide (surviving_owners > 0#i32) then
+                    Rt.eq actor_role .Member || has_promote
+                  else
+                    (decide (surviving_admins > 0#i32) && Rt.eq actor_role .Member) || !has_promote
+                if tier_err then
+                  ok (.Err .Unauthorized)
+                else
+                  let sn ← Pion.Array.length survivors
+                  let (final_members, promo_found, final_owners, _) ←
+                    p4k_batch_rekey_loop1 sn survivors has_promote promote_owner_sub
+                      (Pion.Array.ofList [] : Pion.Array KernelMember) false 0#i32 0#i32
+                  if has_promote && !promo_found then
+                    ok (.Err .MemberNotFound)
+                  else if final_owners == 0#i32 then
+                    ok (.Err .Unauthorized)
+                  else
+                    let ekn ← Pion.Array.length epoch_keys
+                    let (next_keys1, _) ← p4k_batch_rekey_loop2 ekn epoch_keys min_retained_epoch key_epoch final_members
+                      (Pion.Array.ofList [] : Pion.Array KernelEpochKeyRef) 0#i32
+                    let fn_len ← Pion.Array.length final_members
+                    let (next_keys2, _) ← p4k_batch_rekey_loop3 fn_len final_members next_epoch next_keys1 0#i32
+                    ok (.Ok (Pt.droppass_profile4.KernelBatchRekeyPlan.mk next_epoch next_rev false, final_members, next_keys2))
 
 end droppass_profile4

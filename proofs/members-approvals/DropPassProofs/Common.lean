@@ -515,4 +515,185 @@ theorem p4k_migrated_member_exists_eq (members : Pion.Array MigratedMemberP4) (s
   rw [hdrop0]
   cases members.val.any (fun m => Rt.eq m.sub sub) <;> rfl
 
+-- 6. `p4k_find_epoch_key_exact`
+theorem find_epoch_key_exact_loop_spec (n : I32) (keys : Pion.Array KernelEpochKeyRef)
+    (sub : Str) (epoch : U64) (boxed_hash : Str)
+    (hn : n.val = keys.val.length) (hlen : keys.val.length ≤ 2147483647) :
+    ∀ (k : Nat) (i : I32), 0 ≤ i.val → i.val ≤ n.val → n.val - i.val = k →
+      ∃ res, p4k_find_epoch_key_exact_loop0 n keys sub epoch boxed_hash i = ok res ∧
+        (match res with
+         | .inl idx => 0 ≤ idx.val ∧ idx.val < keys.val.length ∧
+             ∀ (hlt : idx.val.toNat < keys.val.length),
+               let ek := keys.val[idx.val.toNat]'hlt
+               ek.sub = sub ∧ ek.epoch = epoch ∧ ek.boxed_hash = boxed_hash
+         | .inr _ => ∀ j, i.val.toNat ≤ j → (hj : j < keys.val.length) →
+             let ek := keys.val[j]'hj
+             ¬ (ek.sub = sub ∧ ek.epoch = epoch ∧ ek.boxed_hash = boxed_hash)) := by
+  intro k
+  induction k with
+  | zero =>
+    intro i hi0 hle hk
+    have hb : p4k_find_epoch_key_exact_loop0.body n keys sub epoch boxed_hash i = ok (.done (.inr i)) := by
+      unfold p4k_find_epoch_key_exact_loop0.body
+      have hlt : ¬ (i < n) := by intro h; have : i.val < n.val := h; omega
+      rw [ite_eq_right hlt]
+    unfold p4k_find_epoch_key_exact_loop0
+    rw [loop_step_done hb]
+    exact ⟨.inr i, rfl, fun j hj1 hj2 => by omega⟩
+  | succ k ih =>
+    intro i hi0 hle hk
+    have hlt : i < n := by show i.val < n.val; omega
+    have hi_lt : i.val.toNat < keys.val.length := by omega
+    set ek := keys.val[i.val.toNat]'hi_lt
+    cases hEq : (((Rt.eq ek.sub sub) && (ek.epoch == epoch)) && (Rt.eq ek.boxed_hash boxed_hash))
+    · have hb : p4k_find_epoch_key_exact_loop0.body n keys sub epoch boxed_hash i = ok (.cont (Pion.I32.add i 1#i32)) := by
+        unfold p4k_find_epoch_key_exact_loop0.body
+        rw [ite_eq_left hlt, arr_get_eq keys i hi0 (by omega), b_ok]
+        change (if ((((Rt.eq ek.sub sub) && (ek.epoch == epoch)) && (Rt.eq ek.boxed_hash boxed_hash)) = true) then _ else _) = _
+        rw [hEq, ite_eq_right Bool.false_ne_true]
+      have h1v : (1#i32 : I32).val = 1 := by simp
+      have ha : (Pion.I32.add i 1#i32).val = i.val + 1 := i32_add_val i 1#i32 (by omega) (by omega)
+      obtain ⟨res, hres, hspec⟩ := ih (Pion.I32.add i 1#i32) (by omega) (by omega) (by omega)
+      unfold p4k_find_epoch_key_exact_loop0 at hres ⊢
+      rw [loop_step_cont hb, hres]
+      refine ⟨res, rfl, ?_⟩
+      cases res with
+      | inl idx => exact hspec
+      | inr _ =>
+        intro j hj1 hj2
+        by_cases hjeq : j = i.val.toNat
+        · subst hjeq
+          dsimp only
+          rintro ⟨h1, h2, h3⟩
+          have ht : (((Rt.eq ek.sub sub) && (ek.epoch == epoch)) && (Rt.eq ek.boxed_hash boxed_hash)) = true := by
+            simp [ek, h1, h2, h3, rt_eq_self]
+          rw [ht] at hEq; cases hEq
+        · exact hspec j (by omega) hj2
+    · have hb : p4k_find_epoch_key_exact_loop0.body n keys sub epoch boxed_hash i = ok (.done (.inl i)) := by
+        unfold p4k_find_epoch_key_exact_loop0.body
+        rw [ite_eq_left hlt, arr_get_eq keys i hi0 (by omega), b_ok]
+        change (if ((((Rt.eq ek.sub sub) && (ek.epoch == epoch)) && (Rt.eq ek.boxed_hash boxed_hash)) = true) then _ else _) = _
+        rw [hEq, ite_eq_left rfl]
+      unfold p4k_find_epoch_key_exact_loop0
+      rw [loop_step_done hb]
+      simp only [Bool.and_eq_true, rt_eq_true_iff, beq_iff_eq] at hEq
+      exact ⟨.inl i, rfl, hi0, by omega, fun _ => ⟨hEq.1.1, hEq.1.2, hEq.2⟩⟩
+
+theorem p4k_find_epoch_key_exact_spec (keys : Pion.Array KernelEpochKeyRef)
+    (sub : Str) (epoch : U64) (boxed_hash : Str)
+    (hlen : keys.val.length ≤ 2147483647) :
+    ∃ idx : I32, p4k_find_epoch_key_exact keys sub epoch boxed_hash = ok idx ∧
+      (if 0 ≤ idx.val then
+        idx.val < keys.val.length ∧
+          ∀ (hlt : idx.val.toNat < keys.val.length),
+            let ek := keys.val[idx.val.toNat]'hlt
+            ek.sub = sub ∧ ek.epoch = epoch ∧ ek.boxed_hash = boxed_hash
+       else
+        Pt.droppass_profile4.KernelEpochKeyRef.mk sub epoch boxed_hash ∉ keys.val) := by
+  unfold p4k_find_epoch_key_exact
+  obtain ⟨n, hn, hlen_eq⟩ := arr_len_eq keys hlen
+  rw [hlen_eq, b_ok]
+  have h0v : (0#i32 : I32).val = 0 := by simp
+  obtain ⟨res, hres, hspec⟩ :=
+    find_epoch_key_exact_loop_spec n keys sub epoch boxed_hash hn hlen keys.val.length 0#i32
+      (by omega) (by omega) (by omega)
+  dsimp only
+  rw [hres, b_ok]
+  cases res with
+  | inl idx =>
+    obtain ⟨h1, h2, h3⟩ := hspec
+    refine ⟨idx, rfl, ?_⟩
+    rw [ite_eq_left h1]
+    exact ⟨h2, h3⟩
+  | inr _ =>
+    refine ⟨(-1)#i32, rfl, ?_⟩
+    have hm1 : ¬ (0 ≤ ((-1)#i32 : I32).val) := by decide
+    rw [ite_eq_right hm1]
+    intro hmem
+    obtain ⟨j, hj, heq⟩ := List.mem_iff_getElem.1 hmem
+    exact hspec j (by omega) hj (by rw [heq]; exact ⟨rfl, rfl, rfl⟩)
+
+-- 7. `p4k_has_epoch_key_for_sub_epoch`
+theorem has_epoch_key_for_sub_epoch_loop_spec (n : I32) (keys : Pion.Array KernelEpochKeyRef)
+    (sub : Str) (epoch : U64)
+    (hn : n.val = keys.val.length) (hlen : keys.val.length ≤ 2147483647) :
+    ∀ (k : Nat) (i : I32), 0 ≤ i.val → i.val ≤ n.val → n.val - i.val = k →
+      p4k_has_epoch_key_for_sub_epoch_loop0 n keys sub epoch i =
+        ok (if (keys.val.drop i.val.toNat).any (fun ek => Rt.eq ek.sub sub && (ek.epoch == epoch)) then .inl true else .inr n) := by
+  intro k
+  induction k with
+  | zero =>
+    intro i hi0 hle hk
+    have hieq : i = n := i32_ext (by omega)
+    subst hieq
+    have hb : p4k_has_epoch_key_for_sub_epoch_loop0.body i keys sub epoch i = ok (.done (.inr i)) := by
+      unfold p4k_has_epoch_key_for_sub_epoch_loop0.body
+      have hlt : ¬ (i < i) := by intro h; have : i.val < i.val := h; omega
+      rw [ite_eq_right hlt]
+    have hdrop : keys.val.drop i.val.toNat = [] := List.drop_eq_nil_of_le (by omega)
+    unfold p4k_has_epoch_key_for_sub_epoch_loop0
+    rw [loop_step_done hb]; simp [hdrop]
+  | succ k ih =>
+    intro i hi0 hle hk
+    have hlt : i < n := by show i.val < n.val; omega
+    have hi_lt : i.val.toNat < keys.val.length := by omega
+    have hdrop_cons : keys.val.drop i.val.toNat = keys.val[i.val.toNat] :: keys.val.drop (i.val.toNat + 1) :=
+      List.drop_eq_getElem_cons hi_lt
+    set ek := keys.val[i.val.toNat]
+    cases hsub : Rt.eq ek.sub sub
+    · have hb : p4k_has_epoch_key_for_sub_epoch_loop0.body n keys sub epoch i = ok (.cont (Pion.I32.add i 1#i32)) := by
+        unfold p4k_has_epoch_key_for_sub_epoch_loop0.body
+        rw [ite_eq_left hlt, arr_get_eq keys i hi0 (by omega), b_ok]
+        have hsub' : Rt.eq (keys.val[i.val.toNat]'hi_lt).sub sub = false := hsub
+        simp [hsub']
+      have h1v : (1#i32 : I32).val = 1 := by simp
+      have ha : (Pion.I32.add i 1#i32).val = i.val + 1 := i32_add_val i 1#i32 (by omega) (by omega)
+      have hrec := ih (Pion.I32.add i 1#i32) (by omega) (by omega) (by omega)
+      have htoNat : (Pion.I32.add i 1#i32).val.toNat = i.val.toNat + 1 := by omega
+      rw [htoNat] at hrec
+      unfold p4k_has_epoch_key_for_sub_epoch_loop0 at hrec ⊢
+      rw [loop_step_cont hb, hrec, hdrop_cons, List.any_cons]
+      have hsub' : Rt.eq (keys.val[i.val.toNat]'hi_lt).sub sub = false := hsub
+      rw [show (Rt.eq ek.sub sub && (ek.epoch == epoch)) = false by rw [hsub, Bool.false_and], Bool.false_or]
+    · cases hep : (ek.epoch == epoch)
+      · have hb : p4k_has_epoch_key_for_sub_epoch_loop0.body n keys sub epoch i = ok (.cont (Pion.I32.add i 1#i32)) := by
+          unfold p4k_has_epoch_key_for_sub_epoch_loop0.body
+          rw [ite_eq_left hlt, arr_get_eq keys i hi0 (by omega), b_ok]
+          have hsub' : Rt.eq (keys.val[i.val.toNat]'hi_lt).sub sub = true := hsub
+          have hep' : ((keys.val[i.val.toNat]'hi_lt).epoch == epoch) = false := hep
+          simp [hsub', hep']
+        have h1v : (1#i32 : I32).val = 1 := by simp
+        have ha : (Pion.I32.add i 1#i32).val = i.val + 1 := i32_add_val i 1#i32 (by omega) (by omega)
+        have hrec := ih (Pion.I32.add i 1#i32) (by omega) (by omega) (by omega)
+        have htoNat : (Pion.I32.add i 1#i32).val.toNat = i.val.toNat + 1 := by omega
+        rw [htoNat] at hrec
+        unfold p4k_has_epoch_key_for_sub_epoch_loop0 at hrec ⊢
+        rw [loop_step_cont hb, hrec, hdrop_cons, List.any_cons]
+        rw [show (Rt.eq ek.sub sub && (ek.epoch == epoch)) = false by rw [hsub, hep, Bool.true_and], Bool.false_or]
+      · have hb : p4k_has_epoch_key_for_sub_epoch_loop0.body n keys sub epoch i = ok (.done (.inl true)) := by
+          unfold p4k_has_epoch_key_for_sub_epoch_loop0.body
+          rw [ite_eq_left hlt, arr_get_eq keys i hi0 (by omega), b_ok]
+          have hsub' : Rt.eq (keys.val[i.val.toNat]'hi_lt).sub sub = true := hsub
+          have hep' : ((keys.val[i.val.toNat]'hi_lt).epoch == epoch) = true := hep
+          simp [hsub', hep']
+        unfold p4k_has_epoch_key_for_sub_epoch_loop0
+        rw [loop_step_done hb, hdrop_cons, List.any_cons]
+        rw [show (Rt.eq ek.sub sub && (ek.epoch == epoch)) = true by rw [hsub, hep, Bool.true_and], Bool.true_or]; rfl
+
+theorem p4k_has_epoch_key_for_sub_epoch_eq (keys : Pion.Array KernelEpochKeyRef)
+    (sub : Str) (epoch : U64) (hlen : keys.val.length ≤ 2147483647) :
+    p4k_has_epoch_key_for_sub_epoch keys sub epoch =
+      ok (keys.val.any (fun ek => Rt.eq ek.sub sub && (ek.epoch == epoch))) := by
+  unfold p4k_has_epoch_key_for_sub_epoch
+  obtain ⟨n, hn, hlen_eq⟩ := arr_len_eq keys hlen
+  rw [hlen_eq, b_ok]
+  have h0v : (0#i32 : I32).val = 0 := by simp
+  have hloop := has_epoch_key_for_sub_epoch_loop_spec n keys sub epoch hn hlen keys.val.length 0#i32
+    (by omega) (by omega) (by omega)
+  dsimp only
+  rw [hloop, b_ok]
+  have hdrop0 : keys.val.drop (0#i32 : I32).val.toNat = keys.val := by simp
+  rw [hdrop0]
+  cases keys.val.any (fun ek => Rt.eq ek.sub sub && (ek.epoch == epoch)) <;> rfl
+
 end DropPassProofs
