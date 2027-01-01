@@ -1,0 +1,516 @@
+import "droppass_profile4" as p4
+import "json"
+
+pub fn exchange_afk_token(
+  client : P4Client,
+  afk_token : String,
+  device_id : String,
+) -> Result[(SessionDto, P4Client), ClientError] {
+  if afk_token == "" {
+    return Err(.InvalidInput("empty_afk_token"))
+  }
+  ensure_safe_ident(device_id, "device_id")?
+  let body : json::JsonValue = .JObj([
+    json::field("token", .JStr(afk_token)),
+    json::field("device_id", .JStr(device_id)),
+  ])
+  let resp = http_json_request(client, "POST", "/v4/auth/afk-id", [], Some(body), false)?
+  if resp.status != 201 && resp.status != 200 {
+    return Err(status_to_error(resp))
+  }
+  let dto = decode_session_dto(parse_json_body(resp)?)?
+  if dto.session_token == "" || dto.device_id != device_id {
+    return Err(.InvalidFormat("invalid_session_response"))
+  }
+  Ok((dto, with_bearer(client, dto.session_token)))
+}
+
+pub fn refresh_session_with_afk_token(
+  client : P4Client,
+  afk_token : String,
+  device_id : String,
+) -> Result[(SessionDto, P4Client), ClientError] {
+  exchange_afk_token(client, afk_token, device_id)
+}
+
+pub fn list_sessions(client : P4Client) -> Result[Array[ActiveSessionInfo], ClientError] {
+  let resp = http_json_request(client, "GET", "/v4/sessions", [], None, true)?
+  if resp.status != 200 {
+    return Err(status_to_error(resp))
+  }
+  decode_active_sessions(parse_json_body(resp)?)
+}
+
+pub fn revoke_session(client : P4Client, token_hash : String) -> Result[Bool, ClientError] {
+  ensure_lower_hex(token_hash, p4::P4_HASH_HEX_LEN, "token_hash")?
+  let resp = http_json_request(client, "DELETE", "/v4/sessions/" + token_hash, [], None, true)?
+  if resp.status == 204 {
+    return Ok(true)
+  }
+  if resp.status == 404 {
+    return Ok(false)
+  }
+  Err(status_to_error(resp))
+}
+
+pub fn fetch_keyset(
+  client : P4Client,
+  sub : String,
+) -> Result[(p4::AccountKeyset, String), ClientError] {
+  ensure_safe_ident(sub, "sub")?
+  let resp = http_json_request(client, "GET", "/v4/accounts/" + sub + "/keyset", [], None, true)?
+  if resp.status != 200 {
+    return Err(status_to_error(resp))
+  }
+  let etag = match header_get(resp.headers, "etag") {
+    Some(v) if v != "" => v
+    _ => return Err(.InvalidFormat("missing_etag"))
+  }
+  let summary = decode_keyset_summary_dto(parse_json_body(resp)?)?
+  let ks = decode_account_keyset_from_summary(summary)?
+  if ks.sub != sub {
+    return Err(.InvalidFormat("keyset_sub_mismatch"))
+  }
+  Ok((ks, etag))
+}
+
+pub fn fetch_keyset_version(
+  client : P4Client,
+  sub : String,
+  ver : UInt64,
+) -> Result[p4::AccountKeyset, ClientError] {
+  ensure_safe_ident(sub, "sub")?
+  if ver == 0UL {
+    return Err(.InvalidInput("invalid_key_version"))
+  }
+  let resp = http_json_request(client, "GET", "/v4/accounts/" + sub + "/keysets/" + ver.to_string(), [], None, true)?
+  if resp.status != 200 {
+    return Err(status_to_error(resp))
+  }
+  let summary = decode_keyset_summary_dto(parse_json_body(resp)?)?
+  let ks = decode_account_keyset_from_summary(summary)?
+  if ks.sub != sub || ks.key_version != ver {
+    return Err(.InvalidFormat("keyset_version_mismatch"))
+  }
+  Ok(ks)
+}
+
+pub fn fetch_and_verify_keyset_chain(
+  client : P4Client,
+  sub : String,
+  from_ver : UInt64,
+  to_ver : UInt64,
+  anchor : Option[p4::AccountKeyset],
+) -> Result[p4::AccountKeyset, ClientError] {
+  ensure_safe_ident(sub, "sub")?
+  if from_ver == 0UL || to_ver < from_ver {
+    return Err(.InvalidInput("invalid_keyset_range"))
+  }
+  if to_ver - from_ver >= P4_CLIENT_MAX_KEYSET_CHAIN_SPAN {
+    return Err(.InvalidInput("keyset_chain_span_exceeded"))
+  }
+  let chain : Array[p4::AccountKeyset] = []
+  let mut ver = from_ver
+  while ver <= to_ver {
+    chain.push(fetch_keyset_version(client, sub, ver)?)
+    ver = ver + 1UL
+  }
+  match p4::validate_keyset_chain(anchor, chain) {
+    Ok(latest) => Ok(latest)
+    Err(e) => Err(map_p4_error(e))
+  }
+}
+
+fn verify_saved_keyset_matches(
+  submitted : p4::AccountKeyset,
+  saved : p4::AccountKeyset,
+) -> Result[Unit, ClientError] {
+  let sub_body = match p4::p4_keyset_body_bytes(submitted) {
+    Ok(b) => b
+    Err(e) => return Err(map_p4_error(e))
+  }
+  let saved_body = match p4::p4_keyset_body_bytes(saved) {
+    Ok(b) => b
+    Err(e) => return Err(map_p4_error(e))
+  }
+  if saved.sub != submitted.sub ||
+     saved.key_version != submitted.key_version ||
+     !p4::p4_ct_eq(saved.signature, submitted.signature) ||
+     !p4::p4_ct_eq(saved_body, sub_body) {
+    return Err(.InvalidSignature)
+  }
+  Ok(())
+}
+
+pub fn put_keyset_create(
+  client : P4Client,
+  ks : p4::AccountKeyset,
+) -> Result[(p4::AccountKeyset, String), ClientError] {
+  ensure_safe_ident(ks.sub, "sub")?
+  match p4::verify_account_keyset(ks) {
+    Ok(()) => ()
+    Err(e) => return Err(map_p4_error(e))
+  }
+  let body = encode_keyset_put_json(ks)?
+  let headers = [HttpHeader::{ name: "If-None-Match", value: "*" }]
+  let resp = http_json_request(client, "PUT", "/v4/accounts/" + ks.sub + "/keyset", headers, Some(body), true)?
+  if resp.status != 201 && resp.status != 200 {
+    return Err(status_to_error(resp))
+  }
+  let etag = match header_get(resp.headers, "etag") {
+    Some(v) if v != "" => v
+    _ => return Err(.InvalidFormat("missing_etag"))
+  }
+  let summary = decode_keyset_summary_dto(parse_json_body(resp)?)?
+  let saved = decode_account_keyset_from_summary(summary)?
+  verify_saved_keyset_matches(ks, saved)?
+  Ok((saved, etag))
+}
+
+pub fn put_keyset_update(
+  client : P4Client,
+  expected_etag : String,
+  ks : p4::AccountKeyset,
+) -> Result[(p4::AccountKeyset, String), ClientError] {
+  ensure_safe_ident(ks.sub, "sub")?
+  if expected_etag == "" {
+    return Err(.InvalidInput("empty_etag"))
+  }
+  match p4::verify_account_keyset(ks) {
+    Ok(()) => ()
+    Err(e) => return Err(map_p4_error(e))
+  }
+  let body = encode_keyset_put_json(ks)?
+  let headers = [HttpHeader::{ name: "If-Match", value: expected_etag }]
+  let resp = http_json_request(client, "PUT", "/v4/accounts/" + ks.sub + "/keyset", headers, Some(body), true)?
+  if resp.status != 200 {
+    return Err(status_to_error(resp))
+  }
+  let etag = match header_get(resp.headers, "etag") {
+    Some(v) if v != "" => v
+    _ => return Err(.InvalidFormat("missing_etag"))
+  }
+  let summary = decode_keyset_summary_dto(parse_json_body(resp)?)?
+  let saved = decode_account_keyset_from_summary(summary)?
+  verify_saved_keyset_matches(ks, saved)?
+  Ok((saved, etag))
+}
+
+fn generate_device_entropies(
+  rng : RandomSource,
+  count : Int,
+) -> Result[(Array[Bytes], Array[Bytes], Array[Bytes]), ClientError] {
+  let mlkem_rands : Array[Bytes] = []
+  let x25519_secrets : Array[Bytes] = []
+  let nonces : Array[Bytes] = []
+  for _ in 0 ..< count {
+    let e = next_seal_entropy(rng)?
+    mlkem_rands.push(e.mlkem_rand)
+    x25519_secrets.push(e.x25519_secret)
+    nonces.push(e.nonce)
+  }
+  Ok((mlkem_rands, x25519_secrets, nonces))
+}
+
+fn zero_entropy_arrays(
+  mlkem_rands : Array[Bytes],
+  x25519_secrets : Array[Bytes],
+  _nonces : Array[Bytes],
+) -> Unit {
+  // Only zero secret encapsulation seeds; nonces are public wire data kept by reference.
+  for b in mlkem_rands { p4::p4_zero_bytes(b) }
+  for b in x25519_secrets { p4::p4_zero_bytes(b) }
+}
+
+pub fn create_account_keyset_remote(
+  client : P4Client,
+  sub : String,
+  root_key : Bytes,
+  recovery_pub : String,
+  recovery_sign_pk : Bytes,
+  recovery_sign_sk : Bytes,
+  devices : Array[p4::DeviceTarget],
+  updated_by_device : String,
+) -> Result[(p4::AccountKeyset, String), ClientError] {
+  ensure_safe_ident(sub, "sub")?
+  ensure_safe_ident(updated_by_device, "device_id")?
+  if devices.length() == 0 {
+    return Err(.InvalidInput("empty_devices"))
+  }
+  let derived = match p4::p4_derive_user_keys_from_root(root_key) {
+    Ok(k) => k
+    Err(e) => return Err(map_p4_error(e))
+  }
+  let endorse_res = p4::p4_sign_recovery_endorsement(
+    sub, 1UL, derived.user_sign_pk, derived.user_enc_key.share,
+    recovery_pub, recovery_sign_pk, recovery_sign_sk,
+  )
+  let endorsement = match endorse_res {
+    Ok(s) => s
+    Err(e) => {
+      p4::p4_zeroize_derived_keys(derived)
+      return Err(map_p4_error(e))
+    }
+  }
+  let (mlkem_rands, x25519_secrets, nonces) = match generate_device_entropies(client.rng, devices.length()) {
+    Ok(v) => v
+    Err(e) => {
+      p4::p4_zeroize_derived_keys(derived)
+      return Err(e)
+    }
+  }
+  let rec_eph = match next_random_bytes(client.rng, p4::P4_KEY_BYTES) {
+    Ok(b) => b
+    Err(e) => {
+      zero_entropy_arrays(mlkem_rands, x25519_secrets, nonces)
+      p4::p4_zeroize_derived_keys(derived)
+      return Err(e)
+    }
+  }
+  let rec_coins = match next_random_bytes(client.rng, p4::P4_KEY_BYTES) {
+    Ok(b) => b
+    Err(e) => {
+      p4::p4_zero_bytes(rec_eph)
+      zero_entropy_arrays(mlkem_rands, x25519_secrets, nonces)
+      p4::p4_zeroize_derived_keys(derived)
+      return Err(e)
+    }
+  }
+  let ks_res = p4::create_account_keyset(
+    sub, 1UL, root_key, derived.user_enc_key.share, derived.user_sign_pk, derived.user_sign_sk,
+    recovery_pub, recovery_sign_pk, endorsement, devices, updated_by_device,
+    mlkem_rands, x25519_secrets, nonces, rec_eph, rec_coins,
+  )
+  p4::p4_zero_bytes(rec_eph)
+  p4::p4_zero_bytes(rec_coins)
+  zero_entropy_arrays(mlkem_rands, x25519_secrets, nonces)
+  p4::p4_zeroize_derived_keys(derived)
+  let ks = match ks_res {
+    Ok(v) => v
+    Err(e) => return Err(map_p4_error(e))
+  }
+  put_keyset_create(client, ks)
+}
+
+fn merge_device_target(
+  existing_targets : Array[p4::DeviceTarget],
+  new_device : p4::DeviceTarget,
+) -> Result[Array[p4::DeviceTarget], ClientError] {
+  let out : Array[p4::DeviceTarget] = []
+  let mut replaced = false
+  let new_hash = p4::p4_pk_hash(new_device.device_enc_pk)
+  for d in existing_targets {
+    if d.device_id == new_device.device_id {
+      if p4::p4_pk_hash(d.device_enc_pk) != new_hash {
+        return Err(.PinnedKeyMismatch(new_device.device_id))
+      }
+      out.push(new_device)
+      replaced = true
+    } else {
+      out.push(d)
+    }
+  }
+  if !replaced {
+    out.push(new_device)
+  }
+  Ok(out)
+}
+
+fn verify_chain_advance(
+  client : P4Client,
+  sub : String,
+  prev_ks : p4::AccountKeyset,
+  latest_ks : p4::AccountKeyset,
+) -> Result[Unit, ClientError] {
+  if latest_ks.key_version < prev_ks.key_version {
+    return Err(.RollbackDetected)
+  }
+  if latest_ks.key_version == prev_ks.key_version {
+    if latest_ks.signature != prev_ks.signature {
+      return Err(.VersionConflict("keyset_equivocation"))
+    }
+    return Ok(())
+  }
+  if latest_ks.key_version == prev_ks.key_version + 1UL {
+    match p4::validate_keyset_update(Some(prev_ks), latest_ks) {
+      Ok(()) => return Ok(())
+      Err(e) => return Err(map_p4_error(e))
+    }
+  }
+  let chained = fetch_and_verify_keyset_chain(client, sub, prev_ks.key_version + 1UL, latest_ks.key_version, Some(prev_ks))?
+  verify_saved_keyset_matches(latest_ks, chained)
+}
+
+// Unlocks root_key via the 24-word recovery envelope (verifying expected_recovery_sign_pk
+// before decrypting) and registers `new_device` alongside `existing_device_targets`
+// using If-Match CAS retries and keyset chain verification.
+pub fn enroll_device_with_recovery(
+  client : P4Client,
+  sub : String,
+  recovery_priv_key : Bytes,
+  expected_recovery_sign_pk : Bytes,
+  recovery_sign_sk_opt : Option[Bytes],
+  new_device : p4::DeviceTarget,
+  existing_device_targets : Array[p4::DeviceTarget],
+) -> Result[(p4::AccountKeyset, String, Bytes), ClientError] {
+  ensure_safe_ident(sub, "sub")?
+  ensure_safe_ident(new_device.device_id, "device_id")?
+  let targets = merge_device_target(existing_device_targets, new_device)?
+  let (initial_ks, initial_etag) = fetch_keyset(client, sub)?
+  let mut current = initial_ks
+  let mut etag = initial_etag
+  let mut attempt = 0
+  while attempt < P4_CLIENT_MAX_CAS_RETRIES {
+    let root_key = match p4::open_recovery_envelope(current, recovery_priv_key, expected_recovery_sign_pk) {
+      Ok(r) => r
+      Err(e) => return Err(map_p4_error(e))
+    }
+    let derived = match p4::p4_derive_user_keys_from_root(root_key) {
+      Ok(k) => k
+      Err(e) => {
+        p4::p4_zero_bytes(root_key)
+        return Err(map_p4_error(e))
+      }
+    }
+    let (mlkem_rands, x25519_secrets, nonces) = match generate_device_entropies(client.rng, targets.length()) {
+      Ok(v) => v
+      Err(e) => {
+        p4::p4_zeroize_derived_keys(derived)
+        p4::p4_zero_bytes(root_key)
+        return Err(e)
+      }
+    }
+    let rec_eph = match next_random_bytes(client.rng, p4::P4_KEY_BYTES) {
+      Ok(b) => b
+      Err(e) => {
+        zero_entropy_arrays(mlkem_rands, x25519_secrets, nonces)
+        p4::p4_zeroize_derived_keys(derived)
+        p4::p4_zero_bytes(root_key)
+        return Err(e)
+      }
+    }
+    let rec_coins = match next_random_bytes(client.rng, p4::P4_KEY_BYTES) {
+      Ok(b) => b
+      Err(e) => {
+        p4::p4_zero_bytes(rec_eph)
+        zero_entropy_arrays(mlkem_rands, x25519_secrets, nonces)
+        p4::p4_zeroize_derived_keys(derived)
+        p4::p4_zero_bytes(root_key)
+        return Err(e)
+      }
+    }
+    let next_res = p4::update_keyset_devices(
+      current, root_key, derived.user_sign_sk, recovery_sign_sk_opt,
+      targets, new_device.device_id,
+      mlkem_rands, x25519_secrets, nonces, rec_eph, rec_coins,
+    )
+    p4::p4_zero_bytes(rec_eph)
+    p4::p4_zero_bytes(rec_coins)
+    zero_entropy_arrays(mlkem_rands, x25519_secrets, nonces)
+    p4::p4_zeroize_derived_keys(derived)
+    let candidate = match next_res {
+      Ok(k) => k
+      Err(e) => {
+        p4::p4_zero_bytes(root_key)
+        return Err(map_p4_error(e))
+      }
+    }
+    match put_keyset_update(client, etag, candidate) {
+      Ok((saved, next_etag)) => return Ok((saved, next_etag, root_key))
+      Err(.VersionConflict(_)) => {
+        p4::p4_zero_bytes(root_key)
+        let (latest, latest_etag) = fetch_keyset(client, sub)?
+        verify_chain_advance(client, sub, current, latest)?
+        for env in latest.device_envelopes {
+          let mut known = false
+          for t in targets {
+            if t.device_id == env.device_id {
+              known = true
+            }
+          }
+          if !known {
+            return Err(.VersionConflict("concurrent_device_enrollment"))
+          }
+        }
+        current = latest
+        etag = latest_etag
+        attempt = attempt + 1
+      }
+      Err(e) => {
+        p4::p4_zero_bytes(root_key)
+        return Err(e)
+      }
+    }
+  }
+  Err(.TooManyRetries)
+}
+
+pub fn rotate_root_for_lost_device_remote(
+  client : P4Client,
+  sub : String,
+  revoked_device_ids : Array[String],
+  new_root_key : Bytes,
+  recovery_sign_sk : Bytes,
+  new_recovery_pub : String,
+  new_recovery_sign_pk : Bytes,
+  new_recovery_sign_sk_opt : Option[Bytes],
+  remaining_devices : Array[p4::DeviceTarget],
+  updated_by_device : String,
+) -> Result[(p4::AccountKeyset, String), ClientError] {
+  ensure_safe_ident(sub, "sub")?
+  ensure_safe_ident(updated_by_device, "device_id")?
+  let (initial_ks, initial_etag) = fetch_keyset(client, sub)?
+  let mut current = initial_ks
+  let mut etag = initial_etag
+  let mut attempt = 0
+  while attempt < P4_CLIENT_MAX_CAS_RETRIES {
+    let (mlkem_rands, x25519_secrets, nonces) = generate_device_entropies(client.rng, remaining_devices.length())?
+    let rec_eph = match next_random_bytes(client.rng, p4::P4_KEY_BYTES) {
+      Ok(b) => b
+      Err(e) => {
+        zero_entropy_arrays(mlkem_rands, x25519_secrets, nonces)
+        return Err(e)
+      }
+    }
+    let rec_coins = match next_random_bytes(client.rng, p4::P4_KEY_BYTES) {
+      Ok(b) => b
+      Err(e) => {
+        p4::p4_zero_bytes(rec_eph)
+        zero_entropy_arrays(mlkem_rands, x25519_secrets, nonces)
+        return Err(e)
+      }
+    }
+    let cand_res = match new_recovery_sign_sk_opt {
+      Some(new_rsk) => p4::rotate_keyset_for_lost_device(
+        current, revoked_device_ids, new_root_key, recovery_sign_sk,
+        new_recovery_pub, new_recovery_sign_pk, remaining_devices, updated_by_device,
+        mlkem_rands, x25519_secrets, nonces, rec_eph, rec_coins,
+        new_recovery_sign_sk=new_rsk,
+      )
+      None => p4::rotate_keyset_for_lost_device(
+        current, revoked_device_ids, new_root_key, recovery_sign_sk,
+        new_recovery_pub, new_recovery_sign_pk, remaining_devices, updated_by_device,
+        mlkem_rands, x25519_secrets, nonces, rec_eph, rec_coins,
+      )
+    }
+    p4::p4_zero_bytes(rec_eph)
+    p4::p4_zero_bytes(rec_coins)
+    zero_entropy_arrays(mlkem_rands, x25519_secrets, nonces)
+    let candidate = match cand_res {
+      Ok(k) => k
+      Err(e) => return Err(map_p4_error(e))
+    }
+    match put_keyset_update(client, etag, candidate) {
+      Ok(pair) => return Ok(pair)
+      Err(.VersionConflict(_)) => {
+        let (latest, latest_etag) = fetch_keyset(client, sub)?
+        verify_chain_advance(client, sub, current, latest)?
+        current = latest
+        etag = latest_etag
+        attempt = attempt + 1
+      }
+      Err(e) => return Err(e)
+    }
+  }
+  Err(.TooManyRetries)
+}

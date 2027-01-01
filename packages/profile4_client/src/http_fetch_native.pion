@@ -1,0 +1,70 @@
+import "fetch"
+import "rand"
+
+let P4_NATIVE_HEADERS : Array[String] = [
+  "etag",
+  "content-type",
+  "cache-control",
+  "retry-after",
+  "x-manifest-hash",
+  "x-manifest-author",
+  "x-manifest-signature",
+  "x-manifest-succession",
+  "x-manifest-rotation-proof",
+]
+
+pub fn fetch_transport(world : World, default_timeout_ms : Int) -> HttpTransport {
+  HttpTransport::{
+    send: fn(req : HttpRequest) -> Result[HttpResponse, ClientError] {
+      let origin_check = normalize_origin(req.url)
+      let _ = origin_check?
+      let frec = fetch::minimal(req.method, req.url)
+      if ascii_lower(req.url).starts_with("http://") {
+        fetch::allow_http(frec)
+      }
+      fetch::no_redirects(frec)
+      let eff_timeout = if req.timeout_ms > 0 { req.timeout_ms } else { default_timeout_ms }
+      frec.connect_timeout_ms = eff_timeout
+      frec.read_timeout_ms = eff_timeout
+      frec.timeout_ms = eff_timeout
+      frec.max_body_bytes = P4_CLIENT_MAX_BODY_BYTES
+      for h in req.headers {
+        match fetch::set_header(frec, h.name, h.value) {
+          Ok(_) => ()
+          Err(_) => return Err(.InvalidInput("invalid_header: " + h.name))
+        }
+      }
+      if req.body.length() > 0 {
+        fetch::set_body(frec, req.body)
+      }
+      let resp = match fetch::send(world, frec) {
+        Ok(r) => r
+        Err(e) => return Err(.TransportError(fetch::kind_name(e.kind) + ": " + e.message))
+      }
+      let headers : Array[HttpHeader] = []
+      for name in P4_NATIVE_HEADERS {
+        if fetch::header(resp, name) is Some(value) {
+          headers.push(HttpHeader::{ name, value })
+        }
+      }
+      Ok(HttpResponse::{ status: resp.status, headers, body: resp.body })
+    },
+  }
+}
+
+pub fn native_random_source(world : World) -> RandomSource {
+  RandomSource::{
+    fill: fn(len : Int) -> Result[Bytes, ClientError] {
+      match rand::random_bytes(world, len) {
+        Ok(b) => Ok(b)
+        Err(_) => Err(.CryptoFailed)
+      }
+    },
+  }
+}
+
+pub fn new_native_client(world : World, base_url : String) -> Result[P4Client, ClientError] {
+  let rng = native_random_source(world)
+  let transport = fetch_transport(world, P4_CLIENT_HTTP_TIMEOUT_MS)
+  new_p4_client(base_url, transport, rng)
+}

@@ -1,0 +1,488 @@
+import "base64"
+import "crypto"
+import "droppass_profile4" as p4
+import "json"
+
+pub let P4_CLIENT_HTTP_TIMEOUT_MS : Int = 15000
+pub let P4_CLIENT_MAX_BODY_BYTES : Int64 = 16777216L
+pub let P4_CLIENT_MAX_CAS_RETRIES : Int = 8
+pub let P4_CLIENT_MAX_KEYSET_CHAIN_SPAN : UInt64 = 256UL
+pub let P4_VAULT_INLINE_MAX_BYTES : Int = 32768
+pub let P4_MANIFEST_STAGE_THRESHOLD_BYTES : Int = 163840
+pub let P4_APPROVAL_BLOB_REF_RANDOM_BYTES : Int = 16
+
+pub enum ClientError {
+  InvalidUrl(String)
+  InvalidInput(String)
+  InvalidFormat(String)
+  HttpError(Int, String, String)
+  Unauthorized(String)
+  Forbidden(String)
+  NotFound
+  VersionConflict(String)
+  AlreadyDecided(String)
+  PreconditionRequired
+  RateLimited(String)
+  OutcomeUnknown(String)
+  TransportError(String)
+  PinnedKeyMismatch(String)
+  RollbackDetected
+  StaleEpoch
+  InvalidSignature
+  InvalidKey
+  MemberNotFound
+  RequestExpired
+  PayloadTooLarge
+  CryptoFailed
+  InvalidTransition
+  TooManyRetries
+}
+
+pub fn client_error_message(err : ClientError) -> String {
+  match err {
+    .InvalidUrl(m) => "invalid_url: " + m
+    .InvalidInput(m) => "invalid_input: " + m
+    .InvalidFormat(m) => "invalid_format: " + m
+    .HttpError(status, code, _) => "http_" + status.to_string() + ": " + code
+    .Unauthorized(code) => "unauthorized: " + code
+    .Forbidden(code) => "forbidden: " + code
+    .NotFound => "not_found"
+    .VersionConflict(code) => "conflict: " + code
+    .AlreadyDecided(code) => "already_decided: " + code
+    .PreconditionRequired => "precondition_required"
+    .RateLimited(code) => "rate_limited: " + code
+    .OutcomeUnknown(code) => "outcome_unknown: " + code
+    .TransportError(m) => "transport_error: " + m
+    .PinnedKeyMismatch(sub) => "pinned_key_mismatch: " + sub
+    .RollbackDetected => "rollback_detected"
+    .StaleEpoch => "stale_epoch"
+    .InvalidSignature => "invalid_signature"
+    .InvalidKey => "invalid_key"
+    .MemberNotFound => "member_not_found"
+    .RequestExpired => "request_expired"
+    .PayloadTooLarge => "payload_too_large"
+    .CryptoFailed => "crypto_failed"
+    .InvalidTransition => "invalid_transition"
+    .TooManyRetries => "too_many_retries"
+  }
+}
+
+pub fn map_p4_error(err : p4::Profile4Error) -> ClientError {
+  match err {
+    .InvalidFormat => .InvalidFormat("profile4_format")
+    .InvalidSignature => .InvalidSignature
+    .InvalidKey => .InvalidKey
+    .CryptoFailed => .CryptoFailed
+    .VersionConflict => .VersionConflict("profile4_conflict")
+    .RollbackDetected => .RollbackDetected
+    .StaleEpoch => .StaleEpoch
+    .PinnedKeyMismatch(sub) => .PinnedKeyMismatch(sub)
+    .MemberNotFound => .MemberNotFound
+    .Unauthorized => .Unauthorized("profile4_unauthorized")
+    .AlreadyDecided => .AlreadyDecided("already_decided")
+    .RequestExpired => .RequestExpired
+    .PayloadTooLarge => .PayloadTooLarge
+    .InvalidTransition => .InvalidTransition
+  }
+}
+
+pub struct HttpHeader {
+  pub name : String
+  pub value : String
+}
+
+pub struct HttpRequest {
+  pub method : String
+  pub url : String
+  pub headers : Array[HttpHeader]
+  pub body : Bytes
+  pub timeout_ms : Int
+}
+
+pub struct HttpResponse {
+  pub status : Int
+  pub headers : Array[HttpHeader]
+  pub body : Bytes
+}
+
+pub struct HttpTransport {
+  pub send : (HttpRequest) -> Result[HttpResponse, ClientError]
+}
+
+pub struct RandomSource {
+  pub fill : (Int) -> Result[Bytes, ClientError]
+}
+
+pub struct SealEntropy {
+  pub mlkem_rand : Bytes
+  pub x25519_secret : Bytes
+  pub nonce : Bytes
+}
+
+pub fn next_random_bytes(rng : RandomSource, len : Int) -> Result[Bytes, ClientError] {
+  if len < 0 {
+    return Err(.InvalidInput("negative random length"))
+  }
+  let out = (rng.fill)(len)?
+  if out.length() != len {
+    return Err(.CryptoFailed)
+  }
+  Ok(out)
+}
+
+pub fn next_random_hex(rng : RandomSource, n_bytes : Int) -> Result[String, ClientError] {
+  let raw = next_random_bytes(rng, n_bytes)?
+  Ok(crypto::bytes_to_hex(raw))
+}
+
+pub fn next_seal_entropy(rng : RandomSource) -> Result[SealEntropy, ClientError] {
+  let mlkem_rand = next_random_bytes(rng, p4::P4_KEY_BYTES)?
+  let x25519_secret = next_random_bytes(rng, p4::P4_KEY_BYTES)?
+  let nonce = next_random_bytes(rng, p4::P4_NONCE_BYTES)?
+  Ok(SealEntropy::{ mlkem_rand, x25519_secret, nonce })
+}
+
+pub fn zero_seal_entropy(e : SealEntropy) -> Unit {
+  // Zero only secret encapsulation randomness; `nonce` is public wire data
+  // retained by reference inside `HybridBox` and must remain intact.
+  p4::p4_zero_bytes(e.mlkem_rand)
+  p4::p4_zero_bytes(e.x25519_secret)
+}
+
+pub struct P4Client {
+  pub base_url : String
+  pub transport : HttpTransport
+  pub rng : RandomSource
+  pub bearer_token : Option[String]
+  pub timeout_ms : Int
+}
+
+pub fn new_p4_client(
+  base_url : String,
+  transport : HttpTransport,
+  rng : RandomSource,
+) -> Result[P4Client, ClientError] {
+  Ok(P4Client::{
+    base_url: normalize_origin(base_url)?,
+    transport,
+    rng,
+    bearer_token: None,
+    timeout_ms: P4_CLIENT_HTTP_TIMEOUT_MS,
+  })
+}
+
+pub fn with_bearer(client : P4Client, token : String) -> P4Client {
+  P4Client::{ ..client, bearer_token: Some(token) }
+}
+
+pub fn without_bearer(client : P4Client) -> P4Client {
+  P4Client::{ ..client, bearer_token: None }
+}
+
+pub fn with_timeout_ms(client : P4Client, timeout_ms : Int) -> P4Client {
+  P4Client::{ ..client, timeout_ms }
+}
+
+pub fn ascii_lower(s : String) -> String {
+  let b = s.to_bytes()
+  let out = Bytes::new(b.length())
+  for i in 0 ..< b.length() {
+    let c = b[i].to_int()
+    if c >= 65 && c <= 90 {
+      out[i] = (c + 32) as Byte
+    } else {
+      out[i] = b[i]
+    }
+  }
+  out.to_string()
+}
+
+pub fn is_loopback_host(host : String) -> Bool {
+  let h = ascii_lower(host)
+  h == "localhost" || h == "127.0.0.1" || h == "[::1]" || h == "::1"
+}
+
+fn has_control_or_space(s : String) -> Bool {
+  let b = s.to_bytes()
+  for i in 0 ..< b.length() {
+    let c = b[i].to_int()
+    if c <= 32 || c == 127 {
+      return true
+    }
+  }
+  false
+}
+
+fn parse_port_digits(s : String) -> Bool {
+  let b = s.to_bytes()
+  if b.length() == 0 || b.length() > 5 {
+    return false
+  }
+  let mut port = 0
+  for i in 0 ..< b.length() {
+    let c = b[i].to_int()
+    if c < 48 || c > 57 {
+      return false
+    }
+    port = port * 10 + (c - 48)
+  }
+  port >= 1 && port <= 65535
+}
+
+fn find_char(s : String, target : Int, start : Int) -> Int {
+  let b = s.to_bytes()
+  let mut i = start
+  while i < b.length() {
+    if b[i].to_int() == target {
+      return i
+    }
+    i = i + 1
+  }
+  -1
+}
+
+// Pure origin normalizer (works on both native and wasm32):
+// requires https:// except for loopback hosts (localhost, 127.0.0.1, [::1]),
+// rejects userinfo, query strings, fragments, control chars, and dot segments.
+pub fn normalize_origin(raw : String) -> Result[String, ClientError] {
+  if raw == "" || has_control_or_space(raw) {
+    return Err(.InvalidUrl("empty or whitespace"))
+  }
+  let lower = ascii_lower(raw)
+  let (is_http, scheme_len) = if lower.starts_with("https://") {
+    (false, 8)
+  } else if lower.starts_with("http://") {
+    (true, 7)
+  } else {
+    return Err(.InvalidUrl("scheme must be https or loopback http"))
+  }
+  if raw.contains("?") {
+    return Err(.InvalidUrl("query string not allowed"))
+  }
+  if raw.contains("#") {
+    return Err(.InvalidUrl("fragment not allowed"))
+  }
+  let rest = raw.slice(scheme_len, raw.length())
+  let slash = find_char(rest, 47, 0)
+  let (authority, path_part) = if slash < 0 {
+    (rest, "")
+  } else {
+    (rest.slice(0, slash), rest.slice(slash, rest.length()))
+  }
+  if authority == "" {
+    return Err(.InvalidUrl("missing host"))
+  }
+  if authority.contains("@") {
+    return Err(.InvalidUrl("userinfo not allowed"))
+  }
+  let host = if authority.starts_with("[") {
+    let close = find_char(authority, 93, 1)
+    if close < 0 {
+      return Err(.InvalidUrl("unclosed IPv6 literal"))
+    }
+    let h = authority.slice(0, close + 1)
+    if close + 1 < authority.length() {
+      let port_part = authority.slice(close + 1, authority.length())
+      if !port_part.starts_with(":") || !parse_port_digits(port_part.slice(1, port_part.length())) {
+        return Err(.InvalidUrl("invalid port"))
+      }
+    }
+    h
+  } else {
+    let colon = find_char(authority, 58, 0)
+    if colon < 0 {
+      authority
+    } else {
+      let port_str = authority.slice(colon + 1, authority.length())
+      if !parse_port_digits(port_str) {
+        return Err(.InvalidUrl("invalid port"))
+      }
+      authority.slice(0, colon)
+    }
+  }
+  if host == "" {
+    return Err(.InvalidUrl("missing host"))
+  }
+  if is_http && !is_loopback_host(host) {
+    return Err(.InvalidUrl("plain http allowed only on loopback"))
+  }
+  if path_part.contains("..") {
+    return Err(.InvalidUrl("path traversal not allowed"))
+  }
+  let mut trimmed = raw
+  while trimmed.ends_with("/") && trimmed.length() > scheme_len + authority.length() {
+    trimmed = trimmed.slice(0, trimmed.length() - 1)
+  }
+  if trimmed.ends_with("/") {
+    trimmed = trimmed.slice(0, trimmed.length() - 1)
+  }
+  Ok(trimmed)
+}
+
+pub fn header_get(headers : Array[HttpHeader], name : String) -> Option[String] {
+  let needle = ascii_lower(name)
+  for h in headers {
+    if ascii_lower(h.name) == needle {
+      return Some(h.value)
+    }
+  }
+  None
+}
+
+pub fn b64url_encode(data : Bytes) -> String {
+  base64::url_encode_no_pad(data)
+}
+
+pub fn b64url_decode(encoded : String) -> Result[Bytes, ClientError] {
+  match base64::url_decode_no_pad(encoded) {
+    Ok(bytes) => Ok(bytes)
+    Err(_) => Err(.InvalidFormat("invalid_base64url"))
+  }
+}
+
+pub fn ensure_safe_ident(value : String, label : String) -> Result[Unit, ClientError] {
+  if !p4::p4_is_safe_ident(value) {
+    return Err(.InvalidInput("invalid_" + label))
+  }
+  Ok(())
+}
+
+pub fn ensure_lower_hex(value : String, expected_len : Int, label : String) -> Result[Unit, ClientError] {
+  if !p4::p4_is_lower_hex(value, expected_len) {
+    return Err(.InvalidInput("invalid_" + label))
+  }
+  Ok(())
+}
+
+pub fn http_raw_request(
+  client : P4Client,
+  method : String,
+  path : String,
+  extra_headers : Array[HttpHeader],
+  body : Bytes,
+  include_bearer : Bool,
+) -> Result[HttpResponse, ClientError] {
+  let headers : Array[HttpHeader] = []
+  if include_bearer {
+    if client.bearer_token is Some(token) {
+      headers.push(HttpHeader::{ name: "Authorization", value: "Bearer " + token })
+    }
+  }
+  for h in extra_headers {
+    headers.push(h)
+  }
+  let req = HttpRequest::{
+    method,
+    url: client.base_url + path,
+    headers,
+    body,
+    timeout_ms: client.timeout_ms,
+  }
+  (client.transport.send)(req)
+}
+
+pub fn http_json_request(
+  client : P4Client,
+  method : String,
+  path : String,
+  extra_headers : Array[HttpHeader],
+  body_opt : Option[json::JsonValue],
+  include_bearer : Bool,
+) -> Result[HttpResponse, ClientError] {
+  let headers : Array[HttpHeader] = []
+  for h in extra_headers {
+    headers.push(h)
+  }
+  let body = match body_opt {
+    Some(value) => {
+      headers.push(HttpHeader::{ name: "Content-Type", value: "application/json" })
+      json::stringify(value).to_bytes()
+    }
+    None => Bytes::new(0)
+  }
+  http_raw_request(client, method, path, headers, body, include_bearer)
+}
+
+pub fn parse_error_code(body : Bytes) -> String {
+  match json::parse(body.to_string()) {
+    Ok(parsed) => match json::obj_get(parsed, "error") {
+      Some(v) => match json::as_str(v) {
+        Some(s) => s
+        None => ""
+      }
+      None => ""
+    }
+    Err(_) => ""
+  }
+}
+
+pub fn parse_error_sub(body : Bytes) -> String {
+  match json::parse(body.to_string()) {
+    Ok(parsed) => match json::obj_get(parsed, "sub") {
+      Some(v) => match json::as_str(v) {
+        Some(s) => s
+        None => ""
+      }
+      None => ""
+    }
+    Err(_) => ""
+  }
+}
+
+pub fn status_to_error(resp : HttpResponse) -> ClientError {
+  let code = parse_error_code(resp.body)
+  let raw = resp.body.to_string()
+  if resp.status == 401 {
+    return .Unauthorized(if code == "" { "unauthorized" } else { code })
+  }
+  if resp.status == 403 {
+    if code == "invalid_signature" {
+      return .InvalidSignature
+    }
+    return .Forbidden(if code == "" { "forbidden" } else { code })
+  }
+  if resp.status == 404 {
+    return .NotFound
+  }
+  if resp.status == 409 {
+    if code == "pinned_key_mismatch" {
+      return .PinnedKeyMismatch(parse_error_sub(resp.body))
+    }
+    if code == "rollback_detected" {
+      return .RollbackDetected
+    }
+    if code == "epoch_stale" {
+      return .StaleEpoch
+    }
+    if code == "already_decided" {
+      return .AlreadyDecided(raw)
+    }
+    return .VersionConflict(if code == "" { "conflict" } else { code })
+  }
+  if resp.status == 410 {
+    return .RequestExpired
+  }
+  if resp.status == 412 {
+    return .VersionConflict("precondition_failed")
+  }
+  if resp.status == 413 {
+    return .PayloadTooLarge
+  }
+  if resp.status == 428 {
+    return .PreconditionRequired
+  }
+  if resp.status == 429 {
+    return .RateLimited(if code == "" { "rate_limited" } else { code })
+  }
+  if resp.status == 504 {
+    return .OutcomeUnknown(if code == "" { "outcome_unknown" } else { code })
+  }
+  .HttpError(resp.status, code, raw)
+}
+
+pub fn parse_json_body(resp : HttpResponse) -> Result[json::JsonValue, ClientError] {
+  match json::parse(resp.body.to_string()) {
+    Ok(parsed) => Ok(parsed)
+    Err(_) => Err(.InvalidFormat("invalid_json"))
+  }
+}
