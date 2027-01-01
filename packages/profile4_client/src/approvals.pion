@@ -1,0 +1,541 @@
+import "droppass_profile4" as p4
+import "json"
+import "mlkem768"
+
+pub struct PendingApprovalSubmission {
+  pub request : p4::ApprovalRequestP4
+  pub eph_key : mlkem768::X25519MlKem768ClientKey
+  pub record : ApprovalRecordDto
+}
+
+pub fn zero_pending_approval(sub : PendingApprovalSubmission) -> Unit {
+  sub.eph_key.zeroize()
+}
+
+pub fn register_caller_remote(
+  client : P4Client,
+  vault_id : String,
+  caller_id : String,
+  disk_pk_hash : String,
+  caller_sign_pk : Bytes,
+  registered_by : String,
+  registrar_sign_sk : Bytes,
+) -> Result[(p4::CallerCredentialP4, String), ClientError] {
+  let cred = match p4::p4_sign_caller_registration(
+    vault_id, caller_id, disk_pk_hash, caller_sign_pk, registered_by, registrar_sign_sk,
+  ) {
+    Ok(c) => c
+    Err(e) => return Err(map_p4_error(e)),
+  }
+  let body : json::JsonValue = .JObj([
+    json::field("vault_id", .JStr(cred.vault_id)),
+    json::field("caller_id", .JStr(cred.caller_id)),
+    json::field("disk_pk_hash", .JStr(cred.disk_pk_hash)),
+    json::field("caller_sign_pk", .JStr(b64url_encode(cred.caller_sign_pk))),
+    json::field("registration_sig", .JStr(b64url_encode(cred.registration_sig))),
+  ])
+  let resp = http_json_request(client, "POST", "/v4/callers", [], Some(body), true)?
+  if resp.status != 201 && resp.status != 200 {
+    return Err(status_to_error(resp))
+  }
+  let reg = decode_caller_registration_result(parse_json_body(resp)?)?
+  if reg.caller_id != caller_id || reg.vault_id != vault_id {
+    return Err(.InvalidFormat("caller_registration_mismatch"))
+  }
+  Ok((cred, reg.caller_token))
+}
+
+pub fn fetch_caller_remote(
+  client : P4Client,
+  vault_id : String,
+  caller_id : String,
+) -> Result[CallerRecordDto, ClientError] {
+  ensure_lower_hex(vault_id, p4::P4_ID_HEX_LEN, "vault_id")?
+  ensure_safe_ident(caller_id, "caller_id")?
+  let resp = http_json_request(client, "GET", "/v4/vaults/" + vault_id + "/callers/" + caller_id, [], None, true)?
+  if resp.status != 200 {
+    return Err(status_to_error(resp))
+  }
+  decode_caller_record_dto(parse_json_body(resp)?)
+}
+
+pub fn revoke_caller_remote(
+  client : P4Client,
+  vault_id : String,
+  caller_id : String,
+) -> Result[Unit, ClientError] {
+  ensure_lower_hex(vault_id, p4::P4_ID_HEX_LEN, "vault_id")?
+  ensure_safe_ident(caller_id, "caller_id")?
+  let resp = http_json_request(client, "DELETE", "/v4/vaults/" + vault_id + "/callers/" + caller_id, [], None, true)?
+  if resp.status != 204 {
+    return Err(status_to_error(resp))
+  }
+  Ok(())
+}
+
+pub fn create_plugin_grant_remote(
+  client : P4Client,
+  grant_id : String,
+  vault_id : String,
+  plugin_id : String,
+  grant_scope : String,
+  granted_by : String,
+  author_sign_sk : Bytes,
+) -> Result[PluginGrantDto, ClientError] {
+  let grant = match p4::p4_sign_plugin_grant(grant_id, vault_id, plugin_id, grant_scope, granted_by, author_sign_sk) {
+    Ok(g) => g
+    Err(e) => return Err(map_p4_error(e)),
+  }
+  let body : json::JsonValue = .JObj([
+    json::field("grant_id", .JStr(grant.grant_id)),
+    json::field("plugin_id", .JStr(grant.plugin_id)),
+    json::field("scope", .JStr(grant.grant_scope)),
+    json::field("author_signature", .JStr(b64url_encode(grant.author_signature))),
+  ])
+  let resp = http_json_request(client, "POST", "/v4/vaults/" + vault_id + "/plugin-grants", [], Some(body), true)?
+  if resp.status != 201 && resp.status != 200 {
+    return Err(status_to_error(resp))
+  }
+  decode_plugin_grant_dto(parse_json_body(resp)?)
+}
+
+pub fn list_plugin_grants_remote(
+  client : P4Client,
+  vault_id : String,
+) -> Result[Array[PluginGrantDto], ClientError] {
+  ensure_lower_hex(vault_id, p4::P4_ID_HEX_LEN, "vault_id")?
+  let resp = http_json_request(client, "GET", "/v4/vaults/" + vault_id + "/plugin-grants", [], None, true)?
+  if resp.status != 200 {
+    return Err(status_to_error(resp))
+  }
+  let v = parse_json_body(resp)?
+  let arr = match json::obj_get(v, "grants") {
+    Some(x) => match json::as_arr(x) { Some(a) => a; None => return Err(.InvalidFormat("expected grants array")) }
+    None => return Err(.InvalidFormat("missing grants"))
+  }
+  let out : Array[PluginGrantDto] = []
+  for item in arr {
+    out.push(decode_plugin_grant_dto(item)?)
+  }
+  Ok(out)
+}
+
+pub fn read_plugin_grant_remote(
+  client : P4Client,
+  vault_id : String,
+  grant_id : String,
+) -> Result[PluginGrantDto, ClientError] {
+  ensure_lower_hex(vault_id, p4::P4_ID_HEX_LEN, "vault_id")?
+  ensure_safe_ident(grant_id, "grant_id")?
+  let resp = http_json_request(client, "GET", "/v4/vaults/" + vault_id + "/plugin-grants/" + grant_id, [], None, true)?
+  if resp.status != 200 {
+    return Err(status_to_error(resp))
+  }
+  decode_plugin_grant_dto(parse_json_body(resp)?)
+}
+
+pub fn revoke_plugin_grant_remote(
+  client : P4Client,
+  vault_id : String,
+  grant_id : String,
+) -> Result[Unit, ClientError] {
+  ensure_lower_hex(vault_id, p4::P4_ID_HEX_LEN, "vault_id")?
+  ensure_safe_ident(grant_id, "grant_id")?
+  let resp = http_json_request(client, "DELETE", "/v4/vaults/" + vault_id + "/plugin-grants/" + grant_id, [], None, true)?
+  if resp.status != 204 {
+    return Err(status_to_error(resp))
+  }
+  Ok(())
+}
+
+// Generates a fresh one-time in-memory X25519MLKEM768 key pair (`eph_is_memory_only = true`),
+// verifies it is distinct from `caller_disk_pk`, seals the prompt envelope to `approver_enc_pk`,
+// signs with `caller_sign_sk`, and submits `PUT /v4/approvals/:req_id`.
+pub fn submit_approval_remote(
+  client : P4Client,
+  caller_token : String,
+  req_id : String,
+  vault_id : String,
+  caller_id : String,
+  caller_disk_pk : Bytes,
+  caller_sign_sk : Bytes,
+  approver_enc_pk : Bytes,
+  source : p4::ApprovalSourceP4,
+  grant_kind : p4::GrantKindP4,
+  prompt_plaintext : Bytes,
+  created_at : UInt64,
+  ttl_secs : UInt64,
+) -> Result[PendingApprovalSubmission, ClientError] {
+  if caller_token == "" {
+    return Err(.InvalidInput("empty_caller_token"))
+  }
+  ensure_safe_ident(req_id, "req_id")?
+  let eph_mlkem_seed = next_random_bytes(client.rng, 64)?
+  let eph_x_seed = match next_random_bytes(client.rng, p4::P4_KEY_BYTES) {
+    Ok(b) => b
+    Err(e) => {
+      p4::p4_zero_bytes(eph_mlkem_seed)
+      return Err(e)
+    }
+  }
+  let eph_res = mlkem768::x25519_mlkem768_client_keygen(eph_mlkem_seed, eph_x_seed)
+  p4::p4_zero_bytes(eph_mlkem_seed)
+  p4::p4_zero_bytes(eph_x_seed)
+  let eph_key = match eph_res {
+    Ok(k) => k
+    Err(_) => return Err(.CryptoFailed),
+  }
+  let env_entropy = match next_seal_entropy(client.rng) {
+    Ok(e) => e
+    Err(e) => {
+      eph_key.zeroize()
+      return Err(e)
+    }
+  }
+  let req_env_res = p4::p4_seal_approval_request_envelope(
+    req_id, vault_id, caller_id, approver_enc_pk, prompt_plaintext,
+    env_entropy.mlkem_rand, env_entropy.x25519_secret, env_entropy.nonce,
+  )
+  zero_seal_entropy(env_entropy)
+  let req_env = match req_env_res {
+    Ok(b) => b
+    Err(e) => {
+      eph_key.zeroize()
+      return Err(map_p4_error(e))
+    }
+  }
+  let unsigned = p4::ApprovalRequestP4::{
+    req_id,
+    vault_id,
+    caller_id,
+    source,
+    grant_kind,
+    request_envelope: req_env,
+    created_at,
+    ttl_secs,
+    req_eph_pk: eph_key.share,
+    eph_is_memory_only: true,
+    caller_signature: Bytes::new(0),
+  }
+  let signed = match p4::p4_sign_approval_request(unsigned, caller_sign_sk) {
+    Ok(r) => r
+    Err(e) => {
+      eph_key.zeroize()
+      return Err(map_p4_error(e))
+    }
+  }
+  match p4::p4_validate_ephemeral_not_disk_key(signed, caller_disk_pk) {
+    Ok(()) => ()
+    Err(e) => {
+      eph_key.zeroize()
+      return Err(map_p4_error(e))
+    }
+  }
+  let body : json::JsonValue = .JObj([
+    json::field("vault_id", .JStr(signed.vault_id)),
+    json::field("caller_id", .JStr(signed.caller_id)),
+    json::field("source", .JStr(p4::approval_source_text(signed.source))),
+    json::field("grant_kind", .JStr(format_grant_kind_text(signed.grant_kind))),
+    json::field("request_envelope", .JStr(b64url_encode(signed.request_envelope))),
+    json::field("created_at", .JInt(signed.created_at as Int64)),
+    json::field("ttl_secs", .JInt(signed.ttl_secs as Int64)),
+    json::field("req_eph_pk", .JStr(b64url_encode(signed.req_eph_pk))),
+    json::field("eph_is_memory_only", .JBool(true)),
+    json::field("caller_signature", .JStr(b64url_encode(signed.caller_signature))),
+  ])
+  let headers = [HttpHeader::{ name: "X-Caller-Token", value: caller_token }]
+  let resp = match http_json_request(client, "PUT", "/v4/approvals/" + req_id, headers, Some(body), false) {
+    Ok(r) => r
+    Err(e) => {
+      eph_key.zeroize()
+      return Err(e)
+    }
+  }
+  if resp.status != 201 && resp.status != 200 {
+    eph_key.zeroize()
+    return Err(status_to_error(resp))
+  }
+  let record = match parse_json_body(resp) {
+    Ok(v) => match decode_approval_record_dto(v) {
+      Ok(dto) => dto
+      Err(e) => {
+        eph_key.zeroize()
+        return Err(e)
+      }
+    }
+    Err(e) => {
+      eph_key.zeroize()
+      return Err(e)
+    }
+  }
+  if record.req_id != req_id ||
+     record.vault_id != vault_id ||
+     record.caller_id != caller_id ||
+     !p4::p4_ct_eq(record.req_eph_pk, eph_key.share) {
+    eph_key.zeroize()
+    return Err(.InvalidSignature)
+  }
+  Ok(PendingApprovalSubmission::{ request: signed, eph_key, record })
+}
+
+pub fn list_pending_approvals_remote(
+  client : P4Client,
+  vault_id : String,
+) -> Result[Array[ApprovalRecordDto], ClientError] {
+  ensure_lower_hex(vault_id, p4::P4_ID_HEX_LEN, "vault_id")?
+  let resp = http_json_request(client, "GET", "/v4/vaults/" + vault_id + "/approvals", [], None, true)?
+  if resp.status != 200 {
+    return Err(status_to_error(resp))
+  }
+  let v = parse_json_body(resp)?
+  let arr = match json::obj_get(v, "approvals") {
+    Some(x) => match json::as_arr(x) { Some(a) => a; None => return Err(.InvalidFormat("expected approvals array")) }
+    None => return Err(.InvalidFormat("missing approvals"))
+  }
+  let out : Array[ApprovalRecordDto] = []
+  for item in arr {
+    out.push(decode_approval_record_dto(item)?)
+  }
+  Ok(out)
+}
+
+pub fn fetch_approval_remote(
+  client : P4Client,
+  req_id : String,
+  caller_token : Option[String],
+) -> Result[ApprovalRecordDto, ClientError] {
+  ensure_safe_ident(req_id, "req_id")?
+  let headers : Array[HttpHeader] = []
+  let include_bearer = match caller_token {
+    Some(tok) if tok != "" => {
+      headers.push(HttpHeader::{ name: "X-Caller-Token", value: tok })
+      false
+    }
+    _ => true
+  }
+  let resp = http_json_request(client, "GET", "/v4/approvals/" + req_id, headers, None, include_bearer)?
+  if resp.status != 200 {
+    return Err(status_to_error(resp))
+  }
+  decode_approval_record_dto(parse_json_body(resp)?)
+}
+
+fn upload_approval_blob(
+  client : P4Client,
+  req_id : String,
+  blob_ref : String,
+  stored_blob : Bytes,
+) -> Result[String, ClientError] {
+  let sha = p4::p4_sha256_hex(stored_blob)
+  let headers = [
+    HttpHeader::{ name: "Content-Type", value: "application/octet-stream" },
+    HttpHeader::{ name: "X-Blob-Sha256", value: sha },
+  ]
+  let resp = http_raw_request(client, "PUT", "/v4/approvals/" + req_id + "/blob/" + blob_ref, headers, stored_blob, true)?
+  if resp.status != 201 && resp.status != 200 {
+    return Err(status_to_error(resp))
+  }
+  Ok(sha)
+}
+
+fn download_approval_blob(
+  client : P4Client,
+  req_id : String,
+  blob_ref : String,
+  caller_token : Option[String],
+) -> Result[Bytes, ClientError] {
+  ensure_safe_ident(req_id, "req_id")?
+  ensure_safe_ident(blob_ref, "blob_ref")?
+  let headers : Array[HttpHeader] = []
+  let include_bearer = match caller_token {
+    Some(tok) if tok != "" => {
+      headers.push(HttpHeader::{ name: "X-Caller-Token", value: tok })
+      false
+    }
+    _ => true
+  }
+  let resp = http_raw_request(client, "GET", "/v4/approvals/" + req_id + "/blob/" + blob_ref, headers, Bytes::new(0), include_bearer)?
+  if resp.status != 200 {
+    return Err(status_to_error(resp))
+  }
+  Ok(resp.body)
+}
+
+fn parse_already_decided_terminal(body : Bytes) -> Result[ApprovalRecordDto, ClientError] {
+  let v = match json::parse(body.to_string()) {
+    Ok(parsed) => parsed
+    Err(_) => return Err(.InvalidFormat("invalid_already_decided_json")),
+  }
+  match json::obj_get(v, "terminal") {
+    Some(t) => decode_approval_record_dto(t)
+    None => Err(.InvalidFormat("missing_terminal_approval")),
+  }
+}
+
+// Seals and submits a decision via `p4_seal_approval_response`.
+// When `payload_plain` exceeds `P4_APPROVAL_INLINE_MAX_BYTES` (32 KiB), automatically
+// encrypts & uploads an approval blob before submitting `PUT /v4/approvals/:req_id/decision`.
+// Returns `.Resolved(dto)` on HTTP 200, or `.AlreadyDecided(terminal)` on HTTP 409 `already_decided`.
+pub fn decide_approval_remote(
+  client : P4Client,
+  approval : ApprovalRecordDto,
+  caller_cred : p4::CallerCredentialP4,
+  head : VaultHeadDto,
+  manifest : p4::VaultManifest,
+  pins : Array[p4::PinnedMemberKey],
+  decision : p4::ApprovalDecisionP4,
+  decided_by : String,
+  approver_sign_sk : Bytes,
+  now_unix : UInt64,
+  revoked_callers : Array[String],
+  revoked_grants : Array[String],
+  plugin_grant_opt : Option[p4::PluginGrantP4],
+  payload_plain : Bytes,
+) -> Result[ApprovalDecisionOutcome, ClientError] {
+  let req_p4 = approval_dto_to_request(approval)?
+  let head_p4 = vault_head_summary(head, "")
+  let needs_blob = decision == .Approved && payload_plain.length() > p4::P4_APPROVAL_INLINE_MAX_BYTES
+  let (blob_ref_opt, blob_key_opt, blob_nonce_opt) = if needs_blob {
+    let bref = next_random_hex(client.rng, P4_APPROVAL_BLOB_REF_RANDOM_BYTES)?
+    let bkey = next_random_bytes(client.rng, p4::P4_KEY_BYTES)?
+    let bnonce = match next_random_bytes(client.rng, p4::P4_NONCE_BYTES) {
+      Ok(n) => n
+      Err(e) => {
+        p4::p4_zero_bytes(bkey)
+        return Err(e)
+      }
+    }
+    (Some(bref), Some(bkey), Some(bnonce))
+  } else {
+    (None, None, None)
+  }
+  let resp_entropy = match next_seal_entropy(client.rng) {
+    Ok(e) => e
+    Err(e) => {
+      if blob_key_opt is Some(k) { p4::p4_zero_bytes(k) }
+      if blob_nonce_opt is Some(n) { p4::p4_zero_bytes(n) }
+      return Err(e)
+    }
+  }
+  let seal_res = p4::p4_seal_approval_response(
+    req_p4, caller_cred, head_p4, manifest, pins, decision, decided_by, approver_sign_sk,
+    now_unix, revoked_callers, revoked_grants, plugin_grant_opt, payload_plain,
+    blob_ref_opt, blob_key_opt, blob_nonce_opt,
+    resp_entropy.mlkem_rand, resp_entropy.x25519_secret, resp_entropy.nonce,
+  )
+  zero_seal_entropy(resp_entropy)
+  if blob_key_opt is Some(k) { p4::p4_zero_bytes(k) }
+  if blob_nonce_opt is Some(n) { p4::p4_zero_bytes(n) }
+  let (resp_env, maybe_blob) = match seal_res {
+    Ok(pair) => pair
+    Err(e) => return Err(map_p4_error(e)),
+  }
+  let mut uploaded_sha : Option[String] = None
+  if maybe_blob is Some(stored_blob) {
+    match blob_ref_opt {
+      Some(bref) => {
+        match upload_approval_blob(client, approval.req_id, bref, stored_blob) {
+          Ok(sha) => uploaded_sha = Some(sha)
+          Err(.VersionConflict("request_not_pending")) => {
+            let latest = fetch_approval_remote(client, approval.req_id, None)?
+            if latest.status == "resolved" {
+              return Ok(.AlreadyDecided(latest))
+            }
+            return Err(.VersionConflict("request_not_pending"))
+          }
+          Err(e) => return Err(e),
+        }
+      }
+      None => return Err(.CryptoFailed),
+    }
+  }
+  let resp_env_bytes = match p4::p4_cbor_encode(p4::hybrid_box_value(resp_env.boxed)) {
+    Ok(b) => b
+    Err(e) => return Err(map_p4_error(e)),
+  }
+  let fields : Array[json::JsonField] = [
+    json::field("decision", .JStr(p4::approval_decision_text(resp_env.decision))),
+    json::field("response_envelope", .JStr(b64url_encode(resp_env_bytes))),
+    json::field("approver_signature", .JStr(b64url_encode(resp_env.approver_signature))),
+  ]
+  if blob_ref_opt is Some(bref) && uploaded_sha is Some(sha) {
+    fields.push(json::field("blob_ref", .JStr(bref)))
+    fields.push(json::field("blob_sha256", .JStr(sha)))
+  }
+  let resp = http_json_request(
+    client, "PUT", "/v4/approvals/" + approval.req_id + "/decision", [], Some(.JObj(fields)), true,
+  )?
+  if resp.status == 200 {
+    return Ok(.Resolved(decode_approval_record_dto(parse_json_body(resp)?)?))
+  }
+  if resp.status == 409 && parse_error_code(resp.body) == "already_decided" {
+    return Ok(.AlreadyDecided(parse_already_decided_terminal(resp.body)?))
+  }
+  Err(status_to_error(resp))
+}
+
+// Convenience wrapper that folds inactive caller records and revoked standing plugin
+// grants directly into the revocation lists before delegating to `decide_approval_remote`.
+pub fn decide_approval_checked_remote(
+  client : P4Client,
+  approval : ApprovalRecordDto,
+  caller_record : CallerRecordDto,
+  head : VaultHeadDto,
+  manifest : p4::VaultManifest,
+  pins : Array[p4::PinnedMemberKey],
+  decision : p4::ApprovalDecisionP4,
+  decided_by : String,
+  approver_sign_sk : Bytes,
+  now_unix : UInt64,
+  revoked_callers : Array[String],
+  revoked_grants : Array[String],
+  plugin_grant_opt : Option[PluginGrantDto],
+  payload_plain : Bytes,
+) -> Result[ApprovalDecisionOutcome, ClientError] {
+  if caller_record.vault_id != approval.vault_id || caller_record.caller_id != approval.caller_id {
+    return Err(.InvalidFormat("caller_record_mismatch"))
+  }
+  let next_rev_callers = revoked_callers.copy()
+  if !caller_record.active {
+    next_rev_callers.push(caller_record.caller_id)
+  }
+  let next_rev_grants = revoked_grants.copy()
+  let grant_p4_opt = match plugin_grant_opt {
+    Some(g) => {
+      if g.revoked {
+        next_rev_grants.push(g.grant_id)
+      }
+      Some(plugin_grant_dto_to_p4(g))
+    }
+    None => None
+  }
+  decide_approval_remote(
+    client, approval, caller_dto_to_p4(caller_record), head, manifest, pins,
+    decision, decided_by, approver_sign_sk, now_unix,
+    next_rev_callers, next_rev_grants, grant_p4_opt, payload_plain,
+  )
+}
+
+pub fn open_approval_response_remote(
+  client : P4Client,
+  submission : PendingApprovalSubmission,
+  approver_sign_pk : Bytes,
+  resolved : ApprovalRecordDto,
+  caller_token : Option[String],
+) -> Result[(p4::ApprovalDecisionP4, String, Bytes), ClientError] {
+  if resolved.status != "resolved" {
+    return Err(.InvalidInput("approval_not_resolved"))
+  }
+  if resolved.req_id != submission.request.req_id || resolved.vault_id != submission.request.vault_id {
+    return Err(.InvalidFormat("approval_response_mismatch"))
+  }
+  let env = approval_dto_to_response_envelope(resolved)?
+  let staged_blob = match resolved.blob_ref {
+    Some(bref) if bref != "" => Some(download_approval_blob(client, resolved.req_id, bref, caller_token)?)
+    _ => None
+  }
+  match p4::p4_open_approval_response(submission.request, approver_sign_pk, submission.eph_key, env, staged_blob) {
+    Ok(v) => Ok(v)
+    Err(e) => Err(map_p4_error(e)),
+  }
+}

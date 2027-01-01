@@ -1,0 +1,461 @@
+import "droppass_profile4" as p4
+import "json"
+import "mlkem768"
+import "os"
+import "thread"
+
+let E2E_SSE_POLL_INTERVAL_MS : Int = 250
+let E2E_SSE_POLL_MAX_ATTEMPTS : Int = 80
+let E2E_BLOB_64K_BYTES : Int = 65536
+let E2E_BLOB_768K_BYTES : Int = 786432
+
+fn e2e_env(world : World, key : String) -> Option[String] {
+  for pair in os::environ(world) {
+    if pair.0 == key && pair.1 != "" {
+      return Some(pair.1)
+    }
+  }
+  None
+}
+
+fn e2e_req_env(world : World, key : String) -> String {
+  match e2e_env(world, key) {
+    Some(v) => v
+    None => panic("missing E2E env var: " + key)
+  }
+}
+
+fn e2e_pattern(len : Int, seed : Int) -> Bytes {
+  let out = Bytes::new(len)
+  for i in 0 ..< len {
+    out[i] = ((seed * 41 + i * 23 + 13) & 255) as Byte
+  }
+  out
+}
+
+fn e2e_emit_sse_event(client : P4Client, control_url : String, event_type : String, org_id : String, sub : String, status : String) -> Unit {
+  let payload : json::JsonValue = .JObj([
+    json::field("event_type", .JStr(event_type)),
+    json::field("org_id", .JStr(org_id)),
+    json::field("sub", .JStr(sub)),
+    json::field("status", .JStr(status)),
+  ])
+  let req = HttpRequest::{
+    method: "POST",
+    url: control_url + "/emit",
+    headers: [HttpHeader::{ name: "Content-Type", value: "application/json" }],
+    body: json::stringify(payload).to_bytes(),
+    timeout_ms: P4_CLIENT_HTTP_TIMEOUT_MS,
+  }
+  let resp = match (client.transport.send)(req) {
+    Ok(r) => r
+    Err(e) => panic("emit sse failed: " + client_error_message(e))
+  }
+  if resp.status != 200 && resp.status != 202 && resp.status != 204 {
+    panic("emit sse HTTP " + resp.status.to_string() + ": " + resp.body.to_string())
+  }
+}
+
+fn e2e_make_hybrid(seed : Int) -> mlkem768::X25519MlKem768ClientKey {
+  match mlkem768::x25519_mlkem768_client_keygen(e2e_pattern(64, seed), e2e_pattern(32, seed + 1)) {
+    Ok(k) => k
+    Err(_) => panic("e2e hybrid keygen failed")
+  }
+}
+
+fn e2e_contains_str(arr : Array[String], needle : String) -> Bool {
+  for s in arr {
+    if s == needle { return true }
+  }
+  false
+}
+
+fn e2e_find_latest_record(recs : Array[DecodedRecord], item_id : String, field_key : String) -> Option[DecodedRecord] {
+  let mut best : Option[DecodedRecord] = None
+  for r in recs {
+    if r.item_id == item_id && r.field_key == field_key {
+      match best {
+        None => best = Some(r)
+        Some(prev) if r.ver >= prev.ver => best = Some(r)
+        _ => ()
+      }
+    }
+  }
+  best
+}
+
+fn e2e_expect_ok[T](res : Result[T, ClientError], label : String) -> T {
+  match res {
+    Ok(v) => v
+    Err(e) => panic(label + " failed: " + client_error_message(e))
+  }
+}
+
+fn e2e_expect_some[T](opt : Option[T], label : String) -> T {
+  match opt {
+    Some(v) => v
+    None => panic("missing: " + label)
+  }
+}
+
+test "real Gleam /v4/ server end-to-end protocol suite" (world : World) {
+  let base_url = match e2e_env(world, "DROPPASS_V4_E2E_URL") {
+    Some(u) => u
+    None => return
+  }
+  let control_url = e2e_req_env(world, "DROPPASS_V4_E2E_CONTROL_URL")
+  let jwt_alice_1 = e2e_req_env(world, "DROPPASS_V4_E2E_JWT_ALICE_1")
+  let jwt_alice_2 = e2e_req_env(world, "DROPPASS_V4_E2E_JWT_ALICE_2")
+  let jwt_alice_tmp = e2e_req_env(world, "DROPPASS_V4_E2E_JWT_ALICE_TMP")
+  let jwt_bob_1 = e2e_req_env(world, "DROPPASS_V4_E2E_JWT_BOB_1")
+  let now_unix = match parse_u64_decimal(e2e_req_env(world, "DROPPASS_V4_E2E_NOW")) {
+    Ok(n) => n
+    Err(e) => panic("bad E2E now: " + client_error_message(e))
+  }
+  let org_id = "org_e2e_01"
+  let alice_sub = "usr_alice_e2e"
+  let bob_sub = "usr_bob_e2e"
+
+  let base_client = e2e_expect_ok(new_native_client(world, base_url), "new_native_client")
+
+  // Emit org enrollment events via the real SSE dialer path before org operations.
+  e2e_emit_sse_event(base_client, control_url, "member.enrolled", org_id, alice_sub, "active")
+  e2e_emit_sse_event(base_client, control_url, "member.enrolled", org_id, bob_sub, "active")
+
+  // --- Flow 1: AFK ID exchange, session list/revoke, AccountKeyset lifecycle ---
+  let (sess_a1, alice_c1) = e2e_expect_ok(exchange_afk_token(base_client, jwt_alice_1, "dev_a1"), "exchange alice_1")
+  let (_, alice_c2) = e2e_expect_ok(exchange_afk_token(base_client, jwt_alice_2, "dev_a2"), "exchange alice_2")
+  let (_, alice_ctmp) = e2e_expect_ok(exchange_afk_token(base_client, jwt_alice_tmp, "dev_tmp"), "exchange alice_tmp")
+  let sessions_before = e2e_expect_ok(list_sessions(alice_c1), "list_sessions before")
+  debug_assert(sessions_before.length() >= 3, "expected at least 3 active sessions")
+  let mut tmp_hash = ""
+  for s in sessions_before {
+    if s.device_id == "dev_tmp" { tmp_hash = s.token_hash }
+  }
+  debug_assert(tmp_hash != "", "found dev_tmp session hash")
+  debug_assert(e2e_expect_ok(revoke_session(alice_c1, tmp_hash), "revoke tmp session"), "tmp session revoked")
+  let revoked_list = list_sessions(alice_ctmp)
+  debug_assert(revoked_list is Err(.Unauthorized(_)), "revoked session rejected with 401")
+  debug_assert(sess_a1.sub == alice_sub, "alice sub matched")
+
+  let alice_root1 = e2e_pattern(32, 11)
+  let alice_root2 = e2e_pattern(32, 12)
+  let alice_ent = e2e_pattern(32, 13)
+  let (alice_rec_pub, alice_rec_priv) = match p4::p4_derive_monoid_recovery_hybrid(alice_ent) {
+    Ok(v) => v; Err(_) => panic("alice rec hybrid")
+  }
+  let (alice_rec_pk, alice_rec_sk) = match p4::p4_derive_recovery_sign_key(alice_ent) {
+    Ok(v) => v; Err(_) => panic("alice rec sign")
+  }
+  let dev_a1 = e2e_make_hybrid(21)
+  let dev_a2 = e2e_make_hybrid(22)
+  let dev_unknown = e2e_make_hybrid(23)
+  let tgt_a1 = p4::DeviceTarget::{ device_id: "dev_a1", device_enc_pk: dev_a1.share }
+  let tgt_a2 = p4::DeviceTarget::{ device_id: "dev_a2", device_enc_pk: dev_a2.share }
+  let tgt_unknown = p4::DeviceTarget::{ device_id: "dev_unknown", device_enc_pk: dev_unknown.share }
+
+  let (ks1, _) = e2e_expect_ok(create_account_keyset_remote(
+    alice_c1, alice_sub, alice_root1, alice_rec_pub, alice_rec_pk, alice_rec_sk, [tgt_a1], "dev_a1",
+  ), "create keyset v1")
+  debug_assert(ks1.key_version == 1UL, "keyset v1")
+
+  let (ks2, _, unlocked_root) = e2e_expect_ok(enroll_device_with_recovery(
+    alice_c2, alice_sub, alice_rec_priv, alice_rec_pk, None, tgt_a2, [tgt_a1],
+  ), "enroll dev_a2 via recovery")
+  debug_assert(ks2.key_version == 2UL && unlocked_root == alice_root1, "dev_a2 enrolled & root unlocked")
+  let verified_chain = e2e_expect_ok(fetch_and_verify_keyset_chain(alice_c2, alice_sub, 1UL, 2UL, None), "verify keyset chain")
+  debug_assert(verified_chain.key_version == 2UL, "chain verified up to v2")
+
+  let bad_rot = rotate_root_for_lost_device_remote(
+    alice_c2, alice_sub, ["dev_a1"], alice_root2, alice_rec_sk, alice_rec_pub, alice_rec_pk, None,
+    [tgt_a2, tgt_unknown], "dev_a2",
+  )
+  debug_assert(bad_rot is Err(.PinnedKeyMismatch(_)), "unknown device rejected in rotation")
+
+  let (ks3, _) = e2e_expect_ok(rotate_root_for_lost_device_remote(
+    alice_c2, alice_sub, ["dev_a1"], alice_root2, alice_rec_sk, alice_rec_pub, alice_rec_pk, None,
+    [tgt_a2], "dev_a2",
+  ), "rotate root lost device")
+  debug_assert(ks3.key_version == 3UL, "keyset rotated to v3")
+  debug_assert(e2e_expect_ok(fetch_keyset_version(alice_c2, alice_sub, 1UL), "fetch keyset v1").key_version == 1UL, "v1 kept")
+  debug_assert(e2e_expect_ok(fetch_keyset_version(alice_c2, alice_sub, 2UL), "fetch keyset v2").key_version == 2UL, "v2 kept")
+
+  // Wait briefly for SSE member.enrolled delivery before creating org vault.
+  let alice_keys = match p4::p4_derive_user_keys_from_root(alice_root2) { Ok(k) => k; Err(_) => panic("derive alice2") }
+  let bob_root = e2e_pattern(32, 31)
+  let bob_keys = match p4::p4_derive_user_keys_from_root(bob_root) { Ok(k) => k; Err(_) => panic("derive bob") }
+  let bob_ent = e2e_pattern(32, 32)
+  let (bob_rec_pk, _) = match p4::p4_derive_recovery_sign_key(bob_ent) { Ok(v) => v; Err(_) => panic("bob rec sign") }
+
+  let (_, bob_c1) = e2e_expect_ok(exchange_afk_token(base_client, jwt_bob_1, "dev_b1"), "exchange bob_1")
+  let ek1 = e2e_pattern(32, 41)
+  let ek2 = e2e_pattern(32, 42)
+  let ek3 = e2e_pattern(32, 43)
+
+  // Retry org vault create briefly while the SSE dialer applies member.enrolled.
+  let mut created_opt : Option[(VaultHeadDto, p4::VaultManifest, String, VaultSyncState)] = None
+  let mut tries = 0
+  while created_opt.is_none() && tries < E2E_SSE_POLL_MAX_ATTEMPTS {
+    match create_vault_remote(
+      alice_c1, Some(org_id), alice_sub, alice_keys.user_enc_key.share,
+      alice_keys.user_sign_pk, alice_keys.user_sign_sk, alice_rec_pk, ek1, Some(3UL),
+    ) {
+      Ok(pair) => created_opt = Some(pair)
+      Err(.Forbidden(_)) => {
+        let _ = os::signal_wait(world, E2E_SSE_POLL_INTERVAL_MS)
+        tries = tries + 1
+      }
+      Err(e) => panic("create org vault failed: " + client_error_message(e))
+    }
+  }
+  let (head0, _, _, state0) = match created_opt {
+    Some(v) => v
+    None => panic("timed out waiting for SSE member.enrolled on org vault create")
+  }
+  let vid = head0.vault_id
+
+  // --- Flow 2: Multi-field + 64 KiB blob offload + peer sync + 409 retry + tombstone ---
+  let state1 = e2e_expect_ok(write_field(
+    alice_c1, vid, state0, alice_sub, alice_keys.user_enc_key, alice_keys.user_sign_sk,
+    "item_login", "password", "super-secret-p4".to_bytes(),
+  ), "write password").state
+  let big_64k = e2e_pattern(E2E_BLOB_64K_BYTES, 55)
+  let state2 = e2e_expect_ok(write_attachment_or_inline(
+    alice_c1, vid, state1, alice_sub, alice_keys.user_enc_key, alice_keys.user_sign_sk,
+    "item_login", "attachment", big_64k,
+  ), "write 64 KiB attachment").state
+
+  // Device 2 syncs from scratch and verifies inline + 64 KiB blob + watermark round-trip.
+  let a2_sync = e2e_expect_ok(sync_vault(alice_c2, vid, new_vault_sync_state(vid), alice_sub, alice_keys.user_enc_key), "alice dev2 sync")
+  debug_assert(a2_sync.records.length() == 2, "dev2 saw 2 records")
+  let att_rec = e2e_expect_some(e2e_find_latest_record(a2_sync.records, "item_login", "attachment"), "attachment record")
+  debug_assert(att_rec.kind == .BlobRef && att_rec.payload == big_64k, "64 KiB blob round-trip verified")
+  let wm_saved = e2e_expect_ok(encode_watermark_state(a2_sync.state), "encode watermark")
+  let wm_restored = e2e_expect_ok(decode_watermark_state(wm_saved), "decode watermark")
+  debug_assert(wm_restored.watermark.max_seq == 2UL, "watermark restored")
+
+  // Trigger real server 409 conflict: dev1 advances seq using state2 while dev2 writes from stale state1.
+  let state3 = e2e_expect_ok(write_field(
+    alice_c1, vid, state2, alice_sub, alice_keys.user_enc_key, alice_keys.user_sign_sk,
+    "item_login", "username", "alice@example.com".to_bytes(),
+  ), "dev1 advance username").state
+  let out4_from_stale = e2e_expect_ok(write_field(
+    alice_c2, vid, state1, alice_sub, alice_keys.user_enc_key, alice_keys.user_sign_sk,
+    "item_login", "notes", "conflict-retry-ok".to_bytes(),
+  ), "dev2 write from stale state with 409 retry")
+  let state4_from_stale = out4_from_stale.state
+  debug_assert(state4_from_stale.watermark.max_seq == 4UL, "conflict retry landed at seq 4")
+  debug_assert(e2e_find_latest_record(out4_from_stale.records, "item_login", "username") is Some(_), "CommitOutcome preserved concurrent remote username record")
+
+  let state5 = e2e_expect_ok(delete_field_tombstone(
+    alice_c1, vid, state3, alice_sub, alice_keys.user_enc_key, alice_keys.user_sign_sk,
+    "item_login", "password",
+  ), "delete password tombstone").state
+  let check_tomb = e2e_expect_ok(sync_vault(alice_c2, vid, state4_from_stale, alice_sub, alice_keys.user_enc_key), "sync tombstone")
+  let pw_rec = e2e_expect_some(e2e_find_latest_record(check_tomb.records, "item_login", "password"), "password tombstone record")
+  debug_assert(pw_rec.kind == .Tombstone, "tombstone observed by peer")
+
+  // --- Flow 3: AutoJoin Bob + PinnedKeyMismatch + SSE member.removed + Rekey + Pruning ---
+  let join_res = e2e_expect_ok(auto_join_org_member_remote(
+    alice_c1, check_tomb.head, check_tomb.manifest, check_tomb.state.pins,
+    alice_sub, alice_keys.user_sign_sk, ek1, [],
+    bob_sub, .Member, bob_keys.user_enc_key.share, bob_keys.user_sign_pk, bob_rec_pk,
+    Some(1UL), None, None,
+  ), "auto_join bob")
+
+  let bob_sync = e2e_expect_ok(sync_vault(bob_c1, vid, new_vault_sync_state(vid), bob_sub, bob_keys.user_enc_key), "bob initial sync")
+  let bob_att = e2e_expect_some(e2e_find_latest_record(bob_sync.records, "item_login", "attachment"), "bob attachment record")
+  debug_assert(bob_att.payload == big_64k, "bob read 64 KiB attachment")
+
+  // Negative test: substituted key for pinned Bob must fail with PinnedKeyMismatch.
+  let evil_keys = match p4::p4_derive_user_keys_from_root(e2e_pattern(32, 99)) { Ok(k) => k; Err(_) => panic("evil") }
+  let pin_mismatch = auto_join_org_member_remote(
+    alice_c1, join_res.head, join_res.manifest, join_res.next_pins,
+    alice_sub, alice_keys.user_sign_sk, ek1, [],
+    bob_sub, .Member, evil_keys.user_enc_key.share, evil_keys.user_sign_pk, bob_rec_pk,
+    Some(1UL), None, None,
+  )
+  debug_assert(pin_mismatch is Err(.PinnedKeyMismatch(_)), "PinnedKeyMismatch blocked key substitution")
+
+  // Emit live member.removed for Bob and wait until server flags pending_removals.
+  e2e_emit_sse_event(base_client, control_url, "member.removed", org_id, bob_sub, "removed")
+  let mut rem_head_opt : Option[VaultHeadDto] = None
+  tries = 0
+  while rem_head_opt.is_none() && tries < E2E_SSE_POLL_MAX_ATTEMPTS {
+    let (h, _) = e2e_expect_ok(fetch_head(alice_c1, vid), "poll head for pending_removals")
+    if e2e_contains_str(h.pending_removals, bob_sub) {
+      rem_head_opt = Some(h)
+    } else {
+      let _ = os::signal_wait(world, E2E_SSE_POLL_INTERVAL_MS)
+      tries = tries + 1
+    }
+  }
+  let flagged_head = match rem_head_opt {
+    Some(h) => h
+    None => panic("timed out waiting for SSE member.removed pending_removals")
+  }
+  let a1_pre_rem = e2e_expect_ok(sync_vault(alice_c1, vid, state5, alice_sub, alice_keys.user_enc_key), "alice sync pre-removal")
+  let rem_res = e2e_expect_ok(remove_member_and_rekey_remote(
+    alice_c1, flagged_head, a1_pre_rem.manifest, a1_pre_rem.state.pins,
+    alice_sub, alice_keys.user_sign_sk, [bob_sub], None, ek2, None, None,
+  ), "remove bob and rekey")
+  debug_assert(rem_res.head.epoch == 2UL, "epoch bumped to 2 after removal")
+  debug_assert(fetch_head(bob_c1, vid) is Err(.Forbidden(_)), "removed bob blocked with 403")
+
+  // Rewrite all fields from epoch 1 at epoch 2 so server epoch_live_counts[1] reaches 0,
+  // verify scan_min_live_epoch == 2, then Owner rotates keys advancing min_retained_epoch to 2.
+  let a1_post_rem = e2e_expect_ok(sync_vault(alice_c1, vid, a1_pre_rem.state, alice_sub, alice_keys.user_enc_key), "alice sync post-removal")
+  let s_rw = e2e_expect_ok(commit_records_with_retry(
+    alice_c1, vid, a1_post_rem.state, alice_sub, alice_keys.user_enc_key, alice_keys.user_sign_sk,
+    fn(_h, _v, _r) {
+      [
+        FieldMutation::{ item_id: "item_login", field_key: "password", intent: .Tombstone },
+        FieldMutation::{ item_id: "item_login", field_key: "attachment", intent: .AutoBlob(big_64k) },
+        FieldMutation::{ item_id: "item_login", field_key: "username", intent: .Inline("alice@example.com".to_bytes()) },
+        FieldMutation::{ item_id: "item_login", field_key: "notes", intent: .Inline("conflict-retry-ok".to_bytes()) },
+      ]
+    },
+  ), "rewrite all fields at epoch 2").state
+  let full_sync = e2e_expect_ok(sync_vault(alice_c2, vid, new_vault_sync_state(vid), alice_sub, alice_keys.user_enc_key), "full sync after rewrite")
+  let min_live = min_live_epoch_from_state(full_sync.state, full_sync.head)
+  debug_assert(scan_min_live_epoch(full_sync.records, full_sync.head.epoch) == 2UL, "scan_min_live_epoch is 2 after full rewrite")
+  debug_assert(min_live == 2UL, "min_live_epoch_from_state is 2 after full rewrite")
+
+  let alice_root3 = e2e_pattern(32, 19)
+  let alice_keys3 = match p4::p4_derive_user_keys_from_root(alice_root3) { Ok(k) => k; Err(_) => panic("alice3") }
+  let rot_end = match p4::p4_sign_recovery_endorsement(
+    alice_sub, 4UL, alice_keys3.user_sign_pk, alice_keys3.user_enc_key.share,
+    alice_rec_pub, alice_rec_pk, alice_rec_sk,
+  ) { Ok(s) => s; Err(_) => panic("rot end") }
+  let rot_res = e2e_expect_ok(rotate_member_keys_remote(
+    alice_c1, full_sync.head, full_sync.manifest, full_sync.state.pins,
+    alice_sub, alice_keys.user_sign_sk, alice_sub, 4UL,
+    alice_keys3.user_enc_key.share, alice_keys3.user_sign_pk,
+    alice_rec_pub, alice_rec_pk, alice_rec_pk, rot_end, ek3,
+    [p4::HistoricalEpochKey::{ epoch: 2UL, key: ek2 }],
+    Some(2UL), Some(min_live),
+  ), "owner rotate & prune min_retained_epoch to 2")
+  debug_assert(rot_res.head.epoch == 3UL && rot_res.head.min_retained_epoch == 2UL, "min_retained_epoch advanced to 2")
+  let _ = s_rw
+
+  // --- Flow 4: Dual-end approval CAS (768 KiB blob + concurrent race) & plugin grants ---
+  let caller_sign = match p4::p4_mldsa87_keygen(e2e_pattern(32, 70)) { Ok(p) => p; Err(_) => panic("caller sign") }
+  let caller_disk = e2e_make_hybrid(71)
+  let (cred, caller_tok) = e2e_expect_ok(register_caller_remote(
+    alice_c1, vid, "caller_e2e", p4::p4_pk_hash(caller_disk.share), caller_sign.0,
+    alice_sub, alice_keys3.user_sign_sk,
+  ), "register caller")
+  let grant_dto = e2e_expect_ok(create_plugin_grant_remote(
+    alice_c1, "grant_e2e", vid, "plugin_ci", "read:item_login", alice_sub, alice_keys3.user_sign_sk,
+  ), "create plugin grant")
+  let grant_list = e2e_expect_ok(list_plugin_grants_remote(alice_c1, vid), "list plugin grants")
+  debug_assert(grant_list.length() == 1 && !grant_list[0].revoked, "plugin grant active")
+  let grant_p4 = plugin_grant_dto_to_p4(grant_dto)
+
+  let sub = e2e_expect_ok(submit_approval_remote(
+    base_client, caller_tok, "req_race_768k", vid, "caller_e2e", caller_disk.share, caller_sign.1,
+    alice_keys3.user_enc_key.share, .DropPassCli, .PluginStanding("plugin_ci", "read:item_login"),
+    "fetch 768k secret".to_bytes(), now_unix, 300UL,
+  ), "submit approval")
+  let pending = e2e_expect_ok(list_pending_approvals_remote(alice_c1, vid), "list pending approvals")
+  debug_assert(pending.length() == 1 && pending[0].req_id == "req_race_768k", "pending approval visible")
+
+  let big_768k = e2e_pattern(E2E_BLOB_768K_BYTES, 88)
+  let tok1 = e2e_expect_some(alice_c1.bearer_token, "alice_c1 bearer")
+  let tok2 = e2e_expect_some(alice_c2.bearer_token, "alice_c2 bearer")
+  let res1 = Mutex::new(0)
+  let res2 = Mutex::new(0)
+  let res1_ref = res1
+  let res2_ref = res2
+  let ready = Mutex::new(0)
+  let ready1 = ready
+  let ready2 = ready
+  let url_race = base_url
+  let vid_race = vid
+  let sub_race = alice_sub
+
+  let t1 = match thread::start(fn() {
+    let c = match new_native_client(world, url_race) { Ok(v) => with_bearer(v, tok1); Err(_) => { res1_ref.set(-1); return } }
+    let k3 = match p4::p4_derive_user_keys_from_root(e2e_pattern(32, 19)) { Ok(k) => k; Err(_) => { res1_ref.set(-1); return } }
+    let rec = match fetch_approval_remote(c, "req_race_768k", None) { Ok(v) => v; Err(_) => { res1_ref.set(-1); return } }
+    let cr_dto = match fetch_caller_remote(c, vid_race, "caller_e2e") { Ok(v) => v; Err(_) => { res1_ref.set(-1); return } }
+    let gr_dto = match read_plugin_grant_remote(c, vid_race, "grant_e2e") { Ok(v) => v; Err(_) => { res1_ref.set(-1); return } }
+    let sy = match sync_vault(c, vid_race, new_vault_sync_state(vid_race), sub_race, k3.user_enc_key) { Ok(v) => v; Err(_) => { res1_ref.set(-1); return } }
+    let blob = e2e_pattern(E2E_BLOB_768K_BYTES, 88)
+    let _ = ready1.replace_with(fn(n) { (n + 1, n + 1) })
+    let mut spins = 0
+    while ready1.with_lock(fn(n) { n }) < 2 && spins < 200 {
+      let _ = os::signal_wait(world, 10)
+      spins = spins + 1
+    }
+    match decide_approval_remote(
+      c, rec, caller_dto_to_p4(cr_dto), sy.head, sy.manifest, sy.state.pins,
+      .Approved, sub_race, k3.user_sign_sk, now_unix, [], [], Some(plugin_grant_dto_to_p4(gr_dto)), blob,
+    ) {
+      Ok(.Resolved(_)) => res1_ref.set(1)
+      Ok(.AlreadyDecided(_)) => res1_ref.set(2)
+      Err(_) => res1_ref.set(-1)
+    }
+  }) { Ok(t) => t; Err(_) => panic("spawn t1") }
+
+  let t2 = match thread::start(fn() {
+    let c = match new_native_client(world, url_race) { Ok(v) => with_bearer(v, tok2); Err(_) => { res2_ref.set(-1); return } }
+    let k3 = match p4::p4_derive_user_keys_from_root(e2e_pattern(32, 19)) { Ok(k) => k; Err(_) => { res2_ref.set(-1); return } }
+    let rec = match fetch_approval_remote(c, "req_race_768k", None) { Ok(v) => v; Err(_) => { res2_ref.set(-1); return } }
+    let cr_dto = match fetch_caller_remote(c, vid_race, "caller_e2e") { Ok(v) => v; Err(_) => { res2_ref.set(-1); return } }
+    let gr_dto = match read_plugin_grant_remote(c, vid_race, "grant_e2e") { Ok(v) => v; Err(_) => { res2_ref.set(-1); return } }
+    let sy = match sync_vault(c, vid_race, new_vault_sync_state(vid_race), sub_race, k3.user_enc_key) { Ok(v) => v; Err(_) => { res2_ref.set(-1); return } }
+    let blob = e2e_pattern(E2E_BLOB_768K_BYTES, 88)
+    let _ = ready2.replace_with(fn(n) { (n + 1, n + 1) })
+    let mut spins = 0
+    while ready2.with_lock(fn(n) { n }) < 2 && spins < 200 {
+      let _ = os::signal_wait(world, 10)
+      spins = spins + 1
+    }
+    match decide_approval_remote(
+      c, rec, caller_dto_to_p4(cr_dto), sy.head, sy.manifest, sy.state.pins,
+      .Approved, sub_race, k3.user_sign_sk, now_unix, [], [], Some(plugin_grant_dto_to_p4(gr_dto)), blob,
+    ) {
+      Ok(.Resolved(_)) => res2_ref.set(1)
+      Ok(.AlreadyDecided(_)) => res2_ref.set(2)
+      Err(_) => res2_ref.set(-1)
+    }
+  }) { Ok(t) => t; Err(_) => panic("spawn t2") }
+
+  t1.join()
+  t2.join()
+  let r1 = res1.with_lock(fn(v) { v })
+  let r2 = res2.with_lock(fn(v) { v })
+  debug_assert((r1 == 1 && r2 == 2) || (r1 == 2 && r2 == 1), "concurrent approval race must yield exactly one 200 and one 409")
+
+  let terminal = e2e_expect_ok(fetch_approval_remote(base_client, "req_race_768k", Some(caller_tok)), "fetch terminal approval")
+  debug_assert(terminal.status == "resolved" && terminal.blob_ref is Some(_), "resolved approval references 768 KiB blob")
+  let (dec, decided_by, plain_768k) = e2e_expect_ok(open_approval_response_remote(
+    base_client, sub, alice_keys3.user_sign_pk, terminal, Some(caller_tok),
+  ), "open 768 KiB approval blob")
+  debug_assert(dec == .Approved && decided_by == alice_sub && plain_768k == big_768k, "768 KiB approval payload matches byte-for-byte")
+  zero_pending_approval(sub)
+
+  // Revoke plugin grant and caller; confirm server immediately rejects submission for the revoked grant.
+  e2e_expect_ok(revoke_plugin_grant_remote(alice_c1, vid, "grant_e2e"), "revoke plugin grant")
+  let after_rev = e2e_expect_ok(read_plugin_grant_remote(alice_c1, vid, "grant_e2e"), "read revoked grant")
+  debug_assert(after_rev.revoked, "grant marked revoked")
+  let submit_after_revoke = submit_approval_remote(
+    base_client, caller_tok, "req_after_revoke", vid, "caller_e2e", caller_disk.share, caller_sign.1,
+    alice_keys3.user_enc_key.share, .DropPassCli, .PluginStanding("plugin_ci", "read:item_login"),
+    "should fail".to_bytes(), now_unix, 300UL,
+  )
+  match submit_after_revoke {
+    Err(.Forbidden("caller_unauthorized")) => ()
+    Ok(unexpected) => {
+      zero_pending_approval(unexpected)
+      panic("revoked plugin grant should have been rejected at submission with 403 caller_unauthorized")
+    }
+    Err(e) => panic("expected 403 caller_unauthorized after grant revoke, got: " + client_error_message(e))
+  }
+  let _ = grant_p4
+
+  e2e_expect_ok(revoke_caller_remote(alice_c1, vid, "caller_e2e"), "revoke caller")
+  let revoked_caller = e2e_expect_ok(fetch_caller_remote(alice_c1, vid, "caller_e2e"), "fetch revoked caller")
+  debug_assert(!revoked_caller.active, "caller deactivated")
+}

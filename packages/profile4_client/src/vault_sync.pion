@@ -1,0 +1,1451 @@
+import "cbor"
+import "crypto"
+import "droppass_profile4" as p4
+import "json"
+import "mlkem768"
+
+let P4_VAULT_BLOB_AAD_TAG : String = "droppass/p4-vault-blob/v4"
+let P4_WATERMARK_STATE_TAG : String = "droppass/p4-watermark-state/v4"
+
+pub struct VaultSyncState {
+  pub watermark : p4::ClientWatermark
+  pub log_refs : Map[UInt64, String]
+  pub manifest_refs : Map[UInt64, String]
+  pub pins : Array[p4::PinnedMemberKey]
+  pub versions : Array[p4::RecordVerEntry]
+}
+
+pub struct ManifestFetchDto {
+  pub rev : UInt64
+  pub manifest_cbor : Bytes
+  pub manifest_hash : String
+  pub author_sub : String
+  pub author_signature : Bytes
+  pub succession : Bool
+  pub rotation_proof : Option[RotationProofDto]
+}
+
+pub struct DecodedRecord {
+  pub seq : UInt64
+  pub epoch : UInt64
+  pub item_id : String
+  pub field_key : String
+  pub ver : UInt64
+  pub base_ver : UInt64
+  pub kind : p4::RecordKindP4
+  pub payload : Bytes
+  pub author_sub : String
+}
+
+pub struct SyncOutcome {
+  pub head : VaultHeadDto
+  pub head_etag : String
+  pub manifest : p4::VaultManifest
+  pub state : VaultSyncState
+  pub records : Array[DecodedRecord]
+  pub epoch_keys : Map[UInt64, Bytes]
+  pub succession_seen : Bool
+}
+
+pub struct CommitOutcome {
+  pub head : VaultHeadDto
+  pub etag : String
+  pub state : VaultSyncState
+  pub records : Array[DecodedRecord]
+  pub succession_seen : Bool
+}
+
+pub enum RecordWriteIntent {
+  Inline(Bytes)
+  AutoBlob(Bytes)
+  Tombstone
+}
+
+pub struct FieldMutation {
+  pub item_id : String
+  pub field_key : String
+  pub intent : RecordWriteIntent
+}
+
+pub fn new_vault_sync_state(vault_id : String) -> VaultSyncState {
+  VaultSyncState::{
+    watermark: p4::new_client_watermark(vault_id),
+    log_refs: Map::new(),
+    manifest_refs: Map::new(),
+    pins: [],
+    versions: [],
+  }
+}
+
+fn clone_u64_str_map(src : Map[UInt64, String]) -> Map[UInt64, String] {
+  let out : Map[UInt64, String] = Map::new()
+  for k in src.keys() {
+    if src.get(k) is Some(v) {
+      out.set(k, v)
+    }
+  }
+  out
+}
+
+fn encode_ver_entries(entries : Array[p4::RecordVerEntry]) -> cbor::CborValue {
+  let arr : Array[cbor::CborValue] = []
+  for e in entries {
+    arr.push(.Array([.Text(e.item_id), .Text(e.field_key), .Unsigned(e.ver)]))
+  }
+  .Array(arr)
+}
+
+fn decode_ver_entries(value : cbor::CborValue) -> Result[Array[p4::RecordVerEntry], ClientError] {
+  let arr = match p4::p4_expect_var_array(value) {
+    Ok(a) => a
+    Err(e) => return Err(map_p4_error(e))
+  }
+  let out : Array[p4::RecordVerEntry] = []
+  for item in arr {
+    let parts = match p4::p4_expect_array(item, 3) {
+      Ok(p) => p
+      Err(e) => return Err(map_p4_error(e))
+    }
+    out.push(p4::RecordVerEntry::{
+      item_id: match p4::p4_expect_text(parts[0]) { Ok(v) => v; Err(e) => return Err(map_p4_error(e)) },
+      field_key: match p4::p4_expect_text(parts[1]) { Ok(v) => v; Err(e) => return Err(map_p4_error(e)) },
+      ver: match p4::p4_expect_u64(parts[2]) { Ok(v) => v; Err(e) => return Err(map_p4_error(e)) },
+    })
+  }
+  Ok(out)
+}
+
+fn encode_ref_map(refs : Map[UInt64, String]) -> cbor::CborValue {
+  let keys : Array[UInt64] = []
+  for k in refs.keys() {
+    keys.push(k)
+  }
+  let mut i = 1
+  while i < keys.length() {
+    let cur = keys[i]
+    let mut j = i
+    while j > 0 && keys[j - 1] > cur {
+      keys[j] = keys[j - 1]
+      j = j - 1
+    }
+    keys[j] = cur
+    i = i + 1
+  }
+  let out : Array[cbor::CborValue] = []
+  for k in keys {
+    if refs.get(k) is Some(d) {
+      out.push(.Array([.Unsigned(k), .Text(d)]))
+    }
+  }
+  .Array(out)
+}
+
+fn decode_ref_map(value : cbor::CborValue) -> Result[Map[UInt64, String], ClientError] {
+  let arr = match p4::p4_expect_var_array(value) {
+    Ok(a) => a
+    Err(e) => return Err(map_p4_error(e))
+  }
+  let out : Map[UInt64, String] = Map::new()
+  for item in arr {
+    let parts = match p4::p4_expect_array(item, 2) {
+      Ok(p) => p
+      Err(e) => return Err(map_p4_error(e))
+    }
+    let k = match p4::p4_expect_u64(parts[0]) { Ok(v) => v; Err(e) => return Err(map_p4_error(e)) }
+    let d = match p4::p4_expect_text(parts[1]) { Ok(v) => v; Err(e) => return Err(map_p4_error(e)) }
+    ensure_lower_hex(d, p4::P4_HASH_HEX_LEN, "ref_digest")?
+    out.set(k, d)
+  }
+  Ok(out)
+}
+
+pub fn encode_watermark_state(state : VaultSyncState) -> Result[Bytes, ClientError] {
+  let wm = state.watermark
+  let pins_arr : Array[cbor::CborValue] = []
+  for p in state.pins {
+    pins_arr.push(.Array([
+      .Text(p.sub),
+      .Text(p.enc_pk_hash),
+      .Text(p.sign_pk_hash),
+      .Text(p.recovery_sign_pk_hash),
+      .Unsigned(p.key_version),
+    ]))
+  }
+  let value : cbor::CborValue = .Array([
+    .Unsigned(p4::PROFILE4_VERSION),
+    .Text(P4_WATERMARK_STATE_TAG),
+    .Text(wm.vault_id),
+    .Unsigned(wm.max_seq),
+    .Unsigned(wm.max_epoch),
+    .Unsigned(wm.max_manifest_rev),
+    .Text(wm.last_manifest_hash),
+    .Text(wm.last_generation),
+    .Text(wm.last_log_refs_hash),
+    encode_ver_entries(wm.seen_versions),
+    encode_ver_entries(wm.seen_tombstones),
+    encode_ver_entries(wm.seen_epochs),
+    encode_ref_map(state.log_refs),
+    encode_ref_map(state.manifest_refs),
+    .Array(pins_arr),
+    encode_ver_entries(state.versions),
+  ])
+  match p4::p4_cbor_encode(value) {
+    Ok(b) => Ok(b)
+    Err(e) => Err(map_p4_error(e))
+  }
+}
+
+pub fn decode_watermark_state(raw : Bytes) -> Result[VaultSyncState, ClientError] {
+  let decoded = match p4::p4_cbor_decode(raw) {
+    Ok(v) => v
+    Err(e) => return Err(map_p4_error(e))
+  }
+  let parts = match p4::p4_expect_array(decoded, 16) {
+    Ok(p) => p
+    Err(e) => return Err(map_p4_error(e))
+  }
+  let ver = match p4::p4_expect_u64(parts[0]) { Ok(v) => v; Err(e) => return Err(map_p4_error(e)) }
+  let tag = match p4::p4_expect_text(parts[1]) { Ok(v) => v; Err(e) => return Err(map_p4_error(e)) }
+  if ver != p4::PROFILE4_VERSION || tag != P4_WATERMARK_STATE_TAG {
+    return Err(.InvalidFormat("invalid_watermark_state"))
+  }
+  let vault_id = match p4::p4_expect_text(parts[2]) { Ok(v) => v; Err(e) => return Err(map_p4_error(e)) }
+  ensure_lower_hex(vault_id, p4::P4_ID_HEX_LEN, "vault_id")?
+  let wm = p4::ClientWatermark::{
+    vault_id,
+    max_seq: match p4::p4_expect_u64(parts[3]) { Ok(v) => v; Err(e) => return Err(map_p4_error(e)) },
+    max_epoch: match p4::p4_expect_u64(parts[4]) { Ok(v) => v; Err(e) => return Err(map_p4_error(e)) },
+    max_manifest_rev: match p4::p4_expect_u64(parts[5]) { Ok(v) => v; Err(e) => return Err(map_p4_error(e)) },
+    last_manifest_hash: match p4::p4_expect_text(parts[6]) { Ok(v) => v; Err(e) => return Err(map_p4_error(e)) },
+    last_generation: match p4::p4_expect_text(parts[7]) { Ok(v) => v; Err(e) => return Err(map_p4_error(e)) },
+    last_log_refs_hash: match p4::p4_expect_text(parts[8]) { Ok(v) => v; Err(e) => return Err(map_p4_error(e)) },
+    seen_versions: decode_ver_entries(parts[9])?,
+    seen_tombstones: decode_ver_entries(parts[10])?,
+    seen_epochs: decode_ver_entries(parts[11])?,
+  }
+  let log_refs = decode_ref_map(parts[12])?
+  let manifest_refs = decode_ref_map(parts[13])?
+  let raw_pins = match p4::p4_expect_var_array(parts[14]) {
+    Ok(a) => a
+    Err(e) => return Err(map_p4_error(e))
+  }
+  let pins : Array[p4::PinnedMemberKey] = []
+  for item in raw_pins {
+    let pp = match p4::p4_expect_array(item, 5) {
+      Ok(p) => p
+      Err(e) => return Err(map_p4_error(e))
+    }
+    pins.push(p4::PinnedMemberKey::{
+      sub: match p4::p4_expect_text(pp[0]) { Ok(v) => v; Err(e) => return Err(map_p4_error(e)) },
+      enc_pk_hash: match p4::p4_expect_text(pp[1]) { Ok(v) => v; Err(e) => return Err(map_p4_error(e)) },
+      sign_pk_hash: match p4::p4_expect_text(pp[2]) { Ok(v) => v; Err(e) => return Err(map_p4_error(e)) },
+      recovery_sign_pk_hash: match p4::p4_expect_text(pp[3]) { Ok(v) => v; Err(e) => return Err(map_p4_error(e)) },
+      key_version: match p4::p4_expect_u64(pp[4]) { Ok(v) => v; Err(e) => return Err(map_p4_error(e)) },
+    })
+  }
+  let versions = decode_ver_entries(parts[15])?
+  Ok(VaultSyncState::{ watermark: wm, log_refs, manifest_refs, pins, versions })
+}
+
+pub fn stage_manifest_cbor(
+  client : P4Client,
+  vault_id : String,
+  manifest_cbor : Bytes,
+) -> Result[String, ClientError] {
+  ensure_lower_hex(vault_id, p4::P4_ID_HEX_LEN, "vault_id")?
+  let headers = [HttpHeader::{ name: "Content-Type", value: "application/cbor" }]
+  let resp = http_raw_request(client, "PUT", "/v4/vaults/" + vault_id + "/manifests/stage", headers, manifest_cbor, true)?
+  if resp.status != 201 && resp.status != 200 {
+    return Err(status_to_error(resp))
+  }
+  let v = parse_json_body(resp)?
+  let digest = match json::obj_get(v, "staged_manifest_hash") {
+    Some(x) => match json::as_str(x) { Some(s) => s; None => return Err(.InvalidFormat("invalid_staged_hash")) }
+    None => return Err(.InvalidFormat("missing_staged_hash"))
+  }
+  let expected = p4::p4_sha256_hex(manifest_cbor)
+  if digest != expected {
+    return Err(.InvalidSignature)
+  }
+  Ok(digest)
+}
+
+pub fn create_vault_remote(
+  client : P4Client,
+  org_id : Option[String],
+  creator_sub : String,
+  creator_enc_pk : Bytes,
+  creator_sign_pk : Bytes,
+  creator_sign_sk : Bytes,
+  creator_recovery_sign_pk : Bytes,
+  initial_epoch_key : Bytes,
+  creator_key_version : Option[UInt64],
+) -> Result[(VaultHeadDto, p4::VaultManifest, String, VaultSyncState), ClientError] {
+  ensure_safe_ident(creator_sub, "creator_sub")?
+  let generation = next_random_hex(client.rng, p4::P4_ID_HEX_LEN / 2)?
+  let e = next_seal_entropy(client.rng)?
+  let create_res = match creator_key_version {
+    Some(kv) => p4::p4_create_vault(
+      org_id, creator_sub, creator_enc_pk, creator_sign_pk, creator_recovery_sign_pk,
+      generation, initial_epoch_key, e.mlkem_rand, e.x25519_secret, e.nonce,
+      creator_key_version=kv,
+    )
+    None => p4::p4_create_vault(
+      org_id, creator_sub, creator_enc_pk, creator_sign_pk, creator_recovery_sign_pk,
+      generation, initial_epoch_key, e.mlkem_rand, e.x25519_secret, e.nonce,
+    )
+  }
+  zero_seal_entropy(e)
+  let (manifest, head_summary) = match create_res {
+    Ok(v) => v
+    Err(err) => return Err(map_p4_error(err)),
+  }
+  let mcbor = match p4::encode_manifest(manifest) {
+    Ok(b) => b
+    Err(err) => return Err(map_p4_error(err)),
+  }
+  let creator_sig = match p4::p4_sign_manifest(manifest, creator_sign_sk) {
+    Ok(s) => s
+    Err(err) => return Err(map_p4_error(err)),
+  }
+  let fields : Array[json::JsonField] = [
+    json::field("generation", .JStr(generation)),
+    json::field("creator_signature", .JStr(b64url_encode(creator_sig))),
+    // Vault creation accepts up to 4 MiB inline; staging requires an existing vault.
+    json::field("manifest_cbor", .JStr(b64url_encode(mcbor))),
+  ]
+  let resp = http_json_request(client, "PUT", "/v4/vaults/" + head_summary.vault_id, [], Some(.JObj(fields)), true)?
+  if resp.status != 201 && resp.status != 200 {
+    return Err(status_to_error(resp))
+  }
+  let etag = header_get(resp.headers, "etag").unwrap_or("")
+  let dto = decode_vault_head_dto(parse_json_body(resp)?)?
+  if dto.vault_id != head_summary.vault_id || dto.manifest_hash != head_summary.manifest_hash {
+    return Err(.InvalidSignature)
+  }
+  let manifest_refs : Map[UInt64, String] = Map::new()
+  manifest_refs.set(1UL, dto.manifest_hash)
+  let read_head = p4::VaultReadHeadP4::{
+    summary: vault_head_summary(dto, ""),
+    log_refs: Map::new(),
+    manifest_refs,
+  }
+  let (pinned_wm, _) = match p4::p4_read_committed(
+    p4::new_client_watermark(dto.vault_id),
+    read_head,
+    .Manifest(1UL),
+    mcbor,
+  ) {
+    Ok(v) => v
+    Err(err) => return Err(map_p4_error(err)),
+  }
+  let mut pins : Array[p4::PinnedMemberKey] = []
+  for m in manifest.members {
+    pins = p4::pin_member(pins, m)
+  }
+  let state = VaultSyncState::{
+    watermark: pinned_wm,
+    log_refs: Map::new(),
+    manifest_refs,
+    pins,
+    versions: [],
+  }
+  Ok((dto, manifest, etag, state))
+}
+
+pub fn fetch_head(
+  client : P4Client,
+  vault_id : String,
+) -> Result[(VaultHeadDto, String), ClientError] {
+  ensure_lower_hex(vault_id, p4::P4_ID_HEX_LEN, "vault_id")?
+  let resp = http_json_request(client, "GET", "/v4/vaults/" + vault_id + "/head", [], None, true)?
+  if resp.status != 200 {
+    return Err(status_to_error(resp))
+  }
+  let etag = header_get(resp.headers, "etag").unwrap_or("")
+  let dto = decode_vault_head_dto(parse_json_body(resp)?)?
+  if dto.vault_id != vault_id {
+    return Err(.InvalidFormat("vault_id_mismatch"))
+  }
+  Ok((dto, etag))
+}
+
+pub fn fetch_members(
+  client : P4Client,
+  vault_id : String,
+) -> Result[VaultDirectoryDto, ClientError] {
+  ensure_lower_hex(vault_id, p4::P4_ID_HEX_LEN, "vault_id")?
+  let resp = http_json_request(client, "GET", "/v4/vaults/" + vault_id + "/members", [], None, true)?
+  if resp.status != 200 {
+    return Err(status_to_error(resp))
+  }
+  decode_vault_directory_dto(parse_json_body(resp)?)
+}
+
+pub fn fetch_manifest(
+  client : P4Client,
+  vault_id : String,
+  rev : UInt64,
+) -> Result[ManifestFetchDto, ClientError] {
+  ensure_lower_hex(vault_id, p4::P4_ID_HEX_LEN, "vault_id")?
+  if rev == 0UL {
+    return Err(.InvalidInput("invalid_manifest_rev"))
+  }
+  let resp = http_raw_request(client, "GET", "/v4/vaults/" + vault_id + "/manifests/" + rev.to_string(), [], Bytes::new(0), true)?
+  if resp.status != 200 {
+    return Err(status_to_error(resp))
+  }
+  let header_hash = match header_get(resp.headers, "x-manifest-hash") {
+    Some(h) if p4::p4_is_lower_hex(h, p4::P4_HASH_HEX_LEN) => h
+    _ => return Err(.InvalidFormat("missing_x_manifest_hash"))
+  }
+  let actual_hash = p4::p4_sha256_hex(resp.body)
+  if !p4::p4_ct_eq(actual_hash.to_bytes(), header_hash.to_bytes()) {
+    return Err(.InvalidSignature)
+  }
+  let author_sub = match header_get(resp.headers, "x-manifest-author") {
+    Some(s) if s != "" => s
+    _ => return Err(.InvalidFormat("missing_x_manifest_author"))
+  }
+  let sig_b64 = match header_get(resp.headers, "x-manifest-signature") {
+    Some(s) if s != "" => s
+    _ => return Err(.InvalidFormat("missing_x_manifest_signature"))
+  }
+  let author_signature = b64url_decode(sig_b64)?
+  let succession = match header_get(resp.headers, "x-manifest-succession") {
+    Some("true") => true
+    _ => false
+  }
+  let rotation_proof = match header_get(resp.headers, "x-manifest-rotation-proof") {
+    Some(raw) if raw != "" => match json::parse(raw) {
+      Ok(parsed) => Some(decode_rotation_proof_dto(parsed)?)
+      Err(_) => return Err(.InvalidFormat("invalid_rotation_proof_header"))
+    }
+    _ => None
+  }
+  Ok(ManifestFetchDto::{
+    rev,
+    manifest_cbor: resp.body,
+    manifest_hash: actual_hash,
+    author_sub,
+    author_signature,
+    succession,
+    rotation_proof,
+  })
+}
+
+pub fn fetch_log_raw(
+  client : P4Client,
+  vault_id : String,
+  seq : UInt64,
+) -> Result[Bytes, ClientError] {
+  ensure_lower_hex(vault_id, p4::P4_ID_HEX_LEN, "vault_id")?
+  if seq == 0UL {
+    return Err(.InvalidInput("invalid_seq"))
+  }
+  let resp = http_raw_request(client, "GET", "/v4/vaults/" + vault_id + "/log/" + seq.to_string(), [], Bytes::new(0), true)?
+  if resp.status != 200 {
+    return Err(status_to_error(resp))
+  }
+  Ok(resp.body)
+}
+
+pub fn put_vault_blob(
+  client : P4Client,
+  vault_id : String,
+  digest : String,
+  stored_bytes : Bytes,
+) -> Result[Unit, ClientError] {
+  ensure_lower_hex(vault_id, p4::P4_ID_HEX_LEN, "vault_id")?
+  ensure_lower_hex(digest, p4::P4_HASH_HEX_LEN, "blob_digest")?
+  if p4::p4_sha256_hex(stored_bytes) != digest {
+    return Err(.InvalidSignature)
+  }
+  let headers = [HttpHeader::{ name: "Content-Type", value: "application/octet-stream" }]
+  let resp = http_raw_request(client, "PUT", "/v4/vaults/" + vault_id + "/blobs/" + digest, headers, stored_bytes, true)?
+  if resp.status != 204 && resp.status != 200 && resp.status != 201 {
+    return Err(status_to_error(resp))
+  }
+  Ok(())
+}
+
+pub fn get_vault_blob(
+  client : P4Client,
+  vault_id : String,
+  digest : String,
+) -> Result[Bytes, ClientError] {
+  ensure_lower_hex(vault_id, p4::P4_ID_HEX_LEN, "vault_id")?
+  ensure_lower_hex(digest, p4::P4_HASH_HEX_LEN, "blob_digest")?
+  let resp = http_raw_request(client, "GET", "/v4/vaults/" + vault_id + "/blobs/" + digest, [], Bytes::new(0), true)?
+  if resp.status != 200 {
+    return Err(status_to_error(resp))
+  }
+  let actual = p4::p4_sha256_hex(resp.body)
+  if !p4::p4_ct_eq(actual.to_bytes(), digest.to_bytes()) {
+    return Err(.InvalidSignature)
+  }
+  Ok(resp.body)
+}
+
+fn vault_blob_aad(
+  vault_id : String,
+  epoch : UInt64,
+  item_id : String,
+  field_key : String,
+  ver : UInt64,
+) -> Result[Bytes, ClientError] {
+  match p4::p4_cbor_encode(.Array([
+    .Unsigned(p4::PROFILE4_VERSION),
+    .Text(P4_VAULT_BLOB_AAD_TAG),
+    .Text(vault_id),
+    .Unsigned(epoch),
+    .Text(item_id),
+    .Text(field_key),
+    .Unsigned(ver),
+  ])) {
+    Ok(b) => Ok(b)
+    Err(e) => Err(map_p4_error(e))
+  }
+}
+
+pub fn seal_vault_blob(
+  rng : RandomSource,
+  vault_id : String,
+  epoch : UInt64,
+  item_id : String,
+  field_key : String,
+  ver : UInt64,
+  plaintext : Bytes,
+) -> Result[(String, Bytes, Bytes), ClientError] {
+  let content_key = next_random_bytes(rng, p4::P4_KEY_BYTES)?
+  let nonce = match next_random_bytes(rng, p4::P4_NONCE_BYTES) {
+    Ok(n) => n
+    Err(e) => {
+      p4::p4_zero_bytes(content_key)
+      return Err(e)
+    }
+  }
+  let aad = match vault_blob_aad(vault_id, epoch, item_id, field_key, ver) {
+    Ok(a) => a
+    Err(e) => {
+      p4::p4_zero_bytes(content_key)
+      p4::p4_zero_bytes(nonce)
+      return Err(e)
+    }
+  }
+  let ct = match crypto::aes256_gcm_seal(content_key, nonce, aad, plaintext) {
+    Ok(c) => c
+    Err(_) => {
+      p4::p4_zero_bytes(content_key)
+      p4::p4_zero_bytes(nonce)
+      return Err(.CryptoFailed)
+    }
+  }
+  let stored = p4::p4_concat_bytes([nonce, ct])
+  p4::p4_zero_bytes(nonce)
+  let digest = p4::p4_sha256_hex(stored)
+  let ref_cbor = match p4::p4_cbor_encode(.Array([
+    .Text("blob_ref"),
+    .Text(digest),
+    .Unsigned(plaintext.length() as UInt64),
+    .Bytes(content_key),
+  ])) {
+    Ok(b) => b
+    Err(e) => {
+      p4::p4_zero_bytes(content_key)
+      return Err(map_p4_error(e))
+    }
+  }
+  p4::p4_zero_bytes(content_key)
+  Ok((digest, stored, ref_cbor))
+}
+
+pub fn open_vault_blob(
+  vault_id : String,
+  epoch : UInt64,
+  item_id : String,
+  field_key : String,
+  ver : UInt64,
+  ref_cbor : Bytes,
+  stored : Bytes,
+) -> Result[Bytes, ClientError] {
+  let decoded = match p4::p4_cbor_decode(ref_cbor) {
+    Ok(v) => v
+    Err(e) => return Err(map_p4_error(e))
+  }
+  let parts = match p4::p4_expect_array(decoded, 4) {
+    Ok(p) => p
+    Err(e) => return Err(map_p4_error(e))
+  }
+  let tag = match p4::p4_expect_text(parts[0]) { Ok(v) => v; Err(e) => return Err(map_p4_error(e)) }
+  let digest = match p4::p4_expect_text(parts[1]) { Ok(v) => v; Err(e) => return Err(map_p4_error(e)) }
+  let size_u64 = match p4::p4_expect_u64(parts[2]) { Ok(v) => v; Err(e) => return Err(map_p4_error(e)) }
+  let content_key = match p4::p4_expect_bytes(parts[3]) { Ok(v) => v; Err(e) => return Err(map_p4_error(e)) }
+  if tag != "blob_ref" ||
+     !p4::p4_is_lower_hex(digest, p4::P4_HASH_HEX_LEN) ||
+     content_key.length() != p4::P4_KEY_BYTES ||
+     stored.length() < p4::P4_NONCE_BYTES + p4::P4_TAG_BYTES {
+    p4::p4_zero_bytes(content_key)
+    return Err(.InvalidFormat("invalid_blob_ref"))
+  }
+  let actual = p4::p4_sha256_hex(stored)
+  if !p4::p4_ct_eq(actual.to_bytes(), digest.to_bytes()) {
+    p4::p4_zero_bytes(content_key)
+    return Err(.InvalidSignature)
+  }
+  let nonce = p4::p4_sub_bytes(stored, 0, p4::P4_NONCE_BYTES)
+  let ct = p4::p4_sub_bytes(stored, p4::P4_NONCE_BYTES, stored.length())
+  let aad = match vault_blob_aad(vault_id, epoch, item_id, field_key, ver) {
+    Ok(a) => a
+    Err(e) => {
+      p4::p4_zero_bytes(content_key)
+      return Err(e)
+    }
+  }
+  let pt_res = crypto::aes256_gcm_open(content_key, nonce, aad, ct)
+  p4::p4_zero_bytes(content_key)
+  let plain = match pt_res {
+    Ok(p) => p
+    Err(_) => return Err(.InvalidSignature),
+  }
+  if (plain.length() as UInt64) != size_u64 {
+    p4::p4_zero_bytes(plain)
+    return Err(.InvalidFormat("blob_size_mismatch"))
+  }
+  Ok(plain)
+}
+
+fn read_blob_ref_digest(ref_cbor : Bytes) -> Result[String, ClientError] {
+  let decoded = match p4::p4_cbor_decode(ref_cbor) {
+    Ok(v) => v
+    Err(e) => return Err(map_p4_error(e))
+  }
+  let parts = match p4::p4_expect_array(decoded, 4) {
+    Ok(p) => p
+    Err(e) => return Err(map_p4_error(e))
+  }
+  let tag = match p4::p4_expect_text(parts[0]) { Ok(v) => v; Err(e) => return Err(map_p4_error(e)) }
+  let digest = match p4::p4_expect_text(parts[1]) { Ok(v) => v; Err(e) => return Err(map_p4_error(e)) }
+  if tag != "blob_ref" || !p4::p4_is_lower_hex(digest, p4::P4_HASH_HEX_LEN) {
+    return Err(.InvalidFormat("invalid_blob_ref"))
+  }
+  Ok(digest)
+}
+
+fn set_ver_entry(entries : Array[p4::RecordVerEntry], item_id : String, field_key : String, ver : UInt64) -> Array[p4::RecordVerEntry] {
+  let out : Array[p4::RecordVerEntry] = []
+  let mut replaced = false
+  for e in entries {
+    if e.item_id == item_id && e.field_key == field_key {
+      out.push(p4::RecordVerEntry::{ item_id, field_key, ver })
+      replaced = true
+    } else {
+      out.push(e)
+    }
+  }
+  if !replaced {
+    out.push(p4::RecordVerEntry::{ item_id, field_key, ver })
+  }
+  out
+}
+
+pub fn open_all_epoch_keys(
+  vault_id : String,
+  manifest : p4::VaultManifest,
+  my_sub : String,
+  my_enc_key : mlkem768::X25519MlKem768ClientKey,
+) -> Result[Map[UInt64, Bytes], ClientError] {
+  let keys : Map[UInt64, Bytes] = Map::new()
+  for wk in manifest.epoch_keys {
+    if wk.sub == my_sub {
+      let ek = match p4::open_epoch_key_for_epoch(vault_id, manifest, my_sub, wk.epoch, my_enc_key) {
+        Ok(k) => k
+        Err(e) => return Err(map_p4_error(e)),
+      }
+      keys.set(wk.epoch, ek)
+    }
+  }
+  if keys.get(manifest.key_epoch).is_none() {
+    return Err(.MemberNotFound)
+  }
+  Ok(keys)
+}
+
+pub fn zero_epoch_keys(keys : Map[UInt64, Bytes]) -> Unit {
+  for k in keys.keys() {
+    if keys.get(k) is Some(b) {
+      p4::p4_zero_bytes(b)
+    }
+  }
+}
+
+fn merge_unique_subs(first : Array[String], second : Array[String]) -> Array[String] {
+  let out : Array[String] = []
+  for s in first {
+    let mut seen = false
+    for x in out {
+      if x == s { seen = true }
+    }
+    if !seen { out.push(s) }
+  }
+  for s in second {
+    let mut seen = false
+    for x in out {
+      if x == s { seen = true }
+    }
+    if !seen { out.push(s) }
+  }
+  out
+}
+
+fn validate_head_against_manifest(
+  head : VaultHeadDto,
+  manifest : p4::VaultManifest,
+  wm0 : p4::ClientWatermark,
+) -> Result[Unit, ClientError] {
+  if head.epoch != manifest.key_epoch {
+    return Err(.RollbackDetected)
+  }
+  if head.min_retained_epoch != p4::p4_min_retained_epoch(manifest) {
+    return Err(.InvalidSignature)
+  }
+  if head.vault_nonce != "" && head.vault_nonce != manifest.vault_nonce {
+    return Err(.InvalidSignature)
+  }
+  if wm0.max_manifest_rev > 0UL && head.generation != wm0.last_generation {
+    return Err(.RollbackDetected)
+  }
+  if wm0.max_manifest_rev > 0UL && head.seq == wm0.max_seq && head.manifest_rev > wm0.max_manifest_rev {
+    return Err(.RollbackDetected)
+  }
+  Ok(())
+}
+
+fn load_manifest_verified(
+  client : P4Client,
+  vault_id : String,
+  rev : UInt64,
+  max_allowed_rev : UInt64,
+  cache : Map[UInt64, p4::VaultManifest],
+  manifest_refs : Map[UInt64, String],
+) -> Result[p4::VaultManifest, ClientError] {
+  if rev == 0UL || rev > max_allowed_rev {
+    return Err(.RollbackDetected)
+  }
+  let pinned_hash = match manifest_refs.get(rev) {
+    Some(h) => h
+    None => return Err(.InvalidSignature),
+  }
+  if cache.get(rev) is Some(m) {
+    return Ok(m)
+  }
+  let fetched = fetch_manifest(client, vault_id, rev)?
+  if !p4::p4_ct_eq(fetched.manifest_hash.to_bytes(), pinned_hash.to_bytes()) {
+    return Err(.InvalidSignature)
+  }
+  let m = match p4::decode_manifest(fetched.manifest_cbor) {
+    Ok(v) => v
+    Err(e) => return Err(map_p4_error(e)),
+  }
+  if m.manifest_rev != rev {
+    return Err(.InvalidFormat("manifest_rev_mismatch"))
+  }
+  cache.set(rev, m)
+  Ok(m)
+}
+
+// Advances watermark, manifest pins, and decoded records strictly against the server head.
+// Validates every new manifest transition with `p4_verify_manifest_transition`, verifies every
+// fetched raw object with `p4_read_committed`, authenticates every record with `p4_accept_record`,
+// binds every unsigned `ManifestMarker` to its verified manifest chain entry, and fetches +
+// verifies SHA-256 & AAD for `.BlobRef` attachments.
+pub fn sync_vault(
+  client : P4Client,
+  vault_id : String,
+  state : VaultSyncState,
+  my_sub : String,
+  my_enc_key : mlkem768::X25519MlKem768ClientKey,
+) -> Result[SyncOutcome, ClientError] {
+  ensure_lower_hex(vault_id, p4::P4_ID_HEX_LEN, "vault_id")?
+  if state.watermark.vault_id != vault_id {
+    return Err(.InvalidInput("watermark_vault_mismatch"))
+  }
+  let (head, head_etag) = fetch_head(client, vault_id)?
+  let wm0 = state.watermark
+  if head.seq < wm0.max_seq || head.epoch < wm0.max_epoch || head.manifest_rev < wm0.max_manifest_rev {
+    return Err(.RollbackDetected)
+  }
+  if wm0.max_manifest_rev != 0UL && head.manifest_rev == wm0.max_manifest_rev && head.manifest_hash != wm0.last_manifest_hash {
+    return Err(.RollbackDetected)
+  }
+  if wm0.max_manifest_rev > 0UL && head.generation != wm0.last_generation {
+    return Err(.RollbackDetected)
+  }
+  if wm0.max_manifest_rev > 0UL && head.seq == wm0.max_seq && head.manifest_rev > wm0.max_manifest_rev {
+    return Err(.RollbackDetected)
+  }
+  let manifests_by_rev : Map[UInt64, p4::VaultManifest] = Map::new()
+  let verified_fetched_by_rev : Map[UInt64, ManifestFetchDto] = Map::new()
+  let verified_succ_by_rev : Map[UInt64, Bool] = Map::new()
+  let next_manifest_refs = clone_u64_str_map(state.manifest_refs)
+  let next_log_refs = clone_u64_str_map(state.log_refs)
+  let mut next_pins = state.pins
+  let mut succession_seen = false
+
+  // Fast path: head unchanged since last verified sync.
+  if wm0.max_manifest_rev != 0UL && head.seq == wm0.max_seq && head.manifest_rev == wm0.max_manifest_rev {
+    let summary = vault_head_summary(head, wm0.last_log_refs_hash)
+    let wm_checked = match p4::p4_accept_head(wm0, summary) {
+      Ok(w) => w
+      Err(e) => return Err(map_p4_error(e)),
+    }
+    let latest_manifest = load_manifest_verified(client, vault_id, head.manifest_rev, head.manifest_rev, manifests_by_rev, next_manifest_refs)?
+    validate_head_against_manifest(head, latest_manifest, wm0)?
+    let epoch_keys = open_all_epoch_keys(vault_id, latest_manifest, my_sub, my_enc_key)?
+    let next_state = VaultSyncState::{
+      watermark: wm_checked,
+      log_refs: next_log_refs,
+      manifest_refs: next_manifest_refs,
+      pins: next_pins,
+      versions: state.versions,
+    }
+    return Ok(SyncOutcome::{
+      head,
+      head_etag,
+      manifest: latest_manifest,
+      state: next_state,
+      records: [],
+      epoch_keys,
+      succession_seen: false,
+    })
+  }
+
+  let fetched_manifests : Array[ManifestFetchDto] = []
+  let mut prev_manifest_opt : Option[p4::VaultManifest] = None
+  if wm0.max_manifest_rev > 0UL {
+    let pm = load_manifest_verified(client, vault_id, wm0.max_manifest_rev, wm0.max_manifest_rev, manifests_by_rev, next_manifest_refs)?
+    if pm.key_epoch != wm0.max_epoch {
+      return Err(.RollbackDetected)
+    }
+    prev_manifest_opt = Some(pm)
+  }
+  let mut rev = wm0.max_manifest_rev + 1UL
+  while rev <= head.manifest_rev {
+    let fetched = fetch_manifest(client, vault_id, rev)?
+    if rev == head.manifest_rev && !p4::p4_ct_eq(fetched.manifest_hash.to_bytes(), head.manifest_hash.to_bytes()) {
+      return Err(.InvalidSignature)
+    }
+    let next_m = match p4::decode_manifest(fetched.manifest_cbor) {
+      Ok(m) => m
+      Err(e) => return Err(map_p4_error(e)),
+    }
+    if next_m.manifest_rev != rev {
+      return Err(.InvalidFormat("manifest_rev_mismatch"))
+    }
+    let mut is_succ_for_rev = false
+    if rev == 1UL {
+      let derived_vid = match p4::p4_vault_id_from_manifest(next_m) {
+        Ok(id) => id
+        Err(e) => return Err(map_p4_error(e)),
+      }
+      if derived_vid != vault_id {
+        return Err(.InvalidSignature)
+      }
+      let creator = match p4::find_vault_member(next_m, fetched.author_sub) {
+        Some(c) if c.sub == next_m.creator_sub && c.role == .Owner => c
+        _ => return Err(.Unauthorized("invalid_genesis_creator")),
+      }
+      if !p4::p4_verify_manifest_sig(next_m, fetched.author_signature, creator.user_sign_pk) {
+        return Err(.InvalidSignature)
+      }
+      for m in next_m.members {
+        next_pins = p4::pin_member(next_pins, m)
+      }
+    } else {
+      let prev_m = match prev_manifest_opt {
+        Some(pm) => pm
+        None => return Err(.InvalidTransition),
+      }
+      let prev_hash = match p4::p4_manifest_hash(prev_m) {
+        Ok(h) => h
+        Err(e) => return Err(map_p4_error(e)),
+      }
+      let prev_head = p4::VaultHeadP4::{
+        vault_id,
+        seq: wm0.max_seq,
+        epoch: prev_m.key_epoch,
+        manifest_rev: prev_m.manifest_rev,
+        manifest_hash: prev_hash,
+        generation: head.generation,
+        log_refs_hash: "",
+      }
+      let (rot_p4_opt, new_rec_pk_opt) = match fetched.rotation_proof {
+        Some(rp) => (Some(rotation_proof_to_p4(rp)), Some(rp.new_recovery_sign_pk))
+        None => (None, None)
+      }
+      let min_floor = p4::p4_min_retained_epoch(next_m)
+      // On historical succession replays, the server has already moved the departed
+      // owner from pending_removals into removed_members; non-succession transitions
+      // remain restricted to pending_removals only.
+      let departed = if fetched.succession {
+        merge_unique_subs(head.pending_removals, head.removed_members)
+      } else {
+        head.pending_removals
+      }
+      let trans_res = p4::p4_verify_manifest_transition(
+        prev_head,
+        prev_m,
+        next_pins,
+        next_m,
+        fetched.author_sub,
+        fetched.author_signature,
+        rot_p4_opt,
+        new_rec_pk_opt,
+        departed_subs=departed,
+        min_retained_epoch=min_floor,
+      )
+      match trans_res {
+        Ok((updated_pins, is_succ)) => {
+          next_pins = updated_pins
+          is_succ_for_rev = is_succ
+          if is_succ {
+            succession_seen = true
+          }
+        }
+        Err(e) => return Err(map_p4_error(e)),
+      }
+    }
+    next_manifest_refs.set(rev, fetched.manifest_hash)
+    manifests_by_rev.set(rev, next_m)
+    verified_fetched_by_rev.set(rev, fetched)
+    verified_succ_by_rev.set(rev, is_succ_for_rev)
+    fetched_manifests.push(fetched)
+    prev_manifest_opt = Some(next_m)
+    rev = rev + 1UL
+  }
+  let latest_manifest = match prev_manifest_opt {
+    Some(m) => m
+    None => return Err(.InvalidTransition),
+  }
+  let min_retained = p4::p4_min_retained_epoch(latest_manifest)
+  validate_head_against_manifest(head, latest_manifest, wm0)?
+
+  let start_rev = if wm0.max_manifest_rev == 0UL { 1UL } else { wm0.max_manifest_rev }
+  let start_manifest = load_manifest_verified(client, vault_id, start_rev, head.manifest_rev, manifests_by_rev, next_manifest_refs)?
+  if wm0.max_manifest_rev > 0UL && start_manifest.key_epoch != wm0.max_epoch {
+    return Err(.RollbackDetected)
+  }
+  let mut cur_rev = start_rev
+  let mut cur_epoch = start_manifest.key_epoch
+  let mut next_marker_rev = start_rev + 1UL
+
+  let epoch_keys = open_all_epoch_keys(vault_id, latest_manifest, my_sub, my_enc_key)?
+
+  // Fetch all new immutable log entries before committing any watermark advance.
+  let fetched_logs : Array[(UInt64, Bytes)] = []
+  let mut seq = wm0.max_seq + 1UL
+  while seq <= head.seq {
+    let raw = fetch_log_raw(client, vault_id, seq)?
+    next_log_refs.set(seq, p4::p4_sha256_hex(raw))
+    fetched_logs.push((seq, raw))
+    seq = seq + 1UL
+  }
+
+  let read_head = p4::VaultReadHeadP4::{
+    summary: vault_head_summary(head, ""),
+    log_refs: next_log_refs,
+    manifest_refs: next_manifest_refs,
+  }
+  let mut wm = wm0
+  for mf in fetched_manifests {
+    match p4::p4_read_committed(wm, read_head, .Manifest(mf.rev), mf.manifest_cbor) {
+      Ok((next_wm, _)) => wm = next_wm
+      Err(e) => {
+        zero_epoch_keys(epoch_keys)
+        return Err(map_p4_error(e))
+      }
+    }
+  }
+
+  let mut next_versions = state.versions.copy()
+  let decoded_records : Array[DecodedRecord] = []
+  for pair in fetched_logs {
+    let (entry_seq, raw) = pair
+    let verified_raw = match p4::p4_read_committed(wm, read_head, .Log(entry_seq), raw) {
+      Ok((next_wm, bytes)) => {
+        wm = next_wm
+        bytes
+      }
+      Err(e) => {
+        zero_epoch_keys(epoch_keys)
+        return Err(map_p4_error(e))
+      }
+    }
+    let entry = match decode_vault_log_entry(verified_raw) {
+      Ok(v) => v
+      Err(e) => {
+        zero_epoch_keys(epoch_keys)
+        return Err(e)
+      }
+    }
+    match entry {
+      .ManifestMarker(marker) => {
+        if marker.manifest_rev != next_marker_rev {
+          zero_epoch_keys(epoch_keys)
+          return Err(.RollbackDetected)
+        }
+        let vf = match verified_fetched_by_rev.get(marker.manifest_rev) {
+          Some(f) => f
+          None => {
+            zero_epoch_keys(epoch_keys)
+            return Err(.InvalidSignature)
+          }
+        }
+        let vm = match manifests_by_rev.get(marker.manifest_rev) {
+          Some(m) => m
+          None => {
+            zero_epoch_keys(epoch_keys)
+            return Err(.InvalidSignature)
+          }
+        }
+        let verified_is_succ = match verified_succ_by_rev.get(marker.manifest_rev) {
+          Some(b) => b
+          None => {
+            zero_epoch_keys(epoch_keys)
+            return Err(.InvalidSignature)
+          }
+        }
+        if marker.vault_id != vault_id ||
+           marker.seq != entry_seq ||
+           !p4::p4_ct_eq(marker.manifest_hash.to_bytes(), vf.manifest_hash.to_bytes()) ||
+           marker.epoch != vm.key_epoch ||
+           marker.author_sub != vf.author_sub ||
+           marker.succession != verified_is_succ {
+          zero_epoch_keys(epoch_keys)
+          return Err(.InvalidSignature)
+        }
+        cur_rev = next_marker_rev
+        cur_epoch = vm.key_epoch
+        next_marker_rev = next_marker_rev + 1UL
+      }
+      .Commit(commit) => {
+        if commit.vault_id != vault_id || commit.seq != entry_seq {
+          zero_epoch_keys(epoch_keys)
+          return Err(.InvalidFormat("commit_header_mismatch"))
+        }
+        if commit.epoch != cur_epoch {
+          zero_epoch_keys(epoch_keys)
+          return Err(.StaleEpoch)
+        }
+        if commit.manifest_rev != cur_rev {
+          zero_epoch_keys(epoch_keys)
+          return Err(.RollbackDetected)
+        }
+        let commit_manifest = match load_manifest_verified(client, vault_id, cur_rev, head.manifest_rev, manifests_by_rev, next_manifest_refs) {
+          Ok(m) => m
+          Err(e) => {
+            zero_epoch_keys(epoch_keys)
+            return Err(e)
+          }
+        }
+        if commit_manifest.key_epoch != cur_epoch {
+          zero_epoch_keys(epoch_keys)
+          return Err(.StaleEpoch)
+        }
+        match epoch_keys.get(commit.epoch) {
+          Some(ek) => {
+            for r in commit.records {
+              let (next_wm, kind, raw_payload) = match p4::p4_accept_record(wm, commit_manifest, commit, ek, r) {
+                Ok(v) => v
+                Err(e) => {
+                  zero_epoch_keys(epoch_keys)
+                  return Err(map_p4_error(e))
+                }
+              }
+              wm = next_wm
+              let payload = match kind {
+                .BlobRef => {
+                  let digest = match read_blob_ref_digest(raw_payload) {
+                    Ok(d) => d
+                    Err(e) => {
+                      p4::p4_zero_bytes(raw_payload)
+                      zero_epoch_keys(epoch_keys)
+                      return Err(e)
+                    }
+                  }
+                  let stored_blob = match get_vault_blob(client, vault_id, digest) {
+                    Ok(b) => b
+                    Err(e) => {
+                      p4::p4_zero_bytes(raw_payload)
+                      zero_epoch_keys(epoch_keys)
+                      return Err(e)
+                    }
+                  }
+                  let opened = match open_vault_blob(vault_id, r.epoch, r.item_id, r.field_key, r.ver, raw_payload, stored_blob) {
+                    Ok(p) => p
+                    Err(e) => {
+                      p4::p4_zero_bytes(raw_payload)
+                      zero_epoch_keys(epoch_keys)
+                      return Err(e)
+                    }
+                  }
+                  p4::p4_zero_bytes(raw_payload)
+                  opened
+                }
+                _ => raw_payload
+              }
+              next_versions = set_ver_entry(next_versions, r.item_id, r.field_key, r.ver)
+              decoded_records.push(DecodedRecord::{
+                seq: commit.seq,
+                epoch: r.epoch,
+                item_id: r.item_id,
+                field_key: r.field_key,
+                ver: r.ver,
+                base_ver: r.base_ver,
+                kind,
+                payload,
+                author_sub: commit.author_sub,
+              })
+            }
+          }
+          None => {
+            if commit.epoch < min_retained {
+              let pinned_hash = match next_manifest_refs.get(cur_rev) {
+                Some(h) => h
+                None => {
+                  zero_epoch_keys(epoch_keys)
+                  return Err(.InvalidSignature)
+                }
+              }
+              let pre_commit_head = p4::VaultHeadP4::{
+                vault_id,
+                seq: commit.seq - 1UL,
+                epoch: cur_epoch,
+                manifest_rev: cur_rev,
+                manifest_hash: pinned_hash,
+                generation: head.generation,
+                log_refs_hash: "",
+              }
+              // Historical epoch was pruned after full rewrite: still verify manifest pin,
+              // member authorship, ML-DSA-87 commit signature, and strict version succession
+              // before advancing version or watermark counters.
+              let (_, updated_versions) = match p4::p4_apply_commit(pre_commit_head, commit_manifest, next_versions, commit) {
+                Ok(v) => v
+                Err(e) => {
+                  zero_epoch_keys(epoch_keys)
+                  return Err(map_p4_error(e))
+                }
+              }
+              let mut wm_seen_vers = wm.seen_versions
+              let mut wm_seen_epochs = wm.seen_epochs
+              for r in commit.records {
+                let prev_ep = p4::p4_get_record_ver(wm_seen_epochs, r.item_id, r.field_key)
+                if r.epoch < prev_ep {
+                  zero_epoch_keys(epoch_keys)
+                  return Err(.RollbackDetected)
+                }
+                let prev_ver = p4::p4_get_record_ver(wm_seen_vers, r.item_id, r.field_key)
+                if r.ver < prev_ver {
+                  zero_epoch_keys(epoch_keys)
+                  return Err(.RollbackDetected)
+                }
+                wm_seen_vers = set_ver_entry(wm_seen_vers, r.item_id, r.field_key, r.ver)
+                if r.epoch > prev_ep {
+                  wm_seen_epochs = set_ver_entry(wm_seen_epochs, r.item_id, r.field_key, r.epoch)
+                }
+              }
+              let next_max_epoch = if commit.epoch > wm.max_epoch { commit.epoch } else { wm.max_epoch }
+              wm = p4::ClientWatermark::{
+                ..wm,
+                max_epoch: next_max_epoch,
+                seen_versions: wm_seen_vers,
+                seen_epochs: wm_seen_epochs,
+              }
+              next_versions = updated_versions
+            } else {
+              zero_epoch_keys(epoch_keys)
+              return Err(.StaleEpoch)
+            }
+          }
+        }
+      }
+    }
+  }
+  if next_marker_rev != head.manifest_rev + 1UL {
+    zero_epoch_keys(epoch_keys)
+    return Err(.InvalidFormat("missing_manifest_marker"))
+  }
+  let next_state = VaultSyncState::{
+    watermark: wm,
+    log_refs: next_log_refs,
+    manifest_refs: next_manifest_refs,
+    pins: next_pins,
+    versions: next_versions,
+  }
+  Ok(SyncOutcome::{
+    head,
+    head_etag,
+    manifest: latest_manifest,
+    state: next_state,
+    records: decoded_records,
+    epoch_keys,
+    succession_seen,
+  })
+}
+
+fn prepare_record_envelope(
+  client : P4Client,
+  vault_id : String,
+  epoch : UInt64,
+  epoch_key : Bytes,
+  base_ver : UInt64,
+  mutation : FieldMutation,
+) -> Result[p4::RecordEnvelopeP4, ClientError] {
+  let ver = base_ver + 1UL
+  let nonce = next_random_bytes(client.rng, p4::P4_NONCE_BYTES)?
+  let sealed_res = match mutation.intent {
+    .Inline(data) => p4::p4_seal_record(
+      epoch_key, vault_id, epoch, mutation.item_id, mutation.field_key, base_ver, .Live, data, nonce,
+    )
+    .AutoBlob(data) => {
+      if data.length() > P4_VAULT_INLINE_MAX_BYTES {
+        let (digest, stored, ref_cbor) = seal_vault_blob(
+          client.rng, vault_id, epoch, mutation.item_id, mutation.field_key, ver, data,
+        )?
+        match put_vault_blob(client, vault_id, digest, stored) {
+          Ok(()) => ()
+          Err(e) => {
+            p4::p4_zero_bytes(ref_cbor)
+            return Err(e)
+          }
+        }
+        let res = p4::p4_seal_record(
+          epoch_key, vault_id, epoch, mutation.item_id, mutation.field_key, base_ver, .BlobRef, ref_cbor, nonce,
+        )
+        p4::p4_zero_bytes(ref_cbor)
+        res
+      } else {
+        p4::p4_seal_record(
+          epoch_key, vault_id, epoch, mutation.item_id, mutation.field_key, base_ver, .Live, data, nonce,
+        )
+      }
+    }
+    .Tombstone => p4::p4_seal_record(
+      epoch_key, vault_id, epoch, mutation.item_id, mutation.field_key, base_ver, .Tombstone, Bytes::new(0), nonce,
+    )
+  }
+  match sealed_res {
+    Ok(env) => Ok(env)
+    Err(e) => Err(map_p4_error(e)),
+  }
+}
+
+pub fn commit_records_with_retry(
+  client : P4Client,
+  vault_id : String,
+  state : VaultSyncState,
+  my_sub : String,
+  my_enc_key : mlkem768::X25519MlKem768ClientKey,
+  my_sign_sk : Bytes,
+  build_mutations : (VaultHeadDto, Array[p4::RecordVerEntry], Array[DecodedRecord]) -> Array[FieldMutation],
+) -> Result[CommitOutcome, ClientError] {
+  let mut cur_state = state
+  let mut seen_records : Array[DecodedRecord] = []
+  let mut succession_seen = false
+  let mut attempt = 0
+  while attempt < P4_CLIENT_MAX_CAS_RETRIES {
+    let synced = sync_vault(client, vault_id, cur_state, my_sub, my_enc_key)?
+    cur_state = synced.state
+    if synced.succession_seen {
+      succession_seen = true
+    }
+    for r in synced.records {
+      seen_records.push(r)
+    }
+    let epoch_key = match synced.epoch_keys.get(synced.head.epoch) {
+      Some(k) => k
+      None => {
+        zero_epoch_keys(synced.epoch_keys)
+        return Err(.StaleEpoch)
+      }
+    }
+    let mutations = build_mutations(synced.head, cur_state.versions, seen_records)
+    if mutations.length() == 0 {
+      zero_epoch_keys(synced.epoch_keys)
+      return Err(.InvalidInput("empty_mutations"))
+    }
+    for i in 0 ..< mutations.length() {
+      let a = mutations[i]
+      for j in (i + 1) ..< mutations.length() {
+        let b = mutations[j]
+        if a.item_id == b.item_id && a.field_key == b.field_key {
+          zero_epoch_keys(synced.epoch_keys)
+          return Err(.InvalidInput("duplicate_mutation_key"))
+        }
+      }
+    }
+    let envelopes : Array[p4::RecordEnvelopeP4] = []
+    for m in mutations {
+      let base_ver = p4::p4_get_record_ver(cur_state.versions, m.item_id, m.field_key)
+      let env = match prepare_record_envelope(client, vault_id, synced.head.epoch, epoch_key, base_ver, m) {
+        Ok(v) => v
+        Err(e) => {
+          zero_epoch_keys(synced.epoch_keys)
+          return Err(e)
+        }
+      }
+      envelopes.push(env)
+    }
+    zero_epoch_keys(synced.epoch_keys)
+    let head_summary = vault_head_summary(synced.head, cur_state.watermark.last_log_refs_hash)
+    let commit = match p4::p4_sign_commit(head_summary, my_sub, my_sign_sk, envelopes) {
+      Ok(c) => c
+      Err(e) => return Err(map_p4_error(e)),
+    }
+    let resp = http_json_request(
+      client, "POST", "/v4/vaults/" + vault_id + "/commits", [],
+      Some(encode_commit_request_json(commit)), true,
+    )?
+    if resp.status == 200 || resp.status == 201 {
+      let post_head = decode_vault_head_dto(parse_json_body(resp)?)?
+      let next_synced = sync_vault(client, vault_id, cur_state, my_sub, my_enc_key)?
+      zero_epoch_keys(next_synced.epoch_keys)
+      if next_synced.head.seq < post_head.seq {
+        return Err(.RollbackDetected)
+      }
+      if next_synced.succession_seen {
+        succession_seen = true
+      }
+      for r in next_synced.records {
+        seen_records.push(r)
+      }
+      return Ok(CommitOutcome::{
+        head: next_synced.head,
+        etag: next_synced.head_etag,
+        state: next_synced.state,
+        records: seen_records,
+        succession_seen,
+      })
+    }
+    match status_to_error(resp) {
+      .VersionConflict("rekey_required") => return Err(.VersionConflict("rekey_required"))
+      .VersionConflict(_) | .StaleEpoch => {
+        attempt = attempt + 1
+      }
+      e => return Err(e),
+    }
+  }
+  Err(.TooManyRetries)
+}
+
+pub fn write_field(
+  client : P4Client,
+  vault_id : String,
+  state : VaultSyncState,
+  my_sub : String,
+  my_enc_key : mlkem768::X25519MlKem768ClientKey,
+  my_sign_sk : Bytes,
+  item_id : String,
+  field_key : String,
+  plaintext : Bytes,
+) -> Result[CommitOutcome, ClientError] {
+  commit_records_with_retry(
+    client, vault_id, state, my_sub, my_enc_key, my_sign_sk,
+    fn(_head, _vers, _recs) {
+      [FieldMutation::{ item_id, field_key, intent: .Inline(plaintext) }]
+    },
+  )
+}
+
+pub fn write_attachment_or_inline(
+  client : P4Client,
+  vault_id : String,
+  state : VaultSyncState,
+  my_sub : String,
+  my_enc_key : mlkem768::X25519MlKem768ClientKey,
+  my_sign_sk : Bytes,
+  item_id : String,
+  field_key : String,
+  payload : Bytes,
+) -> Result[CommitOutcome, ClientError] {
+  commit_records_with_retry(
+    client, vault_id, state, my_sub, my_enc_key, my_sign_sk,
+    fn(_head, _vers, _recs) {
+      [FieldMutation::{ item_id, field_key, intent: .AutoBlob(payload) }]
+    },
+  )
+}
+
+pub fn delete_field_tombstone(
+  client : P4Client,
+  vault_id : String,
+  state : VaultSyncState,
+  my_sub : String,
+  my_enc_key : mlkem768::X25519MlKem768ClientKey,
+  my_sign_sk : Bytes,
+  item_id : String,
+  field_key : String,
+) -> Result[CommitOutcome, ClientError] {
+  commit_records_with_retry(
+    client, vault_id, state, my_sub, my_enc_key, my_sign_sk,
+    fn(_head, _vers, _recs) {
+      [FieldMutation::{ item_id, field_key, intent: .Tombstone }]
+    },
+  )
+}
+
+// Scans all decoded records (keeping the highest `ver` per `(item_id, field_key)`,
+// including tombstones since tombstones remain encrypted under their epoch key)
+// to compute the lowest epoch still referenced by any latest field record.
+pub fn scan_min_live_epoch(records : Array[DecodedRecord], fallback_epoch : UInt64) -> UInt64 {
+  let latest : Array[DecodedRecord] = []
+  for r in records {
+    let mut found = false
+    for i in 0 ..< latest.length() {
+      let cur = latest[i]
+      if cur.item_id == r.item_id && cur.field_key == r.field_key {
+        if r.ver >= cur.ver {
+          latest[i] = r
+        }
+        found = true
+      }
+    }
+    if !found {
+      latest.push(r)
+    }
+  }
+  let mut has_live = false
+  let mut lo = fallback_epoch
+  for r in latest {
+    if !has_live || r.epoch < lo {
+      lo = r.epoch
+      has_live = true
+    }
+  }
+  if has_live { lo } else { fallback_epoch }
+}
+
+// Computes the safe pruning floor across all tracked fields in `state.watermark.seen_epochs`
+// and all non-zero buckets of the server's zero-knowledge `head.epoch_live_counts`.
+pub fn min_live_epoch_from_state(state : VaultSyncState, head : VaultHeadDto) -> UInt64 {
+  let mut has_live = false
+  let mut lo = head.epoch
+  for e in state.watermark.seen_epochs {
+    if e.ver > 0UL && (!has_live || e.ver < lo) {
+      lo = e.ver
+      has_live = true
+    }
+  }
+  for ep in head.epoch_live_counts.keys() {
+    match head.epoch_live_counts.get(ep) {
+      Some(cnt) if cnt > 0UL => {
+        if !has_live || ep < lo {
+          lo = ep
+          has_live = true
+        }
+      }
+      _ => ()
+    }
+  }
+  if has_live { lo } else { head.epoch }
+}

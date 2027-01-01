@@ -462,3 +462,17 @@ same Node embedder ABI on each platform.
 | `apps/mobile/src/model.pion` | `MOBILE_MAX_ACTIVITY_LOGS 200` | Caps encrypted mobile activity audit records persisted per local snapshot to bound CBOR size and full-snapshot encoding cost. |
 | `apps/mobile/src/model.pion` | `MOBILE_MAX_PENDING_APPROVALS 32` | Caps queued pending push-to-approve requests held in memory on mobile to avoid unbounded inbox growth. |
 | `apps/mobile/src/app_test.pion` | `deadline 5000000L` | 5-second guard preventing a failed background file-worker test from hanging indefinitely. |
+
+## Profile 4 client engine
+
+| Source | Setting | Why |
+| --- | --- | --- |
+| `packages/profile4_client/pion.toml` | `rev 5f6137f580d12e805b79a7e98afa1b0dbc975adb` | Matches the workspace `pion-packages` pin used by `packages/profile4` for `base64`, `mldsa87`, and `mlkem768`. |
+| `packages/profile4_client/src/transport.pion` | `P4_CLIENT_HTTP_TIMEOUT_MS 15000` | Matches the existing 15-second desktop HTTP connect, read, and total request deadline in `sync_wire.pion`. |
+| `packages/profile4_client/src/transport.pion` | `P4_CLIENT_MAX_CAS_RETRIES 8` | Matches the server's 8-attempt S3 CAS retry bound (`max_index_cas_retries = 8`) for contended keyset and commit updates. |
+| `packages/profile4_client/src/transport.pion` | `P4_CLIENT_MAX_KEYSET_CHAIN_SPAN 256` | Caps single-call sequential `AccountKeyset` chain fetches across `/v4/accounts/:sub/keysets/:ver` to prevent unbounded request loops. |
+| `packages/profile4_client/src/transport.pion` | `P4_VAULT_INLINE_MAX_BYTES 32768` | Aligns vault record blob offloading with `P4_APPROVAL_INLINE_MAX_BYTES` (32 KiB) so large attachments and login states move through `/v4/vaults/:id/blobs/:digest`. |
+| `packages/profile4_client/src/transport.pion` | `P4_MANIFEST_STAGE_THRESHOLD_BYTES 163840` | Stages manifest updates above 160 KiB via `/manifests/stage` so base64url expansion, ML-DSA-87 signature, and `rotation_proof` JSON stay comfortably below the server's 262,144 B inline body cap (vault creation always inlines up to 4 MiB). |
+| `packages/profile4_client/src/transport.pion` | `P4_APPROVAL_BLOB_REF_RANDOM_BYTES 16` | 128-bit random identifier (32 lowercase hex chars) for encrypted approval blob references, matching `ID_RANDOM_BYTES`. |
+| `packages/profile4_client/src/http_fetch_native.pion` | `max_body_bytes P4_CLIENT_MAX_BODY_BYTES` | Sets fetch's response cap to 16 MiB (`16777216L`), matching `v4_blob_max_bytes` on the `/v4/` server in place of fetch's implicit default. |
+| `packages/profile4_client/src/e2e_test.pion` | `E2E_SSE_POLL_INTERVAL_MS 250` | Bounds the E2E poll tick (250 ms, up to 80 attempts = 20 s total) while waiting for the live AFK ID SSE dialer to apply `member.enrolled` and `member.removed` events. |

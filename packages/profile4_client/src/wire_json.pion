@@ -1,0 +1,791 @@
+import "cbor"
+import "droppass_profile4" as p4
+import "json"
+
+pub struct SessionDto {
+  pub session_token : String
+  pub sub : String
+  pub device_id : String
+  pub expires_at : UInt64
+}
+
+pub struct ActiveSessionInfo {
+  pub token_hash : String
+  pub device_id : String
+  pub created_at : UInt64
+  pub expires_at : UInt64
+  pub revoked : Bool
+}
+
+pub struct KeysetSummaryDto {
+  pub sub : String
+  pub key_version : UInt64
+  pub recovery_pub : String
+  pub body_cbor : Bytes
+  pub signature : Bytes
+}
+
+pub struct MemberSummaryDto {
+  pub sub : String
+  pub role : String
+  pub key_version : UInt64
+  pub user_enc_pk_hash : String
+  pub user_sign_pk_hash : String
+  pub recovery_sign_pk_hash : String
+  pub user_sign_pk : Bytes
+}
+
+pub struct MemberPinDto {
+  pub sub : String
+  pub enc_pk_hash : String
+  pub sign_pk_hash : String
+  pub recovery_sign_pk_hash : String
+  pub key_version : UInt64
+}
+
+pub struct VaultHeadDto {
+  pub version : UInt64
+  pub vault_id : String
+  pub vault_nonce : String
+  pub creator_sub : String
+  pub seq : UInt64
+  pub epoch : UInt64
+  pub min_retained_epoch : UInt64
+  pub manifest_rev : UInt64
+  pub manifest_hash : String
+  pub generation : String
+  pub org_id : Option[String]
+  pub rekey_pending : Bool
+  pub members : Array[MemberSummaryDto]
+  pub removed_members : Array[String]
+  pub pending_removals : Array[String]
+  pub pinned_keys : Array[MemberPinDto]
+  pub member_key_versions : Map[String, UInt64]
+  pub member_event_seqs : Map[String, UInt64]
+  pub epoch_live_counts : Map[UInt64, UInt64]
+}
+
+pub struct DirectoryMemberDto {
+  pub sub : String
+  pub role : String
+  pub key_version : UInt64
+  pub user_enc_pk : Bytes
+  pub user_sign_pk : Bytes
+  pub user_enc_pk_hash : String
+  pub user_sign_pk_hash : String
+  pub recovery_sign_pk_hash : String
+}
+
+pub struct RotationProofDto {
+  pub target_sub : String
+  pub key_version : UInt64
+  pub new_recovery_pub : String
+  pub new_recovery_sign_pk : Bytes
+  pub prev_recovery_sign_pk : Bytes
+  pub recovery_endorsement : Bytes
+}
+
+pub struct VaultDirectoryDto {
+  pub vault_id : String
+  pub manifest_rev : UInt64
+  pub epoch : UInt64
+  pub succession : Bool
+  pub members : Array[DirectoryMemberDto]
+  pub pending_removals : Array[String]
+  pub rotation_proof : Option[RotationProofDto]
+}
+
+pub struct ManifestMarkerDto {
+  pub vault_id : String
+  pub seq : UInt64
+  pub epoch : UInt64
+  pub manifest_rev : UInt64
+  pub manifest_hash : String
+  pub author_sub : String
+  pub succession : Bool
+}
+
+pub enum VaultLogEntryDto {
+  Commit(p4::VaultCommitP4)
+  ManifestMarker(ManifestMarkerDto)
+}
+
+pub struct CallerRegistrationResult {
+  pub caller_id : String
+  pub vault_id : String
+  pub caller_token : String
+}
+
+pub struct CallerRecordDto {
+  pub caller_id : String
+  pub vault_id : String
+  pub disk_pk_hash : String
+  pub caller_sign_pk : Bytes
+  pub registered_by : String
+  pub registration_sig : Bytes
+  pub active : Bool
+}
+
+pub struct PluginGrantDto {
+  pub grant_id : String
+  pub vault_id : String
+  pub plugin_id : String
+  pub grant_scope : String
+  pub granted_by : String
+  pub author_signature : Bytes
+  pub revoked : Bool
+  pub created_at : UInt64
+}
+
+pub struct ApprovalRecordDto {
+  pub req_id : String
+  pub vault_id : String
+  pub caller_id : String
+  pub source : String
+  pub grant_kind : String
+  pub request_envelope : Bytes
+  pub created_at : UInt64
+  pub ttl_secs : UInt64
+  pub req_eph_pk_hash : String
+  pub req_eph_pk : Bytes
+  pub eph_is_memory_only : Bool
+  pub caller_signature : Bytes
+  pub caller_sign_pk : Bytes
+  pub registered_by : String
+  pub registration_sig : Bytes
+  pub status : String
+  pub decision : Option[String]
+  pub decided_by : Option[String]
+  pub decided_at : Option[UInt64]
+  pub response_envelope : Option[Bytes]
+  pub approver_signature : Option[Bytes]
+  pub blob_ref : Option[String]
+}
+
+pub enum ApprovalDecisionOutcome {
+  Resolved(ApprovalRecordDto)
+  AlreadyDecided(ApprovalRecordDto)
+}
+
+// --- JSON Helpers ---
+
+fn json_req_str(obj : json::JsonValue, key : String) -> Result[String, ClientError] {
+  match json::obj_get(obj, key) {
+    Some(v) => match json::as_str(v) {
+      Some(s) => Ok(s)
+      None => Err(.InvalidFormat("expected string: " + key))
+    }
+    None => Err(.InvalidFormat("missing field: " + key))
+  }
+}
+
+fn json_opt_str(obj : json::JsonValue, key : String) -> Result[Option[String], ClientError] {
+  match json::obj_get(obj, key) {
+    None => Ok(None)
+    Some(.JNull) => Ok(None)
+    Some(v) => match json::as_str(v) {
+      Some(s) => Ok(Some(s))
+      None => Err(.InvalidFormat("expected optional string: " + key))
+    }
+  }
+}
+
+fn json_req_u64(obj : json::JsonValue, key : String) -> Result[UInt64, ClientError] {
+  match json::obj_get(obj, key) {
+    Some(v) => match json::as_int(v) {
+      Some(n) if n >= 0L => Ok(n as UInt64)
+      _ => Err(.InvalidFormat("expected non-negative int: " + key))
+    }
+    None => Err(.InvalidFormat("missing field: " + key))
+  }
+}
+
+fn json_opt_u64(obj : json::JsonValue, key : String, default_val : UInt64) -> Result[UInt64, ClientError] {
+  match json::obj_get(obj, key) {
+    None => Ok(default_val)
+    Some(.JNull) => Ok(default_val)
+    Some(v) => match json::as_int(v) {
+      Some(n) if n >= 0L => Ok(n as UInt64)
+      _ => Err(.InvalidFormat("expected non-negative int: " + key))
+    }
+  }
+}
+
+fn json_req_bool(obj : json::JsonValue, key : String) -> Result[Bool, ClientError] {
+  match json::obj_get(obj, key) {
+    Some(v) => match json::as_bool(v) {
+      Some(b) => Ok(b)
+      None => Err(.InvalidFormat("expected bool: " + key))
+    }
+    None => Err(.InvalidFormat("missing field: " + key))
+  }
+}
+
+fn json_opt_bool(obj : json::JsonValue, key : String, default_val : Bool) -> Result[Bool, ClientError] {
+  match json::obj_get(obj, key) {
+    None => Ok(default_val)
+    Some(v) => match json::as_bool(v) {
+      Some(b) => Ok(b)
+      None => Err(.InvalidFormat("expected bool: " + key))
+    }
+  }
+}
+
+fn json_req_arr(obj : json::JsonValue, key : String) -> Result[Array[json::JsonValue], ClientError] {
+  match json::obj_get(obj, key) {
+    Some(v) => match json::as_arr(v) {
+      Some(a) => Ok(a)
+      None => Err(.InvalidFormat("expected array: " + key))
+    }
+    None => Err(.InvalidFormat("missing field: " + key))
+  }
+}
+
+fn json_opt_str_arr(obj : json::JsonValue, key : String) -> Result[Array[String], ClientError] {
+  match json::obj_get(obj, key) {
+    None => Ok([])
+    Some(v) => match json::as_arr(v) {
+      Some(items) => {
+        let out : Array[String] = []
+        for item in items {
+          match json::as_str(item) {
+            Some(s) => out.push(s)
+            None => return Err(.InvalidFormat("expected string element: " + key))
+          }
+        }
+        Ok(out)
+      }
+      None => Err(.InvalidFormat("expected array: " + key))
+    }
+  }
+}
+
+fn json_req_b64url(obj : json::JsonValue, key : String) -> Result[Bytes, ClientError] {
+  b64url_decode(json_req_str(obj, key)?)
+}
+
+fn json_opt_b64url(obj : json::JsonValue, key : String) -> Result[Option[Bytes], ClientError] {
+  match json_opt_str(obj, key)? {
+    None => Ok(None)
+    Some(s) => Ok(Some(b64url_decode(s)?))
+  }
+}
+
+fn parse_u64_decimal(s : String) -> Result[UInt64, ClientError] {
+  let b = s.to_bytes()
+  if b.length() == 0 {
+    return Err(.InvalidFormat("empty integer"))
+  }
+  let mut acc : UInt64 = 0UL
+  for i in 0 ..< b.length() {
+    let c = b[i].to_int()
+    if c < 48 || c > 57 {
+      return Err(.InvalidFormat("non-digit integer"))
+    }
+    let next = acc * 10UL + ((c - 48) as UInt64)
+    if next < acc {
+      return Err(.InvalidFormat("integer overflow"))
+    }
+    acc = next
+  }
+  Ok(acc)
+}
+
+fn json_opt_str_u64_map(obj : json::JsonValue, key : String) -> Result[Map[String, UInt64], ClientError] {
+  let out : Map[String, UInt64] = Map::new()
+  match json::obj_get(obj, key) {
+    None => Ok(out)
+    Some(.JObj(fields)) => {
+      for f in fields {
+        match json::as_int(f.value) {
+          Some(n) if n >= 0L => out.set(f.key, n as UInt64)
+          _ => return Err(.InvalidFormat("expected map int: " + key))
+        }
+      }
+      Ok(out)
+    }
+    _ => Err(.InvalidFormat("expected object: " + key))
+  }
+}
+
+fn json_opt_u64_u64_map(obj : json::JsonValue, key : String) -> Result[Map[UInt64, UInt64], ClientError] {
+  let out : Map[UInt64, UInt64] = Map::new()
+  match json::obj_get(obj, key) {
+    None => Ok(out)
+    Some(.JObj(fields)) => {
+      for f in fields {
+        let k = parse_u64_decimal(f.key)?
+        match json::as_int(f.value) {
+          Some(n) if n >= 0L => out.set(k, n as UInt64)
+          _ => return Err(.InvalidFormat("expected map int: " + key))
+        }
+      }
+      Ok(out)
+    }
+    _ => Err(.InvalidFormat("expected object: " + key))
+  }
+}
+
+// --- Enum / Text Conversions ---
+
+pub fn format_grant_kind_text(kind : p4::GrantKindP4) -> String {
+  match kind {
+    .Once => "once"
+    .ShortLived(secs) => "short_lived:" + secs.to_string()
+    .PluginStanding(plugin_id, grant_scope) => "plugin_standing:" + plugin_id + ":" + grant_scope
+  }
+}
+
+pub fn parse_grant_kind_text(text : String) -> Result[p4::GrantKindP4, ClientError] {
+  if text == "once" {
+    return Ok(.Once)
+  }
+  if text.starts_with("short_lived:") {
+    let secs = parse_u64_decimal(text.slice(12, text.length()))?
+    if secs == 0UL || secs > p4::P4_APPROVAL_MAX_TTL_SECS {
+      return Err(.InvalidFormat("invalid short_lived ttl"))
+    }
+    return Ok(.ShortLived(secs))
+  }
+  if text.starts_with("plugin_standing:") {
+    let rest = text.slice(16, text.length())
+    let sep = find_char(rest, 58, 0)
+    if sep <= 0 || sep + 1 >= rest.length() {
+      return Err(.InvalidFormat("invalid plugin_standing grant_kind"))
+    }
+    let plugin_id = rest.slice(0, sep)
+    let grant_scope = rest.slice(sep + 1, rest.length())
+    if !p4::p4_is_safe_ident(plugin_id) || grant_scope == "" {
+      return Err(.InvalidFormat("invalid plugin_standing grant_kind"))
+    }
+    return Ok(.PluginStanding(plugin_id, grant_scope))
+  }
+  Err(.InvalidFormat("unknown grant_kind"))
+}
+
+pub fn parse_approval_source_text(text : String) -> Result[p4::ApprovalSourceP4, ClientError] {
+  match text {
+    "monoid_chat" => Ok(.MonoidChat)
+    "droppass_cli" => Ok(.DropPassCli)
+    _ => Err(.InvalidFormat("unknown approval source"))
+  }
+}
+
+pub fn parse_approval_decision_text(text : String) -> Result[p4::ApprovalDecisionP4, ClientError] {
+  match text {
+    "approved" => Ok(.Approved)
+    "denied" => Ok(.Denied)
+    "cancelled" => Ok(.Cancelled)
+    "expired" => Ok(.Expired)
+    _ => Err(.InvalidFormat("unknown approval decision"))
+  }
+}
+
+// --- DTO Decoders & Encoders ---
+
+pub fn decode_session_dto(v : json::JsonValue) -> Result[SessionDto, ClientError] {
+  Ok(SessionDto::{
+    session_token: json_req_str(v, "session_token")?,
+    sub: json_req_str(v, "sub")?,
+    device_id: json_req_str(v, "device_id")?,
+    expires_at: json_req_u64(v, "expires_at")?,
+  })
+}
+
+pub fn decode_active_sessions(v : json::JsonValue) -> Result[Array[ActiveSessionInfo], ClientError] {
+  let raw = json_req_arr(v, "sessions")?
+  let out : Array[ActiveSessionInfo] = []
+  for item in raw {
+    out.push(ActiveSessionInfo::{
+      token_hash: json_req_str(item, "token_hash")?,
+      device_id: json_req_str(item, "device_id")?,
+      created_at: json_req_u64(item, "created_at")?,
+      expires_at: json_req_u64(item, "expires_at")?,
+      revoked: json_req_bool(item, "revoked")?,
+    })
+  }
+  Ok(out)
+}
+
+pub fn decode_keyset_summary_dto(v : json::JsonValue) -> Result[KeysetSummaryDto, ClientError] {
+  Ok(KeysetSummaryDto::{
+    sub: json_req_str(v, "sub")?,
+    key_version: json_req_u64(v, "key_version")?,
+    recovery_pub: json_req_str(v, "recovery_pub")?,
+    body_cbor: json_req_b64url(v, "body_cbor")?,
+    signature: json_req_b64url(v, "signature")?,
+  })
+}
+
+pub fn decode_account_keyset_from_summary(dto : KeysetSummaryDto) -> Result[p4::AccountKeyset, ClientError] {
+  let ks = match p4::p4_decode_keyset_parts(dto.body_cbor, dto.signature) {
+    Ok(v) => v
+    Err(e) => return Err(map_p4_error(e))
+  }
+  if ks.sub != dto.sub || ks.key_version != dto.key_version || ks.recovery_envelope.recovery_pub != dto.recovery_pub {
+    return Err(.InvalidFormat("keyset_summary_mismatch"))
+  }
+  Ok(ks)
+}
+
+pub fn encode_keyset_put_json(ks : p4::AccountKeyset) -> Result[json::JsonValue, ClientError] {
+  let body_cbor = match p4::p4_keyset_body_bytes(ks) {
+    Ok(b) => b
+    Err(e) => return Err(map_p4_error(e))
+  }
+  Ok(.JObj([
+    json::field("key_version", .JInt(ks.key_version as Int64)),
+    json::field("user_sign_pk", .JStr(b64url_encode(ks.user_sign_pk))),
+    json::field("recovery_pub", .JStr(ks.recovery_envelope.recovery_pub)),
+    json::field("body_cbor", .JStr(b64url_encode(body_cbor))),
+    json::field("signature", .JStr(b64url_encode(ks.signature))),
+  ]))
+}
+
+pub fn decode_vault_head_dto(v : json::JsonValue) -> Result[VaultHeadDto, ClientError] {
+  let version = json_req_u64(v, "v")?
+  if version != p4::PROFILE4_VERSION {
+    return Err(.InvalidFormat("unsupported_vault_version"))
+  }
+  let vault_id = json_req_str(v, "vault_id")?
+  ensure_lower_hex(vault_id, p4::P4_ID_HEX_LEN, "vault_id")?
+  let manifest_hash = json_req_str(v, "manifest_hash")?
+  ensure_lower_hex(manifest_hash, p4::P4_HASH_HEX_LEN, "manifest_hash")?
+  let seq = json_req_u64(v, "seq")?
+  let epoch = json_req_u64(v, "epoch")?
+  let min_retained_epoch = json_opt_u64(v, "min_retained_epoch", 1UL)?
+  let manifest_rev = json_req_u64(v, "manifest_rev")?
+  if epoch == 0UL || manifest_rev == 0UL || min_retained_epoch == 0UL || min_retained_epoch > epoch {
+    return Err(.InvalidFormat("invalid_head_counters"))
+  }
+  let raw_members = json_req_arr(v, "members")?
+  let members : Array[MemberSummaryDto] = []
+  for item in raw_members {
+    members.push(MemberSummaryDto::{
+      sub: json_req_str(item, "sub")?,
+      role: json_req_str(item, "role")?,
+      key_version: json_opt_u64(item, "key_version", 1UL)?,
+      user_enc_pk_hash: json_req_str(item, "user_enc_pk_hash")?,
+      user_sign_pk_hash: json_req_str(item, "user_sign_pk_hash")?,
+      recovery_sign_pk_hash: json_req_str(item, "recovery_sign_pk_hash")?,
+      user_sign_pk: json_req_b64url(item, "user_sign_pk")?,
+    })
+  }
+  let pinned_keys : Array[MemberPinDto] = []
+  match json::obj_get(v, "pinned_keys") {
+    None => ()
+    Some(.JObj(fields)) => {
+      for f in fields {
+        pinned_keys.push(MemberPinDto::{
+          sub: f.key,
+          enc_pk_hash: json_req_str(f.value, "enc_pk_hash")?,
+          sign_pk_hash: json_req_str(f.value, "sign_pk_hash")?,
+          recovery_sign_pk_hash: json_req_str(f.value, "recovery_sign_pk_hash")?,
+          key_version: json_opt_u64(f.value, "key_version", 1UL)?,
+        })
+      }
+    }
+    _ => return Err(.InvalidFormat("expected object: pinned_keys"))
+  }
+  Ok(VaultHeadDto::{
+    version,
+    vault_id,
+    vault_nonce: match json_opt_str(v, "vault_nonce")? { Some(s) => s; None => "" },
+    creator_sub: match json_opt_str(v, "creator_sub")? { Some(s) => s; None => "" },
+    seq,
+    epoch,
+    min_retained_epoch,
+    manifest_rev,
+    manifest_hash,
+    generation: json_req_str(v, "generation")?,
+    org_id: json_opt_str(v, "org_id")?,
+    rekey_pending: json_req_bool(v, "rekey_pending")?,
+    members,
+    removed_members: json_opt_str_arr(v, "removed_members")?,
+    pending_removals: json_opt_str_arr(v, "pending_removals")?,
+    pinned_keys,
+    member_key_versions: json_opt_str_u64_map(v, "member_key_versions")?,
+    member_event_seqs: json_opt_str_u64_map(v, "member_event_seqs")?,
+    epoch_live_counts: json_opt_u64_u64_map(v, "epoch_live_counts")?,
+  })
+}
+
+pub fn vault_head_summary(dto : VaultHeadDto, log_refs_hash : String) -> p4::VaultHeadP4 {
+  p4::VaultHeadP4::{
+    vault_id: dto.vault_id,
+    seq: dto.seq,
+    epoch: dto.epoch,
+    manifest_rev: dto.manifest_rev,
+    manifest_hash: dto.manifest_hash,
+    generation: dto.generation,
+    log_refs_hash,
+  }
+}
+
+pub fn decode_rotation_proof_dto(v : json::JsonValue) -> Result[RotationProofDto, ClientError] {
+  Ok(RotationProofDto::{
+    target_sub: json_req_str(v, "target_sub")?,
+    key_version: json_req_u64(v, "key_version")?,
+    new_recovery_pub: json_req_str(v, "new_recovery_pub")?,
+    new_recovery_sign_pk: json_req_b64url(v, "new_recovery_sign_pk")?,
+    prev_recovery_sign_pk: json_req_b64url(v, "prev_recovery_sign_pk")?,
+    recovery_endorsement: json_req_b64url(v, "recovery_endorsement")?,
+  })
+}
+
+pub fn encode_rotation_proof_json(proof : RotationProofDto) -> json::JsonValue {
+  .JObj([
+    json::field("target_sub", .JStr(proof.target_sub)),
+    json::field("key_version", .JInt(proof.key_version as Int64)),
+    json::field("new_recovery_pub", .JStr(proof.new_recovery_pub)),
+    json::field("new_recovery_sign_pk", .JStr(b64url_encode(proof.new_recovery_sign_pk))),
+    json::field("prev_recovery_sign_pk", .JStr(b64url_encode(proof.prev_recovery_sign_pk))),
+    json::field("recovery_endorsement", .JStr(b64url_encode(proof.recovery_endorsement))),
+  ])
+}
+
+pub fn rotation_proof_to_p4(dto : RotationProofDto) -> p4::MemberKeyRotationProof {
+  p4::MemberKeyRotationProof::{
+    target_sub: dto.target_sub,
+    key_version: dto.key_version,
+    new_recovery_pub: dto.new_recovery_pub,
+    prev_recovery_sign_pk: dto.prev_recovery_sign_pk,
+    recovery_endorsement: dto.recovery_endorsement,
+  }
+}
+
+pub fn decode_vault_directory_dto(v : json::JsonValue) -> Result[VaultDirectoryDto, ClientError] {
+  let raw_members = json_req_arr(v, "members")?
+  let members : Array[DirectoryMemberDto] = []
+  for item in raw_members {
+    members.push(DirectoryMemberDto::{
+      sub: json_req_str(item, "sub")?,
+      role: json_req_str(item, "role")?,
+      key_version: json_opt_u64(item, "key_version", 1UL)?,
+      user_enc_pk: json_req_b64url(item, "user_enc_pk")?,
+      user_sign_pk: json_req_b64url(item, "user_sign_pk")?,
+      user_enc_pk_hash: json_req_str(item, "user_enc_pk_hash")?,
+      user_sign_pk_hash: json_req_str(item, "user_sign_pk_hash")?,
+      recovery_sign_pk_hash: json_req_str(item, "recovery_sign_pk_hash")?,
+    })
+  }
+  let rot_opt = match json::obj_get(v, "rotation_proof") {
+    None => None
+    Some(.JNull) => None
+    Some(rv) => Some(decode_rotation_proof_dto(rv)?)
+  }
+  Ok(VaultDirectoryDto::{
+    vault_id: json_req_str(v, "vault_id")?,
+    manifest_rev: json_req_u64(v, "manifest_rev")?,
+    epoch: json_req_u64(v, "epoch")?,
+    succession: json_opt_bool(v, "succession", false)?,
+    members,
+    pending_removals: json_opt_str_arr(v, "pending_removals")?,
+    rotation_proof: rot_opt,
+  })
+}
+
+pub fn encode_commit_request_json(commit : p4::VaultCommitP4) -> json::JsonValue {
+  let recs : Array[json::JsonValue] = []
+  for r in commit.records {
+    recs.push(.JObj([
+      json::field("vault_id", .JStr(r.vault_id)),
+      json::field("epoch", .JInt(r.epoch as Int64)),
+      json::field("item_id", .JStr(r.item_id)),
+      json::field("field_key", .JStr(r.field_key)),
+      json::field("ver", .JInt(r.ver as Int64)),
+      json::field("base_ver", .JInt(r.base_ver as Int64)),
+      json::field("nonce", .JStr(b64url_encode(r.nonce))),
+      json::field("ciphertext", .JStr(b64url_encode(r.ciphertext))),
+    ]))
+  }
+  .JObj([
+    json::field("seq", .JInt(commit.seq as Int64)),
+    json::field("epoch", .JInt(commit.epoch as Int64)),
+    json::field("manifest_rev", .JInt(commit.manifest_rev as Int64)),
+    json::field("manifest_hash", .JStr(commit.manifest_hash)),
+    json::field("author_sub", .JStr(commit.author_sub)),
+    json::field("records", .JArr(recs)),
+    json::field("author_signature", .JStr(b64url_encode(commit.author_signature))),
+  ])
+}
+
+pub fn decode_vault_log_entry(raw : Bytes) -> Result[VaultLogEntryDto, ClientError] {
+  let v = match json::parse(raw.to_string()) {
+    Ok(parsed) => parsed
+    Err(_) => return Err(.InvalidFormat("invalid_log_json"))
+  }
+  match json_opt_str(v, "kind")? {
+    Some("manifest") => Ok(.ManifestMarker(ManifestMarkerDto::{
+      vault_id: json_req_str(v, "vault_id")?,
+      seq: json_req_u64(v, "seq")?,
+      epoch: json_req_u64(v, "epoch")?,
+      manifest_rev: json_req_u64(v, "manifest_rev")?,
+      manifest_hash: json_req_str(v, "manifest_hash")?,
+      author_sub: json_req_str(v, "author_sub")?,
+      succession: json_opt_bool(v, "succession", false)?,
+    }))
+    Some(_) => Err(.InvalidFormat("unknown_log_kind"))
+    None => {
+      let raw_recs = json_req_arr(v, "records")?
+      let records : Array[p4::RecordEnvelopeP4] = []
+      for item in raw_recs {
+        records.push(p4::RecordEnvelopeP4::{
+          vault_id: json_req_str(item, "vault_id")?,
+          epoch: json_req_u64(item, "epoch")?,
+          item_id: json_req_str(item, "item_id")?,
+          field_key: json_req_str(item, "field_key")?,
+          ver: json_req_u64(item, "ver")?,
+          base_ver: json_req_u64(item, "base_ver")?,
+          nonce: json_req_b64url(item, "nonce")?,
+          ciphertext: json_req_b64url(item, "ciphertext")?,
+        })
+      }
+      Ok(.Commit(p4::VaultCommitP4::{
+        vault_id: json_req_str(v, "vault_id")?,
+        seq: json_req_u64(v, "seq")?,
+        epoch: json_req_u64(v, "epoch")?,
+        manifest_rev: json_req_u64(v, "manifest_rev")?,
+        manifest_hash: json_req_str(v, "manifest_hash")?,
+        author_sub: json_req_str(v, "author_sub")?,
+        records,
+        author_signature: json_req_b64url(v, "author_signature")?,
+      }))
+    }
+  }
+}
+
+pub fn decode_caller_registration_result(v : json::JsonValue) -> Result[CallerRegistrationResult, ClientError] {
+  Ok(CallerRegistrationResult::{
+    caller_id: json_req_str(v, "caller_id")?,
+    vault_id: json_req_str(v, "vault_id")?,
+    caller_token: json_req_str(v, "caller_token")?,
+  })
+}
+
+pub fn decode_caller_record_dto(v : json::JsonValue) -> Result[CallerRecordDto, ClientError] {
+  Ok(CallerRecordDto::{
+    caller_id: json_req_str(v, "caller_id")?,
+    vault_id: json_req_str(v, "vault_id")?,
+    disk_pk_hash: json_req_str(v, "disk_pk_hash")?,
+    caller_sign_pk: json_req_b64url(v, "caller_sign_pk")?,
+    registered_by: json_req_str(v, "registered_by")?,
+    registration_sig: json_req_b64url(v, "registration_sig")?,
+    active: json_req_bool(v, "active")?,
+  })
+}
+
+pub fn caller_dto_to_p4(dto : CallerRecordDto) -> p4::CallerCredentialP4 {
+  p4::CallerCredentialP4::{
+    caller_id: dto.caller_id,
+    vault_id: dto.vault_id,
+    disk_pk_hash: dto.disk_pk_hash,
+    caller_sign_pk: dto.caller_sign_pk,
+    registered_by: dto.registered_by,
+    registration_sig: dto.registration_sig,
+  }
+}
+
+pub fn decode_plugin_grant_dto(v : json::JsonValue) -> Result[PluginGrantDto, ClientError] {
+  Ok(PluginGrantDto::{
+    grant_id: json_req_str(v, "grant_id")?,
+    vault_id: json_req_str(v, "vault_id")?,
+    plugin_id: json_req_str(v, "plugin_id")?,
+    grant_scope: json_req_str(v, "scope")?,
+    granted_by: json_req_str(v, "granted_by")?,
+    author_signature: json_req_b64url(v, "author_signature")?,
+    revoked: json_req_bool(v, "revoked")?,
+    created_at: json_req_u64(v, "created_at")?,
+  })
+}
+
+pub fn plugin_grant_dto_to_p4(dto : PluginGrantDto) -> p4::PluginGrantP4 {
+  p4::PluginGrantP4::{
+    grant_id: dto.grant_id,
+    vault_id: dto.vault_id,
+    plugin_id: dto.plugin_id,
+    grant_scope: dto.grant_scope,
+    granted_by: dto.granted_by,
+    author_signature: dto.author_signature,
+  }
+}
+
+pub fn decode_approval_record_dto(v : json::JsonValue) -> Result[ApprovalRecordDto, ClientError] {
+  let caller_sign_pk = match json_opt_b64url(v, "caller_sign_pk")? {
+    Some(b) => b
+    None => Bytes::new(0)
+  }
+  let registration_sig = match json_opt_b64url(v, "registration_sig")? {
+    Some(b) => b
+    None => Bytes::new(0)
+  }
+  Ok(ApprovalRecordDto::{
+    req_id: json_req_str(v, "req_id")?,
+    vault_id: json_req_str(v, "vault_id")?,
+    caller_id: json_req_str(v, "caller_id")?,
+    source: json_req_str(v, "source")?,
+    grant_kind: json_req_str(v, "grant_kind")?,
+    request_envelope: json_req_b64url(v, "request_envelope")?,
+    created_at: json_req_u64(v, "created_at")?,
+    ttl_secs: json_req_u64(v, "ttl_secs")?,
+    req_eph_pk_hash: json_req_str(v, "req_eph_pk_hash")?,
+    req_eph_pk: json_req_b64url(v, "req_eph_pk")?,
+    eph_is_memory_only: json_req_bool(v, "eph_is_memory_only")?,
+    caller_signature: json_req_b64url(v, "caller_signature")?,
+    caller_sign_pk,
+    registered_by: match json_opt_str(v, "registered_by")? { Some(s) => s; None => "" },
+    registration_sig,
+    status: json_req_str(v, "status")?,
+    decision: json_opt_str(v, "decision")?,
+    decided_by: json_opt_str(v, "decided_by")?,
+    decided_at: match json::obj_get(v, "decided_at") {
+      None => None
+      Some(.JNull) => None
+      Some(parsed) => match json::as_int(parsed) {
+        Some(n) if n >= 0L => Some(n as UInt64)
+        _ => return Err(.InvalidFormat("expected optional int: decided_at"))
+      }
+    },
+    response_envelope: json_opt_b64url(v, "response_envelope")?,
+    approver_signature: json_opt_b64url(v, "approver_signature")?,
+    blob_ref: json_opt_str(v, "blob_ref")?,
+  })
+}
+
+pub fn approval_dto_to_request(dto : ApprovalRecordDto) -> Result[p4::ApprovalRequestP4, ClientError] {
+  Ok(p4::ApprovalRequestP4::{
+    req_id: dto.req_id,
+    vault_id: dto.vault_id,
+    caller_id: dto.caller_id,
+    source: parse_approval_source_text(dto.source)?,
+    grant_kind: parse_grant_kind_text(dto.grant_kind)?,
+    request_envelope: dto.request_envelope,
+    created_at: dto.created_at,
+    ttl_secs: dto.ttl_secs,
+    req_eph_pk: dto.req_eph_pk,
+    eph_is_memory_only: dto.eph_is_memory_only,
+    caller_signature: dto.caller_signature,
+  })
+}
+
+pub fn approval_dto_to_response_envelope(dto : ApprovalRecordDto) -> Result[p4::ApprovalResponseEnvelopeP4, ClientError] {
+  let decision_str = match dto.decision { Some(s) => s; None => return Err(.InvalidFormat("missing decision")) }
+  let decided_by = match dto.decided_by { Some(s) => s; None => return Err(.InvalidFormat("missing decided_by")) }
+  let resp_env = match dto.response_envelope { Some(b) => b; None => return Err(.InvalidFormat("missing response_envelope")) }
+  let approver_sig = match dto.approver_signature { Some(b) => b; None => return Err(.InvalidFormat("missing approver_signature")) }
+  let decoded = match p4::p4_cbor_decode(resp_env) {
+    Ok(v) => v
+    Err(e) => return Err(map_p4_error(e))
+  }
+  let boxed = match p4::hybrid_box_from_value(decoded) {
+    Ok(b) => b
+    Err(e) => return Err(map_p4_error(e))
+  }
+  Ok(p4::ApprovalResponseEnvelopeP4::{
+    req_id: dto.req_id,
+    decision: parse_approval_decision_text(decision_str)?,
+    decided_by,
+    boxed,
+    approver_signature: approver_sig,
+  })
+}

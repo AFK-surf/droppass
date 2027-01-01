@@ -1,0 +1,291 @@
+import "droppass_profile4" as p4
+import "json"
+import "mlkem768"
+
+pub struct ManifestUpdateResult {
+  pub head : VaultHeadDto
+  pub etag : String
+  pub manifest : p4::VaultManifest
+  pub succession : Bool
+  pub next_pins : Array[p4::PinnedMemberKey]
+}
+
+fn send_manifest_update(
+  client : P4Client,
+  vault_id : String,
+  kind : String,
+  expected_manifest_rev : UInt64,
+  next_manifest : p4::VaultManifest,
+  author_sign_sk : Bytes,
+  extra_fields : Array[json::JsonField],
+  next_pins : Array[p4::PinnedMemberKey],
+) -> Result[ManifestUpdateResult, ClientError] {
+  let mcbor = match p4::encode_manifest(next_manifest) {
+    Ok(b) => b
+    Err(e) => return Err(map_p4_error(e)),
+  }
+  let mhash = p4::p4_sha256_hex(mcbor)
+  let author_sig = match p4::p4_sign_manifest(next_manifest, author_sign_sk) {
+    Ok(s) => s
+    Err(e) => return Err(map_p4_error(e)),
+  }
+  let fields : Array[json::JsonField] = [
+    json::field("kind", .JStr(kind)),
+    json::field("expected_manifest_rev", .JInt(expected_manifest_rev as Int64)),
+    json::field("author_signature", .JStr(b64url_encode(author_sig))),
+    json::field("manifest_hash", .JStr(mhash)),
+  ]
+  if mcbor.length() > P4_MANIFEST_STAGE_THRESHOLD_BYTES {
+    let staged = stage_manifest_cbor(client, vault_id, mcbor)?
+    fields.push(json::field("staged_manifest_hash", .JStr(staged)))
+  } else {
+    fields.push(json::field("manifest_cbor", .JStr(b64url_encode(mcbor))))
+  }
+  for f in extra_fields {
+    fields.push(f)
+  }
+  let resp = http_json_request(client, "PUT", "/v4/vaults/" + vault_id + "/manifest", [], Some(.JObj(fields)), true)?
+  if resp.status != 200 {
+    return Err(status_to_error(resp))
+  }
+  let etag = header_get(resp.headers, "etag").unwrap_or("")
+  let succession = match header_get(resp.headers, "x-manifest-succession") {
+    Some("true") => true
+    _ => false
+  }
+  let head = decode_vault_head_dto(parse_json_body(resp)?)?
+  if head.vault_id != vault_id ||
+     head.manifest_rev != next_manifest.manifest_rev ||
+     !p4::p4_ct_eq(head.manifest_hash.to_bytes(), mhash.to_bytes()) ||
+     head.epoch != next_manifest.key_epoch {
+    return Err(.InvalidSignature)
+  }
+  Ok(ManifestUpdateResult::{ head, etag, manifest: next_manifest, succession, next_pins })
+}
+
+pub fn auto_join_org_member_remote(
+  client : P4Client,
+  head : VaultHeadDto,
+  manifest : p4::VaultManifest,
+  pins : Array[p4::PinnedMemberKey],
+  admin_sub : String,
+  admin_sign_sk : Bytes,
+  current_epoch_key : Bytes,
+  historical_keys : Array[p4::HistoricalEpochKey],
+  new_sub : String,
+  new_role : p4::MemberRole,
+  new_enc_pk : Bytes,
+  new_sign_pk : Bytes,
+  new_recovery_sign_pk : Bytes,
+  new_key_version : Option[UInt64],
+  rejoin_proof : Option[p4::MemberKeyRotationProof],
+  rejoin_new_recovery_sign_pk : Option[Bytes],
+) -> Result[ManifestUpdateResult, ClientError] {
+  let head_p4 = vault_head_summary(head, "")
+  let wraps = 1 + historical_keys.length()
+  let (mlkem_rands, x25519_secrets, nonces) = generate_device_entropies(client.rng, wraps)?
+  let new_kv = match new_key_version { Some(v) => v; None => 1UL }
+  let join_res = match rejoin_proof {
+    Some(rp) => p4::p4_auto_join_org_member(
+      manifest, head_p4, pins, admin_sub, current_epoch_key, historical_keys,
+      new_sub, new_role, new_enc_pk, new_sign_pk, new_recovery_sign_pk,
+      mlkem_rands, x25519_secrets, nonces,
+      new_key_version=new_kv,
+      rejoin_proof=rp,
+    )
+    None => p4::p4_auto_join_org_member(
+      manifest, head_p4, pins, admin_sub, current_epoch_key, historical_keys,
+      new_sub, new_role, new_enc_pk, new_sign_pk, new_recovery_sign_pk,
+      mlkem_rands, x25519_secrets, nonces,
+      new_key_version=new_kv,
+    )
+  }
+  zero_entropy_arrays(mlkem_rands, x25519_secrets, nonces)
+  let (next_manifest, _, next_pins) = match join_res {
+    Ok(v) => v
+    Err(e) => return Err(map_p4_error(e)),
+  }
+  let extra : Array[json::JsonField] = []
+  if rejoin_proof is Some(rp) {
+    let next_rec_pk = match rejoin_new_recovery_sign_pk {
+      Some(pk) => pk
+      None => new_recovery_sign_pk
+    }
+    let dto = RotationProofDto::{
+      target_sub: rp.target_sub,
+      key_version: rp.key_version,
+      new_recovery_pub: rp.new_recovery_pub,
+      new_recovery_sign_pk: next_rec_pk,
+      prev_recovery_sign_pk: rp.prev_recovery_sign_pk,
+      recovery_endorsement: rp.recovery_endorsement,
+    }
+    extra.push(json::field("rotation_proof", encode_rotation_proof_json(dto)))
+  }
+  send_manifest_update(
+    client, head.vault_id, "auto_join", head.manifest_rev,
+    next_manifest, admin_sign_sk, extra, next_pins,
+  )
+}
+
+pub fn remove_member_and_rekey_remote(
+  client : P4Client,
+  head : VaultHeadDto,
+  manifest : p4::VaultManifest,
+  pins : Array[p4::PinnedMemberKey],
+  actor_sub : String,
+  actor_sign_sk : Bytes,
+  target_subs : Array[String],
+  promote_owner_sub : Option[String],
+  new_epoch_key : Bytes,
+  min_retained_epoch : Option[UInt64],
+  min_live_epoch : Option[UInt64],
+) -> Result[ManifestUpdateResult, ClientError] {
+  let head_p4 = vault_head_summary(head, "")
+  let mut survivor_count = 0
+  for m in manifest.members {
+    let mut removed = false
+    for t in target_subs {
+      if m.sub == t { removed = true }
+    }
+    if !removed { survivor_count = survivor_count + 1 }
+  }
+  if survivor_count == 0 {
+    return Err(.Unauthorized("cannot_remove_last_member"))
+  }
+  let (mlkem_rands, x25519_secrets, nonces) = generate_device_entropies(client.rng, survivor_count)?
+  let prev_min = p4::p4_min_retained_epoch(manifest)
+  let retain_floor = match min_retained_epoch { Some(e) => e; None => prev_min }
+  let rem_res = match min_live_epoch {
+    Some(live) => p4::p4_remove_member_and_rekey(
+      manifest, head_p4, pins, actor_sub, target_subs, promote_owner_sub,
+      new_epoch_key, mlkem_rands, x25519_secrets, nonces,
+      departed_subs=head.pending_removals,
+      min_retained_epoch=retain_floor,
+      min_live_epoch=live,
+    )
+    None => p4::p4_remove_member_and_rekey(
+      manifest, head_p4, pins, actor_sub, target_subs, promote_owner_sub,
+      new_epoch_key, mlkem_rands, x25519_secrets, nonces,
+      departed_subs=head.pending_removals,
+      min_retained_epoch=retain_floor,
+    )
+  }
+  zero_entropy_arrays(mlkem_rands, x25519_secrets, nonces)
+  let (next_manifest, _, _) = match rem_res {
+    Ok(v) => v
+    Err(e) => return Err(map_p4_error(e)),
+  }
+  let targets_json : Array[json::JsonValue] = []
+  for t in target_subs {
+    targets_json.push(.JStr(t))
+  }
+  let extra : Array[json::JsonField] = [
+    json::field("target_subs", .JArr(targets_json)),
+    json::field("next_epoch", .JInt(next_manifest.key_epoch as Int64)),
+  ]
+  if promote_owner_sub is Some(p) {
+    extra.push(json::field("promote_owner_sub", .JStr(p)))
+  }
+  send_manifest_update(
+    client, head.vault_id, "remove_and_rekey", head.manifest_rev,
+    next_manifest, actor_sign_sk, extra, pins,
+  )
+}
+
+pub fn rotate_member_keys_remote(
+  client : P4Client,
+  head : VaultHeadDto,
+  manifest : p4::VaultManifest,
+  pins : Array[p4::PinnedMemberKey],
+  actor_sub : String,
+  actor_sign_sk : Bytes,
+  target_sub : String,
+  new_key_version : UInt64,
+  new_user_enc_pk : Bytes,
+  new_user_sign_pk : Bytes,
+  new_recovery_pub : String,
+  new_recovery_sign_pk : Bytes,
+  prev_recovery_sign_pk : Bytes,
+  recovery_endorsement : Bytes,
+  new_epoch_key : Bytes,
+  historical_keys : Array[p4::HistoricalEpochKey],
+  min_retained_epoch : Option[UInt64],
+  min_live_epoch : Option[UInt64],
+) -> Result[ManifestUpdateResult, ClientError] {
+  let head_p4 = vault_head_summary(head, "")
+  let (mlkem_rands, x25519_secrets, nonces) = generate_device_entropies(client.rng, manifest.members.length())?
+  let (hist_mlkem, hist_x25519, hist_nonces) = match generate_device_entropies(client.rng, historical_keys.length()) {
+    Ok(v) => v
+    Err(e) => {
+      zero_entropy_arrays(mlkem_rands, x25519_secrets, nonces)
+      return Err(e)
+    }
+  }
+  let prev_min = p4::p4_min_retained_epoch(manifest)
+  let retain_floor = match min_retained_epoch { Some(e) => e; None => prev_min }
+  let rot_res = match min_live_epoch {
+    Some(live) => p4::p4_rotate_member_keys(
+      manifest, head_p4, pins, actor_sub, target_sub, new_key_version,
+      new_user_enc_pk, new_user_sign_pk, new_recovery_pub, new_recovery_sign_pk,
+      prev_recovery_sign_pk, recovery_endorsement, new_epoch_key, historical_keys,
+      mlkem_rands, x25519_secrets, nonces,
+      hist_mlkem, hist_x25519, hist_nonces,
+      min_retained_epoch=retain_floor,
+      min_live_epoch=live,
+    )
+    None => p4::p4_rotate_member_keys(
+      manifest, head_p4, pins, actor_sub, target_sub, new_key_version,
+      new_user_enc_pk, new_user_sign_pk, new_recovery_pub, new_recovery_sign_pk,
+      prev_recovery_sign_pk, recovery_endorsement, new_epoch_key, historical_keys,
+      mlkem_rands, x25519_secrets, nonces,
+      hist_mlkem, hist_x25519, hist_nonces,
+      min_retained_epoch=retain_floor,
+    )
+  }
+  zero_entropy_arrays(hist_mlkem, hist_x25519, hist_nonces)
+  zero_entropy_arrays(mlkem_rands, x25519_secrets, nonces)
+  let (next_manifest, _, next_pins) = match rot_res {
+    Ok(v) => v
+    Err(e) => return Err(map_p4_error(e)),
+  }
+  let extra : Array[json::JsonField] = [
+    json::field("target_sub", .JStr(target_sub)),
+    json::field("new_key_version", .JInt(new_key_version as Int64)),
+    json::field("new_recovery_pub", .JStr(new_recovery_pub)),
+    json::field("new_recovery_sign_pk", .JStr(b64url_encode(new_recovery_sign_pk))),
+    json::field("prev_recovery_sign_pk", .JStr(b64url_encode(prev_recovery_sign_pk))),
+    json::field("recovery_endorsement", .JStr(b64url_encode(recovery_endorsement))),
+    json::field("next_epoch", .JInt(next_manifest.key_epoch as Int64)),
+  ]
+  send_manifest_update(
+    client, head.vault_id, "rotate_member_keys", head.manifest_rev,
+    next_manifest, actor_sign_sk, extra, next_pins,
+  )
+}
+
+pub fn change_member_role_remote(
+  client : P4Client,
+  head : VaultHeadDto,
+  manifest : p4::VaultManifest,
+  pins : Array[p4::PinnedMemberKey],
+  actor_sub : String,
+  actor_sign_sk : Bytes,
+  target_sub : String,
+  new_role : p4::MemberRole,
+) -> Result[ManifestUpdateResult, ClientError] {
+  let head_p4 = vault_head_summary(head, "")
+  let (next_manifest, _) = match p4::p4_change_member_role(
+    manifest, head_p4, actor_sub, target_sub, new_role, pins,
+  ) {
+    Ok(v) => v
+    Err(e) => return Err(map_p4_error(e)),
+  }
+  let extra : Array[json::JsonField] = [
+    json::field("target_sub", .JStr(target_sub)),
+    json::field("role", .JStr(p4::role_text(new_role))),
+  ]
+  send_manifest_update(
+    client, head.vault_id, "role_change", head.manifest_rev,
+    next_manifest, actor_sign_sk, extra, pins,
+  )
+}

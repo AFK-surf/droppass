@@ -1,0 +1,1446 @@
+import "crypto"
+import "droppass_profile4" as p4
+import "json"
+import "mlkem768"
+
+// Deterministic PRNG for reproducible unit tests.
+struct DetRng {
+  mut counter : Int
+}
+
+fn det_fill(rng : DetRng, len : Int) -> Bytes {
+  let out = Bytes::new(len)
+  let mut off = 0
+  while off < len {
+    rng.counter = rng.counter + 1
+    let seed = ("p4-client-test-" + rng.counter.to_string()).to_bytes()
+    let block = crypto::sha256(seed)
+    let mut j = 0
+    while j < block.length() && off < len {
+      out[off] = block[j]
+      off = off + 1
+      j = j + 1
+    }
+  }
+  out
+}
+
+fn det_rng(seed : Int) -> RandomSource {
+  let state = DetRng::{ counter: seed * 1000 }
+  RandomSource::{
+    fill: fn(len : Int) -> Result[Bytes, ClientError] {
+      Ok(det_fill(state, len))
+    },
+  }
+}
+
+fn pattern_bytes(len : Int, seed : Int) -> Bytes {
+  let out = Bytes::new(len)
+  for i in 0 ..< len {
+    out[i] = ((seed * 37 + i * 19 + 11) & 255) as Byte
+  }
+  out
+}
+
+fn make_hybrid(seed : Int) -> mlkem768::X25519MlKem768ClientKey {
+  match mlkem768::x25519_mlkem768_client_keygen(pattern_bytes(64, seed), pattern_bytes(32, seed + 1)) {
+    Ok(k) => k
+    Err(_) => panic("hybrid keygen failed")
+  }
+}
+
+fn json_resp(status : Int, headers : Array[HttpHeader], value : json::JsonValue) -> HttpResponse {
+  HttpResponse::{ status, headers, body: json::stringify(value).to_bytes() }
+}
+
+fn raw_resp(status : Int, headers : Array[HttpHeader], body : Bytes) -> HttpResponse {
+  HttpResponse::{ status, headers, body }
+}
+
+fn url_path(url : String) -> String {
+  let rest = if url.starts_with("https://") {
+    url.slice(8, url.length())
+  } else if url.starts_with("http://") {
+    url.slice(7, url.length())
+  } else {
+    url
+  }
+  let idx = find_char(rest, 47, 0)
+  if idx < 0 { "/" } else { rest.slice(idx, rest.length()) }
+}
+
+struct MockKeysetEntry {
+  ver : UInt64
+  ks : p4::AccountKeyset
+  etag : String
+}
+
+struct MockServerState {
+  mut session_calls : Int
+  mut revoked_session : String
+  keysets : Array[MockKeysetEntry]
+  mut keyset_etag_seq : Int
+  mut inject_keyset_conflict_once : Bool
+  mut vault_id : String
+  mut vault_head : Option[VaultHeadDto]
+  manifests : Map[UInt64, (Bytes, String, Bytes, Bool, Option[RotationProofDto])]
+  logs : Map[UInt64, Bytes]
+  vault_blobs : Map[String, Bytes]
+  staged_manifests : Map[String, Bytes]
+  mut inject_commit_conflict_once : Bool
+  mut inject_rekey_required : Bool
+  mut inject_post_head_ahead : Bool
+  mut inject_keyset_conflict_ks : Option[p4::AccountKeyset]
+  mut tamper_put_keyset_resp : Bool
+  mut tamper_keyset_ver_resp : Option[(UInt64, p4::AccountKeyset)]
+  mut last_manifest_kind : String
+  mut last_manifest_staged : Bool
+  mut last_manifest_succession : Bool
+  mut create_vault_staged : Bool
+  mut next_manifest_author : String
+  mut tamper_manifest_resp_hash : Bool
+  mut last_commit_count : Int
+  mut vault_blob_put_calls : Int
+  mut approval_blobs : Map[String, Bytes]
+  mut approval_blob_get_calls : Int
+  mut approval_record : Option[ApprovalRecordDto]
+  mut tamper_submit_approval_resp : Bool
+  mut inject_already_decided : Bool
+  mut plugin_grant : Option[PluginGrantDto]
+}
+
+fn new_mock_state() -> MockServerState {
+  MockServerState::{
+    session_calls: 0,
+    revoked_session: "",
+    keysets: [],
+    keyset_etag_seq: 0,
+    inject_keyset_conflict_once: false,
+    vault_id: "",
+    vault_head: None,
+    manifests: Map::new(),
+    logs: Map::new(),
+    vault_blobs: Map::new(),
+    staged_manifests: Map::new(),
+    inject_commit_conflict_once: false,
+    inject_rekey_required: false,
+    inject_post_head_ahead: false,
+    inject_keyset_conflict_ks: None,
+    tamper_put_keyset_resp: false,
+    tamper_keyset_ver_resp: None,
+    last_manifest_kind: "",
+    last_manifest_staged: false,
+    last_manifest_succession: false,
+    create_vault_staged: false,
+    next_manifest_author: "",
+    tamper_manifest_resp_hash: false,
+    last_commit_count: 0,
+    vault_blob_put_calls: 0,
+    approval_blobs: Map::new(),
+    approval_blob_get_calls: 0,
+    approval_record: None,
+    tamper_submit_approval_resp: false,
+    inject_already_decided: false,
+    plugin_grant: None,
+  }
+}
+
+fn make_head_json(h : VaultHeadDto) -> json::JsonValue {
+  let members : Array[json::JsonValue] = []
+  for m in h.members {
+    members.push(.JObj([
+      json::field("sub", .JStr(m.sub)),
+      json::field("role", .JStr(m.role)),
+      json::field("key_version", .JInt(m.key_version as Int64)),
+      json::field("user_enc_pk_hash", .JStr(m.user_enc_pk_hash)),
+      json::field("user_sign_pk_hash", .JStr(m.user_sign_pk_hash)),
+      json::field("recovery_sign_pk_hash", .JStr(m.recovery_sign_pk_hash)),
+      json::field("user_sign_pk", .JStr(b64url_encode(m.user_sign_pk))),
+    ]))
+  }
+  let pins_fields : Array[json::JsonField] = []
+  for p in h.pinned_keys {
+    pins_fields.push(json::field(p.sub, .JObj([
+      json::field("enc_pk_hash", .JStr(p.enc_pk_hash)),
+      json::field("sign_pk_hash", .JStr(p.sign_pk_hash)),
+      json::field("recovery_sign_pk_hash", .JStr(p.recovery_sign_pk_hash)),
+      json::field("key_version", .JInt(p.key_version as Int64)),
+    ])))
+  }
+  let rem : Array[json::JsonValue] = []
+  for s in h.removed_members { rem.push(.JStr(s)) }
+  let pend : Array[json::JsonValue] = []
+  for s in h.pending_removals { pend.push(.JStr(s)) }
+  let org_val : json::JsonValue = match h.org_id { Some(o) => .JStr(o); None => .JNull }
+  .JObj([
+    json::field("v", .JInt(4L)),
+    json::field("vault_id", .JStr(h.vault_id)),
+    json::field("vault_nonce", .JStr(h.vault_nonce)),
+    json::field("creator_sub", .JStr(h.creator_sub)),
+    json::field("seq", .JInt(h.seq as Int64)),
+    json::field("epoch", .JInt(h.epoch as Int64)),
+    json::field("min_retained_epoch", .JInt(h.min_retained_epoch as Int64)),
+    json::field("manifest_rev", .JInt(h.manifest_rev as Int64)),
+    json::field("manifest_hash", .JStr(h.manifest_hash)),
+    json::field("generation", .JStr(h.generation)),
+    json::field("org_id", org_val),
+    json::field("rekey_pending", .JBool(h.rekey_pending)),
+    json::field("members", .JArr(members)),
+    json::field("removed_members", .JArr(rem)),
+    json::field("pending_removals", .JArr(pend)),
+    json::field("pinned_keys", .JObj(pins_fields)),
+  ])
+}
+
+fn make_keyset_json(ks : p4::AccountKeyset) -> json::JsonValue {
+  let body_cbor = match p4::p4_keyset_body_bytes(ks) { Ok(b) => b; Err(_) => panic("keyset body") }
+  .JObj([
+    json::field("sub", .JStr(ks.sub)),
+    json::field("key_version", .JInt(ks.key_version as Int64)),
+    json::field("recovery_pub", .JStr(ks.recovery_envelope.recovery_pub)),
+    json::field("body_cbor", .JStr(b64url_encode(body_cbor))),
+    json::field("signature", .JStr(b64url_encode(ks.signature))),
+  ])
+}
+
+fn make_approval_json(r : ApprovalRecordDto) -> json::JsonValue {
+  let fields : Array[json::JsonField] = [
+    json::field("req_id", .JStr(r.req_id)),
+    json::field("vault_id", .JStr(r.vault_id)),
+    json::field("caller_id", .JStr(r.caller_id)),
+    json::field("source", .JStr(r.source)),
+    json::field("grant_kind", .JStr(r.grant_kind)),
+    json::field("request_envelope", .JStr(b64url_encode(r.request_envelope))),
+    json::field("created_at", .JInt(r.created_at as Int64)),
+    json::field("ttl_secs", .JInt(r.ttl_secs as Int64)),
+    json::field("req_eph_pk_hash", .JStr(r.req_eph_pk_hash)),
+    json::field("req_eph_pk", .JStr(b64url_encode(r.req_eph_pk))),
+    json::field("eph_is_memory_only", .JBool(r.eph_is_memory_only)),
+    json::field("caller_signature", .JStr(b64url_encode(r.caller_signature))),
+    json::field("caller_sign_pk", .JStr(b64url_encode(r.caller_sign_pk))),
+    json::field("registered_by", .JStr(r.registered_by)),
+    json::field("registration_sig", .JStr(b64url_encode(r.registration_sig))),
+    json::field("status", .JStr(r.status)),
+  ]
+  if r.status == "resolved" {
+    fields.push(json::field("decision", .JStr(r.decision.unwrap_or(""))))
+    fields.push(json::field("decided_by", .JStr(r.decided_by.unwrap_or(""))))
+    fields.push(json::field("decided_at", .JInt(r.decided_at.unwrap_or(0UL) as Int64)))
+    fields.push(json::field("response_envelope", .JStr(b64url_encode(r.response_envelope.unwrap_or(Bytes::new(0))))))
+    fields.push(json::field("approver_signature", .JStr(b64url_encode(r.approver_signature.unwrap_or(Bytes::new(0))))))
+    match r.blob_ref {
+      Some(b) => fields.push(json::field("blob_ref", .JStr(b)))
+      None => fields.push(json::field("blob_ref", .JNull))
+    }
+  }
+  .JObj(fields)
+}
+
+fn head_from_manifest(
+  vault_id : String,
+  seq : UInt64,
+  m : p4::VaultManifest,
+  generation : String,
+  pending_removals : Array[String],
+) -> VaultHeadDto {
+  let members : Array[MemberSummaryDto] = []
+  let pins : Array[MemberPinDto] = []
+  for mem in m.members {
+    members.push(MemberSummaryDto::{
+      sub: mem.sub,
+      role: p4::role_text(mem.role),
+      key_version: mem.key_version,
+      user_enc_pk_hash: mem.pinned_enc_hash,
+      user_sign_pk_hash: mem.pinned_sign_hash,
+      recovery_sign_pk_hash: mem.pinned_recovery_hash,
+      user_sign_pk: mem.user_sign_pk,
+    })
+    pins.push(MemberPinDto::{
+      sub: mem.sub,
+      enc_pk_hash: mem.pinned_enc_hash,
+      sign_pk_hash: mem.pinned_sign_hash,
+      recovery_sign_pk_hash: mem.pinned_recovery_hash,
+      key_version: mem.key_version,
+    })
+  }
+  let mhash = match p4::p4_manifest_hash(m) { Ok(h) => h; Err(_) => panic("mhash") }
+  VaultHeadDto::{
+    version: 4UL,
+    vault_id,
+    vault_nonce: m.vault_nonce,
+    creator_sub: m.creator_sub,
+    seq,
+    epoch: m.key_epoch,
+    min_retained_epoch: p4::p4_min_retained_epoch(m),
+    manifest_rev: m.manifest_rev,
+    manifest_hash: mhash,
+    generation,
+    org_id: m.org_id,
+    rekey_pending: pending_removals.length() > 0,
+    members,
+    removed_members: [],
+    pending_removals,
+    pinned_keys: pins,
+    member_key_versions: Map::new(),
+    member_event_seqs: Map::new(),
+    epoch_live_counts: Map::new(),
+  }
+}
+
+fn req_ok[T](res : Result[T, ClientError], label : String) -> T {
+  match res {
+    Ok(v) => v
+    Err(e) => panic(label + ": " + client_error_message(e))
+  }
+}
+
+fn req_p4_ok[T](res : Result[T, p4::Profile4Error], label : String) -> T {
+  match res {
+    Ok(v) => v
+    Err(e) => panic(label + ": " + client_error_message(map_p4_error(e)))
+  }
+}
+
+fn req_some[T](opt : Option[T], label : String) -> T {
+  match opt {
+    Some(v) => v
+    None => panic("missing: " + label)
+  }
+}
+
+fn req_json_obj(raw : Bytes, label : String) -> json::JsonValue {
+  match json::parse(raw.to_string()) {
+    Ok(v) => v
+    Err(_) => panic("bad json: " + label)
+  }
+}
+
+fn req_json_str(obj : json::JsonValue, key : String) -> String {
+  req_some(json::as_str(req_some(json::obj_get(obj, key), key)), key + " str")
+}
+
+fn req_json_int(obj : json::JsonValue, key : String) -> Int64 {
+  req_some(json::as_int(req_some(json::obj_get(obj, key), key)), key + " int")
+}
+
+fn req_json_bool(obj : json::JsonValue, key : String) -> Bool {
+  req_some(json::as_bool(req_some(json::obj_get(obj, key), key)), key + " bool")
+}
+
+fn req_json_b64(obj : json::JsonValue, key : String) -> Bytes {
+  req_ok(b64url_decode(req_json_str(obj, key)), key + " b64")
+}
+
+fn mock_transport(st : MockServerState) -> HttpTransport {
+  HttpTransport::{
+    send: fn(req : HttpRequest) -> Result[HttpResponse, ClientError] {
+      let path = url_path(req.url)
+      if req.method == "POST" && path == "/v4/auth/afk-id" {
+        st.session_calls = st.session_calls + 1
+        let parsed = req_json_obj(req.body, "auth")
+        let dev = req_json_str(parsed, "device_id")
+        return Ok(json_resp(201, [], .JObj([
+          json::field("session_token", .JStr("tok_" + st.session_calls.to_string())),
+          json::field("sub", .JStr("usr_alice")),
+          json::field("device_id", .JStr(dev)),
+          json::field("expires_at", .JInt(2000000000L)),
+        ])))
+      }
+      if req.method == "GET" && path == "/v4/sessions" {
+        let th = crypto::sha256_hex("tok_1".to_bytes())
+        return Ok(json_resp(200, [], .JObj([
+          json::field("sessions", .JArr([.JObj([
+            json::field("token_hash", .JStr(th)),
+            json::field("device_id", .JStr("dev_a")),
+            json::field("created_at", .JInt(1700000000L)),
+            json::field("expires_at", .JInt(2000000000L)),
+            json::field("revoked", .JBool(false)),
+          ])])),
+        ])))
+      }
+      if req.method == "DELETE" && path.starts_with("/v4/sessions/") {
+        st.revoked_session = path.slice(13, path.length())
+        return Ok(raw_resp(204, [], Bytes::new(0)))
+      }
+      if req.method == "PUT" && path.ends_with("/keyset") && path.starts_with("/v4/accounts/") {
+        let parsed = req_json_obj(req.body, "ks")
+        let body_cbor = req_json_b64(parsed, "body_cbor")
+        let sig = req_json_b64(parsed, "signature")
+        let ks = match p4::p4_decode_keyset_parts(body_cbor, sig) { Ok(k) => k; Err(_) => return Ok(json_resp(400, [], .JObj([json::field("error", .JStr("invalid_keyset"))]))) }
+        if header_get(req.headers, "If-None-Match") is Some("*") {
+          if st.keysets.length() > 0 {
+            let last = st.keysets[st.keysets.length() - 1]
+            return Ok(json_resp(409, [], .JObj([
+              json::field("error", .JStr("keyset_exists")),
+              json::field("winner", make_keyset_json(last.ks)),
+            ])))
+          }
+          st.keyset_etag_seq = st.keyset_etag_seq + 1
+          let etag = "etag-" + st.keyset_etag_seq.to_string()
+          st.keysets.push(MockKeysetEntry::{ ver: ks.key_version, ks, etag })
+          let resp_ks = if st.tamper_put_keyset_resp && st.keysets.length() > 0 {
+            p4::AccountKeyset::{ ..ks, key_version: ks.key_version + 1UL }
+          } else {
+            ks
+          }
+          return Ok(json_resp(201, [HttpHeader::{ name: "etag", value: etag }], make_keyset_json(resp_ks)))
+        }
+        if st.inject_keyset_conflict_ks is Some(cks) {
+          st.inject_keyset_conflict_ks = None
+          st.keyset_etag_seq = st.keyset_etag_seq + 1
+          let new_etag = "etag-" + st.keyset_etag_seq.to_string()
+          st.keysets.push(MockKeysetEntry::{ ver: cks.key_version, ks: cks, etag: new_etag })
+          return Ok(json_resp(409, [], .JObj([json::field("error", .JStr("version_conflict"))])))
+        }
+        if st.inject_keyset_conflict_once {
+          st.inject_keyset_conflict_once = false
+          return Ok(json_resp(409, [], .JObj([json::field("error", .JStr("version_conflict"))])))
+        }
+        match header_get(req.headers, "If-Match") {
+          Some(et) => {
+            let last = st.keysets[st.keysets.length() - 1]
+            if et != last.etag {
+              return Ok(json_resp(409, [], .JObj([json::field("error", .JStr("version_conflict"))])))
+            }
+            st.keyset_etag_seq = st.keyset_etag_seq + 1
+            let new_etag = "etag-" + st.keyset_etag_seq.to_string()
+            st.keysets.push(MockKeysetEntry::{ ver: ks.key_version, ks, etag: new_etag })
+            let resp_ks = if st.tamper_put_keyset_resp { last.ks } else { ks }
+            return Ok(json_resp(200, [HttpHeader::{ name: "etag", value: new_etag }], make_keyset_json(resp_ks)))
+          }
+          None => return Ok(json_resp(428, [], .JObj([json::field("error", .JStr("precondition_required"))]))),
+        }
+      }
+      if req.method == "GET" && path.ends_with("/keyset") && path.starts_with("/v4/accounts/") {
+        if st.keysets.length() == 0 { return Ok(raw_resp(404, [], Bytes::new(0))) }
+        let last = st.keysets[st.keysets.length() - 1]
+        return Ok(json_resp(200, [HttpHeader::{ name: "etag", value: last.etag }], make_keyset_json(last.ks)))
+      }
+      if req.method == "GET" && path.contains("/keysets/") {
+        let idx = find_char(path, 47, 13)
+        let ver_str = path.slice(idx + 9, path.length())
+        let ver = req_ok(parse_u64_decimal(ver_str), "keyset ver")
+        if st.tamper_keyset_ver_resp is Some((tver, tks)) {
+          if tver == ver {
+            return Ok(json_resp(200, [], make_keyset_json(tks)))
+          }
+        }
+        for entry in st.keysets {
+          if entry.ver == ver {
+            return Ok(json_resp(200, [], make_keyset_json(entry.ks)))
+          }
+        }
+        return Ok(raw_resp(404, [], Bytes::new(0)))
+      }
+      if req.method == "PUT" && path.starts_with("/v4/vaults/") && path.ends_with("/manifests/stage") {
+        let digest = p4::p4_sha256_hex(req.body)
+        st.staged_manifests.set(digest, req.body)
+        return Ok(json_resp(201, [], .JObj([
+          json::field("staged_manifest_hash", .JStr(digest)),
+          json::field("size", .JInt(req.body.length() as Int64)),
+        ])))
+      }
+      if req.method == "PUT" && path.starts_with("/v4/vaults/") && !path.slice(11, path.length()).contains("/") {
+        let vid = path.slice(11, path.length())
+        let parsed = req_json_obj(req.body, "create vault")
+        let gen = req_json_str(parsed, "generation")
+        let sig = req_json_b64(parsed, "creator_signature")
+        let mcbor = match json::obj_get(parsed, "staged_manifest_hash") {
+          Some(sv) => {
+            st.create_vault_staged = true
+            req_some(st.staged_manifests.get(req_some(json::as_str(sv), "staged hash")), "staged manifest")
+          }
+          None => {
+            st.create_vault_staged = false
+            req_json_b64(parsed, "manifest_cbor")
+          }
+        }
+        let m = req_p4_ok(p4::decode_manifest(mcbor), "bad genesis manifest")
+        st.vault_id = vid
+        let h = head_from_manifest(vid, 0UL, m, gen, [])
+        st.vault_head = Some(h)
+        st.manifests.set(1UL, (mcbor, m.creator_sub, sig, false, None))
+        return Ok(json_resp(201, [HttpHeader::{ name: "etag", value: "v-etag-1" }], make_head_json(h)))
+      }
+      if req.method == "GET" && path.ends_with("/head") {
+        return match st.vault_head {
+          Some(h) => Ok(json_resp(200, [HttpHeader::{ name: "etag", value: "v-etag" }], make_head_json(h)))
+          None => Ok(raw_resp(404, [], Bytes::new(0)))
+        }
+      }
+      if req.method == "GET" && path.contains("/manifests/") {
+        let idx = path.length() - 1
+        let mut slash = idx
+        while slash > 0 && path.to_bytes()[slash].to_int() != 47 { slash = slash - 1 }
+        let rev = req_ok(parse_u64_decimal(path.slice(slash + 1, path.length())), "manifest rev")
+        match st.manifests.get(rev) {
+          Some((cbor_bytes, author, sig, succ, rot_opt)) => {
+            let hdrs : Array[HttpHeader] = [
+              HttpHeader::{ name: "content-type", value: "application/cbor" },
+              HttpHeader::{ name: "x-manifest-hash", value: p4::p4_sha256_hex(cbor_bytes) },
+              HttpHeader::{ name: "x-manifest-author", value: author },
+              HttpHeader::{ name: "x-manifest-signature", value: b64url_encode(sig) },
+              HttpHeader::{ name: "x-manifest-succession", value: if succ { "true" } else { "false" } },
+            ]
+            if rot_opt is Some(rp) {
+              hdrs.push(HttpHeader::{ name: "x-manifest-rotation-proof", value: json::stringify(encode_rotation_proof_json(rp)) })
+            }
+            return Ok(raw_resp(200, hdrs, cbor_bytes))
+          }
+          None => return Ok(raw_resp(404, [], Bytes::new(0)))
+        }
+      }
+      if req.method == "PUT" && path.ends_with("/manifest") {
+        let parsed = req_json_obj(req.body, "put manifest")
+        let kind = req_json_str(parsed, "kind")
+        st.last_manifest_kind = kind
+        let sig = req_json_b64(parsed, "author_signature")
+        let mcbor = match json::obj_get(parsed, "staged_manifest_hash") {
+          Some(sv) => {
+            st.last_manifest_staged = true
+            req_some(st.staged_manifests.get(req_some(json::as_str(sv), "staged hash")), "staged manifest")
+          }
+          None => {
+            st.last_manifest_staged = false
+            req_json_b64(parsed, "manifest_cbor")
+          }
+        }
+        let m = req_p4_ok(p4::decode_manifest(mcbor), "decode manifest")
+        let prev = req_some(st.vault_head, "vault_head")
+        let next_seq = prev.seq + 1UL
+        let rot_opt = match json::obj_get(parsed, "rotation_proof") {
+          Some(rv) => Some(req_ok(decode_rotation_proof_dto(rv), "rotation proof"))
+          None => if kind == "rotate_member_keys" {
+            Some(RotationProofDto::{
+              target_sub: req_json_str(parsed, "target_sub"),
+              key_version: req_json_int(parsed, "new_key_version") as UInt64,
+              new_recovery_pub: req_json_str(parsed, "new_recovery_pub"),
+              new_recovery_sign_pk: req_json_b64(parsed, "new_recovery_sign_pk"),
+              prev_recovery_sign_pk: req_json_b64(parsed, "prev_recovery_sign_pk"),
+              recovery_endorsement: req_json_b64(parsed, "recovery_endorsement"),
+            })
+          } else {
+            None
+          }
+        }
+        let succ = kind == "remove_and_rekey" && prev.pending_removals.length() > 0
+        st.last_manifest_succession = succ
+        let actor_sub = if st.next_manifest_author != "" {
+          let s = st.next_manifest_author
+          st.next_manifest_author = ""
+          s
+        } else {
+          m.creator_sub
+        }
+        let target_subs = match json::obj_get(parsed, "target_subs") {
+          Some(.JArr(items)) => {
+            let out : Array[String] = []
+            for it in items {
+              if json::as_str(it) is Some(s) { out.push(s) }
+            }
+            out
+          }
+          _ => []
+        }
+        let next_removed = prev.removed_members.copy()
+        for ts in target_subs {
+          let mut exists = false
+          for r in next_removed {
+            if r == ts { exists = true }
+          }
+          if !exists { next_removed.push(ts) }
+        }
+        let h = VaultHeadDto::{ ..head_from_manifest(prev.vault_id, next_seq, m, prev.generation, []), removed_members: next_removed }
+        st.vault_head = Some(h)
+        st.manifests.set(m.manifest_rev, (mcbor, actor_sub, sig, succ, rot_opt))
+        let marker : json::JsonValue = .JObj([
+          json::field("kind", .JStr("manifest")),
+          json::field("vault_id", .JStr(h.vault_id)),
+          json::field("seq", .JInt(next_seq as Int64)),
+          json::field("epoch", .JInt(h.epoch as Int64)),
+          json::field("manifest_rev", .JInt(h.manifest_rev as Int64)),
+          json::field("manifest_hash", .JStr(h.manifest_hash)),
+          json::field("author_sub", .JStr(actor_sub)),
+          json::field("succession", .JBool(succ)),
+        ])
+        st.logs.set(next_seq, json::stringify(marker).to_bytes())
+        let resp_h = if st.tamper_manifest_resp_hash {
+          VaultHeadDto::{ ..h, manifest_hash: "0000000000000000000000000000000000000000000000000000000000000000" }
+        } else {
+          h
+        }
+        return Ok(json_resp(200, [
+          HttpHeader::{ name: "etag", value: "v-etag-" + next_seq.to_string() },
+          HttpHeader::{ name: "x-manifest-succession", value: if succ { "true" } else { "false" } },
+        ], make_head_json(resp_h)))
+      }
+      if req.method == "PUT" && path.contains("/blobs/") && path.starts_with("/v4/vaults/") {
+        st.vault_blob_put_calls = st.vault_blob_put_calls + 1
+        let mut slash = path.length() - 1
+        while slash > 0 && path.to_bytes()[slash].to_int() != 47 { slash = slash - 1 }
+        let digest = path.slice(slash + 1, path.length())
+        if p4::p4_sha256_hex(req.body) != digest {
+          return Ok(json_resp(400, [], .JObj([json::field("error", .JStr("digest_mismatch"))])))
+        }
+        st.vault_blobs.set(digest, req.body)
+        return Ok(raw_resp(204, [], Bytes::new(0)))
+      }
+      if req.method == "GET" && path.contains("/blobs/") && path.starts_with("/v4/vaults/") {
+        let mut slash = path.length() - 1
+        while slash > 0 && path.to_bytes()[slash].to_int() != 47 { slash = slash - 1 }
+        let digest = path.slice(slash + 1, path.length())
+        return match st.vault_blobs.get(digest) {
+          Some(b) => Ok(raw_resp(200, [], b))
+          None => Ok(raw_resp(404, [], Bytes::new(0)))
+        }
+      }
+      if req.method == "POST" && path.ends_with("/commits") {
+        st.last_commit_count = st.last_commit_count + 1
+        if st.inject_rekey_required {
+          return Ok(json_resp(409, [], .JObj([json::field("error", .JStr("rekey_required"))])))
+        }
+        if st.inject_commit_conflict_once {
+          st.inject_commit_conflict_once = false
+          return Ok(json_resp(409, [], .JObj([json::field("error", .JStr("version_conflict"))])))
+        }
+        let prev = req_some(st.vault_head, "vault_head")
+        let parsed = req_json_obj(req.body, "commit")
+        let next_seq = req_json_int(parsed, "seq") as UInt64
+        if next_seq != prev.seq + 1UL {
+          return Ok(json_resp(409, [], .JObj([json::field("error", .JStr("version_conflict"))])))
+        }
+        let log_fields : Array[json::JsonField] = [json::field("vault_id", .JStr(prev.vault_id))]
+        match parsed {
+          .JObj(fs) => {
+            for f in fs { log_fields.push(f) }
+          }
+          _ => ()
+        }
+        st.logs.set(next_seq, json::stringify(.JObj(log_fields)).to_bytes())
+        let next_h = VaultHeadDto::{ ..prev, seq: next_seq }
+        st.vault_head = Some(next_h)
+        let resp_h = if st.inject_post_head_ahead {
+          st.inject_post_head_ahead = false
+          VaultHeadDto::{ ..next_h, seq: next_seq + 1UL }
+        } else {
+          next_h
+        }
+        return Ok(json_resp(200, [HttpHeader::{ name: "etag", value: "c-etag-" + next_seq.to_string() }], make_head_json(resp_h)))
+      }
+      if req.method == "GET" && path.contains("/log/") {
+        let mut slash = path.length() - 1
+        while slash > 0 && path.to_bytes()[slash].to_int() != 47 { slash = slash - 1 }
+        let seq = req_ok(parse_u64_decimal(path.slice(slash + 1, path.length())), "log seq")
+        return match st.logs.get(seq) {
+          Some(b) => Ok(raw_resp(200, [HttpHeader::{ name: "content-type", value: "application/json" }], b))
+          None => Ok(raw_resp(404, [], Bytes::new(0)))
+        }
+      }
+      if req.method == "POST" && path.ends_with("/plugin-grants") {
+        let parsed = req_json_obj(req.body, "plugin grant")
+        let g = PluginGrantDto::{
+          grant_id: req_json_str(parsed, "grant_id"),
+          vault_id: st.vault_id,
+          plugin_id: req_json_str(parsed, "plugin_id"),
+          grant_scope: req_json_str(parsed, "scope"),
+          granted_by: "usr_alice",
+          author_signature: req_json_b64(parsed, "author_signature"),
+          revoked: false,
+          created_at: 1700000000UL,
+        }
+        st.plugin_grant = Some(g)
+        return Ok(json_resp(201, [], .JObj([
+          json::field("grant_id", .JStr(g.grant_id)),
+          json::field("vault_id", .JStr(g.vault_id)),
+          json::field("plugin_id", .JStr(g.plugin_id)),
+          json::field("scope", .JStr(g.grant_scope)),
+          json::field("granted_by", .JStr(g.granted_by)),
+          json::field("author_signature", .JStr(b64url_encode(g.author_signature))),
+          json::field("revoked", .JBool(g.revoked)),
+          json::field("created_at", .JInt(g.created_at as Int64)),
+        ])))
+      }
+      if req.method == "DELETE" && path.contains("/plugin-grants/") {
+        if st.plugin_grant is Some(g) {
+          st.plugin_grant = Some(PluginGrantDto::{ ..g, revoked: true })
+        }
+        return Ok(raw_resp(204, [], Bytes::new(0)))
+      }
+      if req.method == "PUT" && path.starts_with("/v4/approvals/") && path.contains("/blob/") {
+        let mut slash = path.length() - 1
+        while slash > 0 && path.to_bytes()[slash].to_int() != 47 { slash = slash - 1 }
+        let bref = path.slice(slash + 1, path.length())
+        let digest = p4::p4_sha256_hex(req.body)
+        if header_get(req.headers, "X-Blob-Sha256") != Some(digest) {
+          return Ok(json_resp(400, [], .JObj([json::field("error", .JStr("digest_mismatch"))])))
+        }
+        st.approval_blobs.set(bref, req.body)
+        return Ok(json_resp(201, [], .JObj([
+          json::field("blob_ref", .JStr(bref)),
+          json::field("sha256", .JStr(digest)),
+          json::field("size", .JInt(req.body.length() as Int64)),
+        ])))
+      }
+      if req.method == "GET" && path.starts_with("/v4/approvals/") && path.contains("/blob/") {
+        st.approval_blob_get_calls = st.approval_blob_get_calls + 1
+        let mut slash = path.length() - 1
+        while slash > 0 && path.to_bytes()[slash].to_int() != 47 { slash = slash - 1 }
+        let bref = path.slice(slash + 1, path.length())
+        return match st.approval_blobs.get(bref) {
+          Some(b) => Ok(raw_resp(200, [], b))
+          None => Ok(raw_resp(404, [], Bytes::new(0)))
+        }
+      }
+      if req.method == "PUT" && path.starts_with("/v4/approvals/") && path.ends_with("/decision") {
+        let existing = req_some(st.approval_record, "approval_record")
+        if st.inject_already_decided || existing.status == "resolved" {
+          return Ok(json_resp(409, [], .JObj([
+            json::field("error", .JStr("already_decided")),
+            json::field("terminal", make_approval_json(existing)),
+          ])))
+        }
+        let parsed = req_json_obj(req.body, "decision")
+        let bref : Option[String] = match json::obj_get(parsed, "blob_ref") {
+          Some(.JStr(s)) => Some(s)
+          _ => None
+        }
+        let resolved = ApprovalRecordDto::{
+          ..existing,
+          status: "resolved",
+          decision: Some(req_json_str(parsed, "decision")),
+          decided_by: Some("usr_alice"),
+          decided_at: Some(1700000050UL),
+          response_envelope: Some(req_json_b64(parsed, "response_envelope")),
+          approver_signature: Some(req_json_b64(parsed, "approver_signature")),
+          blob_ref: bref,
+        }
+        st.approval_record = Some(resolved)
+        return Ok(json_resp(200, [], make_approval_json(resolved)))
+      }
+      if req.method == "PUT" && path.starts_with("/v4/approvals/") {
+        let req_id = path.slice(14, path.length())
+        let parsed = req_json_obj(req.body, "put approval")
+        let eph = req_json_b64(parsed, "req_eph_pk")
+        let rec = ApprovalRecordDto::{
+          req_id,
+          vault_id: req_json_str(parsed, "vault_id"),
+          caller_id: req_json_str(parsed, "caller_id"),
+          source: req_json_str(parsed, "source"),
+          grant_kind: req_json_str(parsed, "grant_kind"),
+          request_envelope: req_json_b64(parsed, "request_envelope"),
+          created_at: req_json_int(parsed, "created_at") as UInt64,
+          ttl_secs: req_json_int(parsed, "ttl_secs") as UInt64,
+          req_eph_pk_hash: p4::p4_pk_hash(eph),
+          req_eph_pk: eph,
+          eph_is_memory_only: req_json_bool(parsed, "eph_is_memory_only"),
+          caller_signature: req_json_b64(parsed, "caller_signature"),
+          caller_sign_pk: Bytes::new(0),
+          registered_by: "usr_alice",
+          registration_sig: Bytes::new(0),
+          status: "pending",
+          decision: None,
+          decided_by: None,
+          decided_at: None,
+          response_envelope: None,
+          approver_signature: None,
+          blob_ref: None,
+        }
+        st.approval_record = Some(rec)
+        let resp_rec = if st.tamper_submit_approval_resp {
+          st.tamper_submit_approval_resp = false
+          ApprovalRecordDto::{ ..rec, req_eph_pk: pattern_bytes(eph.length(), 77) }
+        } else {
+          rec
+        }
+        return Ok(json_resp(201, [], make_approval_json(resp_rec)))
+      }
+      Ok(raw_resp(404, [], Bytes::new(0)))
+    },
+  }
+}
+
+test "normalize_origin enforces HTTPS except loopback and rejects userinfo/query/fragment" {
+  debug_assert(req_ok(normalize_origin("https://sync.example.com/"), "https") == "https://sync.example.com", "https strip slash")
+  debug_assert(req_ok(normalize_origin("http://127.0.0.1:18081"), "ipv4") == "http://127.0.0.1:18081", "loopback ipv4")
+  debug_assert(req_ok(normalize_origin("http://localhost:8080/"), "localhost") == "http://localhost:8080", "loopback localhost")
+  debug_assert(req_ok(normalize_origin("http://[::1]:9000"), "ipv6") == "http://[::1]:9000", "loopback ipv6")
+  debug_assert(normalize_origin("http://example.com") is Err(.InvalidUrl(_)), "non-loopback http rejected")
+  debug_assert(normalize_origin("https://user:pass@example.com") is Err(.InvalidUrl(_)), "userinfo rejected")
+  debug_assert(normalize_origin("https://example.com?a=1") is Err(.InvalidUrl(_)), "query rejected")
+  debug_assert(normalize_origin("https://example.com#frag") is Err(.InvalidUrl(_)), "fragment rejected")
+  debug_assert(normalize_origin("https://example.com/a/../b") is Err(.InvalidUrl(_)), "dot-dot rejected")
+  debug_assert(normalize_origin("ftp://example.com") is Err(.InvalidUrl(_)), "ftp rejected")
+}
+
+test "auth session, AccountKeyset recovery enrollment with CAS retry, chain verification, and lost-device rotation" {
+  let st = new_mock_state()
+  let base_client = req_ok(new_p4_client("https://sync.example.com", mock_transport(st), det_rng(1)), "new_p4_client")
+
+  let (sess, client) = req_ok(exchange_afk_token(base_client, "jwt_sample_1", "dev_a"), "exchange")
+  debug_assert(sess.sub == "usr_alice" && client.bearer_token == Some("tok_1"), "session exchanged")
+  let active = req_ok(list_sessions(client), "list_sessions")
+  debug_assert(active.length() == 1 && active[0].device_id == "dev_a", "session listed")
+  debug_assert(req_ok(revoke_session(client, active[0].token_hash), "revoke_session"), "session revoked")
+  debug_assert(st.revoked_session == active[0].token_hash, "exact token hash deleted")
+
+  let root1 = pattern_bytes(32, 10)
+  let root2 = pattern_bytes(32, 20)
+  let entropy = pattern_bytes(32, 30)
+  let (rec_pub, rec_priv) = req_p4_ok(p4::p4_derive_monoid_recovery_hybrid(entropy), "rec hybrid")
+  let (rec_sign_pk, rec_sign_sk) = req_p4_ok(p4::p4_derive_recovery_sign_key(entropy), "rec sign")
+  let dev_a = make_hybrid(40)
+  let dev_b = make_hybrid(50)
+  let dev_c = make_hybrid(60)
+  let target_a = p4::DeviceTarget::{ device_id: "dev_a", device_enc_pk: dev_a.share }
+  let target_b = p4::DeviceTarget::{ device_id: "dev_b", device_enc_pk: dev_b.share }
+  let target_c = p4::DeviceTarget::{ device_id: "dev_c", device_enc_pk: dev_c.share }
+
+  let (ks1, etag1) = req_ok(create_account_keyset_remote(
+    client, "usr_alice", root1, rec_pub, rec_sign_pk, rec_sign_sk, [target_a], "dev_a",
+  ), "create keyset")
+  debug_assert(ks1.key_version == 1UL && etag1 == "etag-1", "keyset v1 created")
+
+  // Inject one 409 conflict to verify CAS retry + keyset chain verification.
+  st.inject_keyset_conflict_once = true
+  let (ks2, etag2, unlocked_root) = req_ok(enroll_device_with_recovery(
+    client, "usr_alice", rec_priv, rec_sign_pk, None, target_b, [target_a],
+  ), "enroll dev_b")
+  debug_assert(ks2.key_version == 2UL && etag2 == "etag-2" && unlocked_root == root1, "enrolled dev_b on retry")
+
+  let chained = req_ok(fetch_and_verify_keyset_chain(client, "usr_alice", 1UL, 2UL, None), "chain")
+  debug_assert(chained.key_version == 2UL, "chain verified")
+
+  // Unknown device ID during lost-device rotation must be rejected.
+  let bad_rot = rotate_root_for_lost_device_remote(
+    client, "usr_alice", ["dev_a"], root2, rec_sign_sk, rec_pub, rec_sign_pk, None,
+    [target_b, target_c], "dev_b",
+  )
+  debug_assert(bad_rot is Err(.PinnedKeyMismatch(_)), "unknown device rejected")
+
+  // Valid lost-device rotation increments key_version and keeps history v1, v2.
+  let (ks3, _) = req_ok(rotate_root_for_lost_device_remote(
+    client, "usr_alice", ["dev_a"], root2, rec_sign_sk, rec_pub, rec_sign_pk, None,
+    [target_b], "dev_b",
+  ), "rotate root")
+  debug_assert(ks3.key_version == 3UL, "rotated to v3")
+  debug_assert(req_ok(fetch_keyset_version(client, "usr_alice", 1UL), "v1").key_version == 1UL, "v1 preserved")
+  debug_assert(req_ok(fetch_keyset_version(client, "usr_alice", 2UL), "v2").key_version == 2UL, "v2 preserved")
+}
+
+test "vault sync, rollback rejection, 64 KiB blob offload, 409 retry, tombstone, watermark CBOR, auto-join pin mismatch, approval 768 KiB blob and already_decided" {
+  let st = new_mock_state()
+  let base_client = req_ok(new_p4_client("https://sync.example.com", mock_transport(st), det_rng(9)), "new_p4_client")
+  let (_, client) = req_ok(exchange_afk_token(base_client, "jwt_vault", "dev_a"), "exchange")
+
+  let alice_root = pattern_bytes(32, 100)
+  let alice_keys = req_p4_ok(p4::p4_derive_user_keys_from_root(alice_root), "alice keys")
+  let (alice_rec_pk, _) = req_p4_ok(p4::p4_derive_recovery_sign_key(pattern_bytes(32, 105)), "alice rec")
+  let bob_root = pattern_bytes(32, 110)
+  let bob_keys = req_p4_ok(p4::p4_derive_user_keys_from_root(bob_root), "bob keys")
+  let (bob_rec_pk, _) = req_p4_ok(p4::p4_derive_recovery_sign_key(pattern_bytes(32, 115)), "bob rec")
+  let ek1 = pattern_bytes(32, 120)
+  let ek2 = pattern_bytes(32, 121)
+
+  let (head0, man1, _, state0) = req_ok(create_vault_remote(
+    client, Some("org_test"), "usr_alice", alice_keys.user_enc_key.share,
+    alice_keys.user_sign_pk, alice_keys.user_sign_sk, alice_rec_pk, ek1, Some(1UL),
+  ), "create vault")
+  let vid = head0.vault_id
+
+  // Inline write + 64 KiB auto-blob offload with injected 409 conflict retry.
+  let state1 = req_ok(write_field(
+    client, vid, state0, "usr_alice", alice_keys.user_enc_key, alice_keys.user_sign_sk,
+    "item_1", "password", "hunter2-p4".to_bytes(),
+  ), "write password").state
+  st.inject_commit_conflict_once = true
+  let big_64k = pattern_bytes(65536, 130)
+  let state2 = req_ok(write_attachment_or_inline(
+    client, vid, state1, "usr_alice", alice_keys.user_enc_key, alice_keys.user_sign_sk,
+    "item_1", "attachment", big_64k,
+  ), "write 64k").state
+  debug_assert(st.last_commit_count == 3, "retried after 409")
+  debug_assert(st.vault_blobs.length() == 2, "64 KiB payload offloaded with fresh key/nonce on retry")
+
+  // Delete field tombstone.
+  let state3 = req_ok(delete_field_tombstone(
+    client, vid, state2, "usr_alice", alice_keys.user_enc_key, alice_keys.user_sign_sk,
+    "item_1", "password",
+  ), "delete password").state
+
+  // Round-trip watermark persistence and peer sync.
+  let wm_bytes = req_ok(encode_watermark_state(state3), "encode wm")
+  let restored = req_ok(decode_watermark_state(wm_bytes), "decode wm")
+  debug_assert(restored.watermark.max_seq == 3UL && restored.log_refs.length() == 3, "watermark CBOR round-trip")
+
+  let peer_sync = req_ok(sync_vault(client, vid, new_vault_sync_state(vid), "usr_alice", alice_keys.user_enc_key), "peer sync")
+  debug_assert(peer_sync.records.length() == 3, "peer synced all 3 records")
+  debug_assert(peer_sync.records[1].kind == .BlobRef && peer_sync.records[1].payload == big_64k, "64 KiB blob decrypted & verified")
+  debug_assert(peer_sync.records[2].kind == .Tombstone, "tombstone verified")
+  debug_assert(scan_min_live_epoch(peer_sync.records, peer_sync.head.epoch) == 1UL, "min live epoch found")
+
+  // Rollback detection: tamper head seq downwards and confirm hard RollbackDetected.
+  let good_head = req_some(st.vault_head, "good_head")
+  st.vault_head = Some(VaultHeadDto::{ ..good_head, seq: 1UL })
+  let rb = sync_vault(client, vid, peer_sync.state, "usr_alice", alice_keys.user_enc_key)
+  debug_assert(rb is Err(.RollbackDetected), "rollback rejected")
+  st.vault_head = Some(good_head)
+
+  // AutoJoin Bob, verify pinned key mismatch blocks key substitution.
+  let join_res = req_ok(auto_join_org_member_remote(
+    client, peer_sync.head, peer_sync.manifest, peer_sync.state.pins,
+    "usr_alice", alice_keys.user_sign_sk, ek1, [],
+    "usr_bob", .Member, bob_keys.user_enc_key.share, bob_keys.user_sign_pk, bob_rec_pk,
+    Some(1UL), None, None,
+  ), "auto_join bob")
+  let evil_keys = req_p4_ok(p4::p4_derive_user_keys_from_root(pattern_bytes(32, 199)), "evil keys")
+  let pin_err = auto_join_org_member_remote(
+    client, join_res.head, join_res.manifest, join_res.next_pins,
+    "usr_alice", alice_keys.user_sign_sk, ek1, [],
+    "usr_bob", .Member, evil_keys.user_enc_key.share, evil_keys.user_sign_pk, bob_rec_pk,
+    Some(1UL), None, None,
+  )
+  debug_assert(pin_err is Err(.PinnedKeyMismatch(_)), "substituted pinned key blocked")
+
+  // Remove Bob with pending_removals and check succession flag.
+  let rem_head = VaultHeadDto::{ ..join_res.head, pending_removals: ["usr_bob"] }
+  st.vault_head = Some(rem_head)
+  let rem_res = req_ok(remove_member_and_rekey_remote(
+    client, rem_head, join_res.manifest, join_res.next_pins,
+    "usr_alice", alice_keys.user_sign_sk, ["usr_bob"], None, ek2, None, None,
+  ), "remove bob")
+  debug_assert(rem_res.head.epoch == 2UL && st.last_manifest_kind == "remove_and_rekey", "removed & rekeyed")
+
+  // Plugin standing grant + approval submission + 768 KiB blob spillover + 409 already_decided.
+  let grant_dto = req_ok(create_plugin_grant_remote(
+    client, "grant_1", vid, "plugin_ci", "read:item_1", "usr_alice", alice_keys.user_sign_sk,
+  ), "create grant")
+  let grant_p4 = plugin_grant_dto_to_p4(grant_dto)
+  let caller_sign = req_p4_ok(p4::p4_mldsa87_keygen(pattern_bytes(32, 210)), "caller sign")
+  let caller_disk = make_hybrid(215)
+  let cred = req_p4_ok(p4::p4_sign_caller_registration(
+    vid, "caller_1", p4::p4_pk_hash(caller_disk.share), caller_sign.0, "usr_alice", alice_keys.user_sign_sk,
+  ), "caller cred")
+  let sub = req_ok(submit_approval_remote(
+    client, "caller_tok", "req_big_768k", vid, "caller_1", caller_disk.share, caller_sign.1,
+    alice_keys.user_enc_key.share, .DropPassCli, .PluginStanding("plugin_ci", "read:item_1"),
+    "need secret".to_bytes(), 1700000000UL, 300UL,
+  ), "submit approval")
+
+  let big_768k = pattern_bytes(786432, 220)
+  let outcome = req_ok(decide_approval_remote(
+    client, sub.record, cred, rem_res.head, rem_res.manifest, rem_res.next_pins,
+    .Approved, "usr_alice", alice_keys.user_sign_sk, 1700000010UL,
+    [], [], Some(grant_p4), big_768k,
+  ), "decide 768k")
+  let resolved = match outcome {
+    .Resolved(r) => r
+    .AlreadyDecided(_) => panic("expected Resolved")
+  }
+  debug_assert(resolved.blob_ref is Some(_), "768 KiB approval spilled to blob")
+  let (dec, by, plain) = req_ok(open_approval_response_remote(
+    client, sub, alice_keys.user_sign_pk, resolved, Some("caller_tok"),
+  ), "open 768k")
+  debug_assert(dec == .Approved && by == "usr_alice" && plain == big_768k, "768 KiB approval round-trip verified")
+
+  // Second decision hits 409 already_decided and returns terminal state cleanly.
+  let second = req_ok(decide_approval_remote(
+    client, sub.record, cred, rem_res.head, rem_res.manifest, rem_res.next_pins,
+    .Denied, "usr_alice", alice_keys.user_sign_sk, 1700000020UL,
+    [], [], Some(grant_p4), Bytes::new(0),
+  ), "decide second")
+  match second {
+    .AlreadyDecided(term) => debug_assert(term.decision == Some("approved"), "terminal state preserved")
+    .Resolved(_) => panic("expected AlreadyDecided")
+  }
+  let _ = man1
+}
+
+// --- R2 Adversarial Regression Tests (P0-1..3, P1-1..5, P2-1..4, P3) ---
+
+test "R2 P0-1/P0-2/P0-3: manifest pin fail-closed, marker binding, old rev replay, pruned epoch verification" {
+  let st = new_mock_state()
+  let base_client = req_ok(new_p4_client("https://sync.example.com", mock_transport(st), det_rng(31)), "new_p4_client")
+  let (_, client) = req_ok(exchange_afk_token(base_client, "jwt_p0", "dev_a"), "exchange")
+
+  let alice_keys = req_p4_ok(p4::p4_derive_user_keys_from_root(pattern_bytes(32, 300)), "alice keys")
+  let (alice_rec_pk, alice_rec_sk) = req_p4_ok(p4::p4_derive_recovery_sign_key(pattern_bytes(32, 301)), "alice rec")
+  let bob_keys = req_p4_ok(p4::p4_derive_user_keys_from_root(pattern_bytes(32, 302)), "bob keys")
+  let (bob_rec_pk, _) = req_p4_ok(p4::p4_derive_recovery_sign_key(pattern_bytes(32, 303)), "bob rec")
+  let ek1 = pattern_bytes(32, 304)
+  let ek2 = pattern_bytes(32, 305)
+  let ek3 = pattern_bytes(32, 306)
+
+  let (head0, man1, _, state0) = req_ok(create_vault_remote(
+    client, Some("org_p0"), "usr_alice", alice_keys.user_enc_key.share,
+    alice_keys.user_sign_pk, alice_keys.user_sign_sk, alice_rec_pk, ek1, Some(1UL),
+  ), "create vault")
+  let vid = head0.vault_id
+  debug_assert(!st.create_vault_staged, "P2-1: vault creation always inlines manifest_cbor")
+
+  // P0-1a: load_manifest_verified fails closed on rev=0, rev>max, and unpinned rev.
+  let empty_cache : Map[UInt64, p4::VaultManifest] = Map::new()
+  debug_assert(load_manifest_verified(client, vid, 0UL, 1UL, empty_cache, state0.manifest_refs) is Err(.RollbackDetected), "P0-1a rev=0 rejected")
+  debug_assert(load_manifest_verified(client, vid, 2UL, 1UL, empty_cache, state0.manifest_refs) is Err(.RollbackDetected), "P0-1a rev>max rejected")
+  let unpinned_refs : Map[UInt64, String] = Map::new()
+  debug_assert(load_manifest_verified(client, vid, 1UL, 1UL, empty_cache, unpinned_refs) is Err(.InvalidSignature), "P0-1a unpinned rev rejected")
+
+  // Seq 1: write at epoch 1 / rev 1 (will later be pruned below min_retained_epoch=2).
+  let out1 = req_ok(write_field(
+    client, vid, state0, "usr_alice", alice_keys.user_enc_key, alice_keys.user_sign_sk,
+    "item_a", "k1", "v1".to_bytes(),
+  ), "write epoch 1")
+  // Seq 2: auto-join Bob (manifest rev 2, epoch 1).
+  let join_res = req_ok(auto_join_org_member_remote(
+    client, out1.head, man1, out1.state.pins,
+    "usr_alice", alice_keys.user_sign_sk, ek1, [],
+    "usr_bob", .Member, bob_keys.user_enc_key.share, bob_keys.user_sign_pk, bob_rec_pk,
+    Some(1UL), None, None,
+  ), "join bob")
+  // Seq 3: remove Bob & rekey to epoch 2 (manifest rev 3).
+  let rem_res = req_ok(remove_member_and_rekey_remote(
+    client, join_res.head, join_res.manifest, join_res.next_pins,
+    "usr_alice", alice_keys.user_sign_sk, ["usr_bob"], None, ek2, None, None,
+  ), "remove bob")
+  let saved_seq3 = req_some(st.logs.get(3UL), "marker seq 3")
+
+  // P0-2: tampered ManifestMarker hash -> InvalidSignature.
+  let bad_hash_marker : json::JsonValue = .JObj([
+    json::field("kind", .JStr("manifest")),
+    json::field("vault_id", .JStr(vid)),
+    json::field("seq", .JInt(3L)),
+    json::field("epoch", .JInt(2L)),
+    json::field("manifest_rev", .JInt(3L)),
+    json::field("manifest_hash", .JStr("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")),
+    json::field("author_sub", .JStr("usr_alice")),
+    json::field("succession", .JBool(false)),
+  ])
+  st.logs.set(3UL, json::stringify(bad_hash_marker).to_bytes())
+  debug_assert(sync_vault(client, vid, new_vault_sync_state(vid), "usr_alice", alice_keys.user_enc_key) is Err(.InvalidSignature), "P0-2 bad marker hash rejected")
+
+  // P0-2: unsigned marker.succession=true when verified transition is non-succession -> InvalidSignature.
+  let bad_succ_marker : json::JsonValue = .JObj([
+    json::field("kind", .JStr("manifest")),
+    json::field("vault_id", .JStr(vid)),
+    json::field("seq", .JInt(3L)),
+    json::field("epoch", .JInt(2L)),
+    json::field("manifest_rev", .JInt(3L)),
+    json::field("manifest_hash", .JStr(rem_res.head.manifest_hash)),
+    json::field("author_sub", .JStr("usr_alice")),
+    json::field("succession", .JBool(true)),
+  ])
+  st.logs.set(3UL, json::stringify(bad_succ_marker).to_bytes())
+  debug_assert(sync_vault(client, vid, new_vault_sync_state(vid), "usr_alice", alice_keys.user_enc_key) is Err(.InvalidSignature), "P0-2 forged marker.succession rejected")
+
+  // P0-2: missing ManifestMarker (replaced with duplicate seq-1-style commit or wrong rev marker) -> RollbackDetected.
+  let wrong_rev_marker : json::JsonValue = .JObj([
+    json::field("kind", .JStr("manifest")),
+    json::field("vault_id", .JStr(vid)),
+    json::field("seq", .JInt(3L)),
+    json::field("epoch", .JInt(2L)),
+    json::field("manifest_rev", .JInt(4L)),
+    json::field("manifest_hash", .JStr(rem_res.head.manifest_hash)),
+    json::field("author_sub", .JStr("usr_alice")),
+    json::field("succession", .JBool(false)),
+  ])
+  st.logs.set(3UL, json::stringify(wrong_rev_marker).to_bytes())
+  debug_assert(sync_vault(client, vid, new_vault_sync_state(vid), "usr_alice", alice_keys.user_enc_key) is Err(.RollbackDetected), "P0-2 out-of-order marker rev rejected")
+  st.logs.set(3UL, saved_seq3)
+
+  // P0-1b: removed Bob tries to append seq 4 signed under historical manifest rev 2 & epoch 1.
+  let m2_hash = req_p4_ok(p4::p4_manifest_hash(join_res.manifest), "m2 hash")
+  let bob_old_head = p4::VaultHeadP4::{
+    vault_id: vid, seq: 3UL, epoch: 1UL, manifest_rev: 2UL, manifest_hash: m2_hash, generation: rem_res.head.generation, log_refs_hash: "",
+  }
+  let bob_env = req_p4_ok(p4::p4_seal_record(
+    ek1, vid, 1UL, "item_a", "evil", 0UL, .Live, "pwn".to_bytes(), pattern_bytes(12, 310),
+  ), "bob seal")
+  let bob_commit = req_p4_ok(p4::p4_sign_commit(bob_old_head, "usr_bob", bob_keys.user_sign_sk, [bob_env]), "bob sign commit")
+  let bob_fields : Array[json::JsonField] = [json::field("vault_id", .JStr(vid))]
+  match encode_commit_request_json(bob_commit) {
+    .JObj(fs) => { for f in fs { bob_fields.push(f) } }
+    _ => ()
+  }
+  let saved_head_3 = req_some(st.vault_head, "head 3")
+  st.logs.set(4UL, json::stringify(.JObj(bob_fields)).to_bytes())
+  st.vault_head = Some(VaultHeadDto::{ ..saved_head_3, seq: 4UL })
+  debug_assert(sync_vault(client, vid, new_vault_sync_state(vid), "usr_alice", alice_keys.user_enc_key) is Err(.StaleEpoch), "P0-1b old rev/epoch commit replay rejected")
+  st.vault_head = Some(saved_head_3)
+
+  // Rewrite item_a/k1 at epoch 2 (seq 4), then rotate Alice pruning min_retained_epoch to 2 (seq 5, rev 4, epoch 3).
+  let a_sync3 = req_ok(sync_vault(client, vid, out1.state, "usr_alice", alice_keys.user_enc_key), "sync rev 3")
+  let out4 = req_ok(write_field(
+    client, vid, a_sync3.state, "usr_alice", alice_keys.user_enc_key, alice_keys.user_sign_sk,
+    "item_a", "k1", "v2".to_bytes(),
+  ), "rewrite k1 at epoch 2")
+  let alice_keys2 = req_p4_ok(p4::p4_derive_user_keys_from_root(pattern_bytes(32, 320)), "alice keys 2")
+  let (rec_pub, _) = req_p4_ok(p4::p4_derive_monoid_recovery_hybrid(pattern_bytes(32, 301)), "rec pub")
+  let end_sig = req_p4_ok(p4::p4_sign_recovery_endorsement(
+    "usr_alice", 2UL, alice_keys2.user_sign_pk, alice_keys2.user_enc_key.share,
+    rec_pub, alice_rec_pk, alice_rec_sk,
+  ), "endorse alice 2")
+  let rot_res = req_ok(rotate_member_keys_remote(
+    client, out4.head, rem_res.manifest, a_sync3.state.pins,
+    "usr_alice", alice_keys.user_sign_sk, "usr_alice", 2UL,
+    alice_keys2.user_enc_key.share, alice_keys2.user_sign_pk,
+    rec_pub, alice_rec_pk, alice_rec_pk, end_sig, ek3,
+    [p4::HistoricalEpochKey::{ epoch: 2UL, key: ek2 }],
+    Some(2UL), Some(2UL),
+  ), "prune min_retained_epoch to 2")
+  let saved_head_5 = req_some(st.vault_head, "head 5")
+
+  // P0-3: forged head.min_retained_epoch rejected.
+  st.vault_head = Some(VaultHeadDto::{ ..saved_head_5, min_retained_epoch: 1UL })
+  debug_assert(sync_vault(client, vid, new_vault_sync_state(vid), "usr_alice", alice_keys2.user_enc_key) is Err(.InvalidSignature), "P0-3 forged min_retained_epoch rejected")
+  st.vault_head = Some(saved_head_5)
+
+  // P0-3: valid pruned-epoch commit at seq 1 verifies signature & advances both state.versions and wm watermark.
+  let fresh_after_prune = req_ok(sync_vault(client, vid, new_vault_sync_state(vid), "usr_alice", alice_keys2.user_enc_key), "fresh sync after prune")
+  debug_assert(p4::p4_get_record_ver(fresh_after_prune.state.versions, "item_a", "k1") == 2UL, "P0-3 state.versions tracked pruned+live")
+  debug_assert(p4::p4_get_record_ver(fresh_after_prune.state.watermark.seen_versions, "item_a", "k1") == 2UL, "P0-3 wm.seen_versions aligned")
+  debug_assert(p4::p4_get_record_ver(fresh_after_prune.state.watermark.seen_epochs, "item_a", "k1") == 2UL, "P0-3 wm.seen_epochs aligned")
+
+  // P0-3: tampered signature inside pruned-epoch commit at seq 1 must fail InvalidSignature.
+  let saved_seq1 = req_some(st.logs.get(1UL), "seq 1 raw")
+  let seq1_obj = req_json_obj(saved_seq1, "seq 1 obj")
+  let raw_sig = req_json_b64(seq1_obj, "author_signature")
+  let mut bad_sig = p4::p4_sub_bytes(raw_sig, 0, raw_sig.length())
+  bad_sig[0] = (bad_sig[0].to_int() ^ 0xFF) as Byte
+  let tampered_fields : Array[json::JsonField] = []
+  match seq1_obj {
+    .JObj(fs) => {
+      for f in fs {
+        if f.key == "author_signature" {
+          tampered_fields.push(json::field("author_signature", .JStr(b64url_encode(bad_sig))))
+        } else {
+          tampered_fields.push(f)
+        }
+      }
+    }
+    _ => ()
+  }
+  st.logs.set(1UL, json::stringify(.JObj(tampered_fields)).to_bytes())
+  debug_assert(sync_vault(client, vid, new_vault_sync_state(vid), "usr_alice", alice_keys2.user_enc_key) is Err(.InvalidSignature), "P0-3 tampered pruned commit sig rejected")
+  st.logs.set(1UL, saved_seq1)
+
+  // P0-2: missing ManifestMarker (truncate log seq 5 while keeping head.manifest_rev=4? Check via seq 5 replaced with empty commit).
+  let valid_e3 = req_p4_ok(p4::p4_seal_record(
+    ek2, vid, 2UL, "item_a", "extra", 0UL, .Live, "x".to_bytes(), pattern_bytes(12, 330),
+  ), "extra seal")
+  let pre_m4_hash = req_p4_ok(p4::p4_manifest_hash(rem_res.manifest), "m3 hash")
+  let pre_m4_head = p4::VaultHeadP4::{
+    vault_id: vid, seq: 4UL, epoch: 2UL, manifest_rev: 3UL, manifest_hash: pre_m4_hash, generation: rot_res.head.generation, log_refs_hash: "",
+  }
+  let extra_commit = req_p4_ok(p4::p4_sign_commit(pre_m4_head, "usr_alice", alice_keys.user_sign_sk, [valid_e3]), "extra commit")
+  let extra_fields : Array[json::JsonField] = [json::field("vault_id", .JStr(vid))]
+  match encode_commit_request_json(extra_commit) {
+    .JObj(fs) => { for f in fs { extra_fields.push(f) } }
+    _ => ()
+  }
+  let saved_seq5 = req_some(st.logs.get(5UL), "seq 5 raw")
+  st.logs.set(5UL, json::stringify(.JObj(extra_fields)).to_bytes())
+  debug_assert(sync_vault(client, vid, new_vault_sync_state(vid), "usr_alice", alice_keys2.user_enc_key) is Err(.InvalidFormat("missing_manifest_marker")), "P0-2 swallowed ManifestMarker rejected")
+  st.logs.set(5UL, saved_seq5)
+}
+
+test "R2 P1-1/P1-2/P1-3/P1-4/P1-5: succession replay, head checks, CommitOutcome, rekey_required, lagged manifest, tombstone epoch" {
+  let st = new_mock_state()
+  let base_client = req_ok(new_p4_client("https://sync.example.com", mock_transport(st), det_rng(41)), "new_p4_client")
+  let (_, client) = req_ok(exchange_afk_token(base_client, "jwt_p1", "dev_a"), "exchange")
+
+  let alice_keys = req_p4_ok(p4::p4_derive_user_keys_from_root(pattern_bytes(32, 400)), "alice keys")
+  let (alice_rec_pk, _) = req_p4_ok(p4::p4_derive_recovery_sign_key(pattern_bytes(32, 401)), "alice rec")
+  let admin_keys = req_p4_ok(p4::p4_derive_user_keys_from_root(pattern_bytes(32, 402)), "admin keys")
+  let (admin_rec_pk, _) = req_p4_ok(p4::p4_derive_recovery_sign_key(pattern_bytes(32, 403)), "admin rec")
+  let ek1 = pattern_bytes(32, 404)
+  let ek2 = pattern_bytes(32, 405)
+
+  let (head0, man1, _, state0) = req_ok(create_vault_remote(
+    client, Some("org_p1"), "usr_alice", alice_keys.user_enc_key.share,
+    alice_keys.user_sign_pk, alice_keys.user_sign_sk, alice_rec_pk, ek1, Some(1UL),
+  ), "create vault")
+  let vid = head0.vault_id
+
+  // P1-2: head.epoch, head.vault_nonce, head.generation, and seq==max_seq && manifest_rev>max_manifest_rev.
+  let h0 = req_some(st.vault_head, "h0")
+  st.vault_head = Some(VaultHeadDto::{ ..h0, epoch: 2UL })
+  debug_assert(sync_vault(client, vid, state0, "usr_alice", alice_keys.user_enc_key) is Err(.RollbackDetected), "P1-2 head.epoch mismatch")
+  st.vault_head = Some(VaultHeadDto::{ ..h0, vault_nonce: "deadbeef" })
+  debug_assert(sync_vault(client, vid, state0, "usr_alice", alice_keys.user_enc_key) is Err(.InvalidSignature), "P1-2 head.vault_nonce mismatch")
+  st.vault_head = Some(VaultHeadDto::{ ..h0, generation: "badgen" })
+  debug_assert(sync_vault(client, vid, state0, "usr_alice", alice_keys.user_enc_key) is Err(.RollbackDetected), "P1-2 head.generation mismatch")
+  st.vault_head = Some(VaultHeadDto::{ ..h0, manifest_rev: 2UL })
+  debug_assert(sync_vault(client, vid, state0, "usr_alice", alice_keys.user_enc_key) is Err(.RollbackDetected), "P1-2 same seq higher manifest_rev rejected")
+  st.vault_head = Some(h0)
+
+  // Add Admin Bob (seq 1, rev 2).
+  let join_admin = req_ok(auto_join_org_member_remote(
+    client, head0, man1, state0.pins,
+    "usr_alice", alice_keys.user_sign_sk, ek1, [],
+    "usr_admin", .Admin, admin_keys.user_enc_key.share, admin_keys.user_sign_pk, admin_rec_pk,
+    Some(1UL), None, None,
+  ), "join admin")
+
+  // P1-4: lagged manifest vs head must fail BEFORE any encryption/network call.
+  let prev_commit_calls = st.last_commit_count
+  let lagged_join = auto_join_org_member_remote(
+    client, join_admin.head, man1, join_admin.next_pins,
+    "usr_alice", alice_keys.user_sign_sk, ek1, [],
+    "usr_stranger", .Member, admin_keys.user_enc_key.share, admin_keys.user_sign_pk, admin_rec_pk,
+    Some(1UL), None, None,
+  )
+  debug_assert(lagged_join is Err(.VersionConflict(_)), "P1-4 lagged manifest blocked in members.pion")
+  debug_assert(st.last_commit_count == prev_commit_calls, "P1-4 no commit issued")
+
+  // P1-1 negative: non-succession transition kicking active Owner Alice must fail Unauthorized.
+  let bad_kick = remove_member_and_rekey_remote(
+    client, join_admin.head, join_admin.manifest, join_admin.next_pins,
+    "usr_admin", admin_keys.user_sign_sk, ["usr_alice"], None, ek2, None, None,
+  )
+  debug_assert(bad_kick is Err(.Unauthorized(_)), "P1-1 non-succession kicking active owner blocked")
+
+  // P1-1 positive: legitimate emergency succession (Alice in pending_removals -> moved to removed_members).
+  let pending_head = VaultHeadDto::{ ..join_admin.head, pending_removals: ["usr_alice"] }
+  st.vault_head = Some(pending_head)
+  st.next_manifest_author = "usr_admin"
+  let succ_res = req_ok(remove_member_and_rekey_remote(
+    client, pending_head, join_admin.manifest, join_admin.next_pins,
+    "usr_admin", admin_keys.user_sign_sk, ["usr_alice"], Some("usr_admin"), ek2, None, None,
+  ), "admin emergency succession")
+  debug_assert(succ_res.succession && succ_res.head.pending_removals.length() == 0, "succession cleared pending_removals")
+  let peer_succ_sync = req_ok(sync_vault(client, vid, new_vault_sync_state(vid), "usr_admin", admin_keys.user_enc_key), "peer sync after succession")
+  debug_assert(peer_succ_sync.succession_seen && peer_succ_sync.head.epoch == 2UL, "P1-1 peer replayed succession cleanly")
+
+  // P1-1 adversarial: non-succession header cannot kick an active owner even on replay.
+  let saved_m3_pair = req_some(st.manifests.get(3UL), "m3 pair")
+  st.manifests.set(3UL, (saved_m3_pair.0, saved_m3_pair.1, saved_m3_pair.2, false, saved_m3_pair.4))
+  debug_assert(sync_vault(client, vid, new_vault_sync_state(vid), "usr_admin", admin_keys.user_enc_key) is Err(.Unauthorized(_)), "P1-1 non-succession replay rejects kicking owner")
+  st.manifests.set(3UL, saved_m3_pair)
+
+  // P1-3: duplicate (item_id, field_key) rejected.
+  let dup_res = commit_records_with_retry(
+    client, vid, peer_succ_sync.state, "usr_admin", admin_keys.user_enc_key, admin_keys.user_sign_sk,
+    fn(_h, _v, _r) {
+      [
+        FieldMutation::{ item_id: "i1", field_key: "f1", intent: .Inline("a".to_bytes()) },
+        FieldMutation::{ item_id: "i1", field_key: "f1", intent: .Inline("b".to_bytes()) },
+      ]
+    },
+  )
+  debug_assert(dup_res is Err(.InvalidInput("duplicate_mutation_key")), "P1-3 duplicate mutation key rejected")
+
+  // P1-3: rekey_required stops immediately without retrying/re-uploading blobs.
+  st.vault_blob_put_calls = 0
+  st.last_commit_count = 0
+  st.inject_rekey_required = true
+  let rk_err = write_attachment_or_inline(
+    client, vid, peer_succ_sync.state, "usr_admin", admin_keys.user_enc_key, admin_keys.user_sign_sk,
+    "i1", "blob", pattern_bytes(40000, 410),
+  )
+  debug_assert(rk_err is Err(.VersionConflict("rekey_required")), "P1-3 rekey_required returned immediately")
+  debug_assert(st.last_commit_count == 1 && st.vault_blob_put_calls == 1, "P1-3 no 8x retry blob re-upload")
+  st.inject_rekey_required = false
+
+  // P1-3: POST 200 head ahead of follow-up GET /head must fail RollbackDetected.
+  st.inject_post_head_ahead = true
+  let ahead_err = write_field(
+    client, vid, peer_succ_sync.state, "usr_admin", admin_keys.user_enc_key, admin_keys.user_sign_sk,
+    "i1", "f1", "hello".to_bytes(),
+  )
+  debug_assert(ahead_err is Err(.RollbackDetected), "P1-3 regressed next_synced head rejected")
+
+  // P1-3: CommitOutcome preserves concurrent remote records + succession_seen.
+  let out_succ = req_ok(write_field(
+    client, vid, new_vault_sync_state(vid), "usr_admin", admin_keys.user_enc_key, admin_keys.user_sign_sk,
+    "i1", "f2", "world".to_bytes(),
+  ), "commit from fresh state")
+  debug_assert(out_succ.succession_seen && out_succ.records.length() == 2, "P1-3 CommitOutcome preserved records & succession_seen")
+
+  // P1-5: scan_min_live_epoch counts tombstones; min_live_epoch_from_state reads seen_epochs & epoch_live_counts.
+  let recs_p15 : Array[DecodedRecord] = [
+    DecodedRecord::{ seq: 1UL, epoch: 1UL, item_id: "i1", field_key: "del", ver: 1UL, base_ver: 0UL, kind: .Tombstone, payload: Bytes::new(0), author_sub: "usr_admin" },
+    DecodedRecord::{ seq: 2UL, epoch: 2UL, item_id: "i1", field_key: "live", ver: 1UL, base_ver: 0UL, kind: .Live, payload: "ok".to_bytes(), author_sub: "usr_admin" },
+  ]
+  debug_assert(scan_min_live_epoch(recs_p15, 2UL) == 1UL, "P1-5 tombstone epoch counted")
+  let counts : Map[UInt64, UInt64] = Map::new()
+  counts.set(1UL, 0UL)
+  counts.set(3UL, 2UL)
+  let wm_p15 = p4::ClientWatermark::{ ..out_succ.state.watermark, seen_epochs: [p4::RecordVerEntry::{ item_id: "i1", field_key: "old", ver: 2UL }] }
+  let st_p15 = VaultSyncState::{ ..out_succ.state, watermark: wm_p15 }
+  let h_p15 = VaultHeadDto::{ ..out_succ.head, epoch: 4UL, epoch_live_counts: counts }
+  debug_assert(min_live_epoch_from_state(st_p15, h_p15) == 2UL, "P1-5 min_live_epoch_from_state respects seen_epochs & non-zero counts")
+}
+
+test "R2 P2-1/P2-2/P2-3/P2-4/P3: stage threshold, keyset chain/put checks, concurrent enrollment, manifest resp check, error codes, approvals" {
+  // P2-1 constant check.
+  debug_assert(P4_MANIFEST_STAGE_THRESHOLD_BYTES == 163840, "P2-1 threshold is 160 KiB")
+  // P2-4 status_to_error mapping.
+  debug_assert(status_to_error(raw_resp(413, [], Bytes::new(0))) is .PayloadTooLarge, "P2-4 413 -> PayloadTooLarge")
+  debug_assert(status_to_error(json_resp(403, [], .JObj([json::field("error", .JStr("invalid_signature"))]))) is .InvalidSignature, "P2-4 403 invalid_signature -> InvalidSignature")
+  debug_assert(status_to_error(json_resp(403, [], .JObj([json::field("error", .JStr("other"))]))) is .Forbidden("other"), "P2-4 403 other -> Forbidden")
+
+  let st = new_mock_state()
+  let base_client = req_ok(new_p4_client("https://sync.example.com", mock_transport(st), det_rng(51)), "new_p4_client")
+  let (_, client) = req_ok(exchange_afk_token(base_client, "jwt_p2", "dev_a"), "exchange")
+
+  // P2-2: span > 256 rejected.
+  debug_assert(fetch_and_verify_keyset_chain(client, "usr_alice", 1UL, 257UL, None) is Err(.InvalidInput("keyset_chain_span_exceeded")), "P2-2 span cap")
+
+  let root1 = pattern_bytes(32, 500)
+  let ent = pattern_bytes(32, 501)
+  let (rec_pub, rec_priv) = req_p4_ok(p4::p4_derive_monoid_recovery_hybrid(ent), "rec hybrid")
+  let (rec_pk, rec_sk) = req_p4_ok(p4::p4_derive_recovery_sign_key(ent), "rec sign")
+  let dev_a = make_hybrid(502)
+  let dev_b = make_hybrid(503)
+  let dev_c = make_hybrid(504)
+  let ta = p4::DeviceTarget::{ device_id: "dev_a", device_enc_pk: dev_a.share }
+  let tb = p4::DeviceTarget::{ device_id: "dev_b", device_enc_pk: dev_b.share }
+  let tc = p4::DeviceTarget::{ device_id: "dev_c", device_enc_pk: dev_c.share }
+
+  // P2-2: tampered put_keyset_create response rejected.
+  st.tamper_put_keyset_resp = true
+  debug_assert(create_account_keyset_remote(
+    client, "usr_alice", root1, rec_pub, rec_pk, rec_sk, [ta], "dev_a",
+  ) is Err(.InvalidSignature), "P2-2 tampered put_keyset_create rejected")
+  st.tamper_put_keyset_resp = false
+  st.keysets.clear()
+  let (ks1, _) = req_ok(create_account_keyset_remote(
+    client, "usr_alice", root1, rec_pub, rec_pk, rec_sk, [ta], "dev_a",
+  ), "create ks1")
+
+  // P2-3: 409 concurrent device enrollment containing unknown dev_c rejected.
+  let derived = req_p4_ok(p4::p4_derive_user_keys_from_root(root1), "derived")
+  let ks2_concurrent = req_p4_ok(p4::update_keyset_devices(
+    ks1, root1, derived.user_sign_sk, Some(rec_sk), [ta, tc], "dev_c",
+    [pattern_bytes(32, 510), pattern_bytes(32, 511)],
+    [pattern_bytes(32, 512), pattern_bytes(32, 513)],
+    [pattern_bytes(12, 514), pattern_bytes(12, 515)],
+    pattern_bytes(32, 516), pattern_bytes(32, 517),
+  ), "ks2 concurrent")
+  st.inject_keyset_conflict_ks = Some(ks2_concurrent)
+  debug_assert(enroll_device_with_recovery(
+    client, "usr_alice", rec_priv, rec_pk, None, tb, [ta],
+  ) is Err(.VersionConflict("concurrent_device_enrollment")), "P2-3 concurrent device enrollment rejected")
+
+  // P2-2: verify_chain_advance catches tail mismatch when jumping v1 -> v3.
+  let ks3_good = req_p4_ok(p4::update_keyset_devices(
+    ks2_concurrent, root1, derived.user_sign_sk, Some(rec_sk), [ta, tc], "dev_c",
+    [pattern_bytes(32, 520), pattern_bytes(32, 521)],
+    [pattern_bytes(32, 522), pattern_bytes(32, 523)],
+    [pattern_bytes(12, 524), pattern_bytes(12, 525)],
+    pattern_bytes(32, 526), pattern_bytes(32, 527),
+  ), "ks3 good")
+  let ks3_alt = req_p4_ok(p4::update_keyset_devices(
+    ks2_concurrent, root1, derived.user_sign_sk, Some(rec_sk), [ta, tc], "dev_a",
+    [pattern_bytes(32, 530), pattern_bytes(32, 531)],
+    [pattern_bytes(32, 532), pattern_bytes(32, 533)],
+    [pattern_bytes(12, 534), pattern_bytes(12, 535)],
+    pattern_bytes(32, 536), pattern_bytes(32, 537),
+  ), "ks3 alt")
+  st.keysets.push(MockKeysetEntry::{ ver: 3UL, ks: ks3_good, etag: "etag-3" })
+  debug_assert(verify_chain_advance(client, "usr_alice", ks1, ks3_alt) is Err(.InvalidSignature), "P2-2 chain tail mismatch rejected")
+
+  // P2-3: tampered send_manifest_update response rejected; P2-1: >160 KiB manifest stages.
+  let bob_keys = req_p4_ok(p4::p4_derive_user_keys_from_root(pattern_bytes(32, 540)), "bob keys")
+  let (bob_rec_pk, _) = req_p4_ok(p4::p4_derive_recovery_sign_key(pattern_bytes(32, 541)), "bob rec")
+  let ek1 = pattern_bytes(32, 542)
+  let (head0, man1, _, state0) = req_ok(create_vault_remote(
+    client, Some("org_p2"), "usr_alice", derived.user_enc_key.share,
+    derived.user_sign_pk, derived.user_sign_sk, rec_pk, ek1, Some(1UL),
+  ), "create vault p2")
+  st.tamper_manifest_resp_hash = true
+  debug_assert(auto_join_org_member_remote(
+    client, head0, man1, state0.pins,
+    "usr_alice", derived.user_sign_sk, ek1, [],
+    "usr_bob", .Member, bob_keys.user_enc_key.share, bob_keys.user_sign_pk, bob_rec_pk,
+    Some(1UL), None, None,
+  ) is Err(.InvalidSignature), "P2-3 tampered manifest response rejected")
+  st.tamper_manifest_resp_hash = false
+
+  // Reset vault head to rev 1 and verify >160 KiB manifest triggers /manifests/stage.
+  st.vault_head = Some(head0)
+  let mut cur_head = head0
+  let mut cur_man = man1
+  let mut cur_pins = state0.pins
+  let mut staged_seen = false
+  let mut idx = 0
+  while idx < 36 && !staged_seen {
+    let sub_name = "usr_pad_" + idx.to_string()
+    let pad_res = req_ok(auto_join_org_member_remote(
+      client, cur_head, cur_man, cur_pins,
+      "usr_alice", derived.user_sign_sk, ek1, [],
+      sub_name, .Member, bob_keys.user_enc_key.share, bob_keys.user_sign_pk, bob_rec_pk,
+      Some(1UL), None, None,
+    ), "pad join " + idx.to_string())
+    cur_head = pad_res.head
+    cur_man = pad_res.manifest
+    cur_pins = pad_res.next_pins
+    if st.last_manifest_staged { staged_seen = true }
+    idx = idx + 1
+  }
+  debug_assert(staged_seen, "P2-1 manifest update >160 KiB staged via /manifests/stage")
+
+  // P2-4 & P3: approval req_id check, tampered submit response, mismatched open before blob GET, checked decide.
+  let vid = cur_head.vault_id
+  let caller_sign = req_p4_ok(p4::p4_mldsa87_keygen(pattern_bytes(32, 550)), "caller sign")
+  let caller_disk = make_hybrid(551)
+  let cred = req_p4_ok(p4::p4_sign_caller_registration(
+    vid, "caller_p2", p4::p4_pk_hash(caller_disk.share), caller_sign.0, "usr_alice", derived.user_sign_sk,
+  ), "cred")
+  let bad_id = submit_approval_remote(
+    client, "ctok", "bad/id", vid, "caller_p2", caller_disk.share, caller_sign.1,
+    derived.user_enc_key.share, .DropPassCli, .Once, "hi".to_bytes(), 1700000000UL, 300UL,
+  )
+  debug_assert(bad_id is Err(.InvalidInput("invalid_req_id")), "P2-4 unsafe req_id rejected")
+
+  st.tamper_submit_approval_resp = true
+  let tampered_sub = submit_approval_remote(
+    client, "ctok", "req_tamper", vid, "caller_p2", caller_disk.share, caller_sign.1,
+    derived.user_enc_key.share, .DropPassCli, .Once, "hi".to_bytes(), 1700000000UL, 300UL,
+  )
+  debug_assert(tampered_sub is Err(.InvalidSignature), "P2-4 tampered submit response rejected")
+
+  let grant_dto = req_ok(create_plugin_grant_remote(
+    client, "grant_p2", vid, "plugin_p2", "read:k", "usr_alice", derived.user_sign_sk,
+  ), "create grant p2")
+  let sub = req_ok(submit_approval_remote(
+    client, "ctok", "req_p2", vid, "caller_p2", caller_disk.share, caller_sign.1,
+    derived.user_enc_key.share, .DropPassCli, .PluginStanding("plugin_p2", "read:k"),
+    "hi".to_bytes(), 1700000000UL, 300UL,
+  ), "submit ok")
+
+  // P3: decide_approval_checked_remote rejects inactive caller and revoked grant automatically.
+  let inactive_caller = CallerRecordDto::{
+    caller_id: cred.caller_id, vault_id: cred.vault_id, disk_pk_hash: cred.disk_pk_hash,
+    caller_sign_pk: cred.caller_sign_pk, registered_by: cred.registered_by,
+    registration_sig: cred.registration_sig, active: false,
+  }
+  let active_caller = CallerRecordDto::{ ..inactive_caller, active: true }
+  let revoked_grant = PluginGrantDto::{ ..grant_dto, revoked: true }
+  debug_assert(decide_approval_checked_remote(
+    client, sub.record, inactive_caller, cur_head, cur_man, cur_pins,
+    .Approved, "usr_alice", derived.user_sign_sk, 1700000010UL,
+    [], [], Some(grant_dto), "ok".to_bytes(),
+  ) is Err(.Unauthorized(_)), "P3 inactive caller rejected")
+  debug_assert(decide_approval_checked_remote(
+    client, sub.record, active_caller, cur_head, cur_man, cur_pins,
+    .Approved, "usr_alice", derived.user_sign_sk, 1700000010UL,
+    [], [], Some(revoked_grant), "ok".to_bytes(),
+  ) is Err(.Unauthorized(_)), "P3 revoked grant rejected")
+
+  // P2-4: open_approval_response_remote checks req_id & vault_id BEFORE downloading blob.
+  let resolved = match req_ok(decide_approval_checked_remote(
+    client, sub.record, active_caller, cur_head, cur_man, cur_pins,
+    .Approved, "usr_alice", derived.user_sign_sk, 1700000010UL,
+    [], [], Some(grant_dto), pattern_bytes(40000, 560),
+  ), "decide ok") {
+    .Resolved(r) => r
+    .AlreadyDecided(_) => panic("expected resolved")
+  }
+  st.approval_blob_get_calls = 0
+  let bad_resp = ApprovalRecordDto::{ ..resolved, req_id: "req_other" }
+  debug_assert(open_approval_response_remote(
+    client, sub, derived.user_sign_pk, bad_resp, Some("ctok"),
+  ) is Err(.InvalidFormat("approval_response_mismatch")), "P2-4 mismatched req_id rejected")
+  debug_assert(st.approval_blob_get_calls == 0, "P2-4 blob download skipped on mismatch")
+  zero_pending_approval(sub)
+}
