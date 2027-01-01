@@ -24,6 +24,7 @@ import gleam/otp/actor
 import gleam/result
 import gleam/string
 import open_loop/storage/port
+import v4_test
 
 pub fn main() {
   pending_limit()
@@ -41,6 +42,7 @@ pub fn main() {
   agent_submit_signature()
   let assert True = remote_relay.mldsa87_supported()
   io.println("mldsa87_supported OK")
+  v4_test.run()
 }
 
 @external(erlang, "crypto", "generate_key")
