@@ -75,6 +75,30 @@ enum StartupUpdateOutcome {
   ContinueWithListener(ipc::Listener)
 }
 
+enum UpdateCheckOutcome {
+  UpToDate
+  Unconfigured
+  Disabled
+  Available(DesktopUpdate)
+}
+
+pub fn desktop_current_version(world : World) -> String {
+  let platform = os::os_name()
+  if os::current_exe(world) is Ok(exe) {
+    if desktop_target_dir_for_exe(platform, exe) is Ok(target_dir) {
+      if read_release_version_file(world, desktop_release_json_path(platform, target_dir)) is Ok((version, _)) {
+        return version
+      }
+    }
+    if parent_dir_path(exe) is Some(dir) {
+      if read_release_version_file(world, dir + "/DROPPASS_RELEASE.json") is Ok((version, _)) {
+        return version
+      }
+    }
+  }
+  "0.1.0"
+}
+
 fn desktop_release_version(value : String) -> Option[(Int64, Int64, Int64)] {
   let parts = value.split(".")
   if parts.length() != 3 { return None }
@@ -296,13 +320,41 @@ fn check_desktop_update(
   }
 }
 
+fn check_desktop_update_now_outcome(world : World) -> Result[UpdateCheckOutcome, String] {
+  if env_get(world, "DROPPASS_DISABLE_AUTO_UPDATE") == Some("1") { return Ok(.Disabled) }
+  guard desktop_installed_release(world) is Some((installed, base)) else { return Ok(.Unconfigured) }
+  let platform = os::os_name()
+  match check_desktop_update(world, installed, base, platform, core::RELEASE_ED25519_PUBLIC_KEY_BASE64,
+    fn() { check_legacy_desktop_update(world, installed, base, platform) }) {
+    Ok(Some(update)) => Ok(.Available(update))
+    Ok(None) => Ok(.UpToDate)
+    Err(err) => Err(err)
+  }
+}
+
+fn check_desktop_update_now_with(
+  world : World, disabled : Bool, release : Option[((Int64, Int64, Int64), String)],
+  checker : (World, (Int64, Int64, Int64), String) -> Result[Option[DesktopUpdate], String],
+) -> Result[UpdateCheckOutcome, String] {
+  if disabled { return Ok(.Disabled) }
+  guard release is Some((installed, base)) else { return Ok(.Unconfigured) }
+  match checker(world, installed, base) {
+    Ok(Some(update)) => Ok(.Available(update))
+    Ok(None) => Ok(.UpToDate)
+    Err(err) => Err(err)
+  }
+}
+
 fn run_desktop_update_checks(world : World, stop : Channel[Unit], emit : (AppEvent) -> Unit) -> Unit {
   let (installed, base) = match desktop_installed_release(world) { Some(value) => value; None => return }
   while true {
     let platform = os::os_name()
     let update = check_desktop_update(world, installed, base, platform, core::RELEASE_ED25519_PUBLIC_KEY_BASE64,
       fn() { check_legacy_desktop_update(world, installed, base, platform) })
-    if update is Ok(Some(update)) { emit(.UpdateAvailable(update)) }
+    if update is Ok(Some(update)) {
+      emit(.UpdateAvailable(update))
+      emit(.UpdateState(.Available(update)))
+    }
     match stop.recv_timeout(DESKTOP_UPDATE_INTERVAL_MS) {
       Ok(None) => return
       _ => ()
@@ -1237,6 +1289,48 @@ fn default_relaunch_desktop(world : World, platform : String, exe_path : String,
   } else {
     match proc::exec_replace(world, [exe_path], opts) { Ok(_) => Ok(()); Err(e) => Err(e.message) }
   }
+}
+
+fn relaunch_detached_desktop(world : World, _platform : String, exe_path : String, handoff_token : String) -> Result[Unit, String] {
+  let opts = proc::spawn_options()
+  opts.env_set.set("DROPPASS_UPDATE_HANDOFF", handoff_token)
+  match proc::spawn_detached(world, [exe_path], opts) {
+    Ok(_) => Ok(())
+    Err(e) => Err(e.message)
+  }
+}
+
+fn apply_pending_desktop_update_now(
+  world : World, root : String, release_listener : () -> Unit,
+) -> Result[StartupUpdateOutcome, String] {
+  guard read_pending_update(world, root) is Some(_) else {
+    return Err("未找到已校验的更新包，请重新检查并下载。")
+  }
+  let platform = os::os_name()
+  let exe = match os::current_exe(world) { Ok(path) => path; Err(e) => return Err(e.message) }
+  let target_dir = desktop_target_dir_for_exe(platform, exe)?
+  let (_, installed) = read_release_version_file(world, desktop_release_json_path(platform, target_dir))?
+  apply_pending_desktop_update_with(
+    world, root, platform, target_dir, installed, release_listener,
+    relaunch=relaunch_detached_desktop,
+  )
+}
+
+fn apply_pending_desktop_update_now_with(
+  world : World, root : String, platform : String, target_dir : String,
+  installed : (Int64, Int64, Int64), release_listener : () -> Unit,
+  relaunch~ : (World, String, String, String) -> Result[Unit, String] = relaunch_detached_desktop,
+  after_step~ : (Int, String) -> Result[Unit, String] = fn(_, _) { Ok(()) },
+  win_replace~ : (String, String, String) -> Int = windows_replace_file_path,
+  verify_macos_app~ : (World, String, String) -> Result[Unit, String] = verify_macos_app_bundle,
+) -> Result[StartupUpdateOutcome, String] {
+  guard read_pending_update(world, root) is Some(_) else {
+    return Err("未找到已校验的更新包，请重新检查并下载。")
+  }
+  apply_pending_desktop_update_with(
+    world, root, platform, target_dir, installed, release_listener,
+    relaunch=relaunch, after_step=after_step, win_replace=win_replace, verify_macos_app=verify_macos_app,
+  )
 }
 
 fn apply_pending_desktop_update_on_startup(

@@ -1,11 +1,147 @@
 import "droppass_vault_service" as vault_service
 import "droppass_local_ipc" as ipc
+import "hostapi"
 import "ui"
 import "view"
 
 fn signal_sync_change(world : World, changed : Channel[Unit], active : Mutex[ActiveSyncStream]) -> Unit {
   let _ = changed.send(())
   wake_sync_stream(world, active)
+}
+
+struct ActiveListenerSlot {
+  mut current : Option[ipc::Listener]
+  mut closing : Bool
+}
+
+fn read_listener_stop_reader(slot : Mutex[ActiveListenerSlot]) -> Int {
+  slot.with_lock(fn(holder : ActiveListenerSlot) -> Int {
+    match holder.current {
+      Some(cur) => cur.stop_reader
+      None => -1
+    }
+  })
+}
+
+fn take_active_listener(slot : Mutex[ActiveListenerSlot]) -> Option[ipc::Listener] {
+  slot.with_lock(fn(holder : ActiveListenerSlot) -> Option[ipc::Listener] {
+    let prev = holder.current
+    holder.current = None
+    prev
+  })
+}
+
+fn install_reacquired_listener(slot : Mutex[ActiveListenerSlot], next : ipc::Listener) -> Bool {
+  slot.with_lock(fn(holder : ActiveListenerSlot) -> Bool {
+    if holder.closing { return false }
+    holder.current = Some(next)
+    true
+  })
+}
+
+fn begin_listener_shutdown(slot : Mutex[ActiveListenerSlot]) -> Option[ipc::Listener] {
+  slot.with_lock(fn(holder : ActiveListenerSlot) -> Option[ipc::Listener] {
+    holder.closing = true
+    holder.current
+  })
+}
+
+fn has_active_listener(slot : Mutex[ActiveListenerSlot]) -> Bool {
+  slot.with_lock(fn(holder : ActiveListenerSlot) -> Bool {
+    holder.current.is_some()
+  })
+}
+
+fn format_update_failure_message(base : String, listener_alive : Bool) -> String {
+  if listener_alive { base }
+  else { base + " 本机服务监听已断开，已冻结当前会话并即将退出，请手动重启 DropPass 以恢复连接。" }
+}
+
+struct LockLossFlag {
+  mut lost : Bool
+}
+
+fn is_session_lock_lost(flag : Mutex[LockLossFlag]) -> Bool {
+  flag.with_lock(fn(state : LockLossFlag) { state.lost })
+}
+
+fn freeze_session_locked(
+  world : World, session : Session, lock_lost : Mutex[LockLossFlag], emit : (AppEvent) -> Unit,
+) -> Unit {
+  lock_lost.with_lock(fn(flag : LockLossFlag) { flag.lost = true })
+  clear_session(world, session, emit)
+}
+
+fn freeze_session_on_lock_loss(
+  world : World, state : Mutex[Session], lock_lost : Mutex[LockLossFlag], emit : (AppEvent) -> Unit,
+) -> Unit {
+  state.with_lock(fn(session : Session) -> Unit {
+    freeze_session_locked(world, session, lock_lost, emit)
+  })
+}
+
+fn guard_worker_command_after_lock_loss(flag : Mutex[LockLossFlag]) -> Result[Unit, String] {
+  if is_session_lock_lost(flag) {
+    Err("本机服务锁已丢失，当前会话已冻结并即将退出，请手动重启 DropPass。")
+  } else {
+    Ok(())
+  }
+}
+
+struct UpdateGuardOutcome {
+  outcome : Result[StartupUpdateOutcome, String]
+  reacquired : Option[ipc::Listener]
+  froze_session : Bool
+}
+
+fn apply_update_with_lock_guard(
+  world : World,
+  state : Mutex[Session],
+  lock_lost : Mutex[LockLossFlag],
+  active_listener : Mutex[ActiveListenerSlot],
+  apply_step : () -> Result[StartupUpdateOutcome, String],
+  emit : (AppEvent) -> Unit,
+) -> UpdateGuardOutcome {
+  // Hold state continuously across the update step and lock-loss freeze (lock order: state -> lock_lost).
+  state.with_lock(fn(session : Session) -> UpdateGuardOutcome {
+    unsafe { flush_db() }
+    let outcome = apply_step()
+    match outcome {
+      Ok(.Relaunched) => {
+        freeze_session_locked(world, session, lock_lost, emit)
+        UpdateGuardOutcome::{ outcome, reacquired: None, froze_session: true }
+      }
+      Ok(.ContinueWithListener(reacquired)) => {
+        if install_reacquired_listener(active_listener, reacquired) {
+          UpdateGuardOutcome::{ outcome: Ok(.Continue), reacquired: Some(reacquired), froze_session: false }
+        } else {
+          freeze_session_locked(world, session, lock_lost, emit)
+          UpdateGuardOutcome::{ outcome: Ok(.Continue), reacquired: Some(reacquired), froze_session: true }
+        }
+      }
+      Ok(.Continue) | Err(_) => {
+        let alive = has_active_listener(active_listener)
+        if !alive {
+          freeze_session_locked(world, session, lock_lost, emit)
+        }
+        UpdateGuardOutcome::{ outcome, reacquired: None, froze_session: !alive }
+      }
+    }
+  })
+}
+
+fn run_worker_command_locked(
+  world : World,
+  dir : String,
+  state : Mutex[Session],
+  lock_lost : Mutex[LockLossFlag],
+  command : AppCommand,
+  emit : (AppEvent) -> Unit,
+) -> Result[Unit, String] {
+  state.with_lock(fn(session : Session) -> Result[Unit, String] {
+    guard_worker_command_after_lock_loss(lock_lost)?
+    apply_command(world, dir, session, command, emit)
+  })
 }
 
 struct PendingOperation { mut active : Bool }
@@ -60,8 +196,12 @@ fn with_local_app_with_listener(
   let session = Session::{ answers, catalog, settings, runtime: vault_service::VaultSession::new(), access: [], capture: None, capture_generation: 0L, capture_cancel: -1, pending_import: None, leases: Map::new(), lease_changes: false }
   let state = Mutex::new(move session)
   let vault_pending = Mutex::new(PendingOperation::{ active: false })
+  let checking_update = Mutex::new(PendingOperation::{ active: false })
   let downloading = Mutex::new(PendingOperation::{ active: false })
+  let applying_update = Mutex::new(PendingOperation::{ active: false })
   let provider_pending = Mutex::new(PendingOperation::{ active: false })
+  let active_listener : Mutex[ActiveListenerSlot] = Mutex::new(ActiveListenerSlot::{ current: Some(listener), closing: false })
+  let lock_lost : Mutex[LockLossFlag] = Mutex::new(LockLossFlag::{ lost: false })
   let update_stop : Channel[Unit] = Channel::new()
   let lock_changed : Channel[Unit] = Channel::new()
   let sync_changed : Channel[Unit] = Channel::new()
@@ -74,16 +214,26 @@ fn with_local_app_with_listener(
       raw.run_loop_in(tasks, fn(tasks : Scope, command : AppCommand, reply : ui::WorkerReply[AppEvent]) -> Unit {
         // Preserve the command's Invar cause before waking a waiting test host.
         let emit = fn(event : AppEvent) -> Unit { reply.emit(event); ctx.wake() }
+        if guard_worker_command_after_lock_loss(lock_lost) is Err(msg) {
+          emit(.Error(msg))
+          return
+        }
         match command {
-          .UnlockTouchId | .ConnectVault(_, _) | .CreateSynced(_) | .EnableSync | .DeleteRemoteVault(_) => {
+          .UnlockTouchId | .ConnectVault(_, _) | .CreateSynced(_, _) | .EnableSync | .DeleteRemoteVault(_) => {
             if !admit_operation(vault_pending) { emit(.Error("A vault operation is already in progress")); return }
-            let epoch = state.with_lock(fn(session : Session) { session.runtime.generation })
+            let epoch = match state.with_lock(fn(session : Session) -> Result[Int64, String] {
+              guard_worker_command_after_lock_loss(lock_lost)?
+              Ok(session.runtime.generation)
+            }) {
+              Ok(value) => value
+              Err(error) => { finish_operation(vault_pending); emit(.Error(error)); return }
+            }
             spawn(tasks, fn() -> Unit {
               let publish = fn(event : AppEvent) -> Unit { ctx.emit(event) }
               let result = match command {
                 .UnlockTouchId => prompt_touch_id(world, dir, state, epoch, publish)
                 .ConnectVault(id, password) => connect_cloud_vault(world, dir, state, epoch, id, password, publish)
-                .CreateSynced(password) => create_synced_vault(world, dir, state, epoch, password, publish)
+                .CreateSynced(name, password) => create_synced_vault(world, dir, state, epoch, name, password, publish)
                 .EnableSync => enable_active_sync(world, dir, state, epoch, publish)
                 .DeleteRemoteVault(confirmation) => delete_remote_active(world, dir, state, epoch, confirmation, publish)
                 _ => Err("Unexpected vault operation")
@@ -128,6 +278,7 @@ fn with_local_app_with_listener(
             let admitted = admit_operation(provider_pending)
             if admitted {
               let request = state.with_lock(fn(session : Session) -> Result[(Int64, Int64, Int), String] {
+                guard_worker_command_after_lock_loss(lock_lost)?
                 if session.runtime.current.is_none() { return Err("Unlock the vault first") }
                 discard_capture(world, session)
                 let (reader, writer) = ipc::signal_pipe(world)?
@@ -137,10 +288,11 @@ fn with_local_app_with_listener(
               if request is Ok((epoch, generation, cancel)) {
                 emit(.CaptureStatus("opening", ""))
                 spawn(tasks, fn() -> Unit {
-                  let result = capture_provider_draft(world, dir, id, address, listener.stop_reader, cancel)
+                  let result = capture_provider_draft(world, dir, id, address, read_listener_stop_reader(active_listener), cancel)
                   ipc::close_peer(world, cancel)
                   finish_operation(provider_pending)
                   state.with_lock(fn(session : Session) -> Unit {
+                    if is_session_lock_lost(lock_lost) { return }
                     if session.runtime.generation == epoch && session.capture_generation == generation {
                       ipc::close_peer(world, session.capture_cancel)
                       session.capture_cancel = -1
@@ -159,53 +311,158 @@ fn with_local_app_with_listener(
             } else { emit(.CaptureStatus("error", "A provider connection is already open")) }
           }
           .ConnectCodex(name, stage) => {
-            let epoch = state.with_lock(fn(session : Session) -> Option[(Int64, Int64)] {
-              if session.runtime.current.is_none() { return None }
+            let epoch = state.with_lock(fn(session : Session) -> Result[Option[(Int64, Int64)], String] {
+              guard_worker_command_after_lock_loss(lock_lost)?
+              if session.runtime.current.is_none() { return Ok(None) }
               if stage { discard_capture(world, session) }
-              Some((session.runtime.generation, session.capture_generation))
+              Ok(Some((session.runtime.generation, session.capture_generation)))
             })
-            if epoch is Some((expected, connection)) {
-              let admitted = admit_operation(provider_pending)
-              if admitted {
-                emit(.CodexStatus("opening", "Waiting for Codex sign-in to complete..."))
-                spawn(tasks, fn() -> Unit {
-                  let result = codex_connected_draft(world, listener.stop_reader)
-                  let published = state.with_lock(fn(session : Session) -> Option[Result[Unit, String]] {
-                    if stage && session.capture_generation != connection { return None }
-                    if session.runtime.generation != expected { return Some(Err("The vault changed while Codex was connecting")) }
-                    Some(match result {
-                      Err(error) => Err(error)
-                      Ok(draft) => {
-                        let chosen = name.trim()
-                        let draft = ItemDraft::{ ..draft, name: if chosen == "" { draft.name } else { chosen } }
-                        if stage { session.capture = Some(draft); Ok(()) }
-                        else { apply_command(world, dir, session, .Save(draft), fn(event) { ctx.emit(event) }) }
-                      }
+            match epoch {
+              Err(error) => emit(.CodexStatus("error", error))
+              Ok(None) => emit(.CodexStatus("error", "Unlock the vault first"))
+              Ok(Some((expected, connection))) => {
+                let admitted = admit_operation(provider_pending)
+                if admitted {
+                  emit(.CodexStatus("opening", "Waiting for Codex sign-in to complete..."))
+                  spawn(tasks, fn() -> Unit {
+                    let result = codex_connected_draft(world, read_listener_stop_reader(active_listener))
+                    let published = state.with_lock(fn(session : Session) -> Option[Result[Unit, String]] {
+                      if guard_worker_command_after_lock_loss(lock_lost) is Err(msg) { return Some(Err(msg)) }
+                      if stage && session.capture_generation != connection { return None }
+                      if session.runtime.generation != expected { return Some(Err("The vault changed while Codex was connecting")) }
+                      Some(match result {
+                        Err(error) => Err(error)
+                        Ok(draft) => {
+                          let chosen = name.trim()
+                          let draft = ItemDraft::{ ..draft, name: if chosen == "" { draft.name } else { chosen } }
+                          if stage { session.capture = Some(draft); Ok(()) }
+                          else { apply_command(world, dir, session, .Save(draft), fn(event) { ctx.emit(event) }) }
+                        }
+                      })
                     })
-                  })
-                  finish_operation(provider_pending)
-                  match published {
-                    Some(Ok(_)) => {
-                      ctx.emit(.CodexStatus("saved", ""))
-                      if !stage { signal_sync_change(world, sync_changed, sync_stream) }
+                    finish_operation(provider_pending)
+                    match published {
+                      Some(Ok(_)) => {
+                        ctx.emit(.CodexStatus("saved", ""))
+                        if !stage { signal_sync_change(world, sync_changed, sync_stream) }
+                      }
+                      Some(Err(error)) => ctx.emit(.CodexStatus("error", error))
+                      None => (),
                     }
-                    Some(Err(error)) => ctx.emit(.CodexStatus("error", error))
-                    None => (),
-                  }
-                })
-              } else { emit(.CodexStatus("error", "A provider connection is already open")) }
-            } else { emit(.CodexStatus("error", "Unlock the vault first")) }
+                  })
+                } else { emit(.CodexStatus("error", "A provider connection is already open")) }
+              }
+            }
+          }
+          .CheckForUpdates => if admit_operation(checking_update) {
+            emit(.UpdateState(.Checking))
+            spawn(tasks, fn() -> Unit {
+              let result = check_desktop_update_now_outcome(world)
+              finish_operation(checking_update)
+              match result {
+                Ok(.Available(update)) => {
+                  ctx.emit(.UpdateAvailable(update))
+                  ctx.emit(.UpdateState(.Available(update)))
+                }
+                Ok(.UpToDate) => ctx.emit(.UpdateState(.UpToDate))
+                Ok(.Unconfigured) => ctx.emit(.UpdateState(.Unconfigured))
+                Ok(.Disabled) => ctx.emit(.UpdateState(.CheckFailed("当前构建已禁用自动更新")))
+                Err(error) => ctx.emit(.UpdateState(.CheckFailed(error)))
+              }
+            })
           }
           .DownloadUpdate(update) => if admit_operation(downloading) {
+            emit(.UpdateState(.Downloading(update.version)))
             spawn(tasks, fn() -> Unit {
               let result = stage_desktop_update(world, dir, update, update_stop)
               finish_operation(downloading)
               ctx.emit(.UpdateDownloaded(result))
+              match result {
+                Ok(version) => ctx.emit(.UpdateState(.ReadyToRestart(version)))
+                Err(error) => ctx.emit(.UpdateState(.Failed(error)))
+              }
             })
           }
-          .SyncNow => { emit(.SyncStatus("SYNCING", "")); signal_sync_change(world, sync_changed, sync_stream) }
+          .ApplyUpdateNow => if admit_operation(applying_update) {
+            let pending_version = match read_pending_update(world, dir) {
+              Some(p) => p.version
+              None => ""
+            }
+            if pending_version == "" {
+              finish_operation(applying_update)
+              emit(.UpdateState(.Failed("未找到已校验的更新包，请重新检查并下载。")))
+            } else {
+              emit(.UpdateState(.Restarting(pending_version)))
+              spawn(tasks, fn() -> Unit {
+                let release_listener = fn() -> Unit {
+                  if take_active_listener(active_listener) is Some(cur) {
+                    ipc::stop_local(world, cur)
+                    ipc::close_listener(world, cur)
+                  }
+                }
+                let deferred : Array[AppEvent] = []
+                let guarded = apply_update_with_lock_guard(
+                  world, state, lock_lost, active_listener,
+                  fn() { apply_pending_desktop_update_now(world, dir, release_listener) },
+                  fn(e) { deferred.push(e) },
+                )
+                finish_operation(applying_update)
+                for ev in deferred { ctx.emit(ev) }
+                if guarded.froze_session {
+                  let _ = lock_changed.send(())
+                  signal_sync_change(world, sync_changed, sync_stream)
+                }
+                let emit_fatal_failure = fn(base : String) -> Unit {
+                  let msg = format_update_failure_message(base, false)
+                  io_println(world, msg)
+                  ctx.emit(.UpdateState(.Failed(msg)))
+                  ctx.emit(.Error(msg))
+                  ctx.emit(.ExitAfterUpdate)
+                }
+                match guarded.outcome {
+                  Ok(.Relaunched) => ctx.emit(.ExitAfterUpdate)
+                  Ok(.Continue) => match guarded.reacquired {
+                    Some(reacquired) => {
+                      if !guarded.froze_session {
+                        spawn(tasks, fn() -> Unit {
+                          serve(world, dir, reacquired, state, answers, ctx, sync_wake=Some((sync_changed, sync_stream)))
+                        })
+                        ctx.emit(.UpdateState(.Failed("新版本启动失败，已自动回滚到当前版本。")))
+                      } else {
+                        ipc::stop_local(world, reacquired)
+                        ipc::close_listener(world, reacquired)
+                        emit_fatal_failure("新版本启动失败，已自动回滚到当前版本。")
+                      }
+                    }
+                    None => {
+                      if guarded.froze_session {
+                        emit_fatal_failure("未能完成更新安装，已保留当前版本。")
+                      } else {
+                        ctx.emit(.UpdateState(.Failed("未能完成更新安装，已保留当前版本。")))
+                      }
+                    }
+                  }
+                  Ok(.ContinueWithListener(_)) => ()
+                  Err(error) => {
+                    if guarded.froze_session { emit_fatal_failure(error) }
+                    else { ctx.emit(.UpdateState(.Failed(error))) }
+                  }
+                }
+              })
+            }
+          }
+          .SyncNow => {
+            let allowed = state.with_lock(fn(_session : Session) -> Result[Unit, String] {
+              guard_worker_command_after_lock_loss(lock_lost)
+            })
+            match allowed {
+              Ok(_) => { emit(.SyncStatus("SYNCING", "")); signal_sync_change(world, sync_changed, sync_stream) }
+              Err(error) => emit(.Error(error))
+            }
+          }
           .IssueAgentCode => {
             let target = state.with_lock(fn(session : Session) -> Result[(Int64, SyncClient), String] {
+              guard_worker_command_after_lock_loss(lock_lost)?
               guard session.runtime.current is Some(vault) else { return Err("Unlock the vault first") }
               let folder = active_directory(dir, session)?
               guard sync_server_for(world, folder)? is Some(server) else { return Err("Enable cloud sync before generating a registration code") }
@@ -228,6 +485,7 @@ fn with_local_app_with_listener(
           }
           .SaveRequested(id, draft) => {
             let saved = state.with_lock(fn(session : Session) -> Result[String, String] {
+              guard_worker_command_after_lock_loss(lock_lost)?
               if !answers.with_lock(fn(inbox : vault_service::ApprovalInbox[DecisionMailbox]) {
                 inbox.matches(id, fn(mailbox : DecisionMailbox) { mailbox.create_epoch == Some(session.runtime.generation) })
               }) {
@@ -248,22 +506,22 @@ fn with_local_app_with_listener(
               Err(error) => emit(.Error(error)),
             }
           }
-          _ => state.with_lock(fn(session : Session) -> Unit {
-            match apply_command(world, dir, session, command, emit) {
+          _ => {
+            match run_worker_command_locked(world, dir, state, lock_lost, command, emit) {
               Ok(_) => match command {
                 .Create(_, _) | .Unlock(_) | .SwitchVault(_) | .RemoveVault(_) | .Settings(_) | .Lock => { let _ = lock_changed.send(()); signal_sync_change(world, sync_changed, sync_stream) }
-                .Save(_) | .SaveCapture(_) | .ModifyItem(_, _) | .ApplyImport | .RevokeAgent(_) | .RevokeGrant(_) | .ExpireGrant(_, _) => {
+                .Save(_) | .SaveCapture(_) | .ModifyItem(_, _) | .ApplyImport | .RevokeAgent(_) | .RevokeGrant(_) | .RevokeAllGrants | .ExpireGrant(_, _) => {
                   signal_sync_change(world, sync_changed, sync_stream)
                 }
                 _ => ()
               }
               Err(error) => emit(.Error(error))
             }
-          }),
+          },
         }
       })
     })
-    spawn(tasks, fn() -> Unit { run_sync_worker(world, dir, state, sync_changed, sync_stream, remote_requests, ctx) })
+    spawn(tasks, fn() -> Unit { run_sync_worker(world, dir, state, sync_changed, sync_stream, remote_requests, ctx, lock_lost=Some(lock_lost)) })
     spawn(tasks, fn() -> Unit { serve_remote_requests(world, dir, remote_requests, state, answers, ctx, sync_wake=Some((sync_changed, sync_stream))) })
     spawn(tasks, fn() -> Unit { run_auto_lock(world, state, lock_changed, ctx, fn() { signal_sync_change(world, sync_changed, sync_stream) }) })
     spawn(tasks, fn() -> Unit {
@@ -281,10 +539,14 @@ fn with_local_app_with_listener(
       cancel_pending_approvals(world, answers, fn(_event : AppEvent) { () })
     })
     wake_sync_stream(world, sync_stream)
-    ipc::stop_local(world, listener)
+    if begin_listener_shutdown(active_listener) is Some(cur) {
+      ipc::stop_local(world, cur)
+    }
   })
   unsafe { flush_db() }
-  ipc::close_listener(world, listener)
+  if take_active_listener(active_listener) is Some(cur) {
+    ipc::close_listener(world, cur)
+  }
   Ok(())
 }
 

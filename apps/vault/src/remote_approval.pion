@@ -347,6 +347,10 @@ fn wait_for_remote_decision(
       if !remote_request_live(expiry) { return Err("Remote approval expired") }
       complete_request_mode(world, root, session, approval, selected, events, true)
     })
+    Ok(Some(.AllowFor(_, selected, minutes))) => state.with_lock(fn(session : Session) -> Result[StagedApproval, String] {
+      if !remote_request_live(expiry) { return Err("Remote approval expired") }
+      complete_request_mode(world, root, session, approval, selected, events, true, duration=Some(minutes))
+    })
     _ => Err("Authorization denied or expired"),
   }
 }

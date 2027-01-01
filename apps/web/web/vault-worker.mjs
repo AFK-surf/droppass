@@ -687,12 +687,10 @@ async function answerApproval(db, command, reuse = false) {
           grantWrite.value = lease.grants;
           outbox.push(...leaseOutboxWrites(session.id, lease.ops));
         }
-        if (grantWrite) {
-          const writes = [{ key: grantWrite.key, value: grantWrite.value }, ...outbox];
-          if (auditWrite) writes.push(auditWrite);
-          await commitEncryptedRecords(db, writes);
-          publishState(await manageAuthorizations(db, { kind: "grant-list" }));
-        }
+        const writes = grantWrite ? [{ key: grantWrite.key, value: grantWrite.value }, ...outbox] : [];
+        if (auditWrite) writes.push(auditWrite);
+        if (writes.length) await commitEncryptedRecords(db, writes);
+        if (grantWrite) publishState(await manageAuthorizations(db, { kind: "grant-list" }));
         if (leased) {
           leasePublished = await publishLease(db, lease, proof);
         }

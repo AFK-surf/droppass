@@ -224,6 +224,14 @@ fn authorization_decision(
   if !allow || status {
     return Ok(json::stringify(.JObj([json::field("allow", .JBool(allow))])).to_bytes())
   }
+  let one_time = json::as_bool(property(command, "one_time")).unwrap_or(false)
+  let explicit_minutes : Option[Int] = match json::obj_get(command, "minutes") {
+    Some(.JInt(value)) => Some(value.to_int())
+    _ => None
+  }
+  if !one_time && explicit_minutes is Some(value) && !service::supported_timeout(value) {
+    return Err("Invalid authorization expiry")
+  }
   if text(signed, "operation") == "browse" {
     let reuse = json::as_bool(property(request, "reuse")).unwrap_or(false)
     let now = service::sync_int(property(request, "now"))?
@@ -232,17 +240,23 @@ fn authorization_decision(
     if access is .Ask { return Err("The metadata authorization expired") }
     let permitted : Array[json::JsonValue] = []
     if access is .Selected(ids) { for id in ids { permitted.push(.JStr(id)) } }
-    let grant : json::JsonValue = .JObj([
-      json::field("operation", .JStr(if reuse { "grant-browse-renew" } else { "grant-browse-save" })),
-      json::field("agent", property(signed, "fingerprint")), json::field("name", property(signed, "agent")),
-      json::field("description", property(signed, "description")), json::field("reason", property(signed, "reason")),
-      json::field("selected", .JArr([.JObj([])])),
-    ])
-    return Ok(json::stringify(.JObj([
+    let reply : Array[json::JsonField] = [
       json::field("allow", .JBool(true)), json::field("browse_all", .JBool(access is .All)),
       json::field("fields", .JArr(permitted)), json::field("browse_entries", property(request, "entries")),
-      json::field("grant", grant),
-    ])).to_bytes())
+    ]
+    if !one_time {
+      let grant_fields : Array[json::JsonField] = [
+        json::field("operation", .JStr(if reuse { "grant-browse-renew" } else { "grant-browse-save" })),
+        json::field("agent", property(signed, "fingerprint")), json::field("name", property(signed, "agent")),
+        json::field("description", property(signed, "description")), json::field("reason", property(signed, "reason")),
+        json::field("selected", .JArr([.JObj([])])),
+      ]
+      if !reuse && explicit_minutes is Some(value) {
+        grant_fields.push(json::field("minutes", .JInt(value.to_int64())))
+      }
+      reply.push(json::field("grant", .JObj(grant_fields)))
+    }
+    return Ok(json::stringify(.JObj(reply)).to_bytes())
   }
   let original = property(approval, "item")
   let requested = text(original, "id")
@@ -279,23 +293,31 @@ fn authorization_decision(
     records.push(.JObj([json::field("id", .JStr(item.id)), json::field("name", .JStr(item.name))]))
   }
   let (action, field_names) = service::approved_read_activity(text(signed, "agent"), fields)
-  let operation = if json::as_bool(property(request, "reuse")).unwrap_or(false) { "grant-renew" } else { "grant-save" }
-  let grant : json::JsonValue = .JObj([
-    json::field("operation", .JStr(operation)), json::field("item", .JStr(effective.id)),
-    json::field("agent", property(signed, "fingerprint")), json::field("name", property(signed, "agent")),
-    json::field("description", property(signed, "description")), json::field("reason", property(signed, "reason")),
-    json::field("fields", property(signed, "fields")), json::field("selected", .JArr(records)),
-  ])
+  let reuse = json::as_bool(property(request, "reuse")).unwrap_or(false)
+  let operation = if reuse { "grant-renew" } else { "grant-save" }
   let audit : json::JsonValue = .JObj([
     json::field("item", .JStr(effective.id)), json::field("action", .JStr(action)), json::field("fields", .JStr(field_names)),
   ])
-  Ok(json::stringify(.JObj([
+  let reply : Array[json::JsonField] = [
     json::field("allow", .JBool(true)), json::field("item_id", .JStr(effective.id)),
     json::field("item_ciphertext", .JStr(ciphertexts.get(effective.id).unwrap_or(""))),
     json::field("requested_id", .JStr(requested)),
     json::field("requested_ciphertext", .JStr(ciphertexts.get(requested).unwrap_or(""))),
-    json::field("grant", grant), json::field("audit", audit), json::field("blobs", .JArr(blobs)),
-  ])).to_bytes())
+    json::field("audit", audit), json::field("blobs", .JArr(blobs)),
+  ]
+  if !one_time {
+    let grant_fields : Array[json::JsonField] = [
+      json::field("operation", .JStr(operation)), json::field("item", .JStr(effective.id)),
+      json::field("agent", property(signed, "fingerprint")), json::field("name", property(signed, "agent")),
+      json::field("description", property(signed, "description")), json::field("reason", property(signed, "reason")),
+      json::field("fields", property(signed, "fields")), json::field("selected", .JArr(records)),
+    ]
+    if !reuse && explicit_minutes is Some(value) {
+      grant_fields.push(json::field("minutes", .JInt(value.to_int64())))
+    }
+    reply.push(json::field("grant", .JObj(grant_fields)))
+  }
+  Ok(json::stringify(.JObj(reply)).to_bytes())
 }
 
 pub extern "C" fn validate_browser_decision(input : Ptr, size : Int) -> Ptr = "validate_browser_decision" {

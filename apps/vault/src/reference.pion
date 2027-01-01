@@ -1,15 +1,18 @@
+import "desktop_tokens"
+import "desktop_ui"
 import "droppass_core" as core
 import "signals"
 import "ui"
 import "view"
 
-// Renders the product's views with fictitious data for visual comparison.
+// Renders the product's views with fictitious data for visual comparison and automated audits.
 #render_thread
 pub fn reference_view(
   root : view::View, page : String, compact : Bool, runtime~ : VaultViewRuntime = desktop_view_runtime(),
+  dark~ : Bool = false,
 ) -> Unit {
+  provide_droppass_suite(root, fn() { dark }, zoom_keys=false)
   lend_touch_layout(root)
-  // (made once the window's width is known, as the app is: build_view)
   root.switch_by(fn() { root.window_w() > 0.0 }, fn(stage : view::View, known : Bool) -> Unit {
     if known {
       let _ = stage.fill()
@@ -22,63 +25,142 @@ pub fn reference_view(
 fn reference_page(root : view::View, page : String, compact : Bool, runtime : VaultViewRuntime) -> Unit {
   let worker : ui::Worker[AppCommand, AppEvent] = ui::Worker::inline(fn(_, _) {})
   let empty : signals::Signal[ImmArray[ItemSummary]] = signals::signal([])
-  let deterministic_totp = page == "item-detail-totp"
+  let deterministic_totp = page == "item-detail-totp" || page == "items" || page == "update-banner"
   let runtime = if deterministic_totp {
     VaultViewRuntime::{ ..runtime, now_seconds: fn() { 1234567898L }, now_milliseconds: fn() { 1234567898000L } }
   } else { runtime }
   let fixture_time = runtime.now_seconds()
   let browser = runtime.confirm_delete.is_some()
   let filter_fixture = page == "favorites" || page == "tags" || page == "trash-detail" || page == "delete-confirmation" || page == "collections" || page == "setup-agent"
-  let fixture_tags : ImmArray[String] = if filter_fixture { ["Example tag"] } else { [] }
+  let fixture_tags : ImmArray[String] = if filter_fixture { ["生产环境"] } else { [] }
   let samples : ImmArray[ItemSummary] = [
-    ItemSummary::{ auth_method: None, id: "other-item", name: "Example GitHub", url: "https://github.com", tags: [], favorite: false, trashed: false, created_at: fixture_time, updated_at: fixture_time, fields: [DisplayField::{ key: "password", label: "Password", kind: "password", preview: "••••••••", value: None }] },
-    ItemSummary::{ auth_method: None, id: "example-item", name: "Example workspace", url: "",
-      tags: fixture_tags, favorite: filter_fixture && page != "setup-agent", trashed: false, created_at: fixture_time - 1L, updated_at: fixture_time, fields: [DisplayField::{ key: "password", label: "Password", kind: "password", preview: "••••••••", value: None }] },
+    ItemSummary::{
+      auth_method: Some("openai-api-key"), id: "openai-item", name: "OpenAI 生产密钥", url: "https://api.openai.com",
+      tags: ["生产环境"], favorite: true, trashed: false, created_at: fixture_time - 86400L, updated_at: fixture_time - 3600L,
+      fields: [
+        DisplayField::{ key: "api_key", label: "API 密钥", kind: "api_key", preview: "sk-...9a2f", value: None },
+        DisplayField::{ key: "org_id", label: "组织 ID", kind: "string", preview: "", value: Some("org-example") },
+        DisplayField::{ key: "notes", label: "备注", kind: "note", preview: "", value: Some("") },
+      ],
+    },
+    ItemSummary::{
+      auth_method: None, id: "example-item", name: "GitHub 工作账号", url: "https://github.com",
+      tags: fixture_tags, favorite: filter_fixture && page != "setup-agent", trashed: false,
+      created_at: fixture_time - 7200L, updated_at: fixture_time - 600L,
+      fields: if page == "item-detail-totp" {
+        [
+          DisplayField::{ key: "username", label: "用户名", kind: "string", preview: "", value: Some("lin@example.com") },
+          DisplayField::{ key: "password", label: "密码", kind: "password", preview: "••••••••", value: None },
+          DisplayField::{ key: "totp", label: "动态口令", kind: "totp", preview: "••••••", value: None },
+          DisplayField::{ key: "url", label: "网址", kind: "url", preview: "", value: Some("https://github.com/login") },
+        ]
+      } else {
+        [
+          DisplayField::{ key: "username", label: "用户名", kind: "string", preview: "", value: Some("lin@example.com") },
+          DisplayField::{ key: "password", label: "密码", kind: "password", preview: "••••••••", value: None },
+          DisplayField::{ key: "url", label: "网址", kind: "url", preview: "", value: Some("https://github.com/login") },
+        ]
+      },
+    },
+    ItemSummary::{
+      auth_method: Some("generic-manual"), id: "env-item", name: "数据库生产连接", url: "https://db.example.com",
+      tags: [], favorite: false, trashed: false, created_at: fixture_time - 172800L, updated_at: fixture_time - 7200L,
+      fields: [
+        DisplayField::{ key: "DATABASE_URL", label: "DATABASE_URL", kind: "env", preview: "postgres://...", value: None },
+      ],
+    },
+    ItemSummary::{
+      auth_method: Some("linear-api-key"), id: "linear-item", name: "Linear 访问令牌", url: "https://linear.app",
+      tags: [], favorite: false, trashed: false, created_at: fixture_time - 259200L, updated_at: fixture_time - 14400L,
+      fields: [
+        DisplayField::{ key: "api_key", label: "API 密钥", kind: "api_key", preview: "lin_...c4d1", value: None },
+      ],
+    },
+    ItemSummary::{
+      auth_method: Some("notion-integration-token"), id: "notion-item", name: "Notion 内部集成", url: "https://notion.so",
+      tags: [], favorite: false, trashed: false, created_at: fixture_time - 345600L, updated_at: fixture_time - 28800L,
+      fields: [
+        DisplayField::{ key: "token", label: "集成令牌", kind: "token", preview: "ntn_...8b12", value: None },
+      ],
+    },
   ]
   let items : signals::Signal[ImmArray[ItemSummary]] = signals::signal(
     if page == "item-detail-authorizations" { [samples[1]] }
-    else if !compact { samples }
-    else if page == "collections" || page == "items" { [ItemSummary::{ ..samples[0], name: "GitHub Login" }, samples[1]] }
-    else { [samples[1], ItemSummary::{ ..samples[0], name: "GitHub Login" }] })
+    else { samples })
   let trash : signals::Signal[ImmArray[ItemSummary]] = signals::signal([
     ItemSummary::{ ..samples[1], trashed: true },
     samples[0],
   ])
   let reveal : signals::Signal[Option[(FieldReadDestination, String, String, String)]] = signals::signal(None)
+  if page == "item-detail-totp" {
+    reveal.set(Some((.Detail, "example-item", "totp", "otpauth://totp/GitHub:lin@example.com?secret=JBSWY3DPEHPK3PXP&issuer=GitHub")))
+  }
   let activity : signals::Signal[(String, ImmArray[ActivityEvent])] = signals::signal(("example-item", [
-    ActivityEvent::{ time: fixture_time, action: "Updated", fields: "" },
-    ActivityEvent::{ time: fixture_time - 1L, action: "Created", fields: "" },
+    ActivityEvent::{ time: fixture_time - 180L, action: "Code Helper accessed credentials", fields: "密码" },
+    ActivityEvent::{ time: fixture_time - 1800L, action: "Updated", fields: "" },
+    ActivityEvent::{ time: fixture_time - 86400L, action: "Created", fields: "" },
   ]))
   let inspection : signals::Signal[(String, Option[Result[ProviderDetails, String]])] = signals::signal(("", None))
 
   let draft_inspection = draft_inspection_view()
   let connections = provider_connection_view()
   let records : signals::Signal[ImmArray[AgentSummary]] = signals::signal([])
-  if page == "item-detail-authorizations" {
+  if page == "item-detail-authorizations" || page == "items" || page == "update-banner" || page == "agents-populated" || page == "settings" {
     let local = core::AuthorizationRecord::{
-      wire_tail: None, id: "fixture-timed", name: "Fixture Agent", item_name: "Example workspace", description: "Maintains a workspace",
-      device: "Example Mac", caller: "/usr/local/bin/droppass", reason: "Deploy preview", remote: false, lease_id: None,
-      grant: core::Grant::{ wire_tail: None, agent: "fixture-agent", grant_scope: .Metadata("example-item"),
+      wire_tail: None, id: "fixture-timed", name: "Code Helper", item_name: "GitHub 工作账号", description: "本地开发辅助工具",
+      device: "Example Mac", caller: "/usr/local/bin/droppass", reason: "读取仓库登录凭据", remote: false, lease_id: None,
+      grant: core::Grant::{ wire_tail: None, agent: "fixture-agent", grant_scope: .Blob("example-item", ["password"]),
         expires_at: Some(fixture_time + 1860L), last_used_at: fixture_time - 300L },
     }
-    let remote = core::AuthorizationRecord::{ ..local,
-      id: "fixture-remote", name: "Remote Fixture", device: "Cloud relay", caller: "", remote: true,
-      grant: core::Grant::{ ..local.grant, agent: "fixture-remote", expires_at: None, last_used_at: fixture_time - 691200L },
-    }
     let permanent = core::AuthorizationRecord::{ ..local,
-      id: "fixture-permanent", name: "Renamed Fixture Agent", device: "", caller: "", description: "Reads deployment configuration",
-      grant: core::Grant::{ ..local.grant, grant_scope: .Blob("example-item", ["password", "username"]),
-        expires_at: None, last_used_at: fixture_time - 259200L },
+      id: "fixture-permanent", name: "CLI 同步插件", device: "Example Mac", caller: "", description: "长期读取构建令牌",
+      item_name: "OpenAI 生产密钥",
+      grant: core::Grant::{ ..local.grant, agent: "fixture-plugin", grant_scope: .Blob("openai-item", ["api_key"]),
+        expires_at: None, last_used_at: fixture_time - 3600L },
     }
-    let expired = core::AuthorizationRecord::{ ..local,
-      id: "fixture-expired", device: "",
-      grant: core::Grant::{ ..local.grant, grant_scope: .Blob("example-item", ["password"]),
-        expires_at: Some(fixture_time - 60L), last_used_at: fixture_time - 7200L },
+    let remote = core::AuthorizationRecord::{ ..local,
+      id: "fixture-remote", name: "CI Runner", device: "Linux x86_64", caller: "", remote: true,
+      item_name: "GitHub 工作账号",
+      grant: core::Grant::{ ..local.grant, agent: "fixture-remote", grant_scope: .Metadata("example-item"),
+        expires_at: None, last_used_at: fixture_time - 86400L },
     }
-    records.set(summarize_agents([remote, permanent, expired, local]))
+    records.set(summarize_agents([local, permanent, remote]))
   }
   let id = "8c44b96A"
+  let sample_vaults : signals::Signal[ImmArray[(String, String, Bool)]] = signals::signal([
+    (id, "个人", false),
+    ("team-vault-01", "团队共享", true),
+  ])
+  let active_vault = fn() { id }
+  let vault_name = fn() { "个人" }
   let local_sync = fn() { ("LOCAL ONLY", "") }
+  let search = ui::Field::new()
+  let pending_zero = fn() { 0 }
+  let sample_pending : signals::Signal[ImmArray[Prompt]] = signals::signal([
+    Prompt::{
+      request_id: "pending-req-1", agent: "Code Helper",
+      agent_fingerprint: "9f4b2c71a8e3d5046b1c9e2a7f0d3b8562d91f0a3c8b4e7d2a1f6c5b8e3d9041",
+      first_seen: true,
+      device_name: "Example Mac", remote: false, caller_pid: 12345, caller_executable: "/usr/local/bin/droppass",
+      description: "",
+      reason: "", field_names: "DATABASE_URL",
+      requested: "env-item", selection: .Fixed,
+      options: [PromptItem::{ id: "env-item", name: "数据库生产连接", icon: "Key", caption: "" }],
+    },
+  ])
+  let sample_update = DesktopUpdate::{
+    version: "0.2.0",
+    file: "droppass-0.2.0-macos-arm64.tar.gz",
+    download_url: "https://example.com/droppass-0.2.0-macos-arm64.tar.gz",
+    bytes: 18874368L,
+    digest: "sha256:0123456789abcdef",
+  }
+  let update_ready_state : signals::Signal[UpdateCheckState] = signals::signal(.ReadyToRestart("0.2.0"))
+  let update_avail_state : signals::Signal[UpdateCheckState] = signals::signal(.Available(sample_update))
+  let update_banner_dismissed = signals::signal(false)
+  let render_ready_banner = fn(slot : view::View) -> Unit {
+    desktop_update_banner(slot, worker, update_ready_state, update_banner_dismissed, fn() {})
+  }
   let _ = root.ground(view::Live::By(fn() { tone_canvas() }))
   if page.starts_with("auth-detail-") || page.starts_with("auth-list-") {
     let showing_detail = page.starts_with("auth-detail-")
@@ -90,15 +172,15 @@ fn reference_page(root : view::View, page : String, compact : Bool, runtime : Va
         inspection.set((entry.id, Some(Ok(reference_provider_info(method.id)))))
       }
       vault_content(root, worker, signals::signal([entry]), records, activity, inspection, draft_inspection, connections, reveal,
-        fn() { "My Vault" }, fn() { id }, signals::signal(ItemFilter::All),
-        signals::signal(if showing_detail { entry.id } else { "" }), fn() {}, fn() {}, fn() {}, fn() {}, local_sync, runtime=runtime)
+        sample_vaults, active_vault, vault_name, pending_zero, signals::signal(ItemFilter::All),
+        signals::signal(if showing_detail { entry.id } else { "" }), search, fn() {}, fn() {}, fn() {}, runtime=runtime)
     }
     return
   }
   if page.starts_with("auth-method-") {
     vault_content(root, worker, empty, records, activity, inspection, draft_inspection, connections, reveal,
-      fn() { "My Vault" }, fn() { id }, signals::signal(ItemFilter::All), signals::signal(""),
-      fn() {}, fn() {}, fn() {}, fn() {}, local_sync, runtime=runtime, initial_method=page.slice(12, page.length()))
+      sample_vaults, active_vault, vault_name, pending_zero, signals::signal(ItemFilter::All), signals::signal(""),
+      search, fn() {}, fn() {}, fn() {}, runtime=runtime, initial_method=page.slice(12, page.length()))
     return
   }
   if browser && (page == "create-vault" || page == "locked-vault") {
@@ -106,76 +188,77 @@ fn reference_page(root : view::View, page : String, compact : Bool, runtime : Va
   }
   match page {
     "create-vault" => vault_gate(root, false, worker, fn() {}, fn() { false }, signals::signal([]), fn() { "" }, fn() { DEFAULT_TIMEOUT_MINUTES }, signals::signal(""), browser=browser)
-    "locked-vault" => vault_gate(root, true, worker, fn() {}, fn() { false }, signals::signal([(id, "My Vault", false)]), fn() { id }, fn() { DEFAULT_TIMEOUT_MINUTES }, signals::signal(""), browser=browser)
-    "empty-vault" => vault_content(root, worker, empty, records, activity, inspection, draft_inspection, connections, signals::signal(None), fn() { "My Vault" }, fn() { id }, signals::signal(ItemFilter::All), signals::signal(""), fn() {}, fn() {}, fn() {}, fn() {}, local_sync, runtime=runtime)
-    "items" | "item-detail" | "item-detail-authorizations" | "item-edit" | "favorites" | "tags" | "collections" => vault_content(root, worker, items, records, activity, inspection, draft_inspection, connections, reveal, fn() { "My Vault" }, fn() { id }, signals::signal(ItemFilter::All), signals::signal(""), fn() {}, fn() {}, fn() {}, fn() {}, local_sync, runtime=runtime)
-    "item-detail-totp" => {
-      let totp_item = ItemSummary::{
-        auth_method: None, id: "example-item", name: "Example workspace", url: "https://example.com",
-        tags: [], favorite: false, trashed: false, created_at: fixture_time - 3600L, updated_at: fixture_time - 60L,
-        fields: [
-          DisplayField::{ key: "username", label: "Username", kind: "string", preview: "", value: Some("lin@example.com") },
-          DisplayField::{ key: "password", label: "Password", kind: "password", preview: "••••••••", value: None },
-          DisplayField::{ key: "totp", label: "Authenticator", kind: "totp", preview: "••••••", value: None },
-        ],
-      }
-      let totp_items : signals::Signal[ImmArray[ItemSummary]] = signals::signal([samples[0], totp_item])
-      reveal.set(Some((.Detail, "example-item", "totp", "otpauth://totp/Example:lin@example.com?secret=JBSWY3DPEHPK3PXP&issuer=Example")))
-      vault_content(root, worker, totp_items, records, activity, inspection, draft_inspection, connections, reveal,
-        fn() { "My Vault" }, fn() { id }, signals::signal(ItemFilter::All), signals::signal("example-item"),
-        fn() {}, fn() {}, fn() {}, fn() {}, local_sync, runtime=runtime)
-    }
+    "locked-vault" => vault_gate(root, true, worker, fn() {}, fn() { true }, sample_vaults, active_vault, fn() { DEFAULT_TIMEOUT_MINUTES }, signals::signal(""), browser=browser)
+    "empty-vault" => vault_content(root, worker, empty, records, activity, inspection, draft_inspection, connections, signals::signal(None), sample_vaults, active_vault, vault_name, pending_zero, signals::signal(ItemFilter::All), signals::signal(""), search, fn() {}, fn() {}, fn() {}, runtime=runtime)
+    "items" | "item-detail" | "item-detail-authorizations" | "item-edit" | "favorites" | "tags" | "collections" =>
+      vault_content(root, worker, items, records, activity, inspection, draft_inspection, connections, reveal,
+        sample_vaults, active_vault, vault_name, pending_zero, signals::signal(ItemFilter::All),
+        signals::signal(if page == "items" && !compact { "example-item" } else { "" }),
+        search, fn() {}, fn() {}, fn() {}, runtime=runtime)
+    "update-banner" =>
+      vault_content(root, worker, items, records, activity, inspection, draft_inspection, connections, reveal,
+        sample_vaults, active_vault, vault_name, fn() { 1 }, signals::signal(ItemFilter::All),
+        signals::signal(if !compact { "example-item" } else { "" }),
+        search, fn() {}, fn() {}, fn() {}, update_banner=render_ready_banner, runtime=runtime)
+    "item-detail-totp" =>
+      vault_content(root, worker, items, records, activity, inspection, draft_inspection, connections, reveal,
+        sample_vaults, active_vault, vault_name, pending_zero, signals::signal(ItemFilter::All),
+        signals::signal("example-item"), search, fn() {}, fn() {}, fn() {}, runtime=runtime)
     "trash" | "trash-detail" | "delete-confirmation" =>
-      vault_content(root, worker, trash, records, activity, inspection, draft_inspection, connections, reveal, fn() { "My Vault" }, fn() { id }, signals::signal(ItemFilter::All), signals::signal(""), fn() {}, fn() {}, fn() {}, fn() {}, local_sync, runtime=runtime)
+      vault_content(root, worker, trash, records, activity, inspection, draft_inspection, connections, reveal,
+        sample_vaults, active_vault, vault_name, pending_zero, signals::signal(ItemFilter::All), signals::signal(""),
+        search, fn() {}, fn() {}, fn() {}, runtime=runtime)
     "service-picker" | "service-method" | "add-account" | "add-custom" | "field-menu"
     | "provider-openai" | "provider-anthropic" | "provider-linear" | "provider-notion" | "provider-vercel" | "provider-sentry"
     | "provider-github" | "provider-slack" | "provider-aws" | "provider-google-calendar" =>
-      vault_content(root, worker, empty, records, activity, inspection, draft_inspection, connections, reveal, fn() { "My Vault" }, fn() { id },
-        signals::signal(ItemFilter::All), signals::signal(""), fn() {}, fn() {}, fn() {}, fn() {}, local_sync, runtime=runtime)
+      vault_content(root, worker, empty, records, activity, inspection, draft_inspection, connections, reveal,
+        sample_vaults, active_vault, vault_name, pending_zero, signals::signal(ItemFilter::All), signals::signal(""),
+        search, fn() {}, fn() {}, fn() {}, runtime=runtime)
     "import-review-before" | "import-review" | "import-review-overflow" => {
       let status : signals::Signal[ImportStatus] = signals::signal(
         if page == "import-review-before" {
           ImportStatus::Review("example-export.1pux", 1, 2, 4, 1, 1)
         } else if page == "import-review-overflow" {
           import_review_status(
-            "3 files", 3, 2, 5, 4,
+            "3 个文件", 3, 2, 5, 4,
             1, 1, 11, 1, 1, 6, 1, 1,
             [
-              import_skipped_row("chrome-passwords.csv", 5, "empty row"),
-              import_skipped_row("chrome-passwords.csv", 9, "empty row"),
-              import_skipped_row("apple-passwords.csv", 12, "empty row"),
-              import_skipped_row("apple-passwords.csv", 18, "empty row"),
-              import_skipped_row("chrome-passwords.csv", 23, "empty row"),
+              import_skipped_row("chrome-passwords.csv", 5, "空行"),
+              import_skipped_row("chrome-passwords.csv", 9, "空行"),
+              import_skipped_row("apple-passwords.csv", 12, "空行"),
+              import_skipped_row("apple-passwords.csv", 18, "空行"),
+              import_skipped_row("chrome-passwords.csv", 23, "空行"),
             ],
             [
-              import_diff_item("row:1", "", "Acme Portal", "acme.example", ["Password"], false),
-              import_diff_item("row:4", "", "Cloud Console", "console.example", ["Password", "Authenticator"], true),
-              import_diff_item("row:8", "", "Billing Admin", "billing.example", ["Notes", "Password"], false),
+              import_diff_item("row:1", "", "Acme Portal", "acme.example", ["密码"], false),
+              import_diff_item("row:4", "", "Cloud Console", "console.example", ["密码", "动态口令"], true),
+              import_diff_item("row:8", "", "Billing Admin", "billing.example", ["备注", "密码"], false),
             ],
             merge_groups=[
-              import_merge_group("merge:0", "Workspace SSO", "sso.example", "Apple CSV + Chrome CSV", 2, ["Authenticator", "Notes"], true),
-              import_merge_group("merge:3", "Build Registry", "registry.example", "1Password + Apple CSV", 2, ["Attachment: key.pem", "Authenticator"], false),
-              import_merge_group("merge:6", "Staging Dashboard", "staging.example", "Apple CSV + Chrome CSV", 2, ["Notes"], false),
+              import_merge_group("merge:0", "Workspace SSO", "sso.example", "Apple CSV + Chrome CSV", 2, ["动态口令", "备注"], true),
+              import_merge_group("merge:3", "Build Registry", "registry.example", "1Password + Apple CSV", 2, ["附件：key.pem", "动态口令"], false),
+              import_merge_group("merge:6", "Staging Dashboard", "staging.example", "Apple CSV + Chrome CSV", 2, ["备注"], false),
             ],
           )
         } else {
           import_review_status(
             "apple-passwords.csv, chrome-passwords.csv", 2, 0, 4, 4,
             0, 0, 8, 0, 0, 4, 1, 1,
-            [import_skipped_row("chrome-passwords.csv", 5, "empty row")],
+            [import_skipped_row("chrome-passwords.csv", 5, "空行")],
             [
-              import_diff_item("row:1", "", "Acme Portal", "acme.example", ["Password"], false),
-              import_diff_item("row:4", "", "Cloud Console", "console.example", ["Password", "Authenticator"], true),
+              import_diff_item("row:1", "", "Acme Portal", "acme.example", ["密码"], false),
+              import_diff_item("row:4", "", "Cloud Console", "console.example", ["密码", "动态口令"], true),
             ],
             merge_groups=[
-              import_merge_group("merge:0", "Workspace SSO", "sso.example", "Apple CSV + Chrome CSV", 2, ["Authenticator", "Notes"], true),
-              import_merge_group("merge:3", "Design Portal", "design.example", "Apple CSV + Chrome CSV", 2, ["Notes"], false),
+              import_merge_group("merge:0", "Workspace SSO", "sso.example", "Apple CSV + Chrome CSV", 2, ["动态口令", "备注"], true),
+              import_merge_group("merge:3", "Design Portal", "design.example", "Apple CSV + Chrome CSV", 2, ["备注"], false),
             ],
           )
         },
       )
-      vault_content(root, worker, items, records, activity, inspection, draft_inspection, connections, reveal, fn() { "My Vault" }, fn() { id },
-        signals::signal(ItemFilter::All), signals::signal(""), fn() {}, fn() {}, fn() {}, fn() {}, local_sync, runtime=runtime)
+      vault_content(root, worker, items, records, activity, inspection, draft_inspection, connections, reveal,
+        sample_vaults, active_vault, vault_name, pending_zero, signals::signal(ItemFilter::All), signals::signal(""),
+        search, fn() {}, fn() {}, fn() {}, runtime=runtime)
       <ui::Col in={root} fill bg_by={tone_scrim} ref_view={fn(backdrop : view::View) -> Unit {
         let _ = backdrop.over(view::Live::Is(true)).center().padding(view::Live::Is((SPACE_4, SPACE_4, SPACE_4, SPACE_4)))
         <ui::Col in={backdrop} width_by={fn() {
@@ -187,37 +270,37 @@ fn reference_page(root : view::View, page : String, compact : Bool, runtime : Va
           bg_by={tone_elevated} ref_view={fn(panel : view::View) -> Unit {
             let _ = panel.edge(view::Live::By(fn() { (1.0, tone_rim()) }))
               .shadow(view::Live::By(fn() { (24.0, 12.0, tone_shadow()) }))
-            let modal_title = if page == "import-review-before" { "Import from 1Password" } else { "Import passwords" }
+            let modal_title = if page == "import-review-before" { "从 1Password 导入" } else { "导入密码与凭据" }
             <DesktopText in={panel} text={modal_title} size={TYPE_HEADLINE} weight={600} />
             import_one_password_view(panel, worker, status, fn() {}, fn(_) {}, by_path=false)
           }} />
       }} />
     }
     "agents" | "agents-populated" | "settings" | "danger-zone" | "vault-manager" | "create-form" | "connect-form" => {
+      let pending_for_view : signals::Signal[ImmArray[Prompt]] = if page == "agents-populated" { sample_pending } else { signals::signal([]) }
+      let count_for_view = fn() { pending_for_view.get().length() }
       <ui::Row in={root} fill>
         <ui::Show when=>{ root.window_w() > COMPACT_WIDTH }>
           <ui::Col ref_view={fn(sidebar : view::View) -> Unit {
-            app_sidebar(sidebar, worker, items, fn() { "My Vault" }, fn() { id }, signals::signal(ItemFilter::All), if page == "agents" || page == "agents-populated" { "agents" } else { "settings" },
-              fn() { false }, fn(_) {}, fn() {}, fn() {}, fn() {}, fn() {}, local_sync, runtime.confirm_delete.is_some())
+            app_sidebar(sidebar, worker, items, sample_vaults, active_vault, count_for_view,
+              signals::signal(ItemFilter::All), if page == "agents" || page == "agents-populated" { "agents" } else { "settings" },
+              fn() { false }, fn(_) {}, fn() {}, fn() {}, fn() {})
           }} />
         </ui::Show>
         <ui::Col grow={1.0} min_width={0.0} bg_by=>{ tone_surface() } ref_view={fn(pane : view::View) -> Unit {
           if page == "agents" || page == "agents-populated" {
-            let grants : ImmArray[AgentSummary] = if page == "agents" { [] } else {
-              [AgentSummary::{
-                fingerprint: "fixture-agent", name: "Fixture Agent", description: "Reads an example item",
-                device: "Example Mac", caller: "/usr/local/bin/droppass",
-                grants: [GrantSummary::{ id: "fixture-grant", name: "Fixture Agent", item_id: "", item_name: "Example workspace",
-                  reason: "View details for \"Example workspace\"", fields: "", expires_at: None, last_used_at: fixture_time, remote: false,
-                  requester: "Example Mac", scope_label: "vault browsing" }],
-              }]
-            }
-            agents_view(pane, worker, signals::signal(grants), fn() {}, fn(_) {}, runtime=runtime)
-          } else { settings_view(pane, worker, signals::signal(desktop_defaults()), id, "My Vault", 1, true, fn() {}, fn() {}, local_sync) }
+            agents_view(pane, worker, records, pending_for_view, fn(_) {}, fn() {}, fn(_) {}, fn() {},
+              show_connect=fn() { page == "agents-populated" }, runtime=runtime)
+          } else {
+            settings_view(pane, worker, signals::signal(desktop_defaults()), id, "个人",
+              sample_vaults, true, fn() {}, fn() {}, local_sync,
+              touch_id=fn() { true }, agents=records,
+              update_state=update_avail_state, app_version=fn() { "0.1.0" })
+          }
         }} />
       </ui::Row>
       if page == "vault-manager" || page == "create-form" || page == "connect-form" {
-        manage_vaults(root, worker, signals::signal([(id, "My Vault", false)]), signals::signal(id),
+        manage_vaults(root, worker, sample_vaults, signals::signal(id),
           fn() { DEFAULT_TIMEOUT_MINUTES }, fn() {}, signals::signal(""))
       }
     }
@@ -228,11 +311,13 @@ fn reference_page(root : view::View, page : String, compact : Bool, runtime : Va
         if page == "setup-agent-code" { .Ready("K7M9P2QX4R8W", fixture_time + 300L, "https://sync.example.com") } else { .Idle }
       )
       if compact {
-        vault_content(root, worker, items, records, activity, inspection, draft_inspection, connections, reveal, fn() { "My Vault" }, fn() { id },
-          signals::signal(ItemFilter::Favorites), signals::signal(""), fn() {}, fn() {}, fn() {}, fn() { showing.set(true) }, cloud_sync, runtime=runtime)
+        vault_content(root, worker, items, records, activity, inspection, draft_inspection, connections, reveal,
+          sample_vaults, active_vault, vault_name, pending_zero, signals::signal(ItemFilter::Favorites),
+          signals::signal(""), search, fn() {}, fn() {}, fn() { showing.set(true) }, runtime=runtime)
       } else {
-        vault_content(root, worker, trash, records, activity, inspection, draft_inspection, connections, reveal, fn() { "My Vault" }, fn() { id },
-          signals::signal(ItemFilter::Trash), signals::signal("example-item"), fn() {}, fn() {}, fn() {}, fn() {}, cloud_sync, runtime=runtime)
+        vault_content(root, worker, trash, records, activity, inspection, draft_inspection, connections, reveal,
+          sample_vaults, active_vault, vault_name, pending_zero, signals::signal(ItemFilter::Trash),
+          signals::signal("example-item"), search, fn() {}, fn() {}, fn() {}, runtime=runtime)
       }
       <ui::Show in={root} when=>{ showing.get() } children={fn(modal : view::View) -> Unit {
         let _ = modal.over(view::Live::Is(true))
@@ -244,80 +329,82 @@ fn reference_page(root : view::View, page : String, compact : Bool, runtime : Va
       }} />
     }
     "authorization" | "authorization-remote" => approval_dialog(root, Prompt::{
-      request_id: "example-request", agent: "Fixture Agent",
+      request_id: "example-request", agent: "Code Helper",
       agent_fingerprint: "9f4b2c71a8e3d5046b1c9e2a7f0d3b8562d91f0a3c8b4e7d2a1f6c5b8e3d9041",
       first_seen: true,
-      device_name: if browser || page == "authorization-remote" { "Cloud relay" } else { "Lin’s MacBook Pro" },
+      device_name: if browser || page == "authorization-remote" { "Linux x86_64" } else { "Example Mac" },
       remote: browser || page == "authorization-remote",
       caller_pid: if browser || page == "authorization-remote" { -1 } else { 12345 },
       caller_executable: if browser || page == "authorization-remote" { "" } else { "/usr/local/bin/droppass" },
-      description: "Reads an example item",
-      reason: "View details for \"Example workspace\"", field_names: "",
+      description: "需要读取此凭据以执行任务",
+      reason: "读取 GitHub 工作账号的密码与动态口令", field_names: "密码, 动态口令",
       requested: "example-item", selection: .Fixed,
-      options: [PromptItem::{ id: "example-item", name: "Example workspace", icon: "Key", caption: "" }],
+      options: [PromptItem::{ id: "example-item", name: "GitHub 工作账号", icon: "Key", caption: "" }],
     }, fn(_) {})
     "authorization-choice" | "authorization-details" => approval_dialog(root, Prompt::{
-      request_id: "example-request", agent: "Droppass CLI",
+      request_id: "example-request", agent: "Codex",
       agent_fingerprint: "4a1e8b3d6c920f7e5d2a8c4b1e6f9a03b7c2d5e8f1a4b6c9d0e3f2a5b8c1d4e7",
       first_seen: false,
-      device_name: if browser { "Cloud relay" } else { "Lin’s MacBook Pro" },
+      device_name: if browser { "Linux x86_64" } else { "Example Mac" },
       remote: browser, caller_pid: if browser { -1 } else { 12345 },
-      caller_executable: if browser { "" } else { "/usr/local/bin/go" },
-      description: "This agent needs access to vault items to complete its work.",
-      reason: "Choose which Codex items to share with Droppass CLI", field_names: if browser && page == "authorization-details" { "password" } else { "" },
+      caller_executable: if browser { "" } else { "/usr/local/bin/droppass" },
+      description: "",
+      reason: "", field_names: if browser && page == "authorization-details" { "password" } else { "" },
       requested: "example-item", selection: .Multiple,
       options: [
-        PromptItem::{ id: "example-item", name: "lin@example.com", icon: "SquareTerminal", caption: "5h 100% · Weekly 100%" },
-        PromptItem::{ id: "alternate", name: "alt@example.com", icon: "SquareTerminal", caption: "5h 88% · Weekly 30%" },
+        PromptItem::{ id: "example-item", name: "lin@example.com", icon: "OpenAI", caption: "剩余：5 小时 100%，本周 100%" },
+        PromptItem::{ id: "alternate", name: "alt@example.com", icon: "OpenAI", caption: "剩余：5 小时 88%，本周 30%" },
       ],
     }, fn(_) {})
-    "interaction" => reference_interaction(root, worker, items, records, activity, inspection, draft_inspection, connections, reveal, id, runtime)
+    "interaction" => reference_interaction(root, worker, items, records, activity, inspection, draft_inspection, connections, reveal, sample_vaults, id, runtime)
     _ => ()
   }
 }
 
-// The vault shell with the Settings page, Manage Vaults and the compact Collections sheet wired as the app wires them,
-// for recording one scripted session of the interactions they share.
 #render_thread
 fn reference_interaction(
   root : view::View, worker : ui::Worker[AppCommand, AppEvent], items : signals::Signal[ImmArray[ItemSummary]],
   records : signals::Signal[ImmArray[AgentSummary]], activity : signals::Signal[(String, ImmArray[ActivityEvent])],
   inspection : signals::Signal[(String, Option[Result[ProviderDetails, String]])], draft_inspection : DraftInspectionView,
   connections : ProviderConnectionView, reveal : signals::Signal[Option[(FieldReadDestination, String, String, String)]],
+  vaults : signals::Signal[ImmArray[(String, String, Bool)]],
   id : String, runtime : VaultViewRuntime,
 ) -> Unit {
   let settings_open = signals::signal(false)
   let managing = signals::signal(false)
   let filter = signals::signal(ItemFilter::All)
   let active = signals::signal("")
+  let search = ui::Field::new()
   let local_sync = fn() { ("LOCAL ONLY", "") }
   let open_settings = fn() { settings_open.set(true) }
   let open_manager = fn() { managing.set(true) }
+  let active_vault = fn() { id }
   <ui::Col in={root} fill ref_view={fn(shell : view::View) -> Unit {
     shell.switch_by(fn() { settings_open.get() }, fn(node : view::View, open : Bool) -> Unit {
       let _ = node.fill()
       if !open {
         vault_content(node, worker, items, records, activity, inspection, draft_inspection, connections, reveal,
-          fn() { "My Vault" }, fn() { id }, filter, active, open_manager, open_settings, fn() {}, fn() {}, local_sync, runtime=runtime)
+          vaults, active_vault, fn() { "个人" }, fn() { 0 }, filter, active, search,
+          open_manager, open_settings, fn() {}, runtime=runtime)
         return
       }
       <ui::Row in={node} fill>
         <ui::Show when=>{ root.window_w() > COMPACT_WIDTH }>
           <ui::Col ref_view={fn(sidebar : view::View) -> Unit {
-            app_sidebar(sidebar, worker, items, fn() { "My Vault" }, fn() { id }, filter, "settings", fn() { false },
-              fn(next) { filter.set(next); settings_open.set(false) }, open_manager, open_settings, fn() {}, fn() {}, local_sync,
-              runtime.confirm_delete.is_some())
+            app_sidebar(sidebar, worker, items, vaults, active_vault, fn() { 0 }, filter, "settings", fn() { false },
+              fn(next) { filter.set(next); settings_open.set(false) }, open_manager, open_settings, fn() {})
           }} />
         </ui::Show>
         <ui::Col grow={1.0} min_width={0.0} bg_by=>{ tone_surface() } ref_view={fn(pane : view::View) -> Unit {
-          settings_view(pane, worker, signals::signal(desktop_defaults()), id, "My Vault", 1, true, open_manager,
-            fn() { settings_open.set(false) }, local_sync)
+          settings_view(pane, worker, signals::signal(desktop_defaults()), id, "个人",
+            vaults, true, open_manager, fn() { settings_open.set(false) }, local_sync,
+            touch_id=fn() { true }, agents=records)
         }} />
       </ui::Row>
     })
   }} />
   modal_show(root, fn() { managing.get() }, fn(modal : view::View) -> Unit {
-    manage_vaults(modal, worker, signals::signal([(id, "My Vault", false)]), signals::signal(id),
+    manage_vaults(modal, worker, vaults, signals::signal(id),
       fn() { DEFAULT_TIMEOUT_MINUTES }, fn() { managing.set(false) }, signals::signal(""))
   })
 }
@@ -325,14 +412,14 @@ fn reference_interaction(
 fn reference_provider_info(method : String) -> ProviderDetails {
   let blank = ProviderDetails::{ display_name: "Fixture account", subtitle: "", expiration: "", groups: [] }
   match method {
-    "openai-api-key" | "anthropic-api-key" => ProviderDetails::{ ..blank, display_name: "API Key", subtitle: "2 models available",
+    "openai-api-key" | "anthropic-api-key" => ProviderDetails::{ ..blank, display_name: "API 密钥", subtitle: "2 个可用模型",
       groups: [("", ["fixture-model-a", "fixture-model-b"])] }
-    "linear-api-key" => ProviderDetails::{ ..blank, subtitle: "lin@example.com", groups: [("Teams", ["Design"])] }
-    "notion-integration-token" => ProviderDetails::{ ..blank, display_name: "Fixture integration", subtitle: "Test space · 1 pages connected",
-      groups: [("Capabilities", ["Read content", "Read users"])] }
-    "vercel-api-token" => ProviderDetails::{ ..blank, display_name: "fixture-vercel", subtitle: "lin@example.com", groups: [("Scopes", ["Team access"])] }
-    "sentry-auth-token" => ProviderDetails::{ ..blank, display_name: "Fixture Sentry", subtitle: "lin@example.com", groups: [("Scopes", ["project:read"])] }
-    "github-pat" => ProviderDetails::{ ..blank, display_name: "fixture-user", subtitle: "Classic token · No expiration", groups: [("Scopes", ["repo", "read:user"])] }
+    "linear-api-key" => ProviderDetails::{ ..blank, subtitle: "lin@example.com", groups: [("团队", ["Design"])] }
+    "notion-integration-token" => ProviderDetails::{ ..blank, display_name: "Fixture integration", subtitle: "示例空间  已连接 1 个页面",
+      groups: [("权限", ["读取内容", "读取用户"])] }
+    "vercel-api-token" => ProviderDetails::{ ..blank, display_name: "fixture-vercel", subtitle: "lin@example.com", groups: [("范围", ["团队访问"])] }
+    "sentry-auth-token" => ProviderDetails::{ ..blank, display_name: "Fixture Sentry", subtitle: "lin@example.com", groups: [("范围", ["project:read"])] }
+    "github-pat" => ProviderDetails::{ ..blank, display_name: "fixture-user", subtitle: "经典令牌  永久有效", groups: [("范围", ["repo", "read:user"])] }
     _ => blank
   }
 }
@@ -346,7 +433,7 @@ fn reference_method_value(key : String, time : Int64) -> String {
     "issuer" => "https://auth.openai.com"
     "client_id" => "fixture-client"
     "token_type" => "fine-grained"
-    "usage_summary" => "5h 75% · Weekly 80%"
+    "usage_summary" => "剩余：5 小时 75%，本周 80%"
     "primary_used_percent" => "25"
     "primary_window_seconds" => "18000"
     "primary_reset_at" => (time + 7200L).to_string()
@@ -356,7 +443,7 @@ fn reference_method_value(key : String, time : Int64) -> String {
     "last_usage_sync_at" => time.to_string()
     "has_credits" => "true"
     "credits_balance" => "7"
-    _ => "Fixture account",
+    _ => "示例账号",
   }
 }
 
@@ -364,17 +451,17 @@ fn reference_method_item(method : DesktopAuthMethod, time : Int64) -> ItemSummar
   let fields : Array[DisplayField] = []
   let address = if method.default_url == "" && method.service == "Website" { "https://example.com/login" } else { method.default_url }
   if method.field_keys.length() == 0 {
-    fields.push(DisplayField::{ key: "username", label: "Username", kind: "string", value: Some("lin@example.com"), preview: "" })
+    fields.push(DisplayField::{ key: "username", label: "用户名", kind: "string", value: Some("lin@example.com"), preview: "" })
   }
   for key in method.field_keys {
     let kind = auth_method_field_kind(key)
-    let preview = if kind == "website_auth" { "1 cookies · 1 localStorage · example.com" }
+    let preview = if kind == "website_auth" { "1 个 Cookie  1 个 localStorage  example.com" }
       else if sensitive_field(kind) { "fixt...cret" }
       else { "" }
     let value = if sensitive_field(kind) { None } else { Some(reference_method_value(key, time)) }
     fields.push(DisplayField::{ key, label: auth_method_field_label(key, method=method.id), kind, value, preview })
   }
-  ItemSummary::{ auth_method: Some(method.id), id: "example-item", name: "Fixture account", url: address, tags: [],
+  ItemSummary::{ auth_method: Some(method.id), id: "example-item", name: "示例账号", url: address, tags: [],
     favorite: false, trashed: false, created_at: time, updated_at: time, fields: fields.to_imm() }
 }
 

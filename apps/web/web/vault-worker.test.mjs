@@ -247,3 +247,68 @@ test("vault-worker persists audit only on unknown PUT /response outcomes, not de
     assert.equal(output.auditCount, c.expectAudit ? 1 : 0, `${c.name}: unexpected auditCount`);
   }
 });
+
+test("vault-worker one-time approval omits grant/lease and commits audit on CAS win", async () => {
+  const output = await withStubbedWorker((workerUrl, dir) => runIsolated(`
+    const vault = "a".repeat(32);
+    const item = "b".repeat(32);
+    const request = "c".repeat(32);
+    const enc = new TextEncoder();
+    const dec = new TextDecoder();
+    const itemCipher = Buffer.from("item-cipher");
+    globalThis.__rows = new Map();
+    const put = (key, value) => __rows.set(JSON.stringify(key), { key, value });
+    put(["vault", "active"], enc.encode(vault));
+    put([vault, "items", item], new Uint8Array(itemCipher));
+    put([vault, "bootstrap"], new Uint8Array([1]));
+    let seenCommand = null;
+    const reply = {
+      vault_browser_session: () => ({ id: vault, bearer: "BEARER", cloud: true, syncError: "" }),
+      vault_command_effect: () => "respond",
+      vault_approval_inbox: r => r.kind === "decide" ? { read_records: true, payload: {
+        wire: { request_id: request, expires: 9e9, packet: "", bootstrap: "", accepts_lease: true },
+        signed: { fingerprint: "f", fields: [], operation: "metadata", item, by_id: true }, item: { id: item }, options: [{ id: item, name: "X" }] } } : [],
+      validate_browser_decision: body => {
+        seenCommand = body.command;
+        return { allow: true, item_id: item, item_ciphertext: itemCipher.toString("base64"),
+          requested_id: item, requested_ciphertext: itemCipher.toString("base64"),
+          audit: { item, action: "read", fields: "" }, blobs: [] };
+      },
+      change_record: () => ({ authorizations: [], ciphertext: null, leases: [] }),
+      vault_idle_timer: () => ({ kind: "ignore" }),
+      vault_notification_effect: () => ({ kind: "ignore" }),
+    };
+    const memory = new WebAssembly.Memory({ initial: 64 });
+    let top = 1024;
+    const alloc = size => { const at = top; top += (size + 15) & ~7; return at; };
+    const wasm = { memory, pion_plugin_alloc: alloc, pion_plugin_free() {}, lock_vault() {}, discard_staged_vault() {} };
+    const answer = bytes => { const at = alloc(8 + bytes.length); const v = new DataView(memory.buffer, at, 8);
+      v.setInt32(0, 1, true); v.setInt32(4, bytes.length, true); new Uint8Array(memory.buffer, at + 8, bytes.length).set(bytes); return BigInt(at); };
+    for (const op of [...Object.keys(reply), "answer_approval"]) wasm[op] = (ptr, size) => {
+      const body = JSON.parse(dec.decode(new Uint8Array(memory.buffer, Number(ptr), size).slice()));
+      if (op === "answer_approval") return answer(enc.encode("sealed"));
+      if (op === "change_record" && body.operation === "log") return answer(enc.encode(btoa("audit")));
+      return answer(enc.encode(JSON.stringify(reply[op](body))));
+    };
+    WebAssembly.instantiateStreaming = async () => ({ instance: { exports: wasm } });
+    globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => ({}) });
+    globalThis.self = globalThis;
+    globalThis.location = { origin: "https://sync.example" };
+    Object.defineProperty(globalThis, "navigator", { value: { locks: { request: async (_, run) => run() } }, configurable: true });
+    const realInterval = globalThis.setInterval; globalThis.setInterval = (f, ms) => { const t = realInterval(f, ms); t.unref(); return t; };
+    await import(${JSON.stringify(workerUrl)});
+    const result = await new Promise(resolve => {
+      const port = { postMessage: m => { if (m.request === 1) resolve(m); }, close() {} };
+      self.onconnect({ ports: [port] });
+      port.onmessage({ data: { request: 1, kind: "decide", id: request, allow: true, selected: [item], one_time: true } });
+    });
+    const auditCount = [...__rows.values()].filter(({ key }) => key[0] === vault && key[1] === "activity").length;
+    const grantPresent = __rows.has(JSON.stringify([vault, "grants"]));
+    console.log(JSON.stringify({ auditCount, grantPresent, oneTime: seenCommand?.one_time, hasError: Boolean(result.error) }));
+    process.exit(0);
+  `, dir));
+  assert.equal(output.hasError, false);
+  assert.equal(output.oneTime, true);
+  assert.equal(output.grantPresent, false, "one-time approval must never store a grant");
+  assert.equal(output.auditCount, 1, "one-time approval still commits its read audit");
+});

@@ -54,11 +54,13 @@ pub enum AppCommand {
   UnlockTouchId
   Create(String, String)
   ConnectVault(String, String)
-  CreateSynced(String)
+  CreateSynced(String, String)
   EnableSync
   SyncNow
   IssueAgentCode
+  CheckForUpdates
   DownloadUpdate(DesktopUpdate)
+  ApplyUpdateNow
   SwitchVault(String)
   RenameVault(String)
   RemoveVault(String)
@@ -68,6 +70,7 @@ pub enum AppCommand {
   LoadActivity(String)
   RevokeAgent(String)
   RevokeGrant(String)
+  RevokeAllGrants
   ExpireGrant(String, Option[Int])
   ConnectCodex(String, Bool)
   InspectProvider(String)
@@ -189,8 +192,11 @@ pub enum AppEvent {
   VaultOpened(String, ImmArray[(String, String, Bool)], ImmArray[ItemSummary], ImmArray[AgentSummary], String)
   SyncStatus(String, String)
   AgentCodeIssued(Result[(String, Int64, String), String])
+  AppVersion(String)
   UpdateAvailable(DesktopUpdate)
   UpdateDownloaded(Result[String, String])
+  UpdateState(UpdateCheckState)
+  ExitAfterUpdate
   Vaults(String, ImmArray[(String, String, Bool)])
   SettingsLoaded(DesktopSettings)
   Agents(ImmArray[AgentSummary])
@@ -258,6 +264,7 @@ pub fn import_review_status(
 
 pub enum Decision {
   Allow(String, ImmArray[String])
+  AllowFor(String, ImmArray[String], Option[Int])
   Deny(String)
 }
 
@@ -633,8 +640,8 @@ fn apply_command(
       Ok(_) => (),
       Err(error) => emit(.ImportChanged(.Failed(error))),
     }
-    .InspectDraft(_, _, _) | .InspectProvider(_) | .ConnectCodex(_, _) | .CaptureBrowser(_, _) | .ConnectVault(_, _) | .CreateSynced(_) | .DeleteRemoteVault(_) | .EnableSync | .SyncNow | .IssueAgentCode => return Err("This command requires the sync worker"),
-    .DownloadUpdate(_) => return Err("This command requires the update worker"),
+    .InspectDraft(_, _, _) | .InspectProvider(_) | .ConnectCodex(_, _) | .CaptureBrowser(_, _) | .ConnectVault(_, _) | .CreateSynced(_, _) | .DeleteRemoteVault(_) | .EnableSync | .SyncNow | .IssueAgentCode => return Err("This command requires the sync worker"),
+    .CheckForUpdates | .DownloadUpdate(_) | .ApplyUpdateNow => return Err("This command requires the update worker"),
     .OpenProviderSetup(id, classic) => {
       if desktop_auth_method(Some(id)) is Some(method) && method.default_url.starts_with("https://") {
         open_provider_browser(world, provider_setup_url(method, classic))?
@@ -652,6 +659,7 @@ fn apply_command(
       emit(.CaptureStatus("", ""))
     }
     .Load => {
+      emit(.AppVersion(desktop_current_version(world)))
       emit(.SettingsLoaded(session.settings))
       emit_catalog(world, root, session.catalog, emit)
       emit(.TouchIdAvailable(touch_id_available(world, session.catalog.active)))
@@ -672,6 +680,14 @@ fn apply_command(
     .LoadAgents => emit(.Agents(summarize_agents(session.access))),
     .RevokeAgent(agent) => change_grants(world, root, session, emit, .RevokeAgent(agent))?
     .RevokeGrant(id) => change_grants(world, root, session, emit, .RevokeGrant(id))?
+    .RevokeAllGrants => {
+      let vault = match session.runtime.current { Some(vault) => vault; None => return Err("Vault locked") }
+      let dir = active_directory(root, session)?
+      let now = unsafe { unix_seconds() }
+      if now < 0L { return Err("Could not read the system clock") }
+      let kept = commit_grants(world, dir, vault, session, [], now)?
+      emit(.Agents(summarize_agents(kept)))
+    }
     .ExpireGrant(id, choice) => {
       let now = unsafe { unix_seconds() }
       if now < 0L { return Err("Could not read the system clock") }
@@ -839,13 +855,13 @@ pub fn summarize_agents(access : Array[core::AuthorizationRecord]) -> ImmArray[A
   for record in access {
     let fingerprint = record.grant.agent
     let (item_id, fields, scope_label) = match record.grant.grant_scope {
-      .MetadataList => ("", "", "vault browsing")
-      .Metadata(id) => (id, "", "item metadata")
+      .MetadataList => ("", "", "浏览列表")
+      .Metadata(id) => (id, "", "仅列表（不含密码）")
       .Blob(id, fields) => {
         let count = fields.length()
-        let label = if count == 0 { "credential access" }
-          else if count == 1 { "1 field" }
-          else { count.to_string() + " fields" }
+        let label = if count == 0 { "读取凭据" }
+          else if count == 1 { "1 个字段" }
+          else { count.to_string() + " 个字段" }
         (id, fields.to_array().join(", "), label)
       }
     }
@@ -1029,19 +1045,27 @@ fn approved_operation(approval : Approval) -> core::LocalOperation {
 
 fn complete_request(
   world : World, root : String, session : Session, approval : Approval, selected : ImmArray[String],
-  events : AppEvents,
+  events : AppEvents, duration~ : Option[Option[Int]] = None,
 ) -> Result[ImmBytes, String] {
-  Ok(complete_request_mode(world, root, session, approval, selected, events, false)?.payload)
+  Ok(complete_request_mode(world, root, session, approval, selected, events, false, duration=duration)?.payload)
 }
 
 fn complete_request_mode(
   world : World, root : String, session : Session, approval : Approval, selected : ImmArray[String],
-  events : AppEvents, defer_commit : Bool,
+  events : AppEvents, defer_commit : Bool, duration~ : Option[Option[Int]] = None,
 ) -> Result[StagedApproval, String] {
   if session.runtime.generation != approval.epoch { return Err("Vault changed while approval was pending") }
   let vault = match session.runtime.current { Some(vault) => vault; None => return Err("Vault locked") }
   let dir = active_directory(root, session)?
   session.runtime.touch(clock_monotonic_us())
+  let store_grant = !(duration is Some(None))
+  let grant_minutes = match duration {
+    Some(Some(minutes)) => {
+      if !vault_service::supported_timeout(minutes) { return Err("Invalid authorization expiry") }
+      minutes
+    }
+    _ => session.settings.approval_minutes
+  }
   if approval.create_hint.is_some() {
     if selected.length() != 1 { return Err("No item was created") }
     guard get_item(world, dir, vault, selected[0])? is Some(entry) else { return Err("Item not found") }
@@ -1053,6 +1077,10 @@ fn complete_request_mode(
   if approval.browse is Some(query) {
     let entries = list_items(world, dir, vault)?
     let pending = approval.pending
+    let payload = native_browse_page(pending.request_id, entries, query, .All)?
+    if !store_grant {
+      return Ok(StagedApproval::{ payload, has_grants: false, base: [], grants: [], activity: None, lease: None })
+    }
     let now = unsafe { unix_seconds() }
     if now < 0L { return Err("Could not read the system clock") }
     let grants : Array[core::AuthorizationRecord] = []
@@ -1060,8 +1088,7 @@ fn complete_request_mode(
     vault_service::issue_browse_grant(grants, vault_service::ApprovalPrincipal::{
       fingerprint: pending.agent_fingerprint, name: pending.agent, description: pending.description,
       device: pending.device_name, caller: pending.caller_executable, reason: pending.reason, remote: pending.remote,
-    }, random_id(world)?, now, session.settings.approval_minutes)
-    let payload = native_browse_page(pending.request_id, entries, query, .All)?
+    }, random_id(world)?, now, grant_minutes)
     if defer_commit {
       return Ok(StagedApproval::{ payload, has_grants: true, base: session.access.to_imm(), grants: grants.to_imm(), activity: None, lease: None })
     }
@@ -1081,6 +1108,19 @@ fn complete_request_mode(
   let result = read_approved(world, dir, vault, granted[0], fields)?
   let now = unsafe { unix_seconds() }
   if now < 0L { return Err("Could not read the system clock") }
+  let used_item = granted[0].id
+  let activity = Some((used_item, read_activity(approval.pending.agent, fields, now)))
+  let payload = encode(result)?.to_imm()
+  if !store_grant {
+    if defer_commit {
+      return Ok(StagedApproval::{ payload, has_grants: false, base: [], grants: [], activity, lease: None })
+    }
+    let _ = with_db(world, dir, fn(db : Database) -> Result[Unit, String] {
+      append_activity(world, db, vault, used_item, read_activity(approval.pending.agent, fields, now))
+    })?
+    events.emit(.ActivityChanged(used_item))
+    return Ok(StagedApproval::{ payload, has_grants: false, base: [], grants: [], activity: None, lease: None })
+  }
   let mut grants : Array[core::AuthorizationRecord] = []
   for current in session.access { grants.push(current) }
   let pending = approval.pending
@@ -1093,11 +1133,8 @@ fn complete_request_mode(
     let new_id = if vault_service::approval_grant_index(grants, principal.fingerprint, grant_scope).is_some() {
       ""
     } else { random_id(world)? }
-    vault_service::set_approval_grant(grants, principal, item.id, item.name, fields, new_id, now, session.settings.approval_minutes)
+    vault_service::set_approval_grant(grants, principal, item.id, item.name, fields, new_id, now, grant_minutes)
   }
-  let used_item = granted[0].id
-  let activity = Some((used_item, read_activity(approval.pending.agent, fields, now)))
-  let payload = encode(result)?.to_imm()
   if defer_commit {
     let lease = if pending.remote && vault_service::approval_grant_index(grants, principal.fingerprint,
       vault_service::approval_grant_scope(used_item, fields)) is Some(index) {
@@ -1140,6 +1177,7 @@ fn receive_request(world : World, fd : Int, stop : Int) -> Result[(String, core:
 fn send_decision(world : World, pending : Mutex[vault_service::ApprovalInbox[DecisionMailbox]], decision : Decision) -> Bool {
   let id = match decision {
     .Allow(id, _) => id
+    .AllowFor(id, _, _) => id
     .Deny(id) => id
   }
   pending.with_lock(fn(boxes : vault_service::ApprovalInbox[DecisionMailbox]) -> Bool {
@@ -1167,6 +1205,9 @@ fn wait_for_approval(
   match answers.channel.recv() {
     Some(.Allow(_, selected)) => state.with_lock(fn(session : Session) -> Result[ImmBytes, String] {
       complete_request(world, dir, session, approval, selected, events)
+    })
+    Some(.AllowFor(_, selected, minutes)) => state.with_lock(fn(session : Session) -> Result[ImmBytes, String] {
+      complete_request(world, dir, session, approval, selected, events, duration=Some(minutes))
     })
     _ => Err("Authorization denied")
   }
@@ -1304,12 +1345,14 @@ fn install_synced_vault(
 }
 
 fn create_synced_vault(
-  world : World, root : String, state : Mutex[Session], expected : Int64, password : String, emit : (AppEvent) -> Unit,
+  world : World, root : String, state : Mutex[Session], expected : Int64, name : String, password : String, emit : (AppEvent) -> Unit,
 ) -> Result[Unit, String] {
   let (epoch, server) = state.with_lock(fn(session : Session) { (session.runtime.generation, session.settings.sync_server) })
   if epoch != expected { return Err("Vault changed before creation") }
   let (id, signing_seed) = vault_signing_identity(world)?
-  let descriptor = LocalVault::{ id, name: "My Vault", legacy_dir: false }
+  let trimmed = name.trim()
+  let label = if trimmed == "" { "My Vault" } else { trimmed }
+  let descriptor = LocalVault::{ id, name: label, legacy_dir: false }
   let dir = ipc::ensure_private_dir(world, local_vault_dir(root, descriptor))?
   let vault = create_vault(world, dir, id, signing_seed, password)?
   enable_vault_sync(world, dir, vault, server)?

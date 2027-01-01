@@ -190,12 +190,12 @@ test("Web Crypto plugin opens encrypted records, plans replay and resets shared 
     // A second lease for the same grant replaces and erases the first.
     const replaced = grant(issued.ciphertext, { ...request, lease: identifier() });
     assert.deepEqual(replaced.leases, [{ id: lease, op: "delete" }]);
-    // Renewing the grant later moves the lease's server deadline with it.
+    // Reusing a grant updates last_used_at without extending its deadline or patching the lease.
     const renewed = json("change_record", { operation: "grant-renew", agent, item: id, fields: [], now: 160, nonce: nonce(),
       ciphertext: issued.ciphertext });
-    assert.equal(renewed.leases.length, 1);
-    assert.equal(renewed.leases[0].id, lease);
-    assert.equal(renewed.leases[0].op, "patch");
+    assert.deepEqual(renewed.leases, []);
+    assert.equal(renewed.authorizations[0].expires_at, issued.lease.expires, "reuse preserves original deadline");
+    assert.equal(renewed.authorizations[0].last_used_at, 160, "reuse updates last_used_at");
     const edited = grant(issued.ciphertext, { operation: "grant-forget-items", targets: [id] });
     assert.deepEqual(edited.leases, [{ id: lease, op: "delete" }]);
     assert.deepEqual(grant(edited.ciphertext, { operation: "grant-forget-items", targets: [id] }).leases, []);
@@ -688,6 +688,55 @@ test("Web Crypto plugin opens encrypted records, plans replay and resets shared 
       assert.equal(reReview.new_count, 0);
       assert.deepEqual(reReview.differs, []);
     }
+  });
+
+  await t.test("approval decisions honor one_time, explicit minutes, and grant-revoke-all", () => {
+    const itemId = identifier();
+    const saved = json("change_record", {
+      operation: "save", id: itemId, now: 1000, nonce: nonce(),
+      draft: { name: "Scoped Item", url: "https://example.com", tags: [], favorite: false, method: null, fields: [] },
+    });
+    const approval = {
+      signed: { operation: "metadata", item: itemId, by_id: true, fields: [], fingerprint: "f".repeat(64), agent: "A", description: "", reason: "R" },
+      item: { id: itemId, name: "Scoped Item" },
+      options: [{ id: itemId, name: "Scoped Item" }],
+    };
+    const oneTimeDecision = json("validate_browser_decision", {
+      approval, command: { allow: true, selected: [itemId], one_time: true },
+      reuse: false, now: 1000, grants: "", entries: [{ id: itemId, ciphertext: saved.ciphertext }],
+    });
+    assert.equal(oneTimeDecision.allow, true);
+    assert.equal(oneTimeDecision.grant, undefined, "one_time approval must omit grant");
+    assert.ok(oneTimeDecision.audit, "one_time approval must retain audit");
+
+    const timedDecision = json("validate_browser_decision", {
+      approval, command: { allow: true, selected: [itemId], one_time: false, minutes: 60 },
+      reuse: false, now: 1000, grants: "", entries: [{ id: itemId, ciphertext: saved.ciphertext }],
+    });
+    assert.equal(timedDecision.grant.minutes, 60);
+    const saved60 = json("change_record", {
+      ...timedDecision.grant, ciphertext: "", now: 1000, nonce: nonce(),
+      selected: timedDecision.grant.selected.map(s => ({ ...s, grant: identifier() })),
+    });
+    assert.equal(saved60.authorizations.length, 1);
+    assert.equal(saved60.authorizations[0].expires_at, 1000 + 3600, "explicit 60m overrides default 5m");
+
+    const permDecision = json("validate_browser_decision", {
+      approval, command: { allow: true, selected: [itemId], one_time: false, minutes: 0 },
+      reuse: false, now: 1000, grants: "", entries: [{ id: itemId, ciphertext: saved.ciphertext }],
+    });
+    const savedPerm = json("change_record", {
+      ...permDecision.grant, ciphertext: "", now: 1000, nonce: nonce(),
+      selected: permDecision.grant.selected.map(s => ({ ...s, grant: identifier() })),
+    });
+    assert.equal(savedPerm.authorizations[0].expires_at, null, "explicit 0m stores permanent grant");
+
+    const revoked = json("change_record", {
+      operation: "grant-revoke-all", ciphertext: saved60.ciphertext, now: 1050, nonce: nonce(),
+    });
+    assert.deepEqual(revoked.authorizations, [], "grant-revoke-all clears all grants");
+    assert.equal(vault_cmd_effect("grant-revoke-all"), "authorizations");
+    function vault_cmd_effect(kind) { return json("vault_command_effect", { kind }); }
   });
 
   await t.test("vault_idle_timer ignores the first tab's stale expiry after a second-tab touch", () => {

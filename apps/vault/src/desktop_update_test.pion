@@ -971,3 +971,298 @@ test "Second instance fails singleton lock and never touches pending update" (wo
   ipc::close_listener(world, first_listener)
   let _ = fs::remove_all(world, root)
 }
+
+test "Manual desktop update check covers disabled, unconfigured, up-to-date, available and error states" (world : World) {
+  let sample = DesktopUpdate::{
+    version: "0.2.0", file: "droppass-0.2.0.tar.gz", download_url: "https://example.com/droppass-0.2.0.tar.gz",
+    bytes: 4096L, digest: "sha256:0123456789abcdef",
+  }
+  debug_assert(
+    check_desktop_update_now_with(world, true, Some(((0L, 1L, 0L), "https://example.com")),
+      fn(_, _, _) { panic("disabled check must not hit network") }) is Ok(.Disabled),
+    "disabled build returns Disabled",
+  )
+  debug_assert(
+    check_desktop_update_now_with(world, false, None,
+      fn(_, _, _) { panic("unconfigured check must not hit network") }) is Ok(.Unconfigured),
+    "unconfigured build returns Unconfigured",
+  )
+  debug_assert(
+    check_desktop_update_now_with(world, false, Some(((0L, 1L, 0L), "https://example.com")),
+      fn(_, _, _) { Ok(None) }) is Ok(.UpToDate),
+    "no newer release returns UpToDate",
+  )
+  match check_desktop_update_now_with(world, false, Some(((0L, 1L, 0L), "https://example.com")),
+    fn(_, _, _) { Ok(Some(sample)) }) {
+    Ok(.Available(got)) => debug_assert(got == sample, "available release matches manifest")
+    _ => panic("expected Available")
+  }
+  match check_desktop_update_now_with(world, false, Some(((0L, 1L, 0L), "https://example.com")),
+    fn(_, _, _) { Err("network down") }) {
+    Err(err) => debug_assert(err == "network down", "network error propagates")
+    _ => panic("expected Err")
+  }
+}
+
+test "One-click desktop update restart handles missing pending, happy relaunch handoff and relaunch rollback" (world : World) {
+  if os::os_name() == "windows" { return }
+  guard fs::create_temp_dir(world, "", "dp-restart-now-*") is Ok(root) else { panic("temp root") }
+  let data_dir = match ipc::ensure_private_dir(world, root + "/data") { Ok(d) => d; Err(e) => panic(e) }
+  let install_dir = make_test_install_dir(world, root, "linux", "0.1.9", "orig")
+
+  // 1) Missing pending update returns clean error.
+  match apply_pending_desktop_update_now_with(world, data_dir, "linux", install_dir, (0L, 1L, 9L), fn() {}) {
+    Err(msg) => debug_assert(msg.contains("未找到"), "missing pending returns user-friendly error")
+    _ => panic("missing pending must return Err")
+  }
+
+  // 2) Happy path atomically swaps binary, clears pending, passes DROPPASS_UPDATE_HANDOFF token to detached relaunch.
+  let _ = make_staged_linux_pending(world, data_dir, install_dir, "0.1.10", "new")
+  let mut released = false
+  let mut relaunched_exe = ""
+  let mut relaunched_token = ""
+  let ok_res = apply_pending_desktop_update_now_with(
+    world, data_dir, "linux", install_dir, (0L, 1L, 9L),
+    fn() { released = true },
+    relaunch=fn(_, _, exe, token) {
+      relaunched_exe = exe
+      relaunched_token = token
+      Ok(())
+    },
+  )
+  debug_assert(ok_res is Ok(.Relaunched), "happy path returns Relaunched")
+  debug_assert(released, "singleton lock listener released before detached relaunch")
+  debug_assert(relaunched_exe == desktop_executable_path("linux", normalize_update_path(install_dir)), "relaunches updated executable")
+  debug_assert(relaunched_token != "", "passes non-empty handoff token")
+  debug_assert(fs::read_file(world, install_dir + "/droppass-vault") == Ok("bin-new".to_bytes()), "new binary swapped into place")
+  debug_assert(read_pending_update(world, data_dir).is_none(), "pending.json cleared after swap")
+
+  // 3) Relaunch failure rolls back to original version and returns reacquired listener.
+  let _ = make_staged_linux_pending(world, data_dir, install_dir, "0.1.11", "bad")
+  let rollback_res = apply_pending_desktop_update_now_with(
+    world, data_dir, "linux", install_dir, (0L, 1L, 10L),
+    fn() {},
+    relaunch=fn(_, _, _, _) { Err("spawn failed") },
+  )
+  match rollback_res {
+    Ok(.ContinueWithListener(reacq)) => {
+      debug_assert(fs::read_file(world, install_dir + "/droppass-vault") == Ok("bin-new".to_bytes()), "rolled back to previous binary")
+      debug_assert(read_release_version_file(world, install_dir + "/DROPPASS_RELEASE.json") is Ok(("0.1.10", _)), "release version rolled back")
+      ipc::close_listener(world, reacq)
+    }
+    Ok(.Relaunched) => panic("relaunch failure must not return Relaunched")
+    Ok(.Continue) => panic("relaunch failure returned Continue instead of ContinueWithListener")
+    Err(err) => panic("relaunch failure returned Err: " + err)
+  }
+  let _ = fs::remove_all(world, root)
+}
+
+test "ActiveListenerSlot updates stop_reader after rollback and honors shutdown race" (world : World) {
+  let suffix = match random_id(world) { Ok(v) => v; Err(e) => panic(e) }
+  let d1 = match ipc::ensure_private_dir(world, "/tmp/dpl1-" + suffix.slice(0, 8)) { Ok(d) => d; Err(e) => panic(e) }
+  let d2 = match ipc::ensure_private_dir(world, "/tmp/dpl2-" + suffix.slice(0, 8)) { Ok(d) => d; Err(e) => panic(e) }
+  let l1 = match ipc::listen_local(world, d1) { Ok(l) => l; Err(e) => panic(e) }
+  let l2 = match ipc::listen_local(world, d2) { Ok(l) => l; Err(e) => panic(e) }
+  let stop1 = l1.stop_reader
+  let stop2 = l2.stop_reader
+  let slot : Mutex[ActiveListenerSlot] = Mutex::new(ActiveListenerSlot::{ current: Some(l1), closing: false })
+  debug_assert(read_listener_stop_reader(slot) == stop1, "reads initial listener stop_reader")
+  if take_active_listener(slot) is Some(old) {
+    ipc::stop_local(world, old)
+    ipc::close_listener(world, old)
+  }
+  debug_assert(read_listener_stop_reader(slot) == -1 && !has_active_listener(slot), "reports absent listener after release")
+  debug_assert(format_update_failure_message("回滚失败。", false).contains("手动重启"), "warns user to restart when listener is lost")
+  debug_assert(format_update_failure_message("回滚成功。", true) == "回滚成功。", "does not warn when listener is alive")
+  debug_assert(install_reacquired_listener(slot, l2), "installs reacquired listener before shutdown")
+  debug_assert(read_listener_stop_reader(slot) == stop2, "new connections read reacquired listener stop_reader")
+  debug_assert(begin_listener_shutdown(slot).is_some(), "shutdown returns active rebound listener")
+  let d3 = match ipc::ensure_private_dir(world, "/tmp/dpl3-" + suffix.slice(0, 8)) { Ok(d) => d; Err(e) => panic(e) }
+  let l3 = match ipc::listen_local(world, d3) { Ok(l) => l; Err(e) => panic(e) }
+  debug_assert(!install_reacquired_listener(slot, l3), "rejects listener install once shutdown has begun")
+  ipc::stop_local(world, l3)
+  ipc::close_listener(world, l3)
+  if take_active_listener(slot) is Some(cur) {
+    ipc::stop_local(world, cur)
+    ipc::close_listener(world, cur)
+  }
+  let _ = fs::remove_all(world, d1)
+  let _ = fs::remove_all(world, d2)
+  let _ = fs::remove_all(world, d3)
+}
+
+test "freeze_session_on_lock_loss locks vault, blocks worker commands and halts sync_target" (world : World) {
+  let suffix = match random_id(world) { Ok(v) => v; Err(e) => panic(e) }
+  let dir = match ipc::ensure_private_dir(world, "/tmp/dploss-" + suffix.slice(0, 8)) { Ok(d) => d; Err(e) => panic(e) }
+  let (vault_id, seed) = match vault_signing_identity(world) { Ok(v) => v; Err(e) => panic(e) }
+  let vdir = match ipc::ensure_private_dir(world, dir + "/vault-" + vault_id) { Ok(d) => d; Err(e) => panic(e) }
+  let vault = match create_vault(world, vdir, vault_id, seed, "test-pw") { Ok(v) => v; Err(e) => panic(e) }
+  let catalog = VaultCatalog::{ active: vault_id, vaults: [LocalVault::{ id: vault_id, name: "LossTest", legacy_dir: false }] }
+  let session = Session::{
+    answers: Mutex::new(vault_service::ApprovalInbox::new()),
+    catalog, settings: desktop_defaults(),
+    runtime: vault_service::VaultSession::{ current: Some(vault), generation: 1L, idle_generation: 0L, last_activity_us: 0L },
+    access: [], capture: None, capture_generation: 0L, capture_cancel: -1,
+    pending_import: None, leases: Map::new(), lease_changes: false,
+  }
+  let state : Mutex[Session] = Mutex::new(move session)
+  let lock_lost : Mutex[LockLossFlag] = Mutex::new(LockLossFlag::{ lost: false })
+  let events : Array[AppEvent] = []
+  debug_assert(guard_worker_command_after_lock_loss(lock_lost) is Ok(()), "commands allowed before lock loss")
+  freeze_session_on_lock_loss(world, state, lock_lost, fn(ev) { events.push(ev) })
+  debug_assert(is_session_lock_lost(lock_lost), "lock_lost flag set")
+  debug_assert(guard_worker_command_after_lock_loss(lock_lost) is Err(_), "commands blocked after lock loss")
+  debug_assert(state.with_lock(fn(s : Session) { s.runtime.current.is_none() && s.access.is_empty() }), "session cleared and locked")
+  debug_assert(sync_target(world, dir, state, lock_lost=Some(lock_lost)) is Ok(None), "sync_target halts after lock loss")
+  let mut saw_locked = false
+  for ev in events {
+    if ev is .VaultReady(_, false) { saw_locked = true }
+  }
+  debug_assert(saw_locked, "emits VaultReady(_, false) to lock UI")
+  let _ = fs::remove_all(world, dir)
+}
+
+struct RaceResultSlot {
+  mut froze : Option[Bool]
+  mut save_res : Option[Result[Unit, String]]
+  mut settings_res : Option[Result[Unit, String]]
+}
+
+fn run_lock_loss_race_case(world : World, handoff : Bool) -> Unit {
+  let suffix = match random_id(world) { Ok(v) => v; Err(e) => panic(e) }
+  let dir = match ipc::ensure_private_dir(world, "/tmp/dprace-" + suffix.slice(0, 8)) { Ok(d) => d; Err(e) => panic(e) }
+  let (vault_id, seed) = match vault_signing_identity(world) { Ok(v) => v; Err(e) => panic(e) }
+  let vdir = match ipc::ensure_private_dir(world, dir + "/vault-" + vault_id) { Ok(d) => d; Err(e) => panic(e) }
+  let vault = match create_vault(world, vdir, vault_id, seed, "test-pw") { Ok(v) => v; Err(e) => panic(e) }
+  let initial_settings = desktop_defaults()
+  let _ = match save_settings(world, dir, initial_settings) { Ok(s) => s; Err(e) => panic(e) }
+  let initial_bytes = match fs::read_file(world, dir + "/settings.cbor") { Ok(b) => b; Err(e) => panic(e.to_string()) }
+  let catalog = VaultCatalog::{ active: vault_id, vaults: [LocalVault::{ id: vault_id, name: "RaceTest", legacy_dir: false }] }
+  let session = Session::{
+    answers: Mutex::new(vault_service::ApprovalInbox::new()),
+    catalog, settings: initial_settings,
+    runtime: vault_service::VaultSession::{ current: Some(vault), generation: 1L, idle_generation: 0L, last_activity_us: 0L },
+    access: [], capture: None, capture_generation: 0L, capture_cancel: -1,
+    pending_import: None, leases: Map::new(), lease_changes: false,
+  }
+  let state : Mutex[Session] = Mutex::new(move session)
+  let lock_lost : Mutex[LockLossFlag] = Mutex::new(LockLossFlag::{ lost: false })
+  let listener = match ipc::listen_local(world, dir) { Ok(l) => l; Err(e) => panic(e) }
+  let active_listener : Mutex[ActiveListenerSlot] = Mutex::new(ActiveListenerSlot::{ current: Some(listener), closing: false })
+  let entered_apply : Channel[Unit] = Channel::new()
+  let workers_ready : Channel[Unit] = Channel::new()
+  let results : Mutex[RaceResultSlot] = Mutex::new(RaceResultSlot::{ froze: None, save_res: None, settings_res: None })
+  let blocked_draft = ItemDraft::{
+    auth_method: None, name: "Blocked Item", url: "https://example.com", tags: [], fields: [],
+  }
+  let changed_settings = DesktopSettings::{
+    appearance: "dark", sync_server: "https://blocked.example.com", approval_minutes: 60, auto_lock_minutes: 15,
+  }
+  debug_assert(validate_settings(changed_settings) is Ok(_), "changed_settings fixture must pass validate_settings")
+  scope(world, fn(tasks : Scope) -> Unit {
+    spawn(tasks, fn() -> Unit {
+      let guarded = apply_update_with_lock_guard(
+        world, state, lock_lost, active_listener,
+        fn() -> Result[StartupUpdateOutcome, String] {
+          let _ = entered_apply.send(())
+          let _ = entered_apply.send(())
+          let _ = workers_ready.recv()
+          let _ = workers_ready.recv()
+          // Pause briefly while holding state so both worker threads block on state's mutex.
+          let poller = match net::poller_new(world) { Ok(p) => p; Err(e) => panic(e) }
+          let _ = codex_callback_wait(world, poller, clock_monotonic_us() + 50L * 1000L, -1)
+          if take_active_listener(active_listener) is Some(cur) {
+            ipc::stop_local(world, cur)
+            ipc::close_listener(world, cur)
+          }
+          if handoff { Ok(.Relaunched) } else { Err("reacquire failed") }
+        },
+        fn(_ev) {},
+      )
+      results.with_lock(fn(slot : RaceResultSlot) { slot.froze = Some(guarded.froze_session) })
+    })
+    spawn(tasks, fn() -> Unit {
+      let _ = entered_apply.recv()
+      let _ = workers_ready.send(())
+      let res = run_worker_command_locked(world, dir, state, lock_lost, .Save(blocked_draft), fn(_ev) {})
+      results.with_lock(fn(slot : RaceResultSlot) { slot.save_res = Some(res) })
+    })
+    spawn(tasks, fn() -> Unit {
+      let _ = entered_apply.recv()
+      let _ = workers_ready.send(())
+      let res = run_worker_command_locked(world, dir, state, lock_lost, .Settings(changed_settings), fn(_ev) {})
+      results.with_lock(fn(slot : RaceResultSlot) { slot.settings_res = Some(res) })
+    })
+  })
+  let (froze, save_res, settings_res) = results.with_lock(fn(slot : RaceResultSlot) {
+    (slot.froze, slot.save_res, slot.settings_res)
+  })
+  debug_assert(froze == Some(true), "apply_update_with_lock_guard freezes session atomically")
+  match save_res {
+    Some(Err(msg)) => debug_assert(msg.contains("本机服务锁已丢失"), "blocked .Save must fail with lock-loss guard error: " + msg)
+    _ => panic("blocked .Save must fail with lock-loss guard error")
+  }
+  match settings_res {
+    Some(Err(msg)) => debug_assert(msg.contains("本机服务锁已丢失"), "blocked .Settings must fail with lock-loss guard error: " + msg)
+    _ => panic("blocked .Settings must fail with lock-loss guard error")
+  }
+  debug_assert(is_session_lock_lost(lock_lost), "lock_lost flag must be set before state unlock")
+  debug_assert(sync_target(world, dir, state, lock_lost=Some(lock_lost)) is Ok(None), "sync_target halts after freeze")
+  debug_assert(state.with_lock(fn(s : Session) { s.runtime.current.is_none() && s.settings.appearance == initial_settings.appearance }), "session locked and settings unchanged in memory")
+  let disk_bytes = match fs::read_file(world, dir + "/settings.cbor") { Ok(b) => b; Err(e) => panic(e.to_string()) }
+  debug_assert(disk_bytes == initial_bytes, "settings.cbor must have zero writes")
+  let disk_vault = match unlock_vault(world, vdir, "test-pw") { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(list_items(world, vdir, disk_vault) is Ok(items) && items.is_empty(), "SQLite must have zero saved items")
+  entered_apply.close()
+  workers_ready.close()
+  let _ = fs::remove_all(world, dir)
+}
+
+test "ApplyUpdateNow freezes session atomically inside state lock so blocked Save and Settings perform zero writes" (world : World) {
+  run_lock_loss_race_case(world, true)
+  run_lock_loss_race_case(world, false)
+
+  // Rollback success with reacquired listener keeps lock_lost=false and allows subsequent settings writes.
+  let suffix = match random_id(world) { Ok(v) => v; Err(e) => panic(e) }
+  let dir = match ipc::ensure_private_dir(world, "/tmp/dprb-" + suffix.slice(0, 8)) { Ok(d) => d; Err(e) => panic(e) }
+  let (vault_id, seed) = match vault_signing_identity(world) { Ok(v) => v; Err(e) => panic(e) }
+  let vdir = match ipc::ensure_private_dir(world, dir + "/vault-" + vault_id) { Ok(d) => d; Err(e) => panic(e) }
+  let vault = match create_vault(world, vdir, vault_id, seed, "test-pw") { Ok(v) => v; Err(e) => panic(e) }
+  let catalog = VaultCatalog::{ active: vault_id, vaults: [LocalVault::{ id: vault_id, name: "RollbackTest", legacy_dir: false }] }
+  let session = Session::{
+    answers: Mutex::new(vault_service::ApprovalInbox::new()),
+    catalog, settings: desktop_defaults(),
+    runtime: vault_service::VaultSession::{ current: Some(vault), generation: 1L, idle_generation: 0L, last_activity_us: 0L },
+    access: [], capture: None, capture_generation: 0L, capture_cancel: -1,
+    pending_import: None, leases: Map::new(), lease_changes: false,
+  }
+  let state : Mutex[Session] = Mutex::new(move session)
+  let lock_lost : Mutex[LockLossFlag] = Mutex::new(LockLossFlag::{ lost: false })
+  let l1 = match ipc::listen_local(world, dir) { Ok(l) => l; Err(e) => panic(e) }
+  let active_listener : Mutex[ActiveListenerSlot] = Mutex::new(ActiveListenerSlot::{ current: Some(l1), closing: false })
+  let guarded = apply_update_with_lock_guard(
+    world, state, lock_lost, active_listener,
+    fn() -> Result[StartupUpdateOutcome, String] {
+      if take_active_listener(active_listener) is Some(cur) {
+        ipc::stop_local(world, cur)
+        ipc::close_listener(world, cur)
+      }
+      let l2 = match ipc::listen_local(world, dir) { Ok(l) => l; Err(e) => panic(e) }
+      Ok(.ContinueWithListener(l2))
+    },
+    fn(_ev) {},
+  )
+  debug_assert(!guarded.froze_session, "rollback with reacquired listener must not freeze session")
+  debug_assert(!is_session_lock_lost(lock_lost), "lock_lost stays false after rollback reacquire")
+  debug_assert(has_active_listener(active_listener), "reacquired listener installed")
+  let next_settings = DesktopSettings::{
+    appearance: "dark", sync_server: "https://blocked.example.com", approval_minutes: 60, auto_lock_minutes: 15,
+  }
+  debug_assert(validate_settings(next_settings) is Ok(_), "rollback next_settings fixture must pass validate_settings")
+  debug_assert(run_worker_command_locked(world, dir, state, lock_lost, .Settings(next_settings), fn(_ev) {}) is Ok(()), "settings still allowed after rollback reacquire")
+  if take_active_listener(active_listener) is Some(cur) {
+    ipc::stop_local(world, cur)
+    ipc::close_listener(world, cur)
+  }
+  let _ = fs::remove_all(world, dir)
+}

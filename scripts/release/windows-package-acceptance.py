@@ -79,7 +79,7 @@ def recognize(image, tesseract):
     png = io.BytesIO()
     image.save(png, format="PNG")
     result = subprocess.run(
-        [tesseract, "stdin", "stdout", "--psm", "11", "tsv"],
+        [tesseract, "stdin", "stdout", "-l", "chi_sim+eng", "--psm", "11", "tsv"],
         input=png.getvalue(), capture_output=True, check=True, timeout=8,
     )
     lines = {}
@@ -91,9 +91,10 @@ def recognize(image, tesseract):
 
 
 def find_text(lines, label):
-    wanted = re.sub(r"[^a-z0-9]", "", label.lower())
+    # Preserve Unicode word characters (including CJK) so localized UI labels match.
+    wanted = re.sub(r"[\W_]+", "", label.lower(), flags=re.UNICODE)
     for line in lines:
-        words = [re.sub(r"[^a-z0-9]", "", word["text"].lower()) for word in line]
+        words = [re.sub(r"[\W_]+", "", word["text"].lower(), flags=re.UNICODE) for word in line]
         for start in range(len(words)):
             joined = ""
             for end in range(start, len(words)):
@@ -157,7 +158,7 @@ def approve(desktop, pending, evidence, tesseract, previous=None):
         if pending.poll() is not None:
             stdout, stderr = pending.communicate()
             raise RuntimeError(f"CLI exited before approval: {pending.returncode}; {stderr}; {stdout}")
-        for window in windows(desktop.pid, "Droppass Authorization"):
+        for window in windows(desktop.pid, "授权请求"):
             if window == previous:
                 continue
             user32.SetForegroundWindow(window)
@@ -166,7 +167,7 @@ def approve(desktop, pending, evidence, tesseract, previous=None):
                 continue
             image, left, top = capture(window)
             image.save(evidence)
-            button = primary_button(image, "Allow", tesseract)
+            button = primary_button(image, "允许", tesseract)
             if button is not None:
                 click_at(left + button[0], top + button[1])
                 return window
@@ -229,10 +230,10 @@ def verify(assets, evidence, tesseract):
             try:
                 def click(label, name, **options):
                     find_control(desktop, label, tesseract, evidence / name, **options)
-                click("Create a new vault", "create.png", click=False)
+                click("创建密钥库", "create.png", click=False)
                 type_lowercase("synthetic master password")
                 press_key(13)  # Enter submits the focused master-password field.
-                click("New Item", "unlocked.png", click=False)
+                click("暂无条目", "unlocked.png", click=False)
                 command("connect", "local", "--agent-name", "Windows acceptance",
                         "--agent-description", "Packaged IPC verification")
                 status = json.loads(command("status", "--json"))
@@ -242,10 +243,10 @@ def verify(assets, evidence, tesseract):
                     [cli, "add", "--app", "github", "--secret-name", "Synthetic fixture", "--json"],
                     env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                 )
-                click("Account Login", "add.png")
-                click("Enter password", "editor.png")
+                click("账号密码登录", "add.png")
+                click("输入密码", "editor.png")
                 type_lowercase("synthetic credential")
-                click("Save", "save.png")
+                click("保存", "save.png")
                 output, error = pending.communicate(timeout=15)
                 assert pending.returncode == 0 and json.loads(output)["secret_id"], error
                 pending = subprocess.Popen(
