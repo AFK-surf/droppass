@@ -1,0 +1,126 @@
+import "crypto"
+
+// Produce a valid user signature even for the negative cases. A failure then
+// exercises recovery policy rather than just a stale outer signature.
+fn sign_test_keyset(ks : AccountKeyset, sk : Bytes) -> AccountKeyset {
+  guard p4_keyset_body_bytes(ks) is Ok(body) else { panic("serialize body") }
+  guard p4_mldsa87_sign(body, sk, P4_KEYSET_SIGN_CTX) is Ok(signature) else { panic("sign body") }
+  AccountKeyset::{ ..ks, signature }
+}
+
+fn roundtrip_keyset(ks : AccountKeyset, recovery_len : Int) -> AccountKeyset {
+  guard encode_account_keyset(ks) is Ok(wire) else { panic("serialize upload") }
+  guard p4_cbor_decode(wire) is Ok(.Array(fields)) else { panic("parse upload") }
+  debug_assert(fields.length() == 9, "upload fields")
+  debug_assert(p4_expect_array(fields[5], recovery_len) is Ok(_), "recovery shape")
+  guard p4_keyset_body_bytes(ks) is Ok(body) else { panic("serialize body") }
+  guard p4_cbor_decode(body) is Ok(.Array(unsigned)) else { panic("parse body") }
+  debug_assert(unsigned.length() == 8, "signed fields")
+  guard p4_decode_keyset_parts(body, ks.signature) is Ok(parts) else { panic("decode body") }
+  guard decode_account_keyset(wire) is Ok(decoded) else { panic("decode upload") }
+  debug_assert(parts.recovery_envelope.endorsed_key_version == decoded.recovery_envelope.endorsed_key_version, "same endorsement version")
+  decoded
+}
+
+test "the recovery statement matches the server CBOR vector" {
+  guard recovery_endorsement_body(
+    "s", 24UL, "a".to_bytes(), "b".to_bytes(), "r", "c".to_bytes(),
+  ) is Ok(wire) else { panic("encode public statement") }
+  debug_assert(crypto::bytes_to_hex(wire) == "8704617318184161416261724163", "recovery statement")
+}
+
+test "device edits retain recoverability and a new recovery signer needs both proofs" {
+  let sub = "account"
+  let root = fill_bytes(32, 3)
+  let next_root = fill_bytes(32, 4)
+  let entropy = fill_bytes(32, 80)
+  let next_entropy = fill_bytes(32, 90)
+  guard p4_derive_user_keys_from_root(root) is Ok(user) else { panic("initial user") }
+  guard p4_derive_user_keys_from_root(next_root) is Ok(next_user) else { panic("rotated user") }
+  guard p4_derive_monoid_recovery_hybrid(entropy) is Ok((rec_pub, priv)) else { panic("initial kit") }
+  guard p4_derive_monoid_recovery_hybrid(next_entropy) is Ok((pub2, priv2)) else { panic("second kit") }
+  guard p4_derive_recovery_sign_key(entropy) is Ok((pk, sk)) else { panic("initial signer") }
+  guard p4_derive_recovery_sign_key(next_entropy) is Ok((pk2, sk2)) else { panic("second signer") }
+  let dev = make_hybrid_key(20)
+  let old_device = make_hybrid_key(30)
+  let keep = DeviceTarget::{ device_id: "desk", device_enc_pk: dev.share }
+  let drop = DeviceTarget::{ device_id: "phone", device_enc_pk: old_device.share }
+  guard p4_sign_recovery_endorsement(sub, 1UL, user.user_sign_pk, user.user_enc_key.share, rec_pub, pk, sk) is Ok(proof) else { panic("endorsement") }
+  guard create_account_keyset(
+    sub, 1UL, root, user.user_enc_key.share, user.user_sign_pk, user.user_sign_sk, rec_pub, pk, proof,
+    [keep], "desk", [fill_bytes(32, 41)], [fill_bytes(32, 42)], [fill_bytes(12, 43)],
+    fill_bytes(32, 44), fill_bytes(32, 45),
+  ) is Ok(original) else { panic("first account") }
+  let first = roundtrip_keyset(original, 4)
+  guard update_keyset_devices(
+    first, root, user.user_sign_sk, None, [keep, drop], "desk",
+    [fill_bytes(32, 51), fill_bytes(32, 52)], [fill_bytes(32, 53), fill_bytes(32, 54)],
+    [fill_bytes(12, 55), fill_bytes(12, 56)], fill_bytes(32, 57), fill_bytes(32, 58),
+  ) is Ok(device_edit) else { panic("add phone") }
+  let second = roundtrip_keyset(device_edit, 5)
+  debug_assert(activate_keyset_cas(None, second) is Err(.VersionConflict), "CAS requires version one")
+  debug_assert(validate_keyset_update(Some(first), second) is Ok(()), "device edit")
+  debug_assert(validate_keyset_update(Some(second), second) is Err(.VersionConflict), "no equal version")
+  debug_assert(second.recovery_envelope.sealed_root == first.recovery_envelope.sealed_root, "same envelope")
+  debug_assert(second.recovery_envelope.endorsed_key_version == 1UL, "keeps the first receipt")
+  guard open_recovery_envelope(second, priv, pk) is Ok(opened) else { panic("recover after device edit") }
+  debug_assert(opened == root, "recovered first root")
+  let skipped = sign_test_keyset(AccountKeyset::{ ..second, key_version: 3UL }, user.user_sign_sk)
+  debug_assert(validate_keyset_update(Some(first), skipped) is Err(.InvalidSignature), "a retained envelope cannot authorize a jump")
+
+  // A different root can be sealed by anyone to the public recovery key.
+  // Both derived public keys must still match the endorsed keyset.
+  let ctx = recovery_envelope_context(sub, 1UL, rec_pub)
+  guard p4_seal_monoid_recovery(rec_pub, next_root, ctx, fill_bytes(32, 81), fill_bytes(32, 82)) is Ok(other) else { panic("other root") }
+  let changed = RecoveryEnvelope::{ ..second.recovery_envelope, sealed_root: other }
+  let inconsistent = sign_test_keyset(AccountKeyset::{ ..second, recovery_envelope: changed }, user.user_sign_sk)
+  debug_assert(validate_keyset_update(Some(first), inconsistent) is Err(.InvalidSignature), "cannot carry a changed envelope")
+  debug_assert(open_recovery_envelope(inconsistent, priv, pk) is Err(.InvalidKey), "unsealed root must match both public keys")
+
+  guard rotate_keyset_for_lost_device(
+    second, ["phone"], next_root, sk, pub2, pk2,
+    [keep], "desk", [fill_bytes(32, 61)], [fill_bytes(32, 62)], [fill_bytes(12, 63)],
+    fill_bytes(32, 64), fill_bytes(32, 65), new_recovery_sign_sk=sk2,
+  ) is Ok(rotated) else { panic("transfer recovery authority") }
+  let third = roundtrip_keyset(rotated, 6)
+  debug_assert(validate_keyset_update(Some(second), third) is Ok(()), "adjacent transfer")
+  debug_assert(validate_keyset_update(Some(first), third) is Ok(()), "fresh transfer supports catch-up")
+  guard open_recovery_envelope(third, priv2, pk2) is Ok(new_key) else { panic("recover with new kit") }
+  debug_assert(new_key == next_root, "new kit recovers rotated keys")
+  debug_assert(open_recovery_envelope(third, priv2, pk) is Err(.InvalidSignature), "wrong pinned signer")
+  guard update_keyset_devices(
+    third, next_root, next_user.user_sign_sk, None, [keep], "desk",
+    [fill_bytes(32, 71)], [fill_bytes(32, 73)], [fill_bytes(12, 75)], fill_bytes(32, 77), fill_bytes(32, 78),
+  ) is Ok(post_transfer) else { panic("carry dual proof") }
+  let fourth = roundtrip_keyset(post_transfer, 6)
+  debug_assert(validate_keyset_update(Some(third), fourth) is Ok(()), "carry the exact dual proof")
+  debug_assert(validate_keyset_update(Some(second), fourth) is Err(.InvalidSignature), "old transfer cannot authorize a jump")
+  guard open_recovery_envelope(fourth, priv2, pk2) is Ok(still_open) else { panic("recover after transfer and edit") }
+  debug_assert(still_open == next_root, "same new-kit root")
+  p4_zero_bytes(still_open)
+  let rec = third.recovery_envelope
+  let missing = RecoveryEnvelope::{ ..rec, transfer_authorization: None }
+  let single = sign_test_keyset(AccountKeyset::{ ..third, recovery_envelope: missing }, next_user.user_sign_sk)
+  debug_assert(validate_keyset_update(Some(second), single) is Err(.InvalidSignature), "self-signature alone cannot authorize transfer")
+  guard rec.transfer_authorization is Some(prior) else { panic("missing transfer") }
+  let old_only = RecoveryEnvelope::{ ..rec, recovery_endorsement: prior }
+  let no_self = sign_test_keyset(AccountKeyset::{ ..third, recovery_envelope: old_only }, next_user.user_sign_sk)
+  debug_assert(validate_keyset_update(Some(second), no_self) is Err(.InvalidSignature), "prior signature alone cannot replace the kit")
+  let future = RecoveryEnvelope::{ ..rec, endorsed_key_version: 4UL }
+  let invalid = sign_test_keyset(AccountKeyset::{ ..third, recovery_envelope: future }, next_user.user_sign_sk)
+  debug_assert(verify_account_keyset(invalid) is Err(.InvalidFormat), "future endorsement")
+  let wrong = AccountKeyset::{ ..third, signature: second.signature }
+  debug_assert(validate_keyset_update(Some(second), wrong) is Err(.InvalidSignature), "user signature still required")
+  p4_zeroize_derived_keys(user)
+  p4_zeroize_derived_keys(next_user)
+  p4_zero_bytes(priv)
+  p4_zero_bytes(priv2)
+  p4_zero_bytes(sk)
+  p4_zero_bytes(sk2)
+  p4_zero_bytes(root)
+  p4_zero_bytes(next_root)
+  p4_zero_bytes(opened)
+  p4_zero_bytes(new_key)
+  dev.zeroize()
+  old_device.zeroize()
+}

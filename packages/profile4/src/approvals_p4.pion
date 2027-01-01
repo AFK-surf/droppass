@@ -1,0 +1,659 @@
+import "cbor"
+import "crypto"
+import "mlkem768"
+
+pub let P4_APPROVAL_INLINE_MAX_BYTES : Int = 32768
+pub let P4_APPROVAL_MAX_TTL_SECS : UInt64 = 86400UL
+pub let P4_APPROVAL_REQ_SIGN_CTX : String = "droppass/p4-approval-req/v4"
+pub let P4_APPROVAL_RESP_SIGN_CTX : String = "droppass/p4-approval-resp/v4"
+pub let P4_CALLER_REG_SIGN_CTX : String = "droppass/p4-caller-reg/v4"
+pub let P4_PLUGIN_GRANT_SIGN_CTX : String = "droppass/p4-plugin-grant/v4"
+
+let APPROVAL_REQ_ENV_AAD_TAG : String = "droppass/p4-approval-req-env/v4"
+let APPROVAL_RESP_AAD_TAG : String = "droppass/p4-approval-response/v4"
+let APPROVAL_BLOB_AAD_TAG : String = "droppass/p4-approval-blob/v4"
+
+#derive(Eq)
+pub enum ApprovalSourceP4 {
+  MonoidChat
+  DropPassCli
+}
+
+pub fn approval_source_text(source : ApprovalSourceP4) -> String {
+  match source {
+    .MonoidChat => "monoid_chat"
+    .DropPassCli => "droppass_cli"
+  }
+}
+
+#derive(Eq)
+pub enum GrantKindP4 {
+  Once
+  ShortLived(UInt64)
+  // Q2: independent long-term plugin standing authorization, revocable anytime.
+  PluginStanding(String, String)
+}
+
+fn grant_kind_cbor(kind : GrantKindP4) -> cbor::CborValue {
+  match kind {
+    .Once => .Array([.Text("once")])
+    .ShortLived(secs) => .Array([.Text("short_lived"), .Unsigned(secs)])
+    .PluginStanding(plugin_id, grant_scope) =>
+      .Array([.Text("plugin_standing"), .Text(plugin_id), .Text(grant_scope)])
+  }
+}
+
+#derive(Eq)
+pub enum ApprovalDecisionP4 {
+  Approved
+  Denied
+  Cancelled
+  Expired
+}
+
+pub fn approval_decision_text(decision : ApprovalDecisionP4) -> String {
+  match decision {
+    .Approved => "approved"
+    .Denied => "denied"
+    .Cancelled => "cancelled"
+    .Expired => "expired"
+  }
+}
+
+// End-to-end verifiable caller registration credential signed by a pinned active vault member.
+pub struct CallerCredentialP4 {
+  pub caller_id : String
+  pub vault_id : String
+  pub disk_pk_hash : String
+  pub caller_sign_pk : Bytes
+  pub registered_by : String
+  pub registration_sig : Bytes
+}
+
+pub struct PluginGrantP4 {
+  pub grant_id : String
+  pub vault_id : String
+  pub plugin_id : String
+  pub grant_scope : String
+  pub granted_by : String
+  pub author_signature : Bytes
+}
+
+pub struct ApprovalRequestP4 {
+  pub req_id : String
+  pub vault_id : String
+  pub caller_id : String
+  pub source : ApprovalSourceP4
+  pub grant_kind : GrantKindP4
+  // Opaque encrypted request ciphertext sealed to the approver's public key.
+  pub request_envelope : Bytes
+  pub created_at : UInt64
+  pub ttl_secs : UInt64
+  // One-time in-memory ephemeral X25519MLKEM768 key share; never a disk identity key.
+  pub req_eph_pk : Bytes
+  pub eph_is_memory_only : Bool
+  // End-to-end ML-DSA-87 signature by the registered caller key binding req_eph_pk.
+  pub caller_signature : Bytes
+}
+
+pub struct BlobPayloadRefP4 {
+  pub blob_ref : String
+  pub sha256 : String
+  pub size : Int
+  pub content_key : Bytes
+}
+
+pub struct ApprovalResponseEnvelopeP4 {
+  pub req_id : String
+  pub decision : ApprovalDecisionP4
+  pub decided_by : String
+  pub boxed : HybridBox
+  // End-to-end ML-DSA-87 signature by `decided_by`'s pinned user_sign_pk.
+  pub approver_signature : Bytes
+}
+
+pub enum ApprovalStateP4 {
+  Pending(ApprovalRequestP4)
+  Resolved(ApprovalDecisionP4, String, ApprovalResponseEnvelopeP4)
+}
+
+pub fn p4_caller_reg_sign_body(
+  vault_id : String,
+  caller_id : String,
+  disk_pk_hash : String,
+  caller_sign_pk : Bytes,
+) -> Result[Bytes, Profile4Error] {
+  p4_cbor_encode(.Array([
+    .Unsigned(PROFILE4_VERSION),
+    .Text(P4_CALLER_REG_SIGN_CTX),
+    .Text(vault_id),
+    .Text(caller_id),
+    .Text(disk_pk_hash),
+    .Bytes(caller_sign_pk),
+  ]))
+}
+
+pub fn p4_sign_caller_registration(
+  vault_id : String,
+  caller_id : String,
+  disk_pk_hash : String,
+  caller_sign_pk : Bytes,
+  registered_by : String,
+  registrar_sign_sk : Bytes,
+) -> Result[CallerCredentialP4, Profile4Error] {
+  if !p4_is_lower_hex(vault_id, P4_ID_HEX_LEN) ||
+     !p4_is_safe_ident(caller_id) ||
+     !p4_is_lower_hex(disk_pk_hash, P4_HASH_HEX_LEN) ||
+     caller_sign_pk.length() != P4_MLDSA87_PK_BYTES ||
+     !p4_is_safe_ident(registered_by) {
+    return Err(.InvalidFormat)
+  }
+  let body = p4_caller_reg_sign_body(vault_id, caller_id, disk_pk_hash, caller_sign_pk)?
+  let sig = p4_mldsa87_sign(body, registrar_sign_sk, P4_CALLER_REG_SIGN_CTX)?
+  Ok(CallerCredentialP4::{
+    caller_id, vault_id, disk_pk_hash, caller_sign_pk, registered_by, registration_sig: sig,
+  })
+}
+
+pub fn p4_verify_caller_credential(
+  cred : CallerCredentialP4,
+  registrar_sign_pk : Bytes,
+  expected_vault_id : String,
+  expected_caller_id : String,
+) -> Bool {
+  if cred.vault_id != expected_vault_id ||
+     cred.caller_id != expected_caller_id ||
+     cred.caller_sign_pk.length() != P4_MLDSA87_PK_BYTES ||
+     cred.registration_sig.length() != P4_MLDSA87_SIG_BYTES ||
+     registrar_sign_pk.length() != P4_MLDSA87_PK_BYTES {
+    return false
+  }
+  match p4_caller_reg_sign_body(cred.vault_id, cred.caller_id, cred.disk_pk_hash, cred.caller_sign_pk) {
+    Ok(body) => p4_mldsa87_verify(body, cred.registration_sig, registrar_sign_pk, P4_CALLER_REG_SIGN_CTX)
+    Err(_) => false
+  }
+}
+
+pub fn p4_plugin_grant_sign_body(
+  grant_id : String,
+  vault_id : String,
+  plugin_id : String,
+  grant_scope : String,
+  granted_by : String,
+) -> Result[Bytes, Profile4Error] {
+  p4_cbor_encode(.Array([
+    .Unsigned(PROFILE4_VERSION),
+    .Text(P4_PLUGIN_GRANT_SIGN_CTX),
+    .Text(grant_id),
+    .Text(vault_id),
+    .Text(plugin_id),
+    .Text(grant_scope),
+    .Text(granted_by),
+  ]))
+}
+
+pub fn p4_sign_plugin_grant(
+  grant_id : String,
+  vault_id : String,
+  plugin_id : String,
+  grant_scope : String,
+  granted_by : String,
+  author_sign_sk : Bytes,
+) -> Result[PluginGrantP4, Profile4Error] {
+  if !p4_is_safe_ident(grant_id) ||
+     !p4_is_lower_hex(vault_id, P4_ID_HEX_LEN) ||
+     !p4_is_safe_ident(plugin_id) ||
+     grant_scope == "" ||
+     !p4_is_safe_ident(granted_by) {
+    return Err(.InvalidFormat)
+  }
+  let body = p4_plugin_grant_sign_body(grant_id, vault_id, plugin_id, grant_scope, granted_by)?
+  let sig = p4_mldsa87_sign(body, author_sign_sk, P4_PLUGIN_GRANT_SIGN_CTX)?
+  Ok(PluginGrantP4::{ grant_id, vault_id, plugin_id, grant_scope, granted_by, author_signature: sig })
+}
+
+pub fn p4_verify_plugin_grant(grant : PluginGrantP4, author_sign_pk : Bytes) -> Bool {
+  if grant.author_signature.length() != P4_MLDSA87_SIG_BYTES ||
+     author_sign_pk.length() != P4_MLDSA87_PK_BYTES {
+    return false
+  }
+  match p4_plugin_grant_sign_body(grant.grant_id, grant.vault_id, grant.plugin_id, grant.grant_scope, grant.granted_by) {
+    Ok(body) => p4_mldsa87_verify(body, grant.author_signature, author_sign_pk, P4_PLUGIN_GRANT_SIGN_CTX)
+    Err(_) => false
+  }
+}
+
+fn approval_req_env_aad(req_id : String, vault_id : String, caller_id : String) -> Result[Bytes, Profile4Error] {
+  p4_cbor_encode(.Array([
+    .Unsigned(PROFILE4_VERSION),
+    .Text(APPROVAL_REQ_ENV_AAD_TAG),
+    .Text(req_id),
+    .Text(vault_id),
+    .Text(caller_id),
+  ]))
+}
+
+// Seals the approval request prompt directly to the approver's public key
+// (X25519MLKEM768 HybridBox) so callers never hold the vault epoch key.
+pub fn p4_seal_approval_request_envelope(
+  req_id : String,
+  vault_id : String,
+  caller_id : String,
+  approver_enc_pk : Bytes,
+  plaintext : Bytes,
+  mlkem_rand : Bytes,
+  x25519_secret : Bytes,
+  nonce : Bytes,
+) -> Result[Bytes, Profile4Error] {
+  if !p4_is_safe_ident(req_id) ||
+     !p4_is_lower_hex(vault_id, P4_ID_HEX_LEN) ||
+     !p4_is_safe_ident(caller_id) {
+    return Err(.InvalidFormat)
+  }
+  let aad = approval_req_env_aad(req_id, vault_id, caller_id)?
+  let boxed = p4_seal_hybrid(approver_enc_pk, aad, plaintext, mlkem_rand, x25519_secret, nonce)?
+  p4_cbor_encode(hybrid_box_value(boxed))
+}
+
+pub fn p4_open_approval_request_envelope(
+  req_id : String,
+  vault_id : String,
+  caller_id : String,
+  approver_enc_key : mlkem768::X25519MlKem768ClientKey,
+  envelope : Bytes,
+) -> Result[Bytes, Profile4Error] {
+  let boxed = hybrid_box_from_value(p4_cbor_decode(envelope)?)?
+  let aad = approval_req_env_aad(req_id, vault_id, caller_id)?
+  p4_open_hybrid(approver_enc_key, aad, boxed)
+}
+
+pub fn p4_approval_request_sign_body(req : ApprovalRequestP4) -> Result[Bytes, Profile4Error] {
+  p4_cbor_encode(.Array([
+    .Unsigned(PROFILE4_VERSION),
+    .Text(P4_APPROVAL_REQ_SIGN_CTX),
+    .Text(req.req_id),
+    .Text(req.vault_id),
+    .Text(req.caller_id),
+    .Text(approval_source_text(req.source)),
+    grant_kind_cbor(req.grant_kind),
+    .Text(p4_sha256_hex(req.request_envelope)),
+    .Unsigned(req.created_at),
+    .Unsigned(req.ttl_secs),
+    .Bytes(req.req_eph_pk),
+  ]))
+}
+
+pub fn p4_sign_approval_request(
+  req : ApprovalRequestP4,
+  caller_sign_sk : Bytes,
+) -> Result[ApprovalRequestP4, Profile4Error] {
+  let body = p4_approval_request_sign_body(req)?
+  let sig = p4_mldsa87_sign(body, caller_sign_sk, P4_APPROVAL_REQ_SIGN_CTX)?
+  let signed = ApprovalRequestP4::{ ..req, caller_signature: sig }
+  p4_validate_approval_request(signed)?
+  Ok(signed)
+}
+
+pub fn p4_verify_approval_request_sig(req : ApprovalRequestP4, caller_sign_pk : Bytes) -> Bool {
+  match p4_approval_request_sign_body(req) {
+    Ok(body) => p4_mldsa87_verify(body, req.caller_signature, caller_sign_pk, P4_APPROVAL_REQ_SIGN_CTX)
+    Err(_) => false
+  }
+}
+
+pub fn p4_validate_approval_request(req : ApprovalRequestP4) -> Result[Unit, Profile4Error] {
+  if !p4_is_safe_ident(req.req_id) ||
+     !p4_is_lower_hex(req.vault_id, P4_ID_HEX_LEN) ||
+     !p4_is_safe_ident(req.caller_id) ||
+     req.request_envelope.length() == 0 ||
+     !p4k_approval_ttl_valid(req.ttl_secs) ||
+     req.req_eph_pk.length() != P4_HYBRID_CLIENT_SHARE_BYTES ||
+     !req.eph_is_memory_only ||
+     req.caller_signature.length() != P4_MLDSA87_SIG_BYTES {
+    return Err(.InvalidFormat)
+  }
+  match req.grant_kind {
+    .PluginStanding(plugin_id, grant_scope) => {
+      if !p4_is_safe_ident(plugin_id) || grant_scope == "" {
+        return Err(.InvalidFormat)
+      }
+    }
+    _ => ()
+  }
+  Ok(())
+}
+
+pub fn p4_validate_ephemeral_not_disk_key(req : ApprovalRequestP4, caller_disk_pk : Bytes) -> Result[Unit, Profile4Error] {
+  p4_validate_approval_request(req)?
+  let eph_hash = p4_pk_hash(req.req_eph_pk)
+  let disk_hash = p4_pk_hash(caller_disk_pk)
+  let (has_grant, grant_id) = match req.grant_kind {
+    .PluginStanding(pid, _) => (true, pid)
+    _ => (false, "")
+  }
+  let _ = p4k_submit_approval(
+    KernelApprovalRequest::{
+      req_id: req.req_id,
+      vault_id: req.vault_id,
+      caller_id: req.caller_id,
+      has_plugin_grant: has_grant,
+      plugin_grant_id: grant_id,
+      created_at: req.created_at,
+      ttl_secs: req.ttl_secs,
+      req_eph_pk_hash: eph_hash,
+      caller_disk_pk_hash: disk_hash,
+      eph_is_memory_only: req.eph_is_memory_only,
+      caller_registered: true,
+      caller_sig_valid: true,
+    },
+    [],
+    [],
+  )?
+  if p4_ct_eq(req.req_eph_pk, caller_disk_pk) {
+    return Err(.InvalidKey)
+  }
+  Ok(())
+}
+
+fn approval_response_aad(req : ApprovalRequestP4, decision : ApprovalDecisionP4, decided_by : String) -> Result[Bytes, Profile4Error] {
+  p4_cbor_encode(.Array([
+    .Unsigned(PROFILE4_VERSION),
+    .Text(APPROVAL_RESP_AAD_TAG),
+    .Text(req.req_id),
+    .Text(req.vault_id),
+    .Text(req.caller_id),
+    .Text(approval_source_text(req.source)),
+    grant_kind_cbor(req.grant_kind),
+    .Text(p4_sha256_hex(req.request_envelope)),
+    .Unsigned(req.created_at),
+    .Unsigned(req.ttl_secs),
+    .Text(approval_decision_text(decision)),
+    .Text(decided_by),
+  ]))
+}
+
+fn approval_response_sign_body(
+  req : ApprovalRequestP4,
+  decision : ApprovalDecisionP4,
+  decided_by : String,
+  boxed : HybridBox,
+) -> Result[Bytes, Profile4Error] {
+  let boxed_cbor = p4_cbor_encode(hybrid_box_value(boxed))?
+  p4_cbor_encode(.Array([
+    .Unsigned(PROFILE4_VERSION),
+    .Text(P4_APPROVAL_RESP_SIGN_CTX),
+    .Text(req.req_id),
+    .Text(req.vault_id),
+    .Text(approval_decision_text(decision)),
+    .Text(decided_by),
+    .Text(p4_sha256_hex(boxed_cbor)),
+  ]))
+}
+
+fn approval_blob_aad(req_id : String, blob_ref : String) -> Result[Bytes, Profile4Error] {
+  p4_cbor_encode(.Array([
+    .Unsigned(PROFILE4_VERSION),
+    .Text(APPROVAL_BLOB_AAD_TAG),
+    .Text(req_id),
+    .Text(blob_ref),
+  ]))
+}
+
+pub fn p4_seal_approval_blob(
+  req_id : String,
+  blob_ref : String,
+  content_key : Bytes,
+  plaintext : Bytes,
+  nonce : Bytes,
+) -> Result[(Bytes, BlobPayloadRefP4), Profile4Error] {
+  if !p4_is_safe_ident(req_id) ||
+     !p4_is_safe_ident(blob_ref) ||
+     content_key.length() != P4_KEY_BYTES ||
+     nonce.length() != P4_NONCE_BYTES {
+    return Err(.InvalidFormat)
+  }
+  let aad = approval_blob_aad(req_id, blob_ref)?
+  let ct = match crypto::aes256_gcm_seal(content_key, nonce, aad, plaintext) {
+    Ok(c) => c
+    Err(_) => return Err(.CryptoFailed)
+  }
+  let stored = p4_concat_bytes([nonce, ct])
+  let digest = p4_sha256_hex(stored)
+  Ok((
+    stored,
+    BlobPayloadRefP4::{ blob_ref, sha256: digest, size: plaintext.length(), content_key },
+  ))
+}
+
+pub fn p4_open_approval_blob(
+  req_id : String,
+  blob_ref : BlobPayloadRefP4,
+  stored_blob : Bytes,
+) -> Result[Bytes, Profile4Error] {
+  if stored_blob.length() < P4_NONCE_BYTES + P4_TAG_BYTES ||
+     blob_ref.content_key.length() != P4_KEY_BYTES {
+    return Err(.InvalidFormat)
+  }
+  let actual_hex = p4_sha256_hex(stored_blob)
+  if !p4_ct_eq(actual_hex.to_bytes(), blob_ref.sha256.to_bytes()) {
+    return Err(.InvalidSignature)
+  }
+  let nonce = p4_sub_bytes(stored_blob, 0, P4_NONCE_BYTES)
+  let ct = p4_sub_bytes(stored_blob, P4_NONCE_BYTES, stored_blob.length())
+  let aad = approval_blob_aad(req_id, blob_ref.blob_ref)?
+  let plain = match crypto::aes256_gcm_open(blob_ref.content_key, nonce, aad, ct) {
+    Ok(p) => p
+    Err(_) => return Err(.InvalidSignature)
+  }
+  if plain.length() != blob_ref.size {
+    return Err(.InvalidFormat)
+  }
+  Ok(plain)
+}
+
+// Verifies the caller's registration credential against `manifest` + `pins` (so
+// a compromised relay cannot substitute its own caller key), verifies caller_signature
+// over the request (blocking req_eph_pk MITM), seals solely to req.req_eph_pk, signs
+// with approver_sign_sk, and spills >32 KiB payloads to encrypted blob refs.
+// Note: this helper does not yet accept server time, revocation lists, or plugin grants;
+// callers must enforce those checks before enabling `/v4/`.
+pub fn p4_seal_approval_response(
+  req : ApprovalRequestP4,
+  caller_cred : CallerCredentialP4,
+  manifest : VaultManifest,
+  pins : Array[PinnedMemberKey],
+  decision : ApprovalDecisionP4,
+  decided_by : String,
+  approver_sign_sk : Bytes,
+  payload_plain : Bytes,
+  blob_ref_opt : Option[String],
+  blob_key_opt : Option[Bytes],
+  blob_nonce_opt : Option[Bytes],
+  mlkem_rand : Bytes,
+  x25519_secret : Bytes,
+  resp_nonce : Bytes,
+) -> Result[(ApprovalResponseEnvelopeP4, Option[Bytes]), Profile4Error] {
+  p4_validate_approval_request(req)?
+  let registrar = match find_vault_member(manifest, caller_cred.registered_by) {
+    Some(m) => m
+    None => return Err(.Unauthorized),
+  }
+  let is_new_pin = p4_verify_member_pin(
+    pins, registrar.sub, registrar.user_enc_pk, registrar.user_sign_pk, registrar.pinned_recovery_hash,
+  )?
+  if is_new_pin {
+    return Err(.PinnedKeyMismatch(registrar.sub))
+  }
+  if !p4_verify_caller_credential(caller_cred, registrar.user_sign_pk, req.vault_id, req.caller_id) {
+    return Err(.InvalidSignature)
+  }
+  if !p4_verify_approval_request_sig(req, caller_cred.caller_sign_pk) {
+    return Err(.InvalidSignature)
+  }
+  // Refuse sealing response to the caller's registered disk identity key.
+  if p4_ct_eq(p4_pk_hash(req.req_eph_pk).to_bytes(), caller_cred.disk_pk_hash.to_bytes()) {
+    return Err(.InvalidKey)
+  }
+  if !p4_is_safe_ident(decided_by) || (decision != .Approved && payload_plain.length() != 0) {
+    return Err(.InvalidFormat)
+  }
+  let (inner_value, maybe_blob) : (cbor::CborValue, Option[Bytes]) = if payload_plain.length() > P4_APPROVAL_INLINE_MAX_BYTES {
+    let (bref, bkey, bnonce) = match (blob_ref_opt, blob_key_opt, blob_nonce_opt) {
+      (Some(r), Some(k), Some(n)) => (r, k, n)
+      _ => return Err(.PayloadTooLarge)
+    }
+    let (stored, info) = p4_seal_approval_blob(req.req_id, bref, bkey, payload_plain, bnonce)?
+    (
+      .Array([
+        .Text("blob_ref"),
+        .Text(info.blob_ref),
+        .Text(info.sha256),
+        .Unsigned(info.size as UInt64),
+        .Bytes(info.content_key),
+      ]),
+      Some(stored),
+    )
+  } else {
+    (.Array([.Text("inline"), .Bytes(payload_plain)]), None)
+  }
+  let inner_bytes = p4_cbor_encode(inner_value)?
+  let aad = approval_response_aad(req, decision, decided_by)?
+  let boxed = p4_seal_hybrid(req.req_eph_pk, aad, inner_bytes, mlkem_rand, x25519_secret, resp_nonce)?
+  let sig_body = approval_response_sign_body(req, decision, decided_by, boxed)?
+  let approver_signature = p4_mldsa87_sign(sig_body, approver_sign_sk, P4_APPROVAL_RESP_SIGN_CTX)?
+  Ok((
+    ApprovalResponseEnvelopeP4::{
+      req_id: req.req_id, decision, decided_by, boxed, approver_signature,
+    },
+    maybe_blob,
+  ))
+}
+
+pub fn p4_open_approval_response(
+  req : ApprovalRequestP4,
+  approver_sign_pk : Bytes,
+  eph_client_key : mlkem768::X25519MlKem768ClientKey,
+  env : ApprovalResponseEnvelopeP4,
+  staged_blob : Option[Bytes],
+) -> Result[(ApprovalDecisionP4, String, Bytes), Profile4Error] {
+  if env.req_id != req.req_id || !p4_ct_eq(eph_client_key.share, req.req_eph_pk) {
+    return Err(.InvalidKey)
+  }
+  let sig_body = approval_response_sign_body(req, env.decision, env.decided_by, env.boxed)?
+  if !p4_mldsa87_verify(sig_body, env.approver_signature, approver_sign_pk, P4_APPROVAL_RESP_SIGN_CTX) {
+    return Err(.InvalidSignature)
+  }
+  let aad = approval_response_aad(req, env.decision, env.decided_by)?
+  let inner_bytes = p4_open_hybrid(eph_client_key, aad, env.boxed)?
+  let parts = p4_expect_var_array(p4_cbor_decode(inner_bytes)?)?
+  if parts.length() == 0 {
+    return Err(.InvalidFormat)
+  }
+  match p4_expect_text(parts[0])? {
+    "inline" => {
+      if parts.length() != 2 {
+        return Err(.InvalidFormat)
+      }
+      Ok((env.decision, env.decided_by, p4_expect_bytes(parts[1])?))
+    }
+    "blob_ref" => {
+      if parts.length() != 5 {
+        return Err(.InvalidFormat)
+      }
+      let blob_bytes = match staged_blob {
+        Some(b) => b
+        None => return Err(.InvalidFormat)
+      }
+      let size_u64 = p4_expect_u64(parts[3])?
+      let size = size_u64.to_int()
+      if size < 0 || (size as UInt64) != size_u64 {
+        return Err(.InvalidFormat)
+      }
+      let info = BlobPayloadRefP4::{
+        blob_ref: p4_expect_text(parts[1])?,
+        sha256: p4_expect_text(parts[2])?,
+        size,
+        content_key: p4_expect_bytes(parts[4])?,
+      }
+      let plain = p4_open_approval_blob(req.req_id, info, blob_bytes)?
+      Ok((env.decision, env.decided_by, plain))
+    }
+    _ => Err(.InvalidFormat)
+  }
+}
+
+pub fn p4_decide_approval_cas(
+  state : ApprovalStateP4,
+  decision : ApprovalDecisionP4,
+  decided_by : String,
+  now_unix : UInt64,
+  caller_active : Bool,
+  grant_active : Bool,
+  response : ApprovalResponseEnvelopeP4,
+) -> Result[ApprovalStateP4, Profile4Error] {
+  match state {
+    .Resolved(_, _, _) => Err(.AlreadyDecided)
+    .Pending(req) => {
+      p4_validate_approval_request(req)?
+      if response.req_id != req.req_id ||
+         response.decision != decision ||
+         response.decided_by != decided_by ||
+         response.approver_signature.length() != P4_MLDSA87_SIG_BYTES {
+        return Err(.InvalidFormat)
+      }
+      let (has_grant, grant_id) = match req.grant_kind {
+        .PluginStanding(pid, _) => (true, pid)
+        _ => (false, "")
+      }
+      let eph_hash = p4_pk_hash(req.req_eph_pk)
+      let kstate = KernelApprovalState::{
+        req_id: req.req_id,
+        vault_id: req.vault_id,
+        caller_id: req.caller_id,
+        has_plugin_grant: has_grant,
+        plugin_grant_id: grant_id,
+        created_at: req.created_at,
+        ttl_secs: req.ttl_secs,
+        status: .Pending,
+        decided_by: "",
+      }
+      let kreq = KernelApprovalRequest::{
+        req_id: req.req_id,
+        vault_id: req.vault_id,
+        caller_id: req.caller_id,
+        has_plugin_grant: has_grant,
+        plugin_grant_id: grant_id,
+        created_at: req.created_at,
+        ttl_secs: req.ttl_secs,
+        req_eph_pk_hash: eph_hash,
+        caller_disk_pk_hash: "",
+        eph_is_memory_only: req.eph_is_memory_only,
+        caller_registered: true,
+        caller_sig_valid: true,
+      }
+      let revoked_callers : Array[String] = if caller_active { [] } else { [req.caller_id] }
+      let revoked_grants : Array[String] = if grant_active {
+        []
+      } else if has_grant {
+        [grant_id]
+      } else {
+        []
+      }
+      // If caller is non-PluginStanding and `!grant_active`, still enforce caller/grant active gate.
+      if decision == .Approved && !grant_active && !has_grant {
+        return Err(.Unauthorized)
+      }
+      let _ = p4k_decide_approval_cas(
+        kstate,
+        kreq,
+        decision,
+        decided_by,
+        now_unix,
+        true,
+        revoked_callers,
+        revoked_grants,
+      )?
+      Ok(.Resolved(decision, decided_by, response))
+    }
+  }
+}

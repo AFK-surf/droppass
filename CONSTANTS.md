@@ -425,3 +425,18 @@ same Node embedder ABI on each platform.
 | `server/src/droppass/v4_http.gleam` | `v4_ws_auth_timeout_ms 15_000` | Matches the existing 15-second WebSocket authentication deadline in `sync_events.gleam` so anonymous connections cannot linger. |
 | `server/src/droppass/v4_store.gleam` | `max_index_cas_retries 8` | Bounds S3 CAS retry attempts when updating org vault/member indexes, confirming immutable object writes, or flagging vaults `rekey_pending` after `member.removed`. |
 | `server/src/droppass_v4_crypto_ffi.erl` | `byte_size(Ctx) 255` | FIPS 204 domain-separation context prefix byte limit (0..255) for cross-runtime ML-DSA-87 verification between Pion and OTP 29. |
+
+## Profile 4 core and Lean 4 proofs
+
+| Source | Setting | Why |
+| --- | --- | --- |
+| `packages/profile4/pion.toml` | `rev 5f6137f580d12e805b79a7e98afa1b0dbc975adb` | Matches the workspace `pion-packages` pin used by `packages/core` for `argon2`, `base64`, `mldsa87`, and `mlkem768`. |
+| `packages/profile4/src/account_keyset.pion` | `RecoveryEnvelope` lengths 4, 5, 6 | A current endorsement has four fields. A carried endorsement appends its original version. A recovery signer transfer carries both the version and the prior authorization. |
+| `packages/profile4/src/vault_p4.pion` | `tombstone` | Seventh CBOR element in encrypted deletion AAD. Live values and blob references use six elements. |
+| `packages/profile4/src/approvals_p4.pion` | `P4_APPROVAL_INLINE_MAX_BYTES 32768` | Inline plaintext threshold (32 KiB) above which approval responses automatically spill to short-lived encrypted blob references so 64 KiB and 768 KiB payloads stay clear of the inline envelope ceiling. |
+| `proofs/keyset-vault/verify.py` | `PION_REV 052cf6d59dfa2d7e75afd29a7776168c477fe9b7` | Pin the extractor and PionLean semantics to the same source tree. |
+| `proofs/keyset-vault/verify.py` | `AENEAS_REV 2e3d4488280bb8a95411db81019a7854a784861f` | Match PionLean's Aeneas backend. |
+| `proofs/keyset-vault/lean-toolchain` | `leanprover/lean4:v4.36.0` | Use the Lean version and Lake dependency manifest of the pinned Pion release. |
+| `proofs/members-approvals/lean-toolchain` | `leanprover/lean4:v4.36.0` | Match the Lean version and Lake dependency manifest used by the pinned Pion extractor. |
+| `proofs/members-approvals/verify.sh` | `PION_REV 052cf6d59dfa2d7e75afd29a7776168c477fe9b7` | Pin the `PionLean` semantics library restored by `verify.sh` to the same Pion source tree as `keyset-vault`. |
+| `proofs/members-approvals/verify.sh` | `AENEAS_REV 2e3d4488280bb8a95411db81019a7854a784861f` | Match PionLean's Aeneas backend. |

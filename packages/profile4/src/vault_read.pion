@@ -1,0 +1,54 @@
+// One decoded head snapshot. The maps index the original immutable entry
+// bytes (including author metadata), not the decoded manifest CBOR.
+pub struct VaultReadHeadP4 {
+  pub summary : VaultHeadP4
+  pub log_refs : Map[UInt64, String]
+  pub manifest_refs : Map[UInt64, String]
+}
+
+pub enum VaultObjectP4 {
+  Log(UInt64)
+  Manifest(UInt64)
+}
+
+fn p4_match_object(
+  pinned : ClientWatermark,
+  index : UInt64,
+  high : UInt64,
+  reference : Option[String],
+  digest : String,
+  raw : Bytes,
+) -> Result[(ClientWatermark, Bytes), Profile4Error] {
+  if index == 0UL || index > high {
+    return Err(.VersionConflict)
+  }
+  match reference {
+    None => Err(.VersionConflict)
+    Some(expected) => if expected == digest { Ok((pinned, raw)) } else { Err(.InvalidSignature) }
+  }
+}
+
+fn p4_read_from_head(
+  watermark : ClientWatermark,
+  head : VaultReadHeadP4,
+  object : VaultObjectP4,
+  digest : String,
+  raw : Bytes,
+) -> Result[(ClientWatermark, Bytes), Profile4Error] {
+  let pinned = p4_accept_head(watermark, head.summary)?
+  match object {
+    .Log(seq) => p4_match_object(pinned, seq, head.summary.seq, head.log_refs.get(seq), digest, raw)
+    .Manifest(rev) => p4_match_object(pinned, rev, head.summary.manifest_rev, head.manifest_refs.get(rev), digest, raw)
+  }
+}
+
+// Validate a raw entry from storage or a cache before returning it to a
+// decoder. Never advance the watermark if the entry does not match.
+pub fn p4_read_committed(
+  watermark : ClientWatermark,
+  head : VaultReadHeadP4,
+  object : VaultObjectP4,
+  raw : Bytes,
+) -> Result[(ClientWatermark, Bytes), Profile4Error] {
+  p4_read_from_head(watermark, head, object, p4_sha256_hex(raw), raw)
+}
