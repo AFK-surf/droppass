@@ -1,0 +1,474 @@
+// Pure, Lean-4-extractable decision kernel for Profile 4 team membership,
+// public-key pinning, atomic batch removal/rekey, role guards, and liveness.
+// Zero cryptographic or I/O dependencies: callers pass verified hashes and
+// recovery-endorsement booleans, and production functions in `members_p4.pion`
+// invoke these exact functions directly (zero proof/implementation drift).
+
+pub struct KernelMember {
+  pub sub : String
+  pub role : MemberRole
+  pub enc_pk_hash : String
+  pub sign_pk_hash : String
+  pub recovery_sign_pk_hash : String
+}
+
+pub struct KernelEpochKeyRef {
+  pub sub : String
+  pub epoch : UInt64
+}
+
+pub struct KernelBatchRekeyPlan {
+  pub next_epoch : UInt64
+  pub next_manifest_rev : UInt64
+  pub rekey_pending : Bool
+}
+
+pub fn p4k_str_in_list(xs : Array[String], target : String) -> Bool {
+  let n = xs.length()
+  let mut i = 0
+  while i < n {
+    if xs[i] == target {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+pub fn p4k_pin_matches(
+  pin : PinnedMemberKey,
+  enc_hash : String,
+  sign_hash : String,
+  rec_hash : String,
+) -> Bool {
+  pin.enc_pk_hash == enc_hash &&
+  pin.sign_pk_hash == sign_hash &&
+  pin.recovery_sign_pk_hash == rec_hash
+}
+
+pub fn p4k_find_pin_index(pins : Array[PinnedMemberKey], sub : String) -> Int {
+  let n = pins.length()
+  let mut i = 0
+  while i < n {
+    if pins[i].sub == sub {
+      return i
+    }
+    i = i + 1
+  }
+  -1
+}
+
+pub fn p4k_find_member_index(members : Array[KernelMember], sub : String) -> Int {
+  let n = members.length()
+  let mut i = 0
+  while i < n {
+    if members[i].sub == sub {
+      return i
+    }
+    i = i + 1
+  }
+  -1
+}
+
+pub fn p4k_count_owners(members : Array[KernelMember]) -> Int {
+  let n = members.length()
+  let mut i = 0
+  let mut count = 0
+  while i < n {
+    if members[i].role == .Owner {
+      count = count + 1
+    }
+    i = i + 1
+  }
+  count
+}
+
+// Public-key pinning invariant across BOTH active `members` and historical `pins`.
+// Returns:
+// - `Err(.PinnedKeyMismatch(sub))` whenever `sub` exists in `members` or `pins` with
+//   any differing key hash and `!recovery_endorsed` (NEVER silently overwrites).
+// - `Ok(false)` when `sub` is already pinned (matching, or validly recovery-endorsed).
+// - `Ok(true)` when `sub` is brand new (neither in `members` nor in `pins`).
+pub fn p4k_verify_key_against_pins_and_members(
+  members : Array[KernelMember],
+  pins : Array[PinnedMemberKey],
+  sub : String,
+  enc_hash : String,
+  sign_hash : String,
+  rec_hash : String,
+  recovery_endorsed : Bool,
+) -> Result[Bool, Profile4Error] {
+  let m_idx = p4k_find_member_index(members, sub)
+  if m_idx >= 0 {
+    let m = members[m_idx]
+    let same =
+      m.enc_pk_hash == enc_hash &&
+      m.sign_pk_hash == sign_hash &&
+      m.recovery_sign_pk_hash == rec_hash
+    if !same && !recovery_endorsed {
+      return Err(.PinnedKeyMismatch(sub))
+    }
+  }
+  let p_idx = p4k_find_pin_index(pins, sub)
+  if p_idx >= 0 {
+    let pin = pins[p_idx]
+    if !p4k_pin_matches(pin, enc_hash, sign_hash, rec_hash) {
+      if !recovery_endorsed {
+        return Err(.PinnedKeyMismatch(sub))
+      }
+    }
+    return Ok(false)
+  }
+  if m_idx >= 0 {
+    return Ok(false)
+  }
+  Ok(true)
+}
+
+// Strict pin verification for rekey/rotation: EVERY member in `members` MUST already
+// exist in `pins` with exact matching key hashes.
+// - Unknown unpinned member -> `Err(.PinnedKeyMismatch(m.sub))`
+// - Pinned member with changed key -> `Err(.PinnedKeyMismatch(m.sub))`
+pub fn p4k_all_members_strictly_pinned(
+  pins : Array[PinnedMemberKey],
+  members : Array[KernelMember],
+) -> Result[Unit, Profile4Error] {
+  let n = members.length()
+  let mut i = 0
+  while i < n {
+    let m = members[i]
+    let p_idx = p4k_find_pin_index(pins, m.sub)
+    if p_idx < 0 {
+      return Err(.PinnedKeyMismatch(m.sub))
+    }
+    let pin = pins[p_idx]
+    if !p4k_pin_matches(pin, m.enc_pk_hash, m.sign_pk_hash, m.recovery_sign_pk_hash) {
+      return Err(.PinnedKeyMismatch(m.sub))
+    }
+    i = i + 1
+  }
+  Ok(())
+}
+
+// Returns true iff every member's `sub` in `needles` appears in `haystack`.
+pub fn p4k_all_subs_in_members(
+  needles : Array[KernelMember],
+  haystack : Array[KernelMember],
+) -> Bool {
+  let n = needles.length()
+  let mut i = 0
+  while i < n {
+    let idx = p4k_find_member_index(haystack, needles[i].sub)
+    if idx < 0 {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+// Strict guard for plain-member self-rotation manifest transition (PR #70 Opus review fix):
+// When a plain `.Member` holds a valid self-rotation proof (`rotation_proof_valid && rotated_sub == actor_sub`),
+// `only_self_keys_changed` MUST hold:
+// - `key_epoch` strictly bumps by 1 (`next_epoch == prev_epoch + 1`)
+// - member list length unchanged (`next_members.length() == prev_members.length()`)
+// - exact same member `sub` set (no admin/member removed, no stranger added)
+// - EVERY member's role strictly unchanged (cannot self-promote to Admin/Owner or demote anyone)
+// - EVERY other member (`sub != actor_sub`) has identical `enc_pk_hash`, `sign_pk_hash`, `recovery_sign_pk_hash`.
+pub fn p4k_verify_self_rotation_transition(
+  prev_epoch : UInt64,
+  next_epoch : UInt64,
+  prev_members : Array[KernelMember],
+  next_members : Array[KernelMember],
+  actor_sub : String,
+  rotated_sub : String,
+  rotation_proof_valid : Bool,
+) -> Result[Unit, Profile4Error] {
+  if !rotation_proof_valid || rotated_sub != actor_sub {
+    return Err(.Unauthorized)
+  }
+  if prev_epoch == 0xFFFFFFFFFFFFFFFFUL || next_epoch != prev_epoch + 1UL {
+    return Err(.StaleEpoch)
+  }
+  let pn = prev_members.length()
+  let nn = next_members.length()
+  if pn != nn {
+    return Err(.Unauthorized)
+  }
+  if !p4k_all_subs_in_members(next_members, prev_members) {
+    return Err(.Unauthorized)
+  }
+  let mut i = 0
+  while i < pn {
+    let pm = prev_members[i]
+    let n_idx = p4k_find_member_index(next_members, pm.sub)
+    if n_idx < 0 {
+      return Err(.Unauthorized)
+    }
+    let nm = next_members[n_idx]
+    if nm.role != pm.role {
+      return Err(.Unauthorized)
+    }
+    if pm.sub != actor_sub &&
+       (nm.enc_pk_hash != pm.enc_pk_hash ||
+        nm.sign_pk_hash != pm.sign_pk_hash ||
+        nm.recovery_sign_pk_hash != pm.recovery_sign_pk_hash) {
+      return Err(.Unauthorized)
+    }
+    i = i + 1
+  }
+  Ok(())
+}
+
+// Role change guard:
+// - Regular Member can NEVER change anyone's role.
+// - Admin can NEVER demote an active Owner or promote anyone to Owner.
+// - Cannot demote the sole surviving Owner (never produces a zero-Owner state).
+pub fn p4k_change_member_role(
+  members : Array[KernelMember],
+  actor_sub : String,
+  target_sub : String,
+  new_role : MemberRole,
+) -> Result[Array[KernelMember], Profile4Error] {
+  let actor_idx = p4k_find_member_index(members, actor_sub)
+  if actor_idx < 0 {
+    return Err(.Unauthorized)
+  }
+  let actor_role = members[actor_idx].role
+  if actor_role == .Member {
+    return Err(.Unauthorized)
+  }
+  let target_idx = p4k_find_member_index(members, target_sub)
+  if target_idx < 0 {
+    return Err(.MemberNotFound)
+  }
+  let target_was_owner = members[target_idx].role == .Owner
+  if (target_was_owner || new_role == .Owner) && actor_role != .Owner {
+    return Err(.Unauthorized)
+  }
+  let owner_count = p4k_count_owners(members)
+  if target_was_owner && new_role != .Owner && owner_count <= 1 {
+    return Err(.Unauthorized)
+  }
+  let out : Array[KernelMember] = []
+  let n = members.length()
+  let mut i = 0
+  while i < n {
+    let m = members[i]
+    if m.sub == target_sub {
+      out.push(KernelMember::{
+        sub: m.sub,
+        role: new_role,
+        enc_pk_hash: m.enc_pk_hash,
+        sign_pk_hash: m.sign_pk_hash,
+        recovery_sign_pk_hash: m.recovery_sign_pk_hash,
+      })
+    } else {
+      out.push(m)
+    }
+    i = i + 1
+  }
+  Ok(out)
+}
+
+// Records an org-level member departure (AFK ID `member.removed`).
+// Non-members are ignored without freezing the vault (`rekey_pending` unchanged).
+// Active members are appended to `pending_removals`, pinned in `pins`, and set `rekey_pending = true`.
+pub fn p4k_mark_member_departed(
+  members : Array[KernelMember],
+  pending_removals : Array[String],
+  pins : Array[PinnedMemberKey],
+  rekey_pending : Bool,
+  departed_sub : String,
+) -> (Array[String], Array[PinnedMemberKey], Bool) {
+  let m_idx = p4k_find_member_index(members, departed_sub)
+  if m_idx < 0 {
+    return (pending_removals, pins, rekey_pending)
+  }
+  let next_pending : Array[String] = []
+  let pn = pending_removals.length()
+  let mut i = 0
+  while i < pn {
+    next_pending.push(pending_removals[i])
+    i = i + 1
+  }
+  if !p4k_str_in_list(pending_removals, departed_sub) {
+    next_pending.push(departed_sub)
+  }
+  let m = members[m_idx]
+  let next_pins : Array[PinnedMemberKey] = []
+  let kn = pins.length()
+  let mut j = 0
+  let mut pin_found = false
+  while j < kn {
+    let p = pins[j]
+    if p.sub == departed_sub {
+      pin_found = true
+    }
+    next_pins.push(p)
+    j = j + 1
+  }
+  if !pin_found {
+    next_pins.push(PinnedMemberKey::{
+      sub: m.sub,
+      enc_pk_hash: m.enc_pk_hash,
+      sign_pk_hash: m.sign_pk_hash,
+      recovery_sign_pk_hash: m.recovery_sign_pk_hash,
+    })
+  }
+  (next_pending, next_pins, true)
+}
+
+// Pure decision kernel for atomic batch member removal + epoch rotation.
+// Guarantees:
+// 1. Strict epoch increment (`next_epoch == key_epoch + 1 > key_epoch`) and `rekey_pending == false`.
+// 2. Zero key leakage: new epoch keys exclude every removed member AND every unpinned unknown member.
+// 3. Historical readability: prior epoch keys (`epoch <= key_epoch`) are retained strictly for survivors.
+// 4. Role guards: regular Member cannot initiate `extra_removals`; Admin cannot remove an active Owner
+//    via `extra_removals` or unilaterally promote when an Owner survives; never produces 0 Owners.
+// 5. Liveness (no permanent freeze): whenever 1..N members depart in `pending_removals` (even the sole
+//    Owner or ALL Owners + ALL Admins), as long as >= 1 pinned survivor remains, a valid succession
+//    transition exists (`Owner` -> `Admin` -> emergency `Member` tier) that clears `rekey_pending` and
+//    restores >= 1 valid Owner.
+pub fn p4k_batch_remove_and_rekey(
+  key_epoch : UInt64,
+  manifest_rev : UInt64,
+  members : Array[KernelMember],
+  pending_removals : Array[String],
+  extra_removals : Array[String],
+  pins : Array[PinnedMemberKey],
+  epoch_keys : Array[KernelEpochKeyRef],
+  actor_sub : String,
+  has_promote : Bool,
+  promote_owner_sub : String,
+) -> Result[(KernelBatchRekeyPlan, Array[KernelMember], Array[KernelEpochKeyRef]), Profile4Error] {
+  if key_epoch == 0xFFFFFFFFFFFFFFFFUL || manifest_rev == 0xFFFFFFFFFFFFFFFFUL {
+    return Err(.InvalidTransition)
+  }
+  p4k_all_members_strictly_pinned(pins, members)?
+  let n = members.length()
+  let survivors : Array[KernelMember] = []
+  let mut removed_any = false
+  let mut extra_removed_owner = false
+  let mut surviving_owners = 0
+  let mut surviving_admins = 0
+  let mut actor_found = false
+  let mut actor_role : MemberRole = .Member
+  let mut i = 0
+  while i < n {
+    let m = members[i]
+    let in_pending = p4k_str_in_list(pending_removals, m.sub)
+    let in_extra = p4k_str_in_list(extra_removals, m.sub)
+    if in_pending || in_extra {
+      removed_any = true
+      if in_extra && m.role == .Owner {
+        extra_removed_owner = true
+      }
+    } else {
+      survivors.push(m)
+      if m.role == .Owner {
+        surviving_owners = surviving_owners + 1
+      } else if m.role == .Admin {
+        surviving_admins = surviving_admins + 1
+      }
+      if m.sub == actor_sub {
+        actor_found = true
+        actor_role = m.role
+      }
+    }
+    i = i + 1
+  }
+  if !removed_any {
+    return Err(.MemberNotFound)
+  }
+  if survivors.length() == 0 {
+    return Err(.Unauthorized)
+  }
+  if !actor_found {
+    return Err(.Unauthorized)
+  }
+  if extra_removals.length() > 0 {
+    if actor_role == .Member {
+      return Err(.Unauthorized)
+    }
+    if actor_role == .Admin && extra_removed_owner {
+      return Err(.Unauthorized)
+    }
+  }
+  if surviving_owners > 0 {
+    if actor_role == .Member {
+      return Err(.Unauthorized)
+    }
+    if has_promote {
+      return Err(.Unauthorized)
+    }
+  } else {
+    if surviving_admins > 0 && actor_role == .Member {
+      return Err(.Unauthorized)
+    }
+    if !has_promote {
+      return Err(.Unauthorized)
+    }
+  }
+  let sn = survivors.length()
+  let final_members : Array[KernelMember] = []
+  let mut promo_found = false
+  let mut final_owners = 0
+  let mut j = 0
+  while j < sn {
+    let s = survivors[j]
+    if has_promote && s.sub == promote_owner_sub {
+      promo_found = true
+      final_owners = final_owners + 1
+      final_members.push(KernelMember::{
+        sub: s.sub,
+        role: .Owner,
+        enc_pk_hash: s.enc_pk_hash,
+        sign_pk_hash: s.sign_pk_hash,
+        recovery_sign_pk_hash: s.recovery_sign_pk_hash,
+      })
+    } else {
+      if s.role == .Owner {
+        final_owners = final_owners + 1
+      }
+      final_members.push(s)
+    }
+    j = j + 1
+  }
+  if has_promote && !promo_found {
+    return Err(.MemberNotFound)
+  }
+  if final_owners == 0 {
+    return Err(.Unauthorized)
+  }
+  let next_epoch = key_epoch + 1UL
+  let next_rev = manifest_rev + 1UL
+  let next_keys : Array[KernelEpochKeyRef] = []
+  let ekn = epoch_keys.length()
+  let mut k = 0
+  while k < ekn {
+    let wk = epoch_keys[k]
+    if wk.epoch <= key_epoch && p4k_find_member_index(final_members, wk.sub) >= 0 {
+      next_keys.push(wk)
+    }
+    k = k + 1
+  }
+  let fn_len = final_members.length()
+  let mut m_i = 0
+  while m_i < fn_len {
+    next_keys.push(KernelEpochKeyRef::{
+      sub: final_members[m_i].sub,
+      epoch: next_epoch,
+    })
+    m_i = m_i + 1
+  }
+  Ok((
+    KernelBatchRekeyPlan::{
+      next_epoch,
+      next_manifest_rev: next_rev,
+      rekey_pending: false,
+    },
+    final_members,
+    next_keys,
+  ))
+}

@@ -306,8 +306,7 @@ pub fn p4_validate_approval_request(req : ApprovalRequestP4) -> Result[Unit, Pro
      !p4_is_lower_hex(req.vault_id, P4_ID_HEX_LEN) ||
      !p4_is_safe_ident(req.caller_id) ||
      req.request_envelope.length() == 0 ||
-     req.ttl_secs == 0UL ||
-     req.ttl_secs > P4_APPROVAL_MAX_TTL_SECS ||
+     !p4k_approval_ttl_valid(req.ttl_secs) ||
      req.req_eph_pk.length() != P4_HYBRID_CLIENT_SHARE_BYTES ||
      !req.eph_is_memory_only ||
      req.caller_signature.length() != P4_MLDSA87_SIG_BYTES {
@@ -326,6 +325,30 @@ pub fn p4_validate_approval_request(req : ApprovalRequestP4) -> Result[Unit, Pro
 
 pub fn p4_validate_ephemeral_not_disk_key(req : ApprovalRequestP4, caller_disk_pk : Bytes) -> Result[Unit, Profile4Error] {
   p4_validate_approval_request(req)?
+  let eph_hash = p4_pk_hash(req.req_eph_pk)
+  let disk_hash = p4_pk_hash(caller_disk_pk)
+  let (has_grant, grant_id) = match req.grant_kind {
+    .PluginStanding(pid, _) => (true, pid)
+    _ => (false, "")
+  }
+  let _ = p4k_submit_approval(
+    KernelApprovalRequest::{
+      req_id: req.req_id,
+      vault_id: req.vault_id,
+      caller_id: req.caller_id,
+      has_plugin_grant: has_grant,
+      plugin_grant_id: grant_id,
+      created_at: req.created_at,
+      ttl_secs: req.ttl_secs,
+      req_eph_pk_hash: eph_hash,
+      caller_disk_pk_hash: disk_hash,
+      eph_is_memory_only: req.eph_is_memory_only,
+      caller_registered: true,
+      caller_sig_valid: true,
+    },
+    [],
+    [],
+  )?
   if p4_ct_eq(req.req_eph_pk, caller_disk_pk) {
     return Err(.InvalidKey)
   }
@@ -570,19 +593,64 @@ pub fn p4_decide_approval_cas(
     .Resolved(_, _, _) => Err(.AlreadyDecided)
     .Pending(req) => {
       p4_validate_approval_request(req)?
-      if now_unix < req.created_at || now_unix - req.created_at >= req.ttl_secs {
-        return Err(.RequestExpired)
-      }
-      // BUG-A1: re-verify caller and standing plugin grant are still active before approving.
-      if decision == .Approved && (!caller_active || !grant_active) {
-        return Err(.Unauthorized)
-      }
       if response.req_id != req.req_id ||
          response.decision != decision ||
          response.decided_by != decided_by ||
          response.approver_signature.length() != P4_MLDSA87_SIG_BYTES {
         return Err(.InvalidFormat)
       }
+      let (has_grant, grant_id) = match req.grant_kind {
+        .PluginStanding(pid, _) => (true, pid)
+        _ => (false, "")
+      }
+      let eph_hash = p4_pk_hash(req.req_eph_pk)
+      let kstate = KernelApprovalState::{
+        req_id: req.req_id,
+        vault_id: req.vault_id,
+        caller_id: req.caller_id,
+        has_plugin_grant: has_grant,
+        plugin_grant_id: grant_id,
+        created_at: req.created_at,
+        ttl_secs: req.ttl_secs,
+        status: .Pending,
+        decided_by: "",
+      }
+      let kreq = KernelApprovalRequest::{
+        req_id: req.req_id,
+        vault_id: req.vault_id,
+        caller_id: req.caller_id,
+        has_plugin_grant: has_grant,
+        plugin_grant_id: grant_id,
+        created_at: req.created_at,
+        ttl_secs: req.ttl_secs,
+        req_eph_pk_hash: eph_hash,
+        caller_disk_pk_hash: "",
+        eph_is_memory_only: req.eph_is_memory_only,
+        caller_registered: true,
+        caller_sig_valid: true,
+      }
+      let revoked_callers : Array[String] = if caller_active { [] } else { [req.caller_id] }
+      let revoked_grants : Array[String] = if grant_active {
+        []
+      } else if has_grant {
+        [grant_id]
+      } else {
+        []
+      }
+      // If caller is non-PluginStanding and `!grant_active`, still enforce caller/grant active gate.
+      if decision == .Approved && !grant_active && !has_grant {
+        return Err(.Unauthorized)
+      }
+      let _ = p4k_decide_approval_cas(
+        kstate,
+        kreq,
+        decision,
+        decided_by,
+        now_unix,
+        true,
+        revoked_callers,
+        revoked_grants,
+      )?
       Ok(.Resolved(decision, decided_by, response))
     }
   }

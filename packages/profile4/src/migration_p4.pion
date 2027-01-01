@@ -34,34 +34,54 @@ pub struct MigratedRecordState {
   pub is_tombstone : Bool
 }
 
+fn str_to_int_bytes(text : String) -> Array[Int] {
+  let raw = text.to_bytes()
+  let out : Array[Int] = []
+  for i in 0 ..< raw.length() {
+    out.push(raw[i].to_int())
+  }
+  out
+}
+
+fn int_frame_to_bytes(frame : Array[Int]) -> Bytes {
+  let out = Bytes::new(frame.length() * 8)
+  for i in 0 ..< frame.length() {
+    let encoded = write_u64_be(frame[i] as UInt64)
+    encoded.blit_to(out, 0, i * 8, 8)
+  }
+  out
+}
+
+// 3-class (Personal / Workspace / Shared) deterministic item ID derived through
+// the Lean-verified injective `p4k_encode_tagged_id_preimage` framing.
+pub fn p4_deterministic_typed_item_id(
+  kind : LegacyVaultKindP4,
+  ws : String,
+  vault : String,
+  item : String,
+) -> String {
+  let frame = p4k_encode_tagged_id_preimage(
+    kind,
+    str_to_int_bytes(ws),
+    str_to_int_bytes(vault),
+    str_to_int_bytes(item),
+  )
+  let input = p4_concat_bytes([ITEM_ID_DOMAIN.to_bytes(), int_frame_to_bytes(frame)])
+  crypto::sha256_hex(input).slice(0, P4_ID_HEX_LEN)
+}
+
 // Concurrent dual-device migration merge rule:
 // identical deterministic_item_id collapses duplicates; a tombstone at equal or higher
 // version dominates live data so deleted items can never resurrect.
+// Delegates directly to the Lean-verified `p4k_merge_migrated_record` kernel.
 pub fn p4_merge_migrated_record(
   existing : Option[MigratedRecordState],
   incoming : MigratedRecordState,
 ) -> Result[MigratedRecordState, Profile4Error] {
-  if !p4_is_lower_hex(incoming.item_id, P4_ID_HEX_LEN) || incoming.ver == 0UL {
-    return Err(.InvalidFormat)
-  }
+  let id_ok = p4_is_lower_hex(incoming.item_id, P4_ID_HEX_LEN)
   match existing {
-    None => Ok(incoming)
-    Some(cur) => {
-      if cur.item_id != incoming.item_id {
-        return Err(.InvalidFormat)
-      }
-      if cur.is_tombstone && cur.ver >= incoming.ver {
-        return Ok(cur)
-      }
-      if incoming.is_tombstone && incoming.ver >= cur.ver {
-        return Ok(incoming)
-      }
-      if incoming.ver > cur.ver {
-        Ok(incoming)
-      } else {
-        Ok(cur)
-      }
-    }
+    None => p4k_merge_migrated_record(false, incoming, incoming, id_ok)
+    Some(cur) => p4k_merge_migrated_record(true, cur, incoming, id_ok)
   }
 }
 

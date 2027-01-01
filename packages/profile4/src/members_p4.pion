@@ -47,6 +47,28 @@ pub fn pin_member(pins : Array[PinnedMemberKey], member : VaultMember) -> Array[
   out
 }
 
+fn to_kernel_members(members : Array[VaultMember]) -> Array[KernelMember] {
+  let out : Array[KernelMember] = []
+  for m in members {
+    out.push(KernelMember::{
+      sub: m.sub,
+      role: m.role,
+      enc_pk_hash: m.pinned_enc_hash,
+      sign_pk_hash: m.pinned_sign_hash,
+      recovery_sign_pk_hash: m.pinned_recovery_hash,
+    })
+  }
+  out
+}
+
+fn to_kernel_epoch_keys(keys : Array[WrappedEpochKey]) -> Array[KernelEpochKeyRef] {
+  let out : Array[KernelEpochKeyRef] = []
+  for wk in keys {
+    out.push(KernelEpochKeyRef::{ sub: wk.sub, epoch: wk.epoch })
+  }
+  out
+}
+
 pub fn p4_verify_member_pin(
   pins : Array[PinnedMemberKey],
   sub : String,
@@ -62,17 +84,7 @@ pub fn p4_verify_member_pin(
   }
   let enc_hash = p4_pk_hash(user_enc_pk)
   let sign_hash = p4_pk_hash(user_sign_pk)
-  for pin in pins {
-    if pin.sub == sub {
-      if pin.enc_pk_hash != enc_hash ||
-         pin.sign_pk_hash != sign_hash ||
-         pin.recovery_sign_pk_hash != recovery_sign_pk_hash {
-        return Err(.PinnedKeyMismatch(sub))
-      }
-      return Ok(false)
-    }
-  }
-  Ok(true)
+  p4k_verify_key_against_pins_and_members([], pins, sub, enc_hash, sign_hash, recovery_sign_pk_hash, false)
 }
 
 // Rejects BOTH mismatched pins AND unpinned members (P1-A: never wrap a new epoch
@@ -82,12 +94,18 @@ fn verify_all_members_pinned(
   members : Array[VaultMember],
 ) -> Result[Unit, Profile4Error] {
   for m in members {
-    let is_new = p4_verify_member_pin(pins, m.sub, m.user_enc_pk, m.user_sign_pk, m.pinned_recovery_hash)?
-    if is_new {
+    if !p4_is_safe_ident(m.sub) ||
+       m.user_enc_pk.length() != P4_HYBRID_CLIENT_SHARE_BYTES ||
+       m.user_sign_pk.length() != P4_MLDSA87_PK_BYTES ||
+       !p4_is_lower_hex(m.pinned_recovery_hash, P4_HASH_HEX_LEN) {
+      return Err(.InvalidFormat)
+    }
+    if p4_pk_hash(m.user_enc_pk) != m.pinned_enc_hash ||
+       p4_pk_hash(m.user_sign_pk) != m.pinned_sign_hash {
       return Err(.PinnedKeyMismatch(m.sub))
     }
   }
-  Ok(())
+  p4k_all_members_strictly_pinned(pins, to_kernel_members(members))
 }
 
 fn require_admin_actor(manifest : VaultManifest, actor_sub : String) -> Result[MemberRole, Profile4Error] {
@@ -199,9 +217,18 @@ pub fn p4_verify_manifest_transition(
     ) {
       return Err(.InvalidSignature)
     }
-    // Plain member may only rotate their own keys.
-    if author.role == .Member && author.sub != proof.target_sub {
-      return Err(.Unauthorized)
+    // Plain member may only rotate their own keys, and ONLY their own keys may change
+    // (PR #70 Opus review fix: blocks removing admin, self-promotion, or adding strangers).
+    if author.role == .Member {
+      p4k_verify_self_rotation_transition(
+        prev_manifest.key_epoch,
+        next_manifest.key_epoch,
+        to_kernel_members(prev_manifest.members),
+        to_kernel_members(next_manifest.members),
+        author.sub,
+        proof.target_sub,
+        true,
+      )?
     }
     rotated_sub = Some(proof.target_sub)
   }
@@ -286,33 +313,15 @@ pub fn p4_change_member_role(
   new_role : MemberRole,
 ) -> Result[(VaultManifest, VaultHeadP4), Profile4Error] {
   require_synced_manifest_head(manifest, head)?
-  let actor_role = require_admin_actor(manifest, actor_sub)?
-  let mut found = false
-  let mut target_was_owner = false
-  let mut owner_count = 0
+  let updated_kernel = p4k_change_member_role(
+    to_kernel_members(manifest.members),
+    actor_sub,
+    target_sub,
+    new_role,
+  )?
   let next_members : Array[VaultMember] = []
-  for m in manifest.members {
-    if m.role == .Owner {
-      owner_count = owner_count + 1
-    }
-    if m.sub == target_sub {
-      found = true
-      if m.role == .Owner {
-        target_was_owner = true
-      }
-      next_members.push(VaultMember::{ ..m, role: new_role })
-    } else {
-      next_members.push(m)
-    }
-  }
-  if !found {
-    return Err(.MemberNotFound)
-  }
-  if (target_was_owner || new_role == .Owner) && actor_role != .Owner {
-    return Err(.Unauthorized)
-  }
-  if target_was_owner && new_role != .Owner && owner_count <= 1 {
-    return Err(.Unauthorized)
+  for i in 0 ..< manifest.members.length() {
+    next_members.push(VaultMember::{ ..manifest.members[i], role: updated_kernel[i].role })
   }
   let next_manifest = VaultManifest::{
     ..manifest,
@@ -447,81 +456,45 @@ pub fn p4_remove_member_and_rekey(
       }
     }
   }
-  let actor = match find_vault_member(manifest, actor_sub) {
-    Some(m) if !sub_in_list(target_subs, m.sub) => m
-    _ => return Err(.Unauthorized),
-  }
-  let mut owner_removed = false
   let mut prev_surviving_owners = 0
-  let mut prev_surviving_admins = 0
   for m in manifest.members {
-    if sub_in_list(target_subs, m.sub) {
-      if m.role == .Owner {
-        owner_removed = true
-      }
-    } else {
-      if m.role == .Owner {
-        prev_surviving_owners = prev_surviving_owners + 1
-      } else if m.role == .Admin {
-        prev_surviving_admins = prev_surviving_admins + 1
-      }
+    if !p4k_str_in_list(target_subs, m.sub) && m.role == .Owner {
+      prev_surviving_owners = prev_surviving_owners + 1
     }
   }
-  // BUG-M2: promote_owner_sub is permitted ONLY during genuine zero-owner succession
-  // (all prior owners removed so prev_surviving_owners == 0).
-  if promote_owner_sub.is_some() && prev_surviving_owners > 0 {
-    return Err(.Unauthorized)
+  let (has_promote, promo_sub) = match promote_owner_sub {
+    Some(p) => (true, p)
+    None => (false, "")
   }
-  let mut succession = false
-  if actor.role == .Owner {
-    // Owners may remove members directly; promote_owner_sub already restricted above.
-  } else if actor.role == .Admin {
-    if prev_surviving_owners == 0 {
-      if promote_owner_sub.is_none() {
-        return Err(.Unauthorized)
-      }
-      succession = true
-    } else if owner_removed {
-      return Err(.Unauthorized)
-    }
-  } else {
-    // Plain member emergency succession: ONLY allowed when NO owner AND NO admin survive.
-    if !(owner_removed && prev_surviving_owners == 0 && prev_surviving_admins == 0 && promote_owner_sub.is_some()) {
-      return Err(.Unauthorized)
-    }
-    succession = true
-  }
-  let mut surviving_owners = 0
+  let pending_rem : Array[String] = if prev_surviving_owners == 0 { target_subs } else { [] }
+  let extra_rem : Array[String] = if prev_surviving_owners == 0 { [] } else { target_subs }
+  let (plan, final_km, _) = p4k_batch_remove_and_rekey(
+    manifest.key_epoch,
+    manifest.manifest_rev,
+    to_kernel_members(manifest.members),
+    pending_rem,
+    extra_rem,
+    pins,
+    to_kernel_epoch_keys(manifest.epoch_keys),
+    actor_sub,
+    has_promote,
+    promo_sub,
+  )?
+  let succession = prev_surviving_owners == 0
   let survivors : Array[VaultMember] = []
-  for m in manifest.members {
-    if !sub_in_list(target_subs, m.sub) {
-      let role : MemberRole = match promote_owner_sub {
-        Some(p) if p == m.sub => .Owner
-        _ => m.role
-      }
-      if role == .Owner {
-        surviving_owners = surviving_owners + 1
-      }
-      survivors.push(VaultMember::{ ..m, role })
+  for km in final_km {
+    if find_vault_member(manifest, km.sub) is Some(m) {
+      survivors.push(VaultMember::{ ..m, role: km.role })
     }
   }
-  if surviving_owners == 0 || survivors.length() == 0 {
-    return Err(.Unauthorized)
-  }
-  let next_epoch = manifest.key_epoch + 1UL
+  let next_epoch = plan.next_epoch
   let fresh_keys = wrap_epoch_key_for_members(
     head.vault_id, next_epoch, new_epoch_key, survivors, mlkem_rands, x25519_secrets, nonces,
   )?
   // Retain prior epoch keys strictly for surviving members.
   let next_keys : Array[WrappedEpochKey] = []
   for wk in manifest.epoch_keys {
-    let mut is_survivor = false
-    for s in survivors {
-      if s.sub == wk.sub {
-        is_survivor = true
-      }
-    }
-    if is_survivor {
+    if wk.epoch <= manifest.key_epoch && p4k_find_member_index(final_km, wk.sub) >= 0 {
       next_keys.push(wk)
     }
   }
@@ -530,7 +503,7 @@ pub fn p4_remove_member_and_rekey(
   }
   let next_manifest = VaultManifest::{
     ..manifest,
-    manifest_rev: manifest.manifest_rev + 1UL,
+    manifest_rev: plan.next_manifest_rev,
     key_epoch: next_epoch,
     members: survivors,
     epoch_keys: next_keys,
