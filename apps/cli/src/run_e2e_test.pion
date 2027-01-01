@@ -1,0 +1,442 @@
+import "cbor"
+import "droppass_core" as core
+import "droppass_local_ipc" as ipc
+import "fs"
+import "ioerr"
+import "os"
+import "proc"
+import "rand"
+
+struct MockVaultState {
+  metadata_calls : Array[String]
+  blob_calls : Array[String]
+  mut deny_all : Bool
+  mut missing_field : Bool
+  mut return_binary : Bool
+}
+
+fn mock_bytes(s : String) -> Bytes { s.to_bytes() }
+
+fn serve_mock_peer(
+  world : World, fd : Int, stop : Int, state : Mutex[MockVaultState],
+  items : Map[String, core::SecretEntry], blobs : Map[String, Map[String, Bytes]],
+) -> Unit {
+  let challenge = match rand::random_bytes(world, core::LOCAL_CHALLENGE_BYTES) {
+    Ok(bytes) => bytes
+    Err(_) => return
+  }
+  let (kind, values) = match ipc::receive_message(world, fd, stop=stop) {
+    Ok(pair) => pair
+    Err(_) => return
+  }
+  if kind != "handshake" || values.length() != 1 { return }
+  guard values[0] is .Bytes(public_key) else { return }
+  if ipc::send_message(world, fd, "handshake_ack", [.Bytes(challenge)], stop=stop) is Err(_) { return }
+  let (req_kind, req_values) = match ipc::receive_message(world, fd, stop=stop) {
+    Ok(pair) => pair
+    Err(_) => return
+  }
+  if req_kind != "request" || req_values.length() != 2 { return }
+  guard req_values[0] is .Bytes(req_bytes) && req_values[1] is .Bytes(signature) else { return }
+  let request = match core::verify_local_request(challenge, req_bytes, signature, public_key) {
+    Ok(r) => r
+    Err(_) => return
+  }
+  let (_, result_kind) = core::local_message_names(request.operation)
+  match request.operation {
+    .Metadata(target, _) => {
+      let mut denied = false
+      state.with_lock(fn(s) {
+        s.metadata_calls.push(target)
+        denied = s.deny_all
+      })
+      if denied {
+        let _ = ipc::send_message(world, fd, result_kind, [.Text("error"), .Text("Authorization denied")], stop=stop)
+        return
+      }
+      match items.get(target) {
+        Some(entry) => {
+          let _ = ipc::send_message(world, fd, result_kind, [.Text("ok"), core::entry_value(entry, include_extensions=false)], stop=stop)
+        }
+        None => {
+          let _ = ipc::send_message(world, fd, result_kind, [.Text("error"), .Text("Item not found")], stop=stop)
+        }
+      }
+    }
+    .Blob(item_id, fields) => {
+      let mut denied = false
+      let mut missing = false
+      let mut binary = false
+      state.with_lock(fn(s) {
+        s.blob_calls.push(item_id + ":" + fields.join(","))
+        denied = s.deny_all
+        missing = s.missing_field
+        binary = s.return_binary
+      })
+      if denied {
+        let _ = ipc::send_message(world, fd, result_kind, [.Text("error"), .Text("Authorization denied")], stop=stop)
+        return
+      }
+      if missing {
+        let _ = ipc::send_message(world, fd, result_kind, [.Text("error"), .Text("Requested field does not exist")], stop=stop)
+        return
+      }
+      if binary {
+        let bad = Bytes::new(4)
+        bad[0] = 65 as Byte; bad[1] = 0 as Byte; bad[2] = 66 as Byte; bad[3] = 67 as Byte
+        let out : Array[cbor::CborValue] = [.Array([.Text(fields[0]), .Bytes(bad)])]
+        let _ = ipc::send_message(world, fd, result_kind, [.Text("ok"), .Array(out)], stop=stop)
+        return
+      }
+      guard blobs.get(item_id) is Some(item_blobs) else {
+        let _ = ipc::send_message(world, fd, result_kind, [.Text("error"), .Text("Item not found")], stop=stop)
+        return
+      }
+      let out : Array[cbor::CborValue] = []
+      for field in fields {
+        match item_blobs.get(field) {
+          Some(value) => out.push(.Array([.Text(field), .Bytes(value)]))
+          None => {
+            let _ = ipc::send_message(world, fd, result_kind, [.Text("error"), .Text("Requested field does not exist")], stop=stop)
+            return
+          }
+        }
+      }
+      let _ = ipc::send_message(world, fd, result_kind, [.Text("ok"), .Array(out)], stop=stop)
+    }
+    _ => {
+      let _ = ipc::send_message(world, fd, result_kind, [.Text("error"), .Text("Unsupported mock operation")], stop=stop)
+    }
+  }
+}
+
+fn make_entry(id : String, name : String, fields : Array[core::Field]) -> core::SecretEntry {
+  core::SecretEntry::{
+    wire_tail: None, id, name, auth_method: None, fields, url: "",
+    tags: [], favorite: false, trashed: false, created_at: 1L, updated_at: 1L,
+  }
+}
+
+fn make_blob_field(key : String, kind : String) -> core::Field {
+  core::Field::{ wire_tail: None, key, label: key, kind, value: .BlobReference("b-" + key), preview: "••••" }
+}
+
+fn make_inline_field(key : String, value : String) -> core::Field {
+  core::Field::{ wire_tail: None, key, label: key, kind: "text", value: .Inline(value), preview: "" }
+}
+
+fn buffer_string(buf : Mutex[Array[Byte]]) -> String {
+  buf.with_lock(fn(acc) {
+    let out = Bytes::new(acc.length())
+    for i in 0 ..< acc.length() { out[i] = acc[i] }
+    out.to_string()
+  })
+}
+
+fn write_env_fixture(world : World, path : String, body : String) -> Unit {
+  guard fs::write_atomic(world, path, body.to_bytes()) is Ok(_) else { panic("write env fixture") }
+}
+
+fn build_mock_fixtures() -> (Map[String, core::SecretEntry], Map[String, Map[String, Bytes]]) {
+  let items : Map[String, core::SecretEntry] = Map::new()
+  items.set("ProdDB", make_entry("item-db", "ProdDB", [
+    make_blob_field("username", "password"),
+    make_blob_field("password", "password"),
+  ]))
+  items.set("Mixed", make_entry("item-mix", "Mixed", [
+    make_inline_field("user", "svc_plain_user"),
+    make_blob_field("pass", "password"),
+  ]))
+  items.set("GitHub 工作账号", make_entry("item-gh", "GitHub 工作账号", [
+    make_blob_field("password", "password"),
+  ]))
+  items.set("Org/App", make_entry("item-org", "Org/App", [
+    make_blob_field("token", "token"),
+  ]))
+
+  let db_blobs : Map[String, Bytes] = Map::new()
+  db_blobs.set("username", mock_bytes("admin_secret_user"))
+  db_blobs.set("password", mock_bytes("SuperSecretPass!99"))
+  let mix_blobs : Map[String, Bytes] = Map::new()
+  mix_blobs.set("pass", mock_bytes("MixedSecret#42"))
+  let gh_blobs : Map[String, Bytes] = Map::new()
+  gh_blobs.set("password", mock_bytes("GhTok_汉字_Secret"))
+  let org_blobs : Map[String, Bytes] = Map::new()
+  org_blobs.set("token", mock_bytes("OrgSlashToken_777"))
+
+  let blobs : Map[String, Map[String, Bytes]] = Map::new()
+  blobs.set("item-db", db_blobs)
+  blobs.set("item-mix", mix_blobs)
+  blobs.set("item-gh", gh_blobs)
+  blobs.set("item-org", org_blobs)
+  (items, blobs)
+}
+
+fn with_mock_vault(world : World, dir : String, run_body : (String, Mutex[MockVaultState]) -> Unit) -> Unit {
+  let path = dir + "/agent.cbor"
+  guard register_identity(world, dir, path, "Test Agent", "E2E run test") is Ok(_) else { panic("register") }
+  guard ipc::listen_local(world, dir) is Ok(listener) else { panic("listen") }
+
+  let state = Mutex::new(MockVaultState::{
+    metadata_calls: [], blob_calls: [], deny_all: false, missing_field: false, return_binary: false,
+  })
+  let sock = dir + "/vault.sock"
+  scope(world, fn(tasks : Scope) -> Unit {
+    spawn(tasks, fn() -> Unit {
+      let (items, blobs) = build_mock_fixtures()
+      while true {
+        match ipc::accept_local(world, listener) {
+          None => break
+          Some(fd) => {
+            serve_mock_peer(world, fd, listener.stop_reader, state, items, blobs)
+            ipc::close_peer(world, fd)
+          }
+        }
+      }
+    })
+    run_body(sock, state)
+    ipc::stop_local(world, listener)
+  })
+  ipc::close_listener(world, listener)
+}
+
+test "run E2E batching masking no-masking exit code denial and zero-IPC" (world : World) {
+  guard fs::create_temp_dir(world, "", "dp-run-*") is Ok(dir) else { panic("temp dir") }
+  let saved_dir = env_get(world, "DROPPASS_DATA_DIR")
+  guard os::env_set(world, "DROPPASS_DATA_DIR", dir) is Ok(_) else { panic("set data dir") }
+
+  let base_env : Array[(String, String)] = [("DROPPASS_DATA_DIR", dir), ("PATH", "/usr/bin:/bin")]
+  with_mock_vault(world, dir, fn(sock : String, state : Mutex[MockVaultState]) -> Unit {
+    // 1. Batched resolution (dp:// + droppass:// + embedded URL + UTF-8/slash decoding),
+    //    stdout/stderr masking across a 64 KiB pipe chunk boundary, and env-file precedence.
+    let env1 = dir + "/one.env"
+    let env2 = dir + "/two.env"
+    write_env_fixture(world, env1,
+      "OVERRIDE_ME=dp://Missing/field\n" +
+      "DB_USER=dp://ProdDB/username\n" +
+      "DB_PASS=droppass://ProdDB/password\n" +
+      "DB_URL=postgres://dp://ProdDB/username:dp://ProdDB/password@db.local/app\n" +
+      "GH_PASS=dp://GitHub%20%E5%B7%A5%E4%BD%9C%E8%B4%A6%E5%8F%B7/password\n" +
+      "ORG_TOK=dp://Org%2FApp/token\n"
+    )
+    write_env_fixture(world, env2, "OVERRIDE_ME=plain_override\n")
+    // Pad stdout with 65530 spaces so DB_PASS starts before and ends after the 65536-byte read chunk boundary.
+    let script = "printf '%65530s' '' ; printf '%s|%s|%s|%s|%s' \"$DB_PASS\" \"$OVERRIDE_ME\" \"$DB_URL\" \"$GH_PASS\" \"$ORG_TOK\" ; printf 'ERR:%s' \"$DB_PASS\" >&2"
+    guard parse_run_args([
+      "droppass", "run", "--env-file", env1, "--env-file", env2, "--socket-path", sock,
+      "--", "/bin/sh", "-c", script,
+    ]) is Ok(flags) else { panic("parse") }
+    let out_buf : Mutex[Array[Byte]] = Mutex::new([])
+    let err_buf : Mutex[Array[Byte]] = Mutex::new([])
+    let code = match execute_run_with_env(world, base_env, flags, false, .Capture(out_buf), .Capture(err_buf), false) {
+      Ok(code) => code
+      Err(error) => panic("masked run failed: " + error.message)
+    }
+    debug_assert(code == 0, "exit 0")
+    let out = buffer_string(out_buf)
+    let err = buffer_string(err_buf)
+    debug_assert(!out.contains("SuperSecretPass!99") && !out.contains("admin_secret_user") &&
+      !out.contains("GhTok_汉字_Secret") && !out.contains("OrgSlashToken_777"), "stdout concealed")
+    debug_assert(out.contains("<concealed by DropPass>|plain_override|postgres://<concealed by DropPass>:<concealed by DropPass>@db.local/app|<concealed by DropPass>|<concealed by DropPass>"), "exact masked stdout")
+    debug_assert(err == "ERR:<concealed by DropPass>", "masked stderr")
+    state.with_lock(fn(s) {
+      debug_assert(s.metadata_calls.length() == 3, "one Metadata call per unique item name")
+      debug_assert(s.blob_calls.length() == 3, "one batched Blob call per unique item")
+      debug_assert(s.blob_calls.contains("item-db:password,username"), "batched ProdDB call recorded")
+      s.metadata_calls.clear()
+      s.blob_calls.clear()
+    })
+
+    // 2. id:<item_id> skips Metadata and merges into 1 Blob call.
+    let env_id = dir + "/id.env"
+    write_env_fixture(world, env_id, "U=dp://id:item-db/username\nP=droppass://id:item-db/password\n")
+    guard parse_run_args(["droppass", "run", "--env-file", env_id, "--socket-path", sock, "--", "/bin/sh", "-c", "printf '%s' \"$P\""]) is Ok(id_flags) else { panic("id parse") }
+    let id_out : Mutex[Array[Byte]] = Mutex::new([])
+    let id_err : Mutex[Array[Byte]] = Mutex::new([])
+    guard execute_run_with_env(world, base_env, id_flags, false, .Capture(id_out), .Capture(id_err), false) is Ok(0) else { panic("id run") }
+    debug_assert(buffer_string(id_out) == "<concealed by DropPass>", "id masked")
+    state.with_lock(fn(s) {
+      debug_assert(s.metadata_calls.is_empty() && s.blob_calls == ["item-db:password,username"], "single Blob call for id:")
+      s.metadata_calls.clear()
+      s.blob_calls.clear()
+    })
+
+    // 3. Inline + Blob mixed item: Inline comes from Metadata, only Blob field fetched; Inline not masked.
+    let env_mix = dir + "/mix.env"
+    write_env_fixture(world, env_mix, "U=dp://Mixed/user\nP=dp://Mixed/pass\n")
+    guard parse_run_args(["droppass", "run", "--env-file", env_mix, "--socket-path", sock, "--", "/bin/sh", "-c", "printf '%s:%s' \"$U\" \"$P\""]) is Ok(mix_flags) else { panic("mix parse") }
+    let mix_out : Mutex[Array[Byte]] = Mutex::new([])
+    let mix_err : Mutex[Array[Byte]] = Mutex::new([])
+    guard execute_run_with_env(world, base_env, mix_flags, false, .Capture(mix_out), .Capture(mix_err), false) is Ok(0) else { panic("mix run") }
+    debug_assert(buffer_string(mix_out) == "svc_plain_user:<concealed by DropPass>", "inline kept, blob masked")
+    state.with_lock(fn(s) {
+      debug_assert(s.metadata_calls == ["Mixed"] && s.blob_calls == ["item-mix:pass"], "inline excluded from Blob")
+      s.metadata_calls.clear()
+      s.blob_calls.clear()
+    })
+
+    // 4. --no-masking outputs plaintext verbatim and forwards non-zero exit code.
+    guard parse_run_args(["droppass", "run", "--env-file", env_mix, "--no-masking", "--socket-path", sock, "--", "/bin/sh", "-c", "printf '%s' \"$P\" ; exit 42"]) is Ok(raw_flags) else { panic("raw parse") }
+    let raw_out : Mutex[Array[Byte]] = Mutex::new([])
+    let raw_err : Mutex[Array[Byte]] = Mutex::new([])
+    guard execute_run_with_env(world, base_env, raw_flags, false, .Capture(raw_out), .Capture(raw_err), false) is Ok(42) else { panic("exit code 42") }
+    debug_assert(buffer_string(raw_out) == "MixedSecret#42", "no-masking plaintext")
+
+    // 5. Child flag passthrough with --.
+    guard parse_run_args(["droppass", "run", "--socket-path", sock, "--", "/bin/sh", "-c", "printf '%s|%s|%s' \"$1\" \"$2\" \"$3\"", "_", "-h", "--json", "--env-file"]) is Ok(arg_flags) else { panic("arg parse") }
+    let arg_out : Mutex[Array[Byte]] = Mutex::new([])
+    let arg_err : Mutex[Array[Byte]] = Mutex::new([])
+    guard execute_run_with_env(world, base_env, arg_flags, false, .Capture(arg_out), .Capture(arg_err), false) is Ok(0) else { panic("arg run") }
+    debug_assert(buffer_string(arg_out) == "-h|--json|--env-file", "child flags preserved verbatim")
+
+    // 6. Zero-IPC fast path: missing socket path never touched when no dp:// refs exist.
+    let env_plain = dir + "/plain.env"
+    write_env_fixture(world, env_plain, "FOO=hello_world\n")
+    guard parse_run_args(["droppass", "run", "--env-file", env_plain, "--socket-path", dir + "/nonexistent.sock", "--", "/bin/sh", "-c", "printf '%s' \"$FOO\""]) is Ok(plain_flags) else { panic("plain parse") }
+    let plain_out : Mutex[Array[Byte]] = Mutex::new([])
+    let plain_err : Mutex[Array[Byte]] = Mutex::new([])
+    guard execute_run_with_env(world, base_env, plain_flags, false, .Capture(plain_out), .Capture(plain_err), false) is Ok(0) else { panic("plain run") }
+    debug_assert(buffer_string(plain_out) == "hello_world", "zero IPC works")
+
+    // 7. Denied approval never executes child and leaks nothing.
+    let sentinel = dir + "/should-not-exist"
+    state.with_lock(fn(s) { s.deny_all = true })
+    guard parse_run_args(["droppass", "run", "--env-file", env_id, "--socket-path", sock, "--", "/bin/sh", "-c", "echo ran > " + sentinel]) is Ok(deny_flags) else { panic("deny parse") }
+    let deny_out : Mutex[Array[Byte]] = Mutex::new([])
+    let deny_err : Mutex[Array[Byte]] = Mutex::new([])
+    guard execute_run_with_env(world, base_env, deny_flags, false, .Capture(deny_out), .Capture(deny_err), false) is Err(deny_e) else { panic("expected denial") }
+    debug_assert(deny_e.exit_code == 1 && !deny_e.message.contains("SuperSecretPass"), "denial code 1 no leak")
+    debug_assert(fs::read_file(world, sentinel) is Err(_), "child never spawned on denial")
+    state.with_lock(fn(s) { s.deny_all = false; s.missing_field = true })
+
+    // 8. Missing field never executes child and exits 2.
+    guard execute_run_with_env(world, base_env, deny_flags, false, .Capture(deny_out), .Capture(deny_err), false) is Err(miss_e) else { panic("expected missing field") }
+    debug_assert(miss_e.exit_code == 2 && fs::read_file(world, sentinel) is Err(_), "missing field exits 2 and skips spawn")
+    state.with_lock(fn(s) { s.missing_field = false; s.return_binary = true })
+
+    // 9. Binary/NUL secret rejected without spawning child or leaking bytes.
+    guard execute_run_with_env(world, base_env, deny_flags, false, .Capture(deny_out), .Capture(deny_err), false) is Err(bin_e) else { panic("expected binary error") }
+    debug_assert(bin_e.exit_code == 4 && !bin_e.message.contains("ABC") && fs::read_file(world, sentinel) is Err(_), "binary rejected safely")
+    state.with_lock(fn(s) { s.return_binary = false; s.metadata_calls.clear(); s.blob_calls.clear() })
+
+    // 10. Mixed name + id: references resolving to the same effective item merge into 1 Blob call.
+    let env_same = dir + "/same.env"
+    write_env_fixture(world, env_same, "U=dp://ProdDB/username\nP=dp://id:item-db/password\n")
+    guard parse_run_args(["droppass", "run", "--env-file", env_same, "--socket-path", sock, "--", "/bin/sh", "-c", "printf '%s:%s' \"$U\" \"$P\""]) is Ok(same_flags) else { panic("same parse") }
+    let same_out : Mutex[Array[Byte]] = Mutex::new([])
+    let same_err : Mutex[Array[Byte]] = Mutex::new([])
+    guard execute_run_with_env(world, base_env, same_flags, false, .Capture(same_out), .Capture(same_err), false) is Ok(0) else { panic("same run") }
+    debug_assert(buffer_string(same_out) == "<concealed by DropPass>:<concealed by DropPass>", "same item masked")
+    state.with_lock(fn(s) {
+      debug_assert(s.metadata_calls == ["ProdDB"] && s.blob_calls == ["item-db:password,username"], "name and id merged into single Blob call")
+      s.metadata_calls.clear()
+      s.blob_calls.clear()
+    })
+
+    // 11. Parent env ref is resolved when not overridden, and overridden cleanly by --env-file.
+    let parent_env : Array[(String, String)] = [
+      ("DROPPASS_DATA_DIR", dir), ("PATH", "/usr/bin:/bin"),
+      ("DP_TEST_PARENT_REF", "dp://id:item-db/password"),
+      ("DP_TEST_PARENT_OVERRIDE", "dp://Missing/never"),
+    ]
+    let env_override = dir + "/override.env"
+    write_env_fixture(world, env_override, "DP_TEST_PARENT_OVERRIDE=safe_value\n")
+    guard parse_run_args(["droppass", "run", "--env-file", env_override, "--socket-path", sock, "--", "/bin/sh", "-c", "printf '%s|%s' \"$DP_TEST_PARENT_OVERRIDE\" \"$DP_TEST_PARENT_REF\""]) is Ok(par_flags) else { panic("par parse") }
+    let par_out : Mutex[Array[Byte]] = Mutex::new([])
+    let par_err : Mutex[Array[Byte]] = Mutex::new([])
+    guard execute_run_with_env(world, parent_env, par_flags, false, .Capture(par_out), .Capture(par_err), false) is Ok(0) else { panic("par run") }
+    debug_assert(buffer_string(par_out) == "safe_value|<concealed by DropPass>", "parent override and ref resolved")
+
+    // 12. Oversized env-file (> ENV_FILE_MAX_BYTES) rejected before spawn.
+    let huge = dir + "/huge.env"
+    let huge_buf = Bytes::new(ENV_FILE_MAX_BYTES + 1)
+    for i in 0 ..< huge_buf.length() { huge_buf[i] = 65 as Byte }
+    guard fs::write_atomic(world, huge, huge_buf) is Ok(_) else { panic("write huge") }
+    guard parse_run_args(["droppass", "run", "--env-file", huge, "--", "/bin/sh", "-c", "echo ran > " + sentinel]) is Ok(huge_flags) else { panic("huge parse") }
+    let huge_out : Mutex[Array[Byte]] = Mutex::new([])
+    let huge_err : Mutex[Array[Byte]] = Mutex::new([])
+    guard execute_run_with_env(world, base_env, huge_flags, false, .Capture(huge_out), .Capture(huge_err), false) is Err(huge_e) else { panic("expected huge error") }
+    debug_assert(huge_e.exit_code == 4 && huge_e.message.contains("maximum size") && fs::read_file(world, sentinel) is Err(_), "oversized env file rejected before spawn")
+
+    // 13. id:<item_id> referencing an .Inline field succeeds when the same item's Metadata was fetched.
+    state.with_lock(fn(s) { s.metadata_calls.clear(); s.blob_calls.clear() })
+    let env_id_inline = dir + "/id-inline.env"
+    write_env_fixture(world, env_id_inline, "U=dp://id:item-mix/user\nP=dp://Mixed/pass\n")
+    guard parse_run_args(["droppass", "run", "--env-file", env_id_inline, "--socket-path", sock, "--", "/bin/sh", "-c", "printf '%s:%s' \"$U\" \"$P\""]) is Ok(id_inline_flags) else { panic("id inline parse") }
+    let ii_out : Mutex[Array[Byte]] = Mutex::new([])
+    let ii_err : Mutex[Array[Byte]] = Mutex::new([])
+    guard execute_run_with_env(world, base_env, id_inline_flags, false, .Capture(ii_out), .Capture(ii_err), false) is Ok(0) else { panic("id inline run") }
+    debug_assert(buffer_string(ii_out) == "svc_plain_user:<concealed by DropPass>", "id inline resolved from Metadata")
+    state.with_lock(fn(s) {
+      debug_assert(s.metadata_calls == ["Mixed"] && s.blob_calls == ["item-mix:pass"], "id inline excluded from Blob")
+      s.metadata_calls.clear()
+      s.blob_calls.clear()
+    })
+
+    // 14. Short interactive prompt without newline flushes immediately while child waits for gate.
+    let env_prompt = dir + "/prompt.env"
+    write_env_fixture(world, env_prompt, "P=dp://id:item-db/password\n")
+    let gate = dir + "/prompt-seen"
+    let prompt_script = "printf 'Ready? ' ; i=0 ; while [ ! -f '" + gate + "' ] && [ $i -lt 50 ]; do sleep 0.05 ; i=$((i+1)) ; done ; if [ -f '" + gate + "' ]; then printf 'OK:%s' \"$P\" ; else printf 'TIMEOUT' ; fi"
+    guard parse_run_args(["droppass", "run", "--env-file", env_prompt, "--socket-path", sock, "--", "/bin/sh", "-c", prompt_script]) is Ok(prompt_flags) else { panic("prompt parse") }
+    let prompt_out : Mutex[Array[Byte]] = Mutex::new([])
+    let prompt_err : Mutex[Array[Byte]] = Mutex::new([])
+    let mut prompt_seen = false
+    scope(world, fn(tasks : Scope) -> Unit {
+      spawn(tasks, fn() -> Unit {
+        let mut ticks = 0
+        while ticks < 100 {
+          if buffer_string(prompt_out) == "Ready? " {
+            let _ = fs::write_atomic(world, gate, "1".to_bytes())
+            break
+          }
+          let _ = os::wait_terminated(world, 20)
+          ticks += 1
+        }
+      })
+      guard execute_run_with_env(world, base_env, prompt_flags, false, .Capture(prompt_out), .Capture(prompt_err), false) is Ok(0) else { panic("prompt run") }
+      prompt_seen = buffer_string(prompt_out) == "Ready? OK:<concealed by DropPass>"
+    })
+    debug_assert(prompt_seen, "short prompt flushed before child waited out gate")
+
+    // 15. Grandchild holding inherited stdout/stderr does not stall CLI exit after direct child exits.
+    let start_ms = proc::monotonic_ms(world)
+    let bg_script = "printf 'bye:%s' \"$P\" ; printf 'err:%s' \"$P\" >&2 ; sleep 3 </dev/null & exit 17"
+    guard parse_run_args(["droppass", "run", "--env-file", env_prompt, "--socket-path", sock, "--", "/bin/sh", "-c", bg_script]) is Ok(bg_flags) else { panic("bg parse") }
+    let bg_out : Mutex[Array[Byte]] = Mutex::new([])
+    let bg_err : Mutex[Array[Byte]] = Mutex::new([])
+    guard execute_run_with_env(world, base_env, bg_flags, false, .Capture(bg_out), .Capture(bg_err), false) is Ok(17) else { panic("bg exit 17") }
+    let elapsed_ms = proc::monotonic_ms(world) - start_ms
+    debug_assert(elapsed_ms < 1500L, "grandchild holding pipes bounded by post-exit drain")
+    debug_assert(buffer_string(bg_out) == "bye:<concealed by DropPass>" && buffer_string(bg_err) == "err:<concealed by DropPass>", "grandchild exit flushed and masked output")
+
+    // 16. Production passthrough branch (inherit_stdio_when_unmasked = true) propagates exit code and spawn error 127.
+    guard parse_run_args(["droppass", "run", "--env-file", env_plain, "--socket-path", dir + "/nonexistent.sock", "--", "/bin/sh", "-c", "exit 23"]) is Ok(inh_flags) else { panic("inherit parse") }
+    guard execute_run_with_env(world, base_env, inh_flags, false, .Stdout, .Stderr, true) is Ok(23) else { panic("inherit exit 23") }
+    guard parse_run_args(["droppass", "run", "--env-file", env_plain, "--", dir + "/no-such-binary"]) is Ok(miss_bin_flags) else { panic("missing bin parse") }
+    guard execute_run_with_env(world, base_env, miss_bin_flags, false, .Stdout, .Stderr, true) is Err(miss_bin_err) else { panic("missing bin err") }
+    debug_assert(miss_bin_err.exit_code == 127, "inherit missing binary returns 127")
+
+    // 17. Slow downstream consumer blocking > RUN_POST_EXIT_DRAIN_MS still receives all 67,584 queued bytes
+    //     on both stdout and stderr once the direct child exits cleanly.
+    let slow_script = "(printf '%65536s' '' ; sleep 0.08 ; printf '%1024s' '' ; sleep 0.08 ; printf '%1024s' '') & " +
+    "(printf '%65536s' '' >&2 ; sleep 0.08 ; printf '%1024s' '' >&2 ; sleep 0.08 ; printf '%1024s' '' >&2) & wait"
+    guard parse_run_args(["droppass", "run", "--env-file", env_prompt, "--socket-path", sock, "--", "/bin/sh", "-c", slow_script]) is Ok(slow_flags) else { panic("slow parse") }
+    let slow_out : Mutex[Array[Byte]] = Mutex::new([])
+    let slow_err : Mutex[Array[Byte]] = Mutex::new([])
+    guard execute_run_with_env(
+      world, base_env, slow_flags, false,
+      .SlowCapture(slow_out, Mutex::new(SlowDelay::{ ms: 650 })),
+      .SlowCapture(slow_err, Mutex::new(SlowDelay::{ ms: 650 })),
+      false,
+    ) is Ok(0) else { panic("slow exit 0") }
+    debug_assert(slow_out.with_lock(fn(a) { a.length() }) == 67584, "slow stdout received all 67584 bytes")
+    debug_assert(slow_err.with_lock(fn(a) { a.length() }) == 67584, "slow stderr received all 67584 bytes")
+  })
+
+  match saved_dir {
+    Some(prev) => { let _ = os::env_set(world, "DROPPASS_DATA_DIR", prev) }
+    None => { let _ = os::env_unset(world, "DROPPASS_DATA_DIR") }
+  }
+  let _ = fs::remove_all(world, dir)
+}

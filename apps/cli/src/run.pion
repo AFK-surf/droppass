@@ -1,0 +1,1363 @@
+import "cbor"
+import "droppass_core" as core
+import "droppass_local_ipc" as ipc
+import "fs"
+import "ioerr"
+import "json"
+import "os"
+import "proc"
+
+let RUN_USAGE : String = "Usage: droppass run [--env-file FILE]... [--no-masking] [--socket-path PATH] [--name CALLER] [--] CMD [ARGS...]"
+let RUN_HELP : String = RUN_USAGE + "\n\nScans the full merged environment (parent variables overlaid by --env-file)\nfor dp:// and droppass:// references; invalid references abort before spawning."
+let ENV_FILE_MAX_BYTES : Int = 1048576
+let RUN_STREAM_CHUNK_BYTES : Int = 65536
+let RUN_POST_EXIT_DRAIN_MS : Int = 250
+let RUN_POST_EXIT_MAX_DRAIN_BYTES : Int = 4194304
+let RUN_DRAIN_POLL_MS : Int = 100
+let RUN_MIN_MASK_BYTES : Int = 4
+let RUN_CONCEALED_PLACEHOLDER : String = "<concealed by DropPass>"
+
+struct RunArgs {
+  mut help : Bool
+  mut env_files : Array[String]
+  mut no_masking : Bool
+  mut socket : String
+  mut caller_name : String
+  mut cmd : Array[String]
+}
+
+struct SecretRef {
+  by_id : Bool
+  item : String
+  field : String
+}
+
+enum TemplatePart {
+  Literal(String)
+  Ref(SecretRef)
+}
+
+struct StreamMasker {
+  secrets : Array[Bytes]
+  starts : Bytes
+  max_len : Int
+  placeholder : Bytes
+  mut carry : Bytes
+}
+
+fn copy_bytes(src : Bytes) -> Bytes {
+  let dst = Bytes::new(src.length())
+  if src.length() > 0 { src.blit_to(dst, 0, 0, src.length()) }
+  dst
+}
+
+fn bytes_equal(a : Bytes, b : Bytes) -> Bool {
+  if a.length() != b.length() { return false }
+  for i in 0 ..< a.length() {
+    if a[i] != b[i] { return false }
+  }
+  true
+}
+
+fn bytes_match_at(data : Bytes, pos : Int, needle : Bytes) -> Bool {
+  for i in 0 ..< needle.length() {
+    if data[pos + i] != needle[i] { return false }
+  }
+  true
+}
+
+fn bytes_match_prefix(data : Bytes, pos : Int, needle : Bytes, len : Int) -> Bool {
+  for i in 0 ..< len {
+    if data[pos + i] != needle[i] { return false }
+  }
+  true
+}
+
+fn push_unique_string(list : Array[String], value : String) -> Unit {
+  if !list.contains(value) { list.push(value) }
+}
+
+fn zero_bytes_list(list : Array[Bytes]) -> Unit {
+  for item in list { core::zero_bytes(item) }
+}
+
+fn parse_flag_value(argv : Array[String], index : Int, flag : String) -> Result[(String, Int), CliError] {
+  let arg = argv[index]
+  let prefix = flag + "="
+  if arg.starts_with(prefix) {
+    let value = arg.slice(prefix.length(), arg.length())
+    if value == "" { return Err(cli_error("Missing value for " + flag)) }
+    return Ok((value, index + 1))
+  }
+  let next = index + 1
+  if next >= argv.length() || argv[next] == "" || argv[next].starts_with("--") {
+    return Err(cli_error("Missing value for " + flag))
+  }
+  Ok((argv[next], next + 1))
+}
+
+fn parse_run_args(argv : Array[String]) -> Result[RunArgs, CliError] {
+  let parsed = RunArgs::{ help: false, env_files: [], no_masking: false, socket: "", caller_name: "", cmd: [] }
+  let mut i = 2
+  while i < argv.length() {
+    let arg = argv[i]
+    if arg == "--" {
+      i += 1
+      while i < argv.length() { parsed.cmd.push(argv[i]); i += 1 }
+      break
+    }
+    if arg == "-h" || arg == "--help" {
+      parsed.help = true
+      return Ok(parsed)
+    }
+    if arg == "--no-masking" {
+      parsed.no_masking = true
+      i += 1
+      continue
+    }
+    if arg == "--env-file" || arg.starts_with("--env-file=") {
+      let (value, next) = parse_flag_value(argv, i, "--env-file")?
+      parsed.env_files.push(value)
+      i = next
+      continue
+    }
+    if arg == "--socket-path" || arg.starts_with("--socket-path=") {
+      let (value, next) = parse_flag_value(argv, i, "--socket-path")?
+      parsed.socket = value
+      i = next
+      continue
+    }
+    if arg == "--name" || arg.starts_with("--name=") {
+      let (value, next) = parse_flag_value(argv, i, "--name")?
+      parsed.caller_name = value
+      i = next
+      continue
+    }
+    if arg.starts_with("-") {
+      return Err(cli_error("Unknown option " + arg))
+    }
+    while i < argv.length() { parsed.cmd.push(argv[i]); i += 1 }
+    break
+  }
+  if parsed.cmd.is_empty() {
+    return Err(cli_error("Missing command to execute\n" + RUN_USAGE))
+  }
+  Ok(parsed)
+}
+
+fn is_ascii_alpha(b : Int) -> Bool { (b >= 65 && b <= 90) || (b >= 97 && b <= 122) }
+fn is_ascii_digit(b : Int) -> Bool { b >= 48 && b <= 57 }
+fn is_horiz_space(b : Int) -> Bool { b == 32 || b == 9 }
+
+fn is_valid_env_key(key : String) -> Bool {
+  let bytes = key.to_bytes()
+  if bytes.length() == 0 { return false }
+  let first = bytes[0].to_int()
+  if !is_ascii_alpha(first) && first != 95 { return false }
+  for i in 1 ..< bytes.length() {
+    let b = bytes[i].to_int()
+    if !is_ascii_alpha(b) && !is_ascii_digit(b) && b != 95 { return false }
+  }
+  true
+}
+
+fn is_scheme_char(b : Int) -> Bool {
+  is_ascii_alpha(b) || is_ascii_digit(b) || b == 43 || b == 45 || b == 46
+}
+
+fn is_ref_field_char(b : Int) -> Bool {
+  is_ascii_alpha(b) || is_ascii_digit(b) || b == 45 || b == 95 || b == 46 || b == 126 ||
+  b == 43 || b == 37 || b >= 128
+}
+
+fn is_ref_item_char(b : Int) -> Bool {
+  is_ref_field_char(b) || b == 58
+}
+
+fn hex_digit(b : Int) -> Int {
+  if b >= 48 && b <= 57 { b - 48 }
+  else if b >= 65 && b <= 70 { b - 55 }
+  else if b >= 97 && b <= 102 { b - 87 }
+  else { -1 }
+}
+
+fn percent_decode(raw : String) -> Result[String, String] {
+  let src = raw.to_bytes()
+  let mut out : Array[Byte] = []
+  let mut i = 0
+  while i < src.length() {
+    let b = src[i].to_int()
+    if b == 37 {
+      if i + 2 >= src.length() { return Err("incomplete percent escape") }
+      let hi = hex_digit(src[i + 1].to_int())
+      let lo = hex_digit(src[i + 2].to_int())
+      if hi < 0 || lo < 0 { return Err("invalid percent escape") }
+      let decoded = (hi << 4) | lo
+      if decoded == 0 { return Err("NUL byte in secret reference") }
+      out.push(decoded.to_byte())
+      i += 3
+    } else {
+      if b == 0 { return Err("NUL byte in secret reference") }
+      out.push(src[i])
+      i += 1
+    }
+  }
+  let buf = Bytes::new(out.length())
+  for idx in 0 ..< out.length() { buf[idx] = out[idx] }
+  if !is_valid_env_utf8(buf) { return Err("invalid UTF-8 in secret reference") }
+  Ok(buf.to_string())
+}
+
+fn read_env_file(world : World, path : String) -> Result[String, CliError] {
+  let file = match fs::open_read(world, path) {
+    Ok(file) => file
+    Err(error) => return Err(cli_error("Could not open env file " + path + ": " + error.message))
+  }
+  let chunks : Array[Bytes] = []
+  let mut total = 0
+  let mut failure : Option[String] = None
+  while true {
+    match fs::read(world, file, RUN_STREAM_CHUNK_BYTES) {
+      Ok(.Eof) => break
+      Ok(.Data(chunk)) => {
+        if chunk.length() > ENV_FILE_MAX_BYTES - total {
+          failure = Some("Env file exceeds maximum size (" + ENV_FILE_MAX_BYTES.to_string() + " bytes): " + path)
+          break
+        }
+        chunks.push(chunk)
+        total += chunk.length()
+      }
+      Err(error) => {
+        failure = Some("Could not read env file " + path + ": " + error.message)
+        break
+      }
+    }
+  }
+  let _ = fs::close(world, file)
+  if failure is Some(msg) {
+    zero_bytes_list(chunks)
+    return Err(cli_error(msg))
+  }
+  let data = Bytes::new(total)
+  let mut offset = 0
+  for chunk in chunks {
+    chunk.blit_to(data, 0, offset, chunk.length())
+    offset += chunk.length()
+    core::zero_bytes(chunk)
+  }
+  for i in 0 ..< data.length() {
+    if data[i].to_int() == 0 {
+      core::zero_bytes(data)
+      return Err(cli_error("Env file contains a NUL byte: " + path))
+    }
+  }
+  if !is_valid_env_utf8(data) {
+    core::zero_bytes(data)
+    return Err(cli_error("Env file is not valid UTF-8: " + path))
+  }
+  let text = data.to_string()
+  core::zero_bytes(data)
+  Ok(text)
+}
+
+fn env_syntax_error(source : String, line_no : Int, detail : String) -> CliError {
+  cli_error("Invalid env file entry in " + source + ":" + line_no.to_string() + ": " + detail)
+}
+
+fn skip_to_eol(bytes : Bytes, start : Int) -> Int {
+  let mut i = start
+  while i < bytes.length() {
+    let b = bytes[i].to_int()
+    if b == 10 || b == 13 { break }
+    i += 1
+  }
+  i
+}
+
+fn consume_eol(bytes : Bytes, i : Int) -> (Int, Bool) {
+  if i >= bytes.length() { return (i, false) }
+  let b = bytes[i].to_int()
+  if b == 13 {
+    let next = if i + 1 < bytes.length() && bytes[i + 1].to_int() == 10 { i + 2 } else { i + 1 }
+    return (next, true)
+  }
+  if b == 10 { return (i + 1, true) }
+  (i, false)
+}
+
+fn consume_after_quoted(bytes : Bytes, start : Int, source : String, entry_line : Int) -> Result[Int, CliError] {
+  let len = bytes.length()
+  let mut i = start
+  while i < len && is_horiz_space(bytes[i].to_int()) { i += 1 }
+  let had_space = i > start
+  if i < len && bytes[i].to_int() == 35 && had_space {
+    return Ok(skip_to_eol(bytes, i))
+  }
+  if i < len && bytes[i].to_int() != 10 && bytes[i].to_int() != 13 {
+    return Err(env_syntax_error(source, entry_line, "unexpected trailing text after quoted value"))
+  }
+  Ok(i)
+}
+
+// Parse .env entries without echoing values in any error message.
+fn parse_env_file(text : String, source : String) -> Result[Array[(String, String)], CliError] {
+  let bytes = text.to_bytes()
+  let result = parse_env_file_bytes(bytes, source)
+  core::zero_bytes(bytes)
+  result
+}
+
+fn parse_env_file_bytes(bytes : Bytes, source : String) -> Result[Array[(String, String)], CliError] {
+  if !is_valid_env_utf8(bytes) {
+    return Err(cli_error("Env file contains NUL or invalid UTF-8: " + source))
+  }
+  let entries : Array[(String, String)] = []
+  let len = bytes.length()
+  let mut i = 0
+  let mut line_no = 1
+  while i < len {
+    while i < len && is_horiz_space(bytes[i].to_int()) { i += 1 }
+    if i >= len { break }
+    let c = bytes[i].to_int()
+    if c == 10 || c == 13 {
+      let (next, _) = consume_eol(bytes, i)
+      i = next
+      line_no += 1
+      continue
+    }
+    if c == 35 {
+      let eol = skip_to_eol(bytes, i)
+      let (next, advanced) = consume_eol(bytes, eol)
+      i = next
+      if advanced { line_no += 1 }
+      continue
+    }
+    let entry_line = line_no
+    if i + 7 <= len && bytes_match_at(bytes, i, "export".to_bytes()) && is_horiz_space(bytes[i + 6].to_int()) {
+      i += 6
+      while i < len && is_horiz_space(bytes[i].to_int()) { i += 1 }
+    }
+    let key_start = i
+    while i < len {
+      let b = bytes[i].to_int()
+      if b == 61 || b == 10 || b == 13 { break }
+      i += 1
+    }
+    if i >= len || bytes[i].to_int() != 61 {
+      return Err(env_syntax_error(source, entry_line, "expected KEY=VALUE"))
+    }
+    let mut key_end = i
+    while key_end > key_start && is_horiz_space(bytes[key_end - 1].to_int()) { key_end -= 1 }
+    let key = bytes.slice(key_start, key_end).to_string()
+    if !is_valid_env_key(key) {
+      return Err(env_syntax_error(source, entry_line, "invalid variable name"))
+    }
+    let eq_pos = i
+    i += 1
+    while i < len && is_horiz_space(bytes[i].to_int()) { i += 1 }
+    let had_space_after_eq = i > eq_pos + 1
+    let mut value = ""
+    if i < len && bytes[i].to_int() == 39 {
+      i += 1
+      let val_start = i
+      while i < len && bytes[i].to_int() != 39 {
+        let ch = bytes[i].to_int()
+        if ch == 10 || (ch == 13 && (i + 1 >= len || bytes[i + 1].to_int() != 10)) { line_no += 1 }
+        i += 1
+      }
+      if i >= len { return Err(env_syntax_error(source, entry_line, "unterminated single-quoted value")) }
+      value = bytes.slice(val_start, i).to_string()
+      i = consume_after_quoted(bytes, i + 1, source, entry_line)?
+    } else if i < len && bytes[i].to_int() == 34 {
+      i += 1
+      let mut out : Array[Byte] = []
+      let mut closed = false
+      while i < len {
+        let ch = bytes[i].to_int()
+        if ch == 34 { i += 1; closed = true; break }
+        if ch == 92 {
+          i += 1
+          if i >= len { return Err(env_syntax_error(source, entry_line, "unterminated double-quoted value")) }
+          let esc = bytes[i].to_int()
+          match esc {
+            110 => out.push(10 as Byte)
+            114 => out.push(13 as Byte)
+            116 => out.push(9 as Byte)
+            92 => out.push(92 as Byte)
+            34 => out.push(34 as Byte)
+            36 => out.push(36 as Byte)
+            _ => {
+              if esc == 10 || (esc == 13 && (i + 1 >= len || bytes[i + 1].to_int() != 10)) { line_no += 1 }
+              out.push(92 as Byte)
+              out.push(bytes[i])
+            }
+          }
+          i += 1
+        } else {
+          if ch == 10 || (ch == 13 && (i + 1 >= len || bytes[i + 1].to_int() != 10)) { line_no += 1 }
+          out.push(bytes[i])
+          i += 1
+        }
+      }
+      if !closed { return Err(env_syntax_error(source, entry_line, "unterminated double-quoted value")) }
+      let buf = Bytes::new(out.length())
+      for idx in 0 ..< out.length() { buf[idx] = out[idx] }
+      value = buf.to_string()
+      core::zero_bytes(buf)
+      i = consume_after_quoted(bytes, i, source, entry_line)?
+    } else {
+      let val_start = i
+      let mut val_end = i
+      while i < len {
+        let ch = bytes[i].to_int()
+        if ch == 10 || ch == 13 { break }
+        if ch == 35 && (had_space_after_eq && i == val_start || (i > val_start && is_horiz_space(bytes[i - 1].to_int()))) {
+          val_end = if i > val_start { i - 1 } else { val_start }
+          i = skip_to_eol(bytes, i)
+          break
+        }
+        i += 1
+        val_end = i
+      }
+      while val_end > val_start && is_horiz_space(bytes[val_end - 1].to_int()) { val_end -= 1 }
+      value = bytes.slice(val_start, val_end).to_string()
+    }
+    let (next, advanced) = consume_eol(bytes, i)
+    i = next
+    if advanced { line_no += 1 }
+    entries.push((key, value))
+  }
+  Ok(entries)
+}
+
+fn match_scheme_at(bytes : Bytes, pos : Int) -> Int {
+  if pos > 0 && is_scheme_char(bytes[pos - 1].to_int()) { return 0 }
+  if pos + 5 <= bytes.length() && bytes_match_at(bytes, pos, "dp://".to_bytes()) { return 5 }
+  if pos + 11 <= bytes.length() && bytes_match_at(bytes, pos, "droppass://".to_bytes()) { return 11 }
+  0
+}
+
+fn parse_value_template(key : String, value : String) -> Result[Option[Array[TemplatePart]], CliError] {
+  let bytes = value.to_bytes()
+  let mut parts : Array[TemplatePart] = []
+  let mut found = false
+  let mut i = 0
+  let mut lit_start = 0
+  while i < bytes.length() {
+    let slen = match_scheme_at(bytes, i)
+    if slen == 0 { i += 1; continue }
+    found = true
+    if i > lit_start {
+      parts.push(.Literal(bytes.slice(lit_start, i).to_string()))
+    }
+    let item_start = i + slen
+    let mut j = item_start
+    while j < bytes.length() && is_ref_item_char(bytes[j].to_int()) { j += 1 }
+    if j == item_start {
+      return Err(cli_error("Invalid secret reference in " + key + ": missing item name"))
+    }
+    if j >= bytes.length() || bytes[j].to_int() != 47 {
+      return Err(cli_error("Invalid secret reference in " + key + ": expected item/field"))
+    }
+    let raw_item = bytes.slice(item_start, j).to_string()
+    j += 1
+    let field_start = j
+    while j < bytes.length() && is_ref_field_char(bytes[j].to_int()) { j += 1 }
+    if j == field_start {
+      return Err(cli_error("Invalid secret reference in " + key + ": missing field name"))
+    }
+    if j < bytes.length() && bytes[j].to_int() == 47 {
+      return Err(cli_error("Invalid secret reference in " + key + ": unexpected '/' in field name (encode slashes as %2F)"))
+    }
+    let raw_field = bytes.slice(field_start, j).to_string()
+    // Check id: before percent-decoding so percent-encoded "id%3Afoo" targets a literal name.
+    let (by_id, item_encoded) = if raw_item.starts_with("id:") {
+      (true, raw_item.slice(3, raw_item.length()))
+    } else {
+      (false, raw_item)
+    }
+    let item = match percent_decode(item_encoded) {
+      Ok(v) => v
+      Err(reason) => return Err(cli_error("Invalid secret reference in " + key + ": " + reason))
+    }
+    let field = match percent_decode(raw_field) {
+      Ok(v) => v
+      Err(reason) => return Err(cli_error("Invalid secret reference in " + key + ": " + reason))
+    }
+    if item == "" {
+      return Err(cli_error("Invalid secret reference in " + key + ": empty item identifier"))
+    }
+    if field == "" {
+      return Err(cli_error("Invalid secret reference in " + key + ": empty field name"))
+    }
+    parts.push(.Ref(SecretRef::{ by_id, item, field }))
+    i = j
+    lit_start = j
+  }
+  if !found { return Ok(None) }
+  if lit_start < bytes.length() {
+    parts.push(.Literal(bytes.slice(lit_start, bytes.length()).to_string()))
+  }
+  Ok(Some(parts))
+}
+
+struct ParsedReferences {
+  templates : Array[(String, Array[TemplatePart])]
+  name_order : Array[String]
+  name_fields : Map[String, Array[String]]
+  id_order : Array[String]
+  id_fields : Map[String, Array[String]]
+}
+
+fn record_ref_field(order : Array[String], groups : Map[String, Array[String]], item : String, field : String) -> Unit {
+  match groups.get(item) {
+    Some(fields) => push_unique_string(fields, field)
+    None => {
+      order.push(item)
+      groups.set(item, [field])
+    }
+  }
+}
+
+fn collect_references(env_map : Map[String, String]) -> Result[ParsedReferences, CliError] {
+  let keys = env_map.keys()
+  keys.sort()
+  let templates : Array[(String, Array[TemplatePart])] = []
+  let name_order : Array[String] = []
+  let name_fields : Map[String, Array[String]] = Map::new()
+  let id_order : Array[String] = []
+  let id_fields : Map[String, Array[String]] = Map::new()
+  for key in keys {
+    guard env_map.get(key) is Some(value) else { continue }
+    match parse_value_template(key, value)? {
+      None => ()
+      Some(parts) => {
+        for part in parts {
+          if part is .Ref(r) {
+            if r.by_id { record_ref_field(id_order, id_fields, r.item, r.field) }
+            else { record_ref_field(name_order, name_fields, r.item, r.field) }
+          }
+        }
+        templates.push((key, parts))
+      }
+    }
+  }
+  Ok(ParsedReferences::{ templates, name_order, name_fields, id_order, id_fields })
+}
+
+struct ResolvedSecrets {
+  overrides : Map[String, String]
+  mask_secrets : Array[Bytes]
+}
+
+fn find_entry_field(entry : core::SecretEntry, name : String) -> Option[core::Field] {
+  for field in entry.fields {
+    if field.key == name { return Some(field) }
+  }
+  None
+}
+
+fn store_nested_value(map : Map[String, Map[String, String]], outer : String, inner : String, value : String) -> Unit {
+  match map.get(outer) {
+    Some(sub) => sub.set(inner, value)
+    None => {
+      let sub : Map[String, String] = Map::new()
+      sub.set(inner, value)
+      map.set(outer, sub)
+    }
+  }
+}
+
+fn add_blob_field(order : Array[String], groups : Map[String, Array[String]], item_id : String, field : String) -> Unit {
+  record_ref_field(order, groups, item_id, field)
+}
+
+fn decode_blob_map(requested : Array[String], response : cbor::CborValue) -> Result[(Map[String, String], Array[Bytes]), CliError] {
+  guard response is .Array(pairs) else { return Err(wire_error()) }
+  let values : Map[String, String] = Map::new()
+  let mask_bytes : Array[Bytes] = []
+  for item in pairs {
+    guard item is .Array(pair) && pair.length() == 2 else {
+      zero_bytes_list(mask_bytes)
+      return Err(wire_error())
+    }
+    match (pair[0], pair[1]) {
+      (.Text(key), .Bytes(raw)) => {
+        if !is_valid_env_utf8(raw) {
+          core::zero_bytes(raw)
+          zero_bytes_list(mask_bytes)
+          return Err(cli_error("Secret field " + json::stringify(.JStr(key)) + " contains NUL or invalid UTF-8 and cannot be injected into the environment"))
+        }
+        if raw.length() >= RUN_MIN_MASK_BYTES {
+          mask_bytes.push(copy_bytes(raw))
+        }
+        values.set(key, raw.to_string())
+        core::zero_bytes(raw)
+      }
+      _ => {
+        zero_bytes_list(mask_bytes)
+        return Err(wire_error())
+      }
+    }
+  }
+  for field in requested {
+    if values.get(field).is_none() {
+      zero_bytes_list(mask_bytes)
+      return Err(peer_error("Requested field does not exist"))
+    }
+  }
+  Ok((values, mask_bytes))
+}
+
+fn record_entry_field(
+  entry : core::SecretEntry, item_id : String, field_name : String,
+  inline_values : Map[String, Map[String, String]], blob_order : Array[String], blob_groups : Map[String, Array[String]],
+) -> Result[Unit, CliError] {
+  match find_entry_field(entry, field_name) {
+    None => Err(peer_error("Requested field does not exist"))
+    Some(field) => match field.value {
+      .BlobReference(_) => {
+        add_blob_field(blob_order, blob_groups, item_id, field_name)
+        Ok(())
+      }
+      .Inline(text) => {
+        if core::sensitive_field(field.kind) && text == "" {
+          return Err(peer_error("Requested field does not exist"))
+        }
+        store_nested_value(inline_values, item_id, field_name, text)
+        Ok(())
+      }
+    }
+  }
+}
+
+fn resolve_references(
+  world : World, dir : String, identity : AgentIdentity, socket : String, refs : ParsedReferences,
+) -> Result[ResolvedSecrets, CliError] {
+  let name_to_id : Map[String, String] = Map::new()
+  let metadata_by_id : Map[String, core::SecretEntry] = Map::new()
+  let inline_values : Map[String, Map[String, String]] = Map::new()
+  let blob_order : Array[String] = []
+  let blob_groups : Map[String, Array[String]] = Map::new()
+
+  for item_name in refs.name_order {
+    let reason = "View details for " + json::stringify(.JStr(item_name))
+    let response = exchange(world, dir, identity, request(identity, .Metadata(item_name, false), reason), socket)?
+    let entry = match core::entry_from_value(response) {
+      Ok(entry) => entry
+      Err(_) => return Err(wire_error())
+    }
+    name_to_id.set(item_name, entry.id)
+    metadata_by_id.set(entry.id, entry)
+    guard refs.name_fields.get(item_name) is Some(fields) else { continue }
+    for field_name in fields {
+      record_entry_field(entry, entry.id, field_name, inline_values, blob_order, blob_groups)?
+    }
+  }
+
+  for item_id in refs.id_order {
+    guard refs.id_fields.get(item_id) is Some(fields) else { continue }
+    match metadata_by_id.get(item_id) {
+      Some(entry) => {
+        for field_name in fields {
+          record_entry_field(entry, item_id, field_name, inline_values, blob_order, blob_groups)?
+        }
+      }
+      None => {
+        for field_name in fields { add_blob_field(blob_order, blob_groups, item_id, field_name) }
+      }
+    }
+  }
+
+  let blob_values : Map[String, Map[String, String]] = Map::new()
+  let mask_secrets : Array[Bytes] = []
+  for item_id in blob_order {
+    guard blob_groups.get(item_id) is Some(fields) else { continue }
+    fields.sort()
+    let reason = if fields.length() == 1 {
+      "Read sensitive field " + json::stringify(.JStr(fields[0]))
+    } else {
+      "Read " + fields.length().to_string() + " sensitive fields"
+    }
+    let response = match exchange(world, dir, identity, request(identity, .Blob(item_id, fields), reason), socket) {
+      Ok(value) => value
+      Err(error) => {
+        zero_bytes_list(mask_secrets)
+        return Err(error)
+      }
+    }
+    let (decoded, item_masks) = match decode_blob_map(fields, response) {
+      Ok(pair) => pair
+      Err(error) => {
+        zero_bytes_list(mask_secrets)
+        return Err(error)
+      }
+    }
+    for m in item_masks { mask_secrets.push(m) }
+    blob_values.set(item_id, decoded)
+  }
+
+  let overrides : Map[String, String] = Map::new()
+  for entry in refs.templates {
+    let (key, parts) = entry
+    let mut rendered = ""
+    for part in parts {
+      match part {
+        .Literal(lit) => rendered += lit
+        .Ref(r) => {
+          let effective_id = if r.by_id { Some(r.item) } else { name_to_id.get(r.item) }
+          let resolved = match effective_id {
+            Some(id) => {
+              let inline = match inline_values.get(id) {
+                Some(sub) => sub.get(r.field)
+                None => None
+              }
+              match inline {
+                Some(v) => Some(v)
+                None => match blob_values.get(id) {
+                  Some(sub) => sub.get(r.field)
+                  None => None
+                }
+              }
+            }
+            None => None
+          }
+          match resolved {
+            Some(v) => rendered += v
+            None => {
+              zero_bytes_list(mask_secrets)
+              return Err(peer_error("Requested field does not exist"))
+            }
+          }
+        }
+      }
+    }
+    overrides.set(key, rendered)
+  }
+  Ok(ResolvedSecrets::{ overrides, mask_secrets })
+}
+
+fn prepare_mask_secrets(raw_secrets : Array[Bytes]) -> Array[Bytes] {
+  let unique : Array[Bytes] = []
+  for secret in raw_secrets {
+    if secret.length() < RUN_MIN_MASK_BYTES { continue }
+    let mut dup = false
+    for existing in unique {
+      if bytes_equal(existing, secret) { dup = true; break }
+    }
+    if !dup { unique.push(copy_bytes(secret)) }
+  }
+  // Insertion sort descending by byte length so longer secrets always win over substrings.
+  for i in 1 ..< unique.length() {
+    let key = unique[i]
+    let mut j = i
+    while j > 0 && unique[j - 1].length() < key.length() {
+      unique[j] = unique[j - 1]
+      j -= 1
+    }
+    unique[j] = key
+  }
+  unique
+}
+
+fn StreamMasker::new(raw_secrets : Array[Bytes]) -> StreamMasker {
+  let secrets = prepare_mask_secrets(raw_secrets)
+  let starts = Bytes::new(256)
+  let mut max_len = 0
+  for s in secrets {
+    if s.length() > max_len { max_len = s.length() }
+    starts[s[0].to_int()] = 1 as Byte
+  }
+  StreamMasker::{ secrets, starts, max_len, placeholder: RUN_CONCEALED_PLACEHOLDER.to_bytes(), carry: Bytes::new(0) }
+}
+
+fn StreamMasker::from_imm(raw_secrets : ImmArray[ImmBytes]) -> StreamMasker {
+  let mutable : Array[Bytes] = []
+  for s in raw_secrets { mutable.push(s.to_bytes()) }
+  let masker = StreamMasker::new(mutable)
+  zero_bytes_list(mutable)
+  masker
+}
+
+fn StreamMasker::zeroize(self : StreamMasker) -> Unit {
+  core::zero_bytes(self.carry)
+  self.carry = Bytes::new(0)
+  zero_bytes_list(self.secrets)
+}
+
+fn join_chunks(chunks : Array[Bytes], total : Int) -> Bytes {
+  if total == 0 { return Bytes::new(0) }
+  if chunks.length() == 1 { return chunks[0] }
+  let out = Bytes::new(total)
+  let mut offset = 0
+  for chunk in chunks {
+    chunk.blit_to(out, 0, offset, chunk.length())
+    offset += chunk.length()
+  }
+  out
+}
+
+fn StreamMasker::has_longer_prefix(self : StreamMasker, data : Bytes, pos : Int) -> Bool {
+  let rem = data.length() - pos
+  for secret in self.secrets {
+    // self.secrets is sorted descending by length; once slen <= rem no later secret is longer.
+    if secret.length() <= rem { return false }
+    if bytes_match_prefix(data, pos, secret, rem) { return true }
+  }
+  false
+}
+
+fn StreamMasker::scan(self : StreamMasker, data : Bytes, flush : Bool) -> Bytes {
+  if self.secrets.is_empty() || data.length() == 0 {
+    if flush { self.carry = Bytes::new(0) }
+    return data
+  }
+  let len = data.length()
+  let limit = if flush {
+    len
+  } else if len < self.max_len {
+    0
+  } else {
+    len - self.max_len + 1
+  }
+  let chunks : Array[Bytes] = []
+  let mut total = 0
+  let mut pos = 0
+  let mut lit_start = 0
+  while pos < len {
+    if self.starts[data[pos].to_int()].to_int() != 0 {
+      if !flush && pos >= limit && self.has_longer_prefix(data, pos) {
+        break
+      }
+      let mut matched_len = 0
+      for secret in self.secrets {
+        let slen = secret.length()
+        if pos + slen <= len && bytes_match_at(data, pos, secret) {
+          matched_len = slen
+          break
+        }
+      }
+      if matched_len > 0 {
+        if pos > lit_start {
+          chunks.push(data.slice(lit_start, pos))
+          total += pos - lit_start
+        }
+        chunks.push(self.placeholder)
+        total += self.placeholder.length()
+        pos += matched_len
+        lit_start = pos
+        continue
+      }
+    }
+    pos += 1
+  }
+  if flush {
+    if lit_start < len {
+      chunks.push(data.slice(lit_start, len))
+      total += len - lit_start
+    }
+    self.carry = Bytes::new(0)
+  } else {
+    if pos > lit_start {
+      chunks.push(data.slice(lit_start, pos))
+      total += pos - lit_start
+    }
+    self.carry = if pos < len { copy_bytes(data.slice(pos, len)) } else { Bytes::new(0) }
+  }
+  join_chunks(chunks, total)
+}
+
+fn StreamMasker::push(self : StreamMasker, chunk : Bytes) -> Bytes {
+  if self.secrets.is_empty() || chunk.length() == 0 { return chunk }
+  let combined = if self.carry.length() == 0 {
+    chunk
+  } else {
+    let buf = Bytes::new(self.carry.length() + chunk.length())
+    self.carry.blit_to(buf, 0, 0, self.carry.length())
+    chunk.blit_to(buf, 0, self.carry.length(), chunk.length())
+    core::zero_bytes(self.carry)
+    self.carry = Bytes::new(0)
+    buf
+  }
+  self.scan(combined, false)
+}
+
+fn StreamMasker::finish(self : StreamMasker) -> Bytes {
+  if self.carry.length() == 0 { return Bytes::new(0) }
+  let pending = self.carry
+  self.carry = Bytes::new(0)
+  let out = self.scan(pending, true)
+  core::zero_bytes(pending)
+  out
+}
+
+fn wait_child_forwarding_signals(world : World, child : proc::Child) -> Int {
+  while true {
+    match proc::child_wait_event(world, child, -1) {
+      Ok(.Exited(status)) => return status.shell_code()
+      Ok(.Signal(sig)) => { let _ = proc::child_signal_tree(world, child, sig) }
+      Ok(.Timeout) => continue
+      Err(_) => return 1
+    }
+  }
+  1
+}
+
+struct SlowDelay {
+  mut ms : Int
+}
+
+enum StreamSink {
+  Stdout
+  Stderr
+  Capture(Mutex[Array[Byte]])
+  SlowCapture(Mutex[Array[Byte]], Mutex[SlowDelay])
+}
+
+fn write_stream_sink(world : World, sink : StreamSink, bytes : Bytes) -> Result[Unit, ioerr::IoError] {
+  match sink {
+    .Stdout => os::stdout_write(world, bytes)
+    .Stderr => os::stderr_write(world, bytes)
+    .Capture(buf) => {
+      buf.with_lock(fn(acc) {
+        for i in 0 ..< bytes.length() { acc.push(bytes[i]) }
+      })
+      Ok(())
+    }
+    .SlowCapture(buf, delay_once) => {
+      let mut delay_ms = 0
+      delay_once.with_lock(fn(state) {
+        delay_ms = state.ms
+        state.ms = 0
+      })
+      if delay_ms > 0 { let _ = os::wait_terminated(world, delay_ms) }
+      buf.with_lock(fn(acc) {
+        for i in 0 ..< bytes.length() { acc.push(bytes[i]) }
+      })
+      Ok(())
+    }
+  }
+}
+
+struct DrainState {
+  mut child_exited : Bool
+  mut deadline_ms : Int64
+}
+
+enum DrainMode {
+  Wait(Int)
+  NonBlockingDrain
+  Stop
+}
+
+fn next_drain_mode(world : World, drain : Mutex[DrainState], drained_after_exit : Int) -> DrainMode {
+  let now = proc::monotonic_ms(world)
+  drain.with_lock(fn(state) {
+    if !state.child_exited {
+      .Wait(RUN_DRAIN_POLL_MS)
+    } else if drained_after_exit >= RUN_POST_EXIT_MAX_DRAIN_BYTES {
+      .Stop
+    } else if now >= state.deadline_ms {
+      .NonBlockingDrain
+    } else {
+      let left = state.deadline_ms - now
+      .Wait(if left > RUN_DRAIN_POLL_MS.to_int64() { RUN_DRAIN_POLL_MS } else { left.to_int() })
+    }
+  })
+}
+
+fn pump_masked_stream(
+  world : World, child : proc::Child, is_stderr : Bool, secrets : ImmArray[ImmBytes], sink : StreamSink,
+  drain : Mutex[DrainState],
+) -> Unit {
+  let masker = StreamMasker::from_imm(secrets)
+  let has_secrets = !masker.secrets.is_empty()
+  let mut stop_writing = false
+  let mut drained_after_exit = 0
+  while true {
+    let mode = next_drain_mode(world, drain, drained_after_exit)
+    if mode is .Stop { break }
+    let wait_ms = match mode {
+      .Wait(ms) => ms
+      .NonBlockingDrain => 0
+      .Stop => break
+    }
+    let max_read = if mode is .NonBlockingDrain {
+      let remaining = RUN_POST_EXIT_MAX_DRAIN_BYTES - drained_after_exit
+      if remaining < RUN_STREAM_CHUNK_BYTES { remaining } else { RUN_STREAM_CHUNK_BYTES }
+    } else {
+      RUN_STREAM_CHUNK_BYTES
+    }
+    let chunk = if is_stderr {
+      proc::child_read_stderr_timeout(world, child, max_read, wait_ms)
+    } else {
+      proc::child_read_stdout_timeout(world, child, max_read, wait_ms)
+    }
+    match chunk {
+      Ok(.Data(bytes)) => {
+        if drain.with_lock(fn(state) { state.child_exited }) {
+          let room = RUN_POST_EXIT_MAX_DRAIN_BYTES - drained_after_exit
+          drained_after_exit = if bytes.length() >= room { RUN_POST_EXIT_MAX_DRAIN_BYTES } else { drained_after_exit + bytes.length() }
+        }
+        let out = masker.push(bytes)
+        if has_secrets { core::zero_bytes(bytes) }
+        if !stop_writing && out.length() > 0 {
+          if write_stream_sink(world, sink, out) is Err(_) { stop_writing = true }
+        }
+      }
+      Ok(.Timeout) => if mode is .NonBlockingDrain { break } else { continue }
+      Ok(.Eof) => break
+      Err(_) => break
+    }
+  }
+  let tail = masker.finish()
+  if !stop_writing && tail.length() > 0 {
+    let _ = write_stream_sink(world, sink, tail)
+  }
+  masker.zeroize()
+}
+
+fn env_key_id(key : String, fold_case : Bool) -> String {
+  if !fold_case { return key }
+  let b = key.to_bytes()
+  for i in 0 ..< b.length() {
+    let c = b[i].to_int()
+    if c >= 97 && c <= 122 { b[i] = (c - 32).to_byte() }
+  }
+  b.to_string()
+}
+
+fn load_env_with_files_mode(
+  world : World, base_env : Array[(String, String)], env_files : Array[String], fold_case : Bool,
+) -> Result[(Map[String, String], Map[String, String]), CliError] {
+  let merged : Map[String, (String, String)] = Map::new()
+  for pair in base_env {
+    merged.set(env_key_id(pair.0, fold_case), pair)
+  }
+  // Parent env forms the base; each --env-file overlays previous values in order.
+  let overrides : Map[String, (String, String)] = Map::new()
+  for path in env_files {
+    let content = read_env_file(world, path)?
+    let entries = parse_env_file(content, path)?
+    for entry in entries {
+      let kid = env_key_id(entry.0, fold_case)
+      merged.set(kid, entry)
+      overrides.set(kid, entry)
+    }
+  }
+  let env_map : Map[String, String] = Map::new()
+  for kid in merged.keys() {
+    if merged.get(kid) is Some(pair) { env_map.set(pair.0, pair.1) }
+  }
+  let file_overrides : Map[String, String] = Map::new()
+  for kid in overrides.keys() {
+    if overrides.get(kid) is Some(pair) { file_overrides.set(pair.0, pair.1) }
+  }
+  Ok((env_map, file_overrides))
+}
+
+fn load_env_with_files(world : World, base_env : Array[(String, String)], env_files : Array[String]) -> Result[(Map[String, String], Map[String, String]), CliError] {
+  load_env_with_files_mode(world, base_env, env_files, os::is_windows())
+}
+
+fn build_spawn_env_options(file_overrides : Map[String, String], resolved_overrides : Map[String, String]) -> proc::SpawnOptions {
+  let opts = proc::spawn_options()
+  for key in file_overrides.keys() {
+    if file_overrides.get(key) is Some(value) { opts.env_set.set(key, value) }
+  }
+  for key in resolved_overrides.keys() {
+    if resolved_overrides.get(key) is Some(value) { opts.env_set.set(key, value) }
+  }
+  opts
+}
+
+fn execute_run(
+  world : World, flags : RunArgs, forward_signals : Bool,
+  stdout_sink : StreamSink,
+  stderr_sink : StreamSink,
+  inherit_stdio_when_unmasked : Bool,
+) -> Result[Int, CliError] {
+  execute_run_with_env(world, os::environ(world), flags, forward_signals, stdout_sink, stderr_sink, inherit_stdio_when_unmasked)
+}
+
+fn execute_run_with_env(
+  world : World, base_env : Array[(String, String)], flags : RunArgs, forward_signals : Bool,
+  stdout_sink : StreamSink,
+  stderr_sink : StreamSink,
+  inherit_stdio_when_unmasked : Bool,
+) -> Result[Int, CliError] {
+  let (env_map, file_overrides) = load_env_with_files(world, base_env, flags.env_files)?
+  let refs = collect_references(env_map)?
+  let mut resolved_overrides : Map[String, String] = Map::new()
+  let mut mask_secrets : Array[Bytes] = []
+  if !refs.templates.is_empty() {
+    let dir = cli_result(ipc::private_data_dir(world))?
+    let path = dir + "/agent.cbor"
+    let registered = match cli_result(read_identity(world, path))? {
+      Some(identity) => identity
+      None => return Err(cli_error("Connect this agent to a vault first", code=3))
+    }
+    let identity = if flags.caller_name == "" { registered } else { AgentIdentity::{ ..registered, name: flags.caller_name } }
+    let resolved = resolve_references(world, dir, identity, flags.socket, refs)?
+    resolved_overrides = resolved.overrides
+    mask_secrets = resolved.mask_secrets
+  }
+  let base_opts = build_spawn_env_options(file_overrides, resolved_overrides)
+  let clean_masks = if flags.no_masking { [] } else { prepare_mask_secrets(mask_secrets) }
+  zero_bytes_list(mask_secrets)
+  if forward_signals { let _ = os::install_terminate_handler(world) }
+  if clean_masks.is_empty() && inherit_stdio_when_unmasked {
+    let child = match proc::child_spawn_inherit(world, flags.cmd, base_opts) {
+      Ok(child) => child
+      Err(error) => return Err(cli_error(error.message, code=proc::exit_code_for_spawn_error(error)))
+    }
+    let exit_code = wait_child_forwarding_signals(world, child)
+    proc::child_close(world, child)
+    return Ok(exit_code)
+  }
+  let imm_list : Array[ImmBytes] = []
+  for s in clean_masks { imm_list.push(s.to_imm()) }
+  let masks_imm = imm_list.to_imm()
+  zero_bytes_list(clean_masks)
+  let opts = proc::SpawnOptions::{ ..base_opts, stdin: .Inherit, stdout: .Pipe, stderr: .Pipe }
+  let child = match proc::start(world, flags.cmd, opts) {
+    Ok(child) => child
+    Err(error) => return Err(cli_error(error.message, code=proc::exit_code_for_spawn_error(error)))
+  }
+  let drain = Mutex::new(DrainState::{ child_exited: false, deadline_ms: proc::NO_DEADLINE })
+  let mut exit_code = 0
+  scope(world, fn(tasks : Scope) -> Unit {
+    spawn(tasks, fn() -> Unit {
+      pump_masked_stream(world, child, false, masks_imm, stdout_sink, drain)
+    })
+    spawn(tasks, fn() -> Unit {
+      pump_masked_stream(world, child, true, masks_imm, stderr_sink, drain)
+    })
+    exit_code = wait_child_forwarding_signals(world, child)
+    let deadline_ms = proc::deadline_after(world, RUN_POST_EXIT_DRAIN_MS)
+    drain.with_lock(fn(state) {
+      state.child_exited = true
+      state.deadline_ms = deadline_ms
+    })
+  })
+  proc::child_close(world, child)
+  Ok(exit_code)
+}
+
+fn run_command(world : World, argv : Array[String]) -> Int {
+  let flags = match parse_run_args(argv) {
+    Ok(parsed) => parsed
+    Err(error) => {
+      let _ = os::stderr_write_str(world, error.message + "\n")
+      return error.exit_code
+    }
+  }
+  if flags.help {
+    return match print_line(world, RUN_HELP) {
+      Ok(_) => 0
+      Err(error) => {
+        let _ = os::stderr_write_str(world, error.message + "\n")
+        error.exit_code
+      }
+    }
+  }
+  let result = execute_run(world, flags, true, .Stdout, .Stderr, true)
+  match result {
+    Ok(code) => code
+    Err(error) => {
+      let _ = os::stderr_write_str(world, error.message + "\n")
+      error.exit_code
+    }
+  }
+}
+
+test "run CLI argument parsing and separator passthrough" {
+  guard parse_run_args(["droppass", "run", "--help"]) is Ok(help) else { panic("help") }
+  debug_assert(help.help, "help flag")
+  guard parse_run_args([
+    "droppass", "run", "--env-file", "a.env", "--env-file=b.env", "--no-masking",
+    "--socket-path", "/tmp/v.sock", "--name", "CI", "--", "/bin/sh", "-h", "--json", "--env-file", "c.env",
+  ]) is Ok(with_sep) else { panic("with separator") }
+  debug_assert(!with_sep.help && with_sep.no_masking && with_sep.socket == "/tmp/v.sock" && with_sep.caller_name == "CI", "flags")
+  debug_assert(with_sep.env_files == ["a.env", "b.env"], "ordered env files")
+  debug_assert(with_sep.cmd == ["/bin/sh", "-h", "--json", "--env-file", "c.env"], "verbatim child flags after --")
+
+  guard parse_run_args(["droppass", "run", "/bin/sh", "-c", "echo ok", "--json"]) is Ok(no_sep) else { panic("without separator") }
+  debug_assert(no_sep.cmd == ["/bin/sh", "-c", "echo ok", "--json"], "first positional starts cmd")
+
+  guard parse_run_args(["droppass", "run", "--", "-dash-cmd", "--no-masking"]) is Ok(dash_cmd) else { panic("dash cmd") }
+  debug_assert(!dash_cmd.no_masking && dash_cmd.cmd == ["-dash-cmd", "--no-masking"], "cmd starting with dash after --")
+
+  debug_assert(parse_run_args(["droppass", "run"]) is Err(_), "missing cmd")
+  debug_assert(parse_run_args(["droppass", "run", "--"]) is Err(_), "empty after --")
+  debug_assert(parse_run_args(["droppass", "run", "--unknown", "echo"]) is Err(_), "unknown option")
+  debug_assert(parse_run_args(["droppass", "run", "--env-file"]) is Err(_), "missing env-file value")
+  debug_assert(parse_run_args(["droppass", "run", "--env-file="]) is Err(_), "empty env-file=")
+}
+
+test "run env-file parsing handles quotes escapes comments export overrides and hides secrets" {
+  let content = "# comment\n\nexport A = plain # trailing\nB='single\\nliteral' # c\nC=\"line1\\n\\\"quoted\\\"\\\\\\$\"\nD=postgres://u:p@h/db#frag\nA=override\nexport_KEY=kept\nEMPTY=\nEMPTY_COMMENT= # note\nHASH_START=#literal\nQUOTED_SPACE=\"  \"\n"
+  guard parse_env_file(content, "test.env") is Ok(entries) else { panic("valid env") }
+  debug_assert(entries.length() == 10, "entry count")
+  debug_assert(entries[0] == ("A", "plain"), "export and inline comment")
+  debug_assert(entries[1] == ("B", "single\\nliteral"), "single quote literal")
+  debug_assert(entries[2] == ("C", "line1\n\"quoted\"\\$"), "double quote escapes")
+  debug_assert(entries[3] == ("D", "postgres://u:p@h/db#frag"), "unquoted hash without space")
+  debug_assert(entries[4] == ("A", "override"), "later key preserved for override")
+  debug_assert(entries[5] == ("export_KEY", "kept"), "export_ prefix not stripped")
+  debug_assert(entries[6] == ("EMPTY", ""), "empty value")
+  debug_assert(entries[7] == ("EMPTY_COMMENT", ""), "empty value with inline comment")
+  debug_assert(entries[8] == ("HASH_START", "#literal"), "hash directly after = preserved")
+  debug_assert(entries[9] == ("QUOTED_SPACE", "  "), "quoted spaces preserved")
+
+  // Bare CR and CRLF line endings must separate comments, entries, and line numbers identically to LF.
+  guard parse_env_file("# header\rB=one\rC=two\r", "cr.env") is Ok(cr_entries) else { panic("cr env") }
+  debug_assert(cr_entries == [("B", "one"), ("C", "two")], "bare CR separates comment and entries")
+  guard parse_env_file("A=\"one\" # c\rBADLINE\r", "cr_err.env") is Err(cr_err) else { panic("cr err") }
+  debug_assert(cr_err.message.contains("cr_err.env:2"), "line number after CR quoted comment")
+  guard parse_env_file("A=1\r\n# mid\r\nB=2\r\n", "crlf.env") is Ok(crlf_entries) else { panic("crlf env") }
+  debug_assert(crlf_entries == [("A", "1"), ("B", "2")], "CRLF separates entries")
+  guard parse_env_file("A=\"l1\r\nl2\"\r\nBAD", "crlf_multi.env") is Err(crlf_err) else { panic("crlf multi err") }
+  debug_assert(crlf_err.message.contains("crlf_multi.env:3"), "CRLF multiline counts once")
+  guard parse_env_file("A='l1\rl2'\rBAD", "cr_multi.env") is Err(cr_multi_err) else { panic("cr multi err") }
+  debug_assert(cr_multi_err.message.contains("cr_multi.env:3"), "CR multiline counts once")
+
+  guard parse_env_file("SECRET=super-secret-value\nBADLINE", "s.env") is Err(e1) else { panic("missing =") }
+  debug_assert(e1.message.contains("s.env:2") && !e1.message.contains("super-secret-value") && !e1.message.contains("BADLINE"), "no leak on syntax error")
+  guard parse_env_file("K=\"unterminated-secret", "s.env") is Err(e2) else { panic("unterminated") }
+  debug_assert(!e2.message.contains("unterminated-secret"), "no leak on unterminated quote")
+  debug_assert(parse_env_file("K='x'trailing", "s.env") is Err(_), "trailing after quote")
+  debug_assert(parse_env_file("B=\"one\"#literal", "s.env") is Err(_), "hash immediately after double quote rejected")
+  debug_assert(parse_env_file("B='one'#literal", "s.env") is Err(_), "hash immediately after single quote rejected")
+  debug_assert(parse_env_file("1BAD=x", "s.env") is Err(_), "invalid key")
+  let nul = Bytes::new(4)
+  nul[0] = 65 as Byte; nul[1] = 61 as Byte; nul[3] = 66 as Byte
+  debug_assert(!is_valid_env_utf8(nul), "NUL rejected")
+}
+
+test "run env merge case folding handles Windows overrides without scanning stale keys" (world : World) {
+  guard fs::create_temp_dir(world, "", "dp-env-*") is Ok(dir) else { panic("temp dir") }
+  let overlay = dir + "/override.env"
+  guard fs::write_atomic(world, overlay, "PATH=C:\\bin\n".to_bytes()) is Ok(_) else { panic("write overlay") }
+  let base_env : Array[(String, String)] = [("Path", "dp://Missing/old")]
+
+  guard load_env_with_files_mode(world, base_env, [overlay], true) is Ok((win_map, win_ov)) else { panic("win merge") }
+  debug_assert(win_map.keys().length() == 1 && win_map.get("PATH") is Some("C:\\bin") && win_map.get("Path").is_none(), "Windows folds stale Path")
+  debug_assert(win_ov.keys().length() == 1 && win_ov.get("PATH") is Some("C:\\bin"), "Windows override uses new casing")
+  guard collect_references(win_map) is Ok(win_refs) else { panic("win refs") }
+  debug_assert(win_refs.templates.is_empty(), "overridden stale ref not scanned on Windows")
+
+  guard load_env_with_files_mode(world, base_env, [overlay], false) is Ok((posix_map, _)) else { panic("posix merge") }
+  debug_assert(posix_map.keys().length() == 2 && posix_map.get("Path") is Some("dp://Missing/old") && posix_map.get("PATH") is Some("C:\\bin"), "POSIX preserves distinct case")
+  let _ = fs::remove_all(world, dir)
+}
+
+test "run reference parsing batching percent-decoding and error guards" {
+  let env : Map[String, String] = Map::new()
+  env.set("PLAIN", "https://example.com/a/b")
+  env.set("FALSE_POS", "my-dp://Item/field")
+  env.set("FALSE_POS2", "httpdp://Item/field")
+  env.set("DB_USER", "dp://ProdDB/username")
+  env.set("DB_PASS", "droppass://ProdDB/password")
+  env.set("DB_URL", "postgres://dp://ProdDB/username:dp://ProdDB/password@host:5432/db?ssl=1")
+  env.set("ENCODED", "dp://GitHub%20%E5%B7%A5%E4%BD%9C%E8%B4%A6%E5%8F%B7/api%20key")
+  env.set("SLASH", "dp://Org%2FRepo/token")
+  env.set("BY_ID_1", "dp://id:abc123/secret")
+  env.set("BY_ID_2", "droppass://id:abc123/token")
+  env.set("LITERAL_ID_PREFIX", "dp://id%3Aabc/pw")
+
+  guard collect_references(env) is Ok(refs) else { panic("collect refs") }
+  debug_assert(refs.name_order.length() == 4, "deduped name items")
+  guard refs.name_fields.get("ProdDB") is Some(db_fields) else { panic("ProdDB") }
+  debug_assert(db_fields.length() == 2 && db_fields.contains("username") && db_fields.contains("password"), "batched fields")
+  debug_assert(refs.name_fields.get("GitHub 工作账号") is Some(gh_fields) && gh_fields == ["api key"], "UTF-8 percent decode")
+  debug_assert(refs.name_fields.get("Org/Repo") is Some(org_fields) && org_fields == ["token"], "slash percent decode")
+  debug_assert(refs.name_fields.get("id:abc") is Some(lit_fields) && lit_fields == ["pw"], "percent-encoded id: treated as name")
+  debug_assert(refs.id_order == ["abc123"], "deduped id item")
+  guard refs.id_fields.get("abc123") is Some(id_fields) else { panic("abc123") }
+  debug_assert(id_fields == ["secret", "token"], "merged id fields")
+  debug_assert(refs.templates.length() == 8, "plain and false-positive schemes untouched")
+
+  let bad_refs = [
+    "dp://", "dp://onlyitem", "dp:///field", "dp://item/", "dp://id:/field",
+    "dp://item/field/extra", "dp://bad%2G/field", "dp://item%00/field", "dp://item/field%FF",
+  ]
+  for bad in bad_refs {
+    guard parse_value_template("MY_VAR", bad) is Err(err) else { panic("expected error for " + bad) }
+    debug_assert(err.message.contains("MY_VAR") && !err.message.contains(bad), "error cites key only")
+  }
+}
+
+test "run streaming masker handles chunk boundaries overlaps short secrets and UTF-8" {
+  let secrets = [
+    "abc".to_bytes(), // < 4 bytes, ignored
+    "secret".to_bytes(),
+    "supersecret123".to_bytes(),
+    "foobar".to_bytes(),
+    "barbaz".to_bytes(),
+    "密钥秘密".to_bytes(),
+  ]
+  let input = "pre supersecret123 mid secret end foobarbaz abc 密钥秘密 tail".to_bytes()
+  let expected = "pre <concealed by DropPass> mid <concealed by DropPass> end <concealed by DropPass>baz abc <concealed by DropPass> tail"
+
+  // Single-chunk pass
+  let whole = StreamMasker::new(secrets)
+  let mut whole_out : Array[Byte] = []
+  let p = whole.push(input)
+  for i in 0 ..< p.length() { whole_out.push(p[i]) }
+  let t = whole.finish()
+  for i in 0 ..< t.length() { whole_out.push(t[i]) }
+  let whole_buf = Bytes::new(whole_out.length())
+  for i in 0 ..< whole_out.length() { whole_buf[i] = whole_out[i] }
+  debug_assert(whole_buf.to_string() == expected, "whole stream")
+
+  // 1-byte chunking stresses every possible byte and UTF-8 boundary.
+  let byte_by_byte = StreamMasker::new(secrets)
+  let mut chunk_out : Array[Byte] = []
+  for i in 0 ..< input.length() {
+    let piece = byte_by_byte.push(input.slice(i, i + 1))
+    for j in 0 ..< piece.length() { chunk_out.push(piece[j]) }
+  }
+  let tail = byte_by_byte.finish()
+  for j in 0 ..< tail.length() { chunk_out.push(tail[j]) }
+  let chunk_buf = Bytes::new(chunk_out.length())
+  for i in 0 ..< chunk_out.length() { chunk_buf[i] = chunk_out[i] }
+  debug_assert(chunk_buf.to_string() == expected, "1-byte chunk boundary masking")
+  byte_by_byte.zeroize()
+
+  // Invalid UTF-8 bytes pass through intact while masking matching secret bytes.
+  let bin = StreamMasker::new(["mysecret".to_bytes()])
+  let raw = Bytes::new(11)
+  raw[0] = 255 as Byte
+  let sec = "mysecret".to_bytes()
+  sec.blit_to(raw, 0, 1, sec.length())
+  raw[9] = 0 as Byte
+  raw[10] = 254 as Byte
+  let a = bin.push(raw.slice(0, 5))
+  let b = bin.push(raw.slice(5, 11))
+  let c = bin.finish()
+  let merged = Bytes::new(a.length() + b.length() + c.length())
+  a.blit_to(merged, 0, 0, a.length())
+  b.blit_to(merged, 0, a.length(), b.length())
+  c.blit_to(merged, 0, a.length() + b.length(), c.length())
+  let ph = RUN_CONCEALED_PLACEHOLDER.to_bytes()
+  debug_assert(merged.length() == ph.length() + 3 && merged[0].to_int() == 255 &&
+    merged[merged.length() - 2].to_int() == 0 && merged[merged.length() - 1].to_int() == 254 &&
+    bytes_match_at(merged, 1, ph), "binary passthrough with secret masked")
+
+  // Non-prefix prompts flush immediately without waiting for max_secret_len bytes or EOF.
+  let prompt_masker = StreamMasker::new(["SuperSecretPass!99".to_bytes()])
+  debug_assert(prompt_masker.push("Ready? ".to_bytes()).to_string() == "Ready? ", "short prompt flushed immediately")
+  debug_assert(prompt_masker.push("Status: ".to_bytes()).to_string() == "Status: ", "non-prefix starting with secret byte flushed")
+  debug_assert(prompt_masker.push("Sup".to_bytes()).length() == 0, "actual strict prefix held back")
+  debug_assert(prompt_masker.push(": ok".to_bytes()).to_string() == "Sup: ok", "resolved non-match flushes held prefix")
+
+  // When a shorter secret is a prefix of a longer secret, hold until the next byte resolves it.
+  let pref_masker = StreamMasker::new(["foobarbaz".to_bytes(), "foob".to_bytes()])
+  debug_assert(pref_masker.push("foob".to_bytes()).length() == 0, "hold shorter secret when longer shares prefix")
+  debug_assert(pref_masker.push("arbaz!".to_bytes()).to_string() == "<concealed by DropPass>!", "longest secret wins across split")
+  debug_assert(pref_masker.push("foob".to_bytes()).length() == 0, "hold shorter secret before mismatch")
+  debug_assert(pref_masker.push("X".to_bytes()).to_string() == "<concealed by DropPass>X", "shorter secret masked once longer ruled out")
+  debug_assert(pref_masker.push("foob".to_bytes()).length() == 0, "hold again before EOF")
+  debug_assert(pref_masker.finish().to_string() == "<concealed by DropPass>", "shorter secret masked on EOF")
+}

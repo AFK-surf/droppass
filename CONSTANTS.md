@@ -175,6 +175,11 @@ register. Repeated uses of the same setting in one file share a row.
 | `apps/cli/src/remote.pion` | `REMOTE_QUEUE_RETRIES 3` | Allow three one-second retries for a vault holder to discard invalid requests within the signed deadline. |
 | `apps/cli/src/remote.pion` | `REMOTE_CONNECT_MS 15000` | Reuses the desktop sync HTTP connection budget. |
 | `apps/cli/src/main.pion` | `DEFAULT_SEARCH_LIMIT 5` | Preserves the legacy CLI search page size in `cli/cmd/search.go`. |
+| `apps/cli/src/run.pion` | `ENV_FILE_MAX_BYTES 1048576` | Caps each `--env-file` stream read at 1 MiB to match `UNAUTHENTICATED_FRAME_MAX_BYTES` and `STDIN_READ_LIMIT` while preventing unbounded memory allocation on accidental large files or device paths. |
+| `apps/cli/src/run.pion` | `RUN_STREAM_CHUNK_BYTES 65536` | Matches `fs::CHUNK` and `release_verify.pion` for streaming `--env-file` reads and child stdout/stderr masking pipe reads. |
+| `apps/cli/src/run.pion` | `RUN_POST_EXIT_DRAIN_MS 250` | Bounds waiting for new bytes on stdout/stderr pipes after the direct child exits so silent background grandchildren holding inherited descriptors cannot stall CLI exit. |
+| `apps/cli/src/run.pion` | `RUN_POST_EXIT_MAX_DRAIN_BYTES 4194304` | Caps bytes drained per stream after direct child exit (4 MiB) so continuously writing grandchildren cannot extend shutdown indefinitely while slow downstream readers still drain all already-queued bytes. |
+| `apps/cli/src/run.pion` | `RUN_DRAIN_POLL_MS 100` | Interval at which masked stream pumps re-check direct child exit state without issuing a concurrent handle close. |
 | `apps/vault/src/browser_capture.pion` | `http_header_limit 10240` | Farview startup envelope described above. |
 | `apps/vault/src/codex_oauth.pion` | `CODEX_AUTH_TIMEOUT_MS 300000` | Inherited five-minute authorization window. |
 | `apps/vault/src/local_e2e_test.pion` | `E2E_BUDGET_MS 10000` | Guard for the end-to-end fixture described above. |
