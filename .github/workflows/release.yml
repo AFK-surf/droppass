@@ -215,6 +215,17 @@ jobs:
           otp-version: '29.1.2'
           gleam-version: '1.19.2'
           rebar3-version: '3.27.0'
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/open-loop/openssl-3.5.10
+          key: openssl-static-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('server/scripts/fetch-openssl.sh') }}
+      - name: Prepare static OpenSSL 3.5+
+        run: |
+          openssl_dir="$(bash server/scripts/fetch-openssl.sh)"
+          {
+            echo "DROPPASS_LIBCRYPTO=$openssl_dir/lib/libcrypto.a"
+            echo "OPEN_LOOP_OPENSSL_INCLUDE=$openssl_dir/include"
+          } >> "$GITHUB_ENV"
       - name: Build deployment and website archives
         env:
           DROPPASS_RELEASE_MACOS: ${{ needs.release-platforms.outputs.macos }}
