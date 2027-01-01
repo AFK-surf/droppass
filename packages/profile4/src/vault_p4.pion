@@ -461,7 +461,29 @@ pub fn p4_create_vault(
   Ok((manifest, head))
 }
 
-// AEAD AAD strictly binds {v=4, vault_id, epoch, item_id, field_key, ver}.
+// The six-element record domain retains the original v4 wire bytes. The
+// seventh field tags the deletion domain. Neither tag is sent in the clear.
+fn p4_aad_fields(
+  vault_id : String,
+  epoch : UInt64,
+  item_id : String,
+  field_key : String,
+  ver : UInt64,
+  tombstone : Bool,
+) -> Array[cbor::CborValue] {
+  let version : cbor::CborValue = .Unsigned(PROFILE4_VERSION)
+  let vault : cbor::CborValue = .Text(vault_id)
+  let generation : cbor::CborValue = .Unsigned(epoch)
+  let item : cbor::CborValue = .Text(item_id)
+  let field : cbor::CborValue = .Text(field_key)
+  let revision : cbor::CborValue = .Unsigned(ver)
+  if tombstone {
+    [version, vault, generation, item, field, revision, .Text("tombstone")]
+  } else {
+    [version, vault, generation, item, field, revision]
+  }
+}
+
 pub fn p4_record_aad(
   vault_id : String,
   epoch : UInt64,
@@ -469,14 +491,24 @@ pub fn p4_record_aad(
   field_key : String,
   ver : UInt64,
 ) -> Result[Bytes, Profile4Error] {
-  p4_cbor_encode(.Array([
-    .Unsigned(PROFILE4_VERSION),
-    .Text(vault_id),
-    .Unsigned(epoch),
-    .Text(item_id),
-    .Text(field_key),
-    .Unsigned(ver),
-  ]))
+  p4_cbor_encode(.Array(p4_aad_fields(vault_id, epoch, item_id, field_key, ver, false)))
+}
+
+pub fn p4_tombstone_aad(
+  vault_id : String,
+  epoch : UInt64,
+  item_id : String,
+  field_key : String,
+  ver : UInt64,
+) -> Result[Bytes, Profile4Error] {
+  p4_cbor_encode(.Array(p4_aad_fields(vault_id, epoch, item_id, field_key, ver, true)))
+}
+
+fn p4_is_tombstone(kind : RecordKindP4) -> Bool {
+  match kind {
+    .Tombstone => true
+    _ => false
+  }
 }
 
 pub fn p4_seal_record(
@@ -500,14 +532,24 @@ pub fn p4_seal_record(
     return Err(.InvalidFormat)
   }
   let ver = base_ver + 1UL
-  let aad = p4_record_aad(vault_id, epoch, item_id, field_key, ver)?
+  let aad = if p4_is_tombstone(kind) {
+    p4_tombstone_aad(vault_id, epoch, item_id, field_key, ver)?
+  } else {
+    p4_record_aad(vault_id, epoch, item_id, field_key, ver)?
+  }
   let body = p4_cbor_encode(.Array([.Text(record_kind_text(kind)), .Bytes(payload)]))?
-  match crypto::aes256_gcm_seal(epoch_key, nonce, aad, body) {
+  let sealed = crypto::aes256_gcm_seal(epoch_key, nonce, aad, body)
+  p4_zero_bytes(body)
+  match sealed {
     Ok(ciphertext) => Ok(RecordEnvelopeP4::{
       vault_id, epoch, item_id, field_key, ver, base_ver, nonce, ciphertext,
     })
     Err(_) => Err(.CryptoFailed)
   }
+}
+
+fn p4_record_domain_matches(kind : RecordKindP4, deletion : Bool) -> Bool {
+  p4_is_tombstone(kind) == deletion
 }
 
 pub fn p4_open_record(
@@ -522,13 +564,27 @@ pub fn p4_open_record(
     return Err(.InvalidFormat)
   }
   let aad = p4_record_aad(envelope.vault_id, envelope.epoch, envelope.item_id, envelope.field_key, envelope.ver)?
-  let plain = match crypto::aes256_gcm_open(epoch_key, envelope.nonce, aad, envelope.ciphertext) {
-    Ok(p) => p
-    Err(_) => return Err(.InvalidSignature)
+  // The kind is encrypted. Retry the other domain on authentication failure
+  // and check that it agrees with the authenticated plaintext.
+  let (plain, deletion) = match crypto::aes256_gcm_open(epoch_key, envelope.nonce, aad, envelope.ciphertext) {
+    Ok(p) => (p, false)
+    Err(_) => {
+      let tomb = p4_tombstone_aad(envelope.vault_id, envelope.epoch, envelope.item_id, envelope.field_key, envelope.ver)?
+      match crypto::aes256_gcm_open(epoch_key, envelope.nonce, tomb, envelope.ciphertext) {
+        Ok(p) => (p, true)
+        Err(_) => return Err(.InvalidSignature)
+      }
+    }
   }
-  let parts = p4_expect_array(p4_cbor_decode(plain)?, 2)?
+  let decoded = p4_cbor_decode(plain)
+  p4_zero_bytes(plain)
+  let parts = p4_expect_array(decoded?, 2)?
   let kind = record_kind_from_text(p4_expect_text(parts[0])?)?
   let data = p4_expect_bytes(parts[1])?
+  if !p4_record_domain_matches(kind, deletion) {
+    p4_zero_bytes(data)
+    return Err(.InvalidSignature)
+  }
   Ok((kind, data))
 }
 
@@ -575,6 +631,9 @@ pub fn p4_sign_commit(
   if records.length() == 0 || !p4_is_safe_ident(author_sub) {
     return Err(.InvalidFormat)
   }
+  if head.seq == 0xFFFFFFFFFFFFFFFFUL {
+    return Err(.VersionConflict)
+  }
   let next_seq = head.seq + 1UL
   let body = commit_body_bytes(
     head.vault_id, next_seq, head.epoch, head.manifest_rev, head.manifest_hash, author_sub, records,
@@ -618,6 +677,20 @@ fn set_record_ver(versions : Array[RecordVerEntry], item_id : String, field_key 
   out
 }
 
+// UInt64 addition wraps. Strict growth rules out publishing zero at exhaustion.
+fn p4_is_successor(current : UInt64, proposed : UInt64) -> Bool {
+  proposed > current && proposed == current + 1UL
+}
+
+// Encrypted tombstones consume the same version as any other record. The
+// committer can reject a stale base without learning the encrypted kind.
+fn p4_check_record_write(current : UInt64, base_ver : UInt64, ver : UInt64) -> Result[Unit, Profile4Error] {
+  if base_ver != current || !p4_is_successor(current, ver) {
+    return Err(.VersionConflict)
+  }
+  Ok(())
+}
+
 pub fn p4_apply_commit(
   head : VaultHeadP4,
   manifest : VaultManifest,
@@ -632,7 +705,7 @@ pub fn p4_apply_commit(
   }
   let mhash = p4_manifest_hash(manifest)?
   if mhash != head.manifest_hash ||
-     commit.seq != head.seq + 1UL ||
+     !p4_is_successor(head.seq, commit.seq) ||
      commit.manifest_rev != head.manifest_rev ||
      commit.manifest_hash != head.manifest_hash ||
      manifest.manifest_rev != head.manifest_rev {
@@ -668,9 +741,7 @@ pub fn p4_apply_commit(
       return Err(.StaleEpoch)
     }
     let current = p4_get_record_ver(next_versions, r.item_id, r.field_key)
-    if r.base_ver != current || r.ver != current + 1UL {
-      return Err(.VersionConflict)
-    }
+    p4_check_record_write(current, r.base_ver, r.ver)?
     next_versions = set_record_ver(next_versions, r.item_id, r.field_key, r.ver)
   }
   let next_head = VaultHeadP4::{ ..head, seq: commit.seq }
@@ -691,7 +762,9 @@ pub fn new_client_watermark(vault_id : String) -> ClientWatermark {
 }
 
 pub fn p4_accept_head(watermark : ClientWatermark, head : VaultHeadP4) -> Result[ClientWatermark, Profile4Error] {
-  if head.vault_id != watermark.vault_id {
+  if head.vault_id != watermark.vault_id ||
+     head.manifest_rev == 0UL || head.epoch == 0UL ||
+     head.manifest_hash == "" || head.generation == "" {
     return Err(.InvalidFormat)
   }
   if head.seq < watermark.max_seq ||
@@ -699,18 +772,17 @@ pub fn p4_accept_head(watermark : ClientWatermark, head : VaultHeadP4) -> Result
      head.manifest_rev < watermark.max_manifest_rev {
     return Err(.RollbackDetected)
   }
-  // Reject forked heads at identical manifest_rev OR identical seq (even if rev/epoch bumped).
-  if watermark.last_manifest_hash != "" &&
-     head.manifest_rev == watermark.max_manifest_rev &&
+  if head.manifest_rev == watermark.max_manifest_rev &&
      head.manifest_hash != watermark.last_manifest_hash {
     return Err(.RollbackDetected)
   }
-  if watermark.last_manifest_hash != "" &&
+  // Manifest changes also advance seq. Only a fresh watermark has revision
+  // zero: a pinned genesis (seq zero, revision one) already identifies a head.
+  if watermark.max_manifest_rev != 0UL &&
      head.seq == watermark.max_seq &&
-     (head.manifest_hash != watermark.last_manifest_hash ||
-      head.generation != watermark.last_generation ||
+     (head.epoch != watermark.max_epoch ||
       head.manifest_rev != watermark.max_manifest_rev ||
-      head.epoch != watermark.max_epoch) {
+      head.generation != watermark.last_generation) {
     return Err(.RollbackDetected)
   }
   Ok(ClientWatermark::{
@@ -721,6 +793,36 @@ pub fn p4_accept_head(watermark : ClientWatermark, head : VaultHeadP4) -> Result
     last_manifest_hash: head.manifest_hash,
     last_generation: head.generation,
   })
+}
+
+fn p4_record_watermark(
+  watermark : ClientWatermark,
+  epoch : UInt64,
+  next_versions : Array[RecordVerEntry],
+  next_tombstones : Array[RecordVerEntry],
+) -> ClientWatermark {
+  let next_epoch = if epoch > watermark.max_epoch { epoch } else { watermark.max_epoch }
+  ClientWatermark::{ ..watermark, max_epoch: next_epoch, seen_versions: next_versions, seen_tombstones: next_tombstones }
+}
+
+// A successful read returns the high-water version of the last authenticated
+// deletion for this field. An equal-version tombstone may be read again.
+fn p4_record_version(
+  seen : UInt64,
+  deleted : UInt64,
+  ver : UInt64,
+  kind : RecordKindP4,
+) -> Result[UInt64, Profile4Error] {
+  if ver < seen || ver < deleted {
+    return Err(.RollbackDetected)
+  }
+  if p4_is_tombstone(kind) {
+    return Ok(ver)
+  }
+  if ver == deleted {
+    return Err(.RollbackDetected)
+  }
+  Ok(deleted)
 }
 
 // Accepts records from current or historical epochs (for items not yet rewritten
@@ -738,26 +840,20 @@ pub fn p4_accept_record(
     return Err(.StaleEpoch)
   }
   let seen = p4_get_record_ver(watermark.seen_versions, envelope.item_id, envelope.field_key)
-  if envelope.ver < seen {
-    return Err(.RollbackDetected)
-  }
   let tomb_ver = p4_get_record_ver(watermark.seen_tombstones, envelope.item_id, envelope.field_key)
   let (kind, payload) = p4_open_record(epoch_key, envelope)?
-  // Prevent same-version or older Live/BlobRef resurrection after seeing a tombstone
-  // while keeping idempotent re-reads of the same-version tombstone and hiding kind on the wire.
-  if kind != .Tombstone && tomb_ver > 0UL && envelope.ver <= tomb_ver {
-    return Err(.RollbackDetected)
+  let deletion = match p4_record_version(seen, tomb_ver, envelope.ver, kind) {
+    Ok(ver) => ver
+    Err(e) => {
+      p4_zero_bytes(payload)
+      return Err(e)
+    }
   }
   let next_versions = set_record_ver(watermark.seen_versions, envelope.item_id, envelope.field_key, envelope.ver)
-  let next_tombstones = if kind == .Tombstone && envelope.ver >= tomb_ver {
-    set_record_ver(watermark.seen_tombstones, envelope.item_id, envelope.field_key, envelope.ver)
+  let next_tombstones = if deletion != tomb_ver {
+    set_record_ver(watermark.seen_tombstones, envelope.item_id, envelope.field_key, deletion)
   } else {
     watermark.seen_tombstones
   }
-  let next_epoch = if envelope.epoch > watermark.max_epoch { envelope.epoch } else { watermark.max_epoch }
-  Ok((
-    ClientWatermark::{ ..watermark, max_epoch: next_epoch, seen_versions: next_versions, seen_tombstones: next_tombstones },
-    kind,
-    payload,
-  ))
+  Ok((p4_record_watermark(watermark, envelope.epoch, next_versions, next_tombstones), kind, payload))
 }

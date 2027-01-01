@@ -179,7 +179,7 @@ test "vault anti-rollback, manifest decode, vault_id stability, fork rejection, 
   // Encrypted tombstone + C3 forked head rejection.
   guard p4_seal_record(epoch_key, head1.vault_id, 1UL, "item_1", "password", 1UL, .Tombstone, Bytes::new(0), fill_bytes(12, 42)) is Ok(tomb_v2) else { panic("tomb") }
   guard p4_sign_commit(head1, "alice", alice_sign_sk, [tomb_v2]) is Ok(commit2) else { panic("commit2") }
-  guard p4_apply_commit(head1, manifest, vers1, commit2) is Ok((head2, _)) else { panic("apply2") }
+  guard p4_apply_commit(head1, manifest, vers1, commit2) is Ok((head2, vers2)) else { panic("apply2") }
   guard p4_accept_head(new_client_watermark(head0.vault_id), head2) is Ok(wm1) else { panic("wm1") }
   debug_assert(p4_accept_head(wm1, VaultHeadP4::{ ..head2, manifest_hash: crypto::sha256_hex("fork".to_bytes()) }) is Err(.RollbackDetected), "C3 refused")
   debug_assert(p4_accept_head(wm1, VaultHeadP4::{ ..head2, manifest_rev: head2.manifest_rev + 1UL, manifest_hash: crypto::sha256_hex("fork2".to_bytes()) }) is Err(.RollbackDetected), "same seq bumped rev refused")
@@ -189,6 +189,17 @@ test "vault anti-rollback, manifest decode, vault_id stability, fork rejection, 
   guard p4_seal_record(epoch_key, head1.vault_id, 1UL, "item_1", "password", 1UL, .Live, "revived".to_bytes(), fill_bytes(12, 43)) is Ok(live_v2) else { panic("live v2") }
   debug_assert(p4_accept_record(wm2, epoch_key, live_v2) is Err(.RollbackDetected), "same-ver live after tombstone refused")
   debug_assert(p4_accept_record(wm2, epoch_key, rec_v1) is Err(.RollbackDetected), "downgrade refused")
+
+  // Even with a fresh sequence and a valid author signature, a stale
+  // field base cannot overwrite a committed deletion.
+  guard p4_sign_commit(head2, "alice", alice_sign_sk, [live_v2]) is Ok(stale) else { panic("stale") }
+  debug_assert(p4_apply_commit(head2, manifest, vers2, stale) is Err(.VersionConflict), "deleted base")
+  guard p4_seal_record(epoch_key, head2.vault_id, 1UL, "item_1", "password", 2UL, .Live, "new".to_bytes(), fill_bytes(12, 44)) is Ok(live_v3) else { panic("fresh") }
+  guard p4_sign_commit(head2, "alice", alice_sign_sk, [live_v3]) is Ok(fresh) else { panic("fresh commit") }
+  debug_assert(p4_apply_commit(head2, manifest, vers2, fresh) is Ok(_), "explicit new write")
+  guard p4_accept_record(wm2, epoch_key, live_v3) is Ok((wm3, .Live, _)) else { panic("accept v3") }
+  debug_assert(p4_accept_record(wm3, epoch_key, tomb_v2) is Err(.RollbackDetected), "no old tombstone")
+  debug_assert(p4_accept_record(wm3, epoch_key, live_v2) is Err(.RollbackDetected), "no old live value")
 
   p4_zero_bytes(alice_sign_sk)
   p4_zero_bytes(mal_sk)

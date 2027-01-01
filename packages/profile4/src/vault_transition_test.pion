@@ -1,0 +1,131 @@
+import "crypto"
+
+test "an observed head fixes the entire revision at its sequence, including genesis" {
+  let genesis = VaultHeadP4::{
+    vault_id: "vault",
+    seq: 0UL,
+    epoch: 1UL,
+    manifest_rev: 1UL,
+    manifest_hash: "first",
+    generation: "original",
+  }
+  let empty = new_client_watermark(genesis.vault_id)
+  guard p4_accept_head(empty, genesis) is Ok(wm) else { panic("pin genesis") }
+  debug_assert(p4_accept_head(wm, genesis) is Ok(_), "repeated head is idempotent")
+  let fork = VaultHeadP4::{ ..genesis, manifest_rev: 2UL, manifest_hash: "second" }
+  debug_assert(p4_accept_head(wm, fork) is Err(.RollbackDetected), "same seq, other manifest")
+  let epoch_fork = VaultHeadP4::{ ..genesis, epoch: 2UL, generation: "other" }
+  debug_assert(p4_accept_head(wm, epoch_fork) is Err(.RollbackDetected), "same seq, other generation")
+  let next = VaultHeadP4::{ ..fork, seq: 1UL, epoch: 2UL, generation: "other" }
+  guard p4_accept_head(wm, next) is Ok(advanced) else { panic("real advance") }
+  let stale = VaultHeadP4::{ ..next, seq: 2UL, epoch: 1UL }
+  debug_assert(p4_accept_head(advanced, stale) is Err(.RollbackDetected), "epoch regression")
+  let empty_hash = VaultHeadP4::{ ..next, seq: 2UL, manifest_rev: 3UL, manifest_hash: "" }
+  debug_assert(p4_accept_head(advanced, empty_hash) is Err(.InvalidFormat), "cannot unpin")
+}
+
+test "stale bases cannot revive encrypted deletions, including at the UInt64 boundary" {
+  debug_assert(p4_check_record_write(2UL, 1UL, 2UL) is Err(.VersionConflict), "stale write")
+  debug_assert(p4_check_record_write(2UL, 0UL, 3UL) is Err(.VersionConflict), "stale insert")
+  debug_assert(p4_check_record_write(2UL, 2UL, 4UL) is Err(.VersionConflict), "skipped revision")
+  debug_assert(p4_check_record_write(2UL, 2UL, 3UL) is Ok(()), "fresh write")
+  let last = 0xFFFFFFFFFFFFFFFFUL
+  debug_assert(!p4_is_successor(last, 0UL), "cannot wrap seq")
+  debug_assert(p4_check_record_write(last, last, 0UL) is Err(.VersionConflict), "cannot wrap ver")
+  debug_assert(p4_check_record_write(last - 1UL, last - 1UL, last) is Ok(()), "last version")
+}
+
+test "a replay at the encrypted tombstone version cannot supply a live value" {
+  let key = fill_bytes(P4_KEY_BYTES, 103)
+  let vault_id = "0123456789abcdef0123456789abcdef"
+  guard p4_seal_record(
+    key, vault_id, 1UL, "item", "field", 1UL, .Tombstone, Bytes::new(0), fill_bytes(P4_NONCE_BYTES, 1),
+  ) is Ok(tomb) else { panic("seal deletion") }
+  guard p4_seal_record(
+    key, vault_id, 1UL, "item", "field", 1UL, .Live, "value".to_bytes(), fill_bytes(P4_NONCE_BYTES, 2),
+  ) is Ok(live) else { panic("seal live") }
+  guard p4_accept_record(new_client_watermark(vault_id), key, tomb) is Ok((wm, _, _)) else {
+    panic("accept deletion")
+  }
+  debug_assert(p4_accept_record(wm, key, tomb) is Ok(_), "same deletion is idempotent")
+  debug_assert(p4_accept_record(wm, key, live) is Err(.RollbackDetected), "equal-version live rejected")
+  guard p4_seal_record(
+    key, vault_id, 1UL, "item", "field", 1UL, .BlobRef, "blob".to_bytes(), fill_bytes(P4_NONCE_BYTES, 3),
+  ) is Ok(blob) else { panic("seal blob") }
+  debug_assert(p4_accept_record(wm, key, blob) is Err(.RollbackDetected), "equal-version blob rejected")
+  guard p4_seal_record(
+    key, vault_id, 1UL, "item", "other", 0UL, .Live, "x".to_bytes(), fill_bytes(P4_NONCE_BYTES, 4),
+  ) is Ok(other) else { panic("other field") }
+  guard p4_accept_record(wm, key, other) is Ok((wm2, .Live, _)) else { panic("independent field") }
+  debug_assert(p4_accept_record(wm2, key, live) is Err(.RollbackDetected), "retained across other fields")
+}
+
+test "read log and manifest objects only through the correct head reference" {
+  let summary = VaultHeadP4::{
+    vault_id: "vault",
+    seq: 3UL,
+    epoch: 1UL,
+    manifest_rev: 2UL,
+    manifest_hash: "hash",
+    generation: "gen",
+  }
+  let empty = new_client_watermark(summary.vault_id)
+  let logs : Map[UInt64, String] = Map::new()
+  let manifests : Map[UInt64, String] = Map::new()
+  let marker = "marker".to_bytes()
+  let manifest = "manifest entry".to_bytes()
+  let candidate = "pending".to_bytes()
+  logs.set(2UL, p4_sha256_hex(marker))
+  logs.set(3UL, p4_sha256_hex("committed".to_bytes()))
+  manifests.set(2UL, p4_sha256_hex(manifest))
+  manifests.set(3UL, p4_sha256_hex(candidate))
+  let head = VaultReadHeadP4::{ summary, log_refs: logs, manifest_refs: manifests }
+  guard p4_read_committed(empty, head, .Log(2UL), marker) is Ok((wm, bytes)) else { panic("read log") }
+  debug_assert(crypto::bytes_to_hex(bytes) == crypto::bytes_to_hex(marker), "original immutable bytes")
+  debug_assert(wm.max_seq == summary.seq, "head pinned")
+  debug_assert(p4_read_committed(wm, head, .Manifest(2UL), manifest) is Ok(_), "read manifest")
+  debug_assert(p4_read_committed(wm, head, .Log(2UL), manifest) is Err(.InvalidSignature), "wrong index")
+  debug_assert(p4_read_committed(wm, head, .Manifest(2UL), marker) is Err(.InvalidSignature), "wrong domain")
+  debug_assert(p4_read_committed(wm, head, .Log(1UL), candidate) is Err(.VersionConflict), "trimmed")
+  debug_assert(p4_read_committed(wm, head, .Log(3UL), candidate) is Err(.InvalidSignature), "uncommitted")
+  debug_assert(p4_read_committed(wm, head, .Manifest(3UL), candidate) is Err(.VersionConflict), "beyond head")
+  let old = VaultReadHeadP4::{ ..head, summary: VaultHeadP4::{ ..summary, seq: 2UL } }
+  debug_assert(p4_read_committed(wm, old, .Log(2UL), marker) is Err(.RollbackDetected), "old head")
+}
+
+// Independent deterministic CBOR wire vectors at each integer width boundary.
+fn check_aad(epoch : UInt64, ver : UInt64, body : String) -> Unit {
+  guard p4_record_aad("v", epoch, "i", "f", ver) is Ok(live) else { panic("record AAD") }
+  guard p4_tombstone_aad("v", epoch, "i", "f", ver) is Ok(tomb) else { panic("deletion AAD") }
+  debug_assert(crypto::bytes_to_hex(live) == "86" + body, "record bytes")
+  debug_assert(crypto::bytes_to_hex(tomb) == "87" + body + "69746f6d6273746f6e65", "tombstone bytes")
+}
+
+test "record and tombstone AAD encode disjoint definite-length CBOR tuples" {
+  check_aad(23UL, 24UL, "04617617616961661818")
+  check_aad(255UL, 256UL, "04617618ff61696166190100")
+  check_aad(65535UL, 65536UL, "04617619ffff616961661a00010000")
+  check_aad(0xFFFFFFFFUL, 0x100000000UL, "0461761affffffff616961661b0000000100000000")
+  check_aad(0UL, 0xFFFFFFFFFFFFFFFFUL, "04617600616961661bffffffffffffffff")
+  guard p4_record_aad("v", 1UL, "中", "012345678901234567890123", 1UL) is Ok(utf8) else { panic("UTF-8") }
+  debug_assert(crypto::bytes_to_hex(utf8) == "860461760163e4b8ad781830313233343536373839303132333435363738393031323301", "text byte lengths")
+}
+
+test "the decrypted record kind must agree with the authenticated domain" {
+  let key = fill_bytes(P4_KEY_BYTES, 18)
+  let vault_id = "0123456789abcdef0123456789abcdef"
+  guard p4_record_aad(vault_id, 1UL, "i", "f", 1UL) is Ok(live_aad) else { panic("record AAD") }
+  guard p4_tombstone_aad(vault_id, 1UL, "i", "f", 1UL) is Ok(tomb_aad) else { panic("deletion AAD") }
+  let nonce = fill_bytes(P4_NONCE_BYTES, 14)
+  let nonce2 = fill_bytes(P4_NONCE_BYTES, 15)
+  guard p4_cbor_encode(.Array([.Text(record_kind_text(.Tombstone)), .Bytes(Bytes::new(0))])) is Ok(tomb) else { panic("encode tomb") }
+  guard p4_cbor_encode(.Array([.Text(record_kind_text(.Live)), .Bytes("x".to_bytes())])) is Ok(live) else { panic("encode live") }
+  guard crypto::aes256_gcm_seal(key, nonce, live_aad, tomb) is Ok(ciphertext) else { panic("seal") }
+  guard crypto::aes256_gcm_seal(key, nonce2, tomb_aad, live) is Ok(wrong) else { panic("seal live") }
+  let record = RecordEnvelopeP4::{
+    vault_id, epoch: 1UL, item_id: "i", field_key: "f", ver: 1UL, base_ver: 0UL, nonce, ciphertext,
+  }
+  let other = RecordEnvelopeP4::{ ..record, nonce: nonce2, ciphertext: wrong }
+  debug_assert(p4_open_record(key, record) is Err(.InvalidSignature), "untagged deletion")
+  debug_assert(p4_open_record(key, other) is Err(.InvalidSignature), "live under deletion domain")
+}

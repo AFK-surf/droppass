@@ -541,7 +541,7 @@ fn read_vault_members(storage: Storage, vault_id: String, sub: String) -> Respon
       case is_active_member(head, sub) {
         False -> error(403, "forbidden")
         True ->
-          case v4_store.read_vault_directory(storage, vault_id) {
+          case v4_store.read_vault_directory_at(storage, head) {
             Ok(dir) -> reply(200, v4_store.directory_json(dir))
             Error(e) -> store_error(e)
           }
@@ -576,7 +576,7 @@ fn read_vault_manifest(storage: Storage, vault_id: String, sub: String, rev_raw:
           case is_active_member(head, sub) {
             False -> error(403, "forbidden")
             True ->
-              case v4_store.read_manifest(storage, vault_id, rev) {
+              case v4_store.read_manifest_at(storage, head, rev) {
                 Ok(entry) -> {
                   let succ_text = case entry.succession {
                     True -> "true"
@@ -641,7 +641,7 @@ fn read_vault_log(storage: Storage, vault_id: String, sub: String, seq_raw: Stri
           case is_active_member(head, sub) {
             False -> error(403, "forbidden")
             True ->
-              case v4_store.read_log(storage, vault_id, seq) {
+              case v4_store.read_log_at(storage, head, seq) {
                 Ok(bytes) ->
                   response.new(200)
                   |> response.set_header("content-type", "application/json")

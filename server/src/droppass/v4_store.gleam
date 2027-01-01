@@ -56,6 +56,8 @@ pub type DecodedKeysetBody {
     sealed_root: String,
     recovery_sign_pk: BitArray,
     recovery_endorsement: BitArray,
+    endorsed_key_version: Int,
+    transfer_authorization: Option(BitArray),
     device_count: Int,
     updated_by_device: String,
   )
@@ -534,6 +536,25 @@ pub fn verify_recovery_endorsement(
 
 // --- AccountKeyset (full CBOR decode + recovery endorsement + jump catch-up) ---
 
+// A current endorsement uses the original four-field encoding. Carried
+// envelopes pin the version at which the root was sealed. A signer transfer
+// also carries the previous recovery key's authorization.
+fn recovery_trailer(
+  tail: List(CborVal),
+  key_version: Int,
+) -> Result(#(Int, Option(BitArray)), StoreError) {
+  case tail {
+    [] -> Ok(#(key_version, None))
+    [CUint(v)] if v >= 1 && v < key_version -> Ok(#(v, None))
+    [CUint(v), CBytes(proof)] if v >= 1 && v <= key_version ->
+      case bit_array.byte_size(proof) == mldsa87_sig_bytes {
+        True -> Ok(#(v, Some(proof)))
+        False -> Error(InvalidInput("invalid_keyset_transfer"))
+      }
+    _ -> Error(InvalidInput("invalid_keyset_endorsement"))
+  }
+}
+
 pub fn decode_keyset_body(body_cbor: BitArray) -> Result(DecodedKeysetBody, StoreError) {
   use root <- result.try(read_cbor_exact(body_cbor) |> result.replace_error(InvalidInput("invalid_keyset_cbor")))
   case root {
@@ -543,10 +564,11 @@ pub fn decode_keyset_body(body_cbor: BitArray) -> Result(DecodedKeysetBody, Stor
       CUint(key_version),
       CBytes(user_enc_pk),
       CBytes(user_sign_pk),
-      CArray([CText(recovery_pub), CText(sealed_root), CBytes(recovery_sign_pk), CBytes(recovery_endorsement)]),
+      CArray([CText(recovery_pub), CText(sealed_root), CBytes(recovery_sign_pk), CBytes(recovery_endorsement), ..tail]),
       CArray(devices),
       CText(updated_by_device),
     ]) -> {
+      use #(endorsed_key_version, transfer_authorization) <- result.try(recovery_trailer(tail, key_version))
       use _ <- result.try(validate_keyset_devices(devices, dict.new()))
       let end_len = bit_array.byte_size(recovery_endorsement)
       case
@@ -564,7 +586,7 @@ pub fn decode_keyset_body(body_cbor: BitArray) -> Result(DecodedKeysetBody, Stor
         True ->
           Ok(DecodedKeysetBody(
             sub:, key_version:, user_enc_pk:, user_sign_pk:, recovery_pub:,
-            sealed_root:, recovery_sign_pk:, recovery_endorsement:,
+            sealed_root:, recovery_sign_pk:, recovery_endorsement:, endorsed_key_version:, transfer_authorization:,
             device_count: list.length(devices), updated_by_device:,
           ))
         False -> Error(InvalidInput("invalid_keyset_cbor"))
@@ -665,6 +687,10 @@ pub fn verify_keyset_signature(ks: KeysetRecord) -> Result(DecodedKeysetBody, St
       ks.body_cbor,
       ks.signature,
     )
+    && verify_recovery_endorsement(
+      body.sub, body.endorsed_key_version, body.user_sign_pk, body.user_enc_pk,
+      body.recovery_pub, body.recovery_sign_pk, body.recovery_endorsement, body.recovery_sign_pk,
+    )
   {
     True -> Ok(body)
     False -> Error(InvalidSignature)
@@ -681,32 +707,45 @@ pub fn create_keyset(storage: Storage, ks: KeysetRecord) -> Result(String, Store
   case ks.key_version == 1 {
     False -> Error(InvalidInput("initial_key_version_must_be_1"))
     True -> {
-      use body <- result.try(verify_keyset_signature(ks))
-      case
-        verify_recovery_endorsement(
-          body.sub,
-          body.key_version,
-          body.user_sign_pk,
-          body.user_enc_pk,
-          body.recovery_pub,
-          body.recovery_sign_pk,
-          body.recovery_endorsement,
-          body.recovery_sign_pk,
-        )
-      {
-        False -> Error(InvalidSignature)
-        True ->
-          case storage.put_if_none_match(keyset_path(ks.sub), encode_keyset(ks)) {
-            Ok(etag) -> Ok(etag)
-            Error(port.PreconditionFailed) ->
-              case read_keyset(storage, ks.sub) {
-                Ok(#(winner, _)) -> Error(KeysetExists(winner))
-                Error(err) -> Error(err)
-              }
-            Error(err) -> Error(map_put_error(err))
+      use _ <- result.try(verify_keyset_signature(ks))
+      case storage.put_if_none_match(keyset_path(ks.sub), encode_keyset(ks)) {
+        Ok(etag) -> Ok(etag)
+        Error(port.PreconditionFailed) ->
+          case read_keyset(storage, ks.sub) {
+            Ok(#(winner, _)) -> Error(KeysetExists(winner))
+            Error(err) -> Error(err)
           }
+        Error(err) -> Error(map_put_error(err))
       }
     }
+  }
+}
+
+// The self-endorsement was verified above. Only an adjacent device edit can
+// carry a prior envelope. Signer changes additionally need the old signature.
+fn keyset_authorized(prev: DecodedKeysetBody, next: DecodedKeysetBody) -> Bool {
+  let same_signer = v4_afk_auth.ct_equal(next.recovery_sign_pk, prev.recovery_sign_pk)
+  case next.endorsed_key_version == next.key_version {
+    False ->
+      next.key_version == prev.key_version + 1
+      && v4_afk_auth.ct_equal(next.user_sign_pk, prev.user_sign_pk)
+      && v4_afk_auth.ct_equal(next.user_enc_pk, prev.user_enc_pk)
+      && same_signer
+      && next.recovery_pub == prev.recovery_pub
+      && next.endorsed_key_version == prev.endorsed_key_version
+      && next.sealed_root == prev.sealed_root
+      && v4_afk_auth.ct_equal(next.recovery_endorsement, prev.recovery_endorsement)
+      && next.transfer_authorization == prev.transfer_authorization
+    True ->
+      case same_signer, next.transfer_authorization {
+        True, _ -> True
+        False, None -> False
+        False, Some(proof) ->
+          verify_recovery_endorsement(
+            next.sub, next.key_version, next.user_sign_pk, next.user_enc_pk,
+            next.recovery_pub, next.recovery_sign_pk, proof, prev.recovery_sign_pk,
+          )
+      }
   }
 }
 
@@ -723,34 +762,13 @@ pub fn update_keyset(
     True ->
       case ks.sub == current.sub && ks.key_version > current.key_version {
         False -> Error(VersionConflict("key_version_conflict"))
-        True -> {
-          let keys_changed =
-            !v4_afk_auth.ct_equal(next_body.user_sign_pk, prev_body.user_sign_pk)
-            || !v4_afk_auth.ct_equal(next_body.user_enc_pk, prev_body.user_enc_pk)
-            || next_body.recovery_pub != prev_body.recovery_pub
-            || !v4_afk_auth.ct_equal(next_body.recovery_sign_pk, prev_body.recovery_sign_pk)
-          let skipped = ks.key_version > current.key_version + 1
-          let auth_ok = case keys_changed || skipped {
-            False -> True
-            True ->
-              verify_recovery_endorsement(
-                next_body.sub,
-                next_body.key_version,
-                next_body.user_sign_pk,
-                next_body.user_enc_pk,
-                next_body.recovery_pub,
-                next_body.recovery_sign_pk,
-                next_body.recovery_endorsement,
-                prev_body.recovery_sign_pk,
-              )
-          }
-          case auth_ok {
+        True ->
+          case keyset_authorized(prev_body, next_body) {
             False -> Error(InvalidSignature)
             True ->
               storage.put_if_match(keyset_path(ks.sub), expected_etag, encode_keyset(ks))
               |> result.map_error(map_put_error)
           }
-        }
       }
   }
 }
@@ -1211,33 +1229,69 @@ pub fn read_head(storage: Storage, vault_id: String) -> Result(#(VaultHead, Stri
     False -> Error(InvalidInput("invalid_vault_id"))
     True -> {
       use obj <- result.try(storage.read_object(vault_head_path(vault_id)) |> result.map_error(map_put_error))
-      use head <- result.map(decode_head(obj.bytes))
-      #(head, obj.etag)
+      use head <- result.try(decode_head(obj.bytes))
+      case head.vault_id == vault_id {
+        True -> Ok(#(head, obj.etag))
+        False -> Error(StorageUnavailable)
+      }
     }
   }
 }
 
-/// Strictly serves committed manifests referenced by `head.manifest_refs`.
+/// Resolve exactly one immutable entry in the same head used for authorization.
+/// The manifest reference hashes the stored entry, including the signature.
+fn read_referenced(
+  storage: Storage,
+  vault_id: String,
+  index: Int,
+  high: Int,
+  refs: Dict(Int, String),
+  path: fn(String, String) -> String,
+) -> Result(BitArray, StoreError) {
+  case index < 1 || index > high {
+    True -> Error(NotFound)
+    False -> {
+      use digest <- result.try(dict.get(refs, index) |> result.replace_error(NotFound))
+      case v4_afk_auth.valid_hex(digest, 64) {
+        False -> Error(StorageUnavailable)
+        True -> {
+          use obj <- result.try(storage.read_object(path(vault_id, digest)) |> result.map_error(map_put_error))
+          case v4_afk_auth.sha256_hex(obj.bytes) == digest {
+            True -> Ok(obj.bytes)
+            False -> Error(StorageUnavailable)
+          }
+        }
+      }
+    }
+  }
+}
+
+pub fn read_manifest_at(storage: Storage, head: VaultHead, rev: Int) -> Result(ManifestEntry, StoreError) {
+  use bytes <- result.try(read_referenced(
+    storage, head.vault_id, rev, head.manifest_rev, head.manifest_refs, vault_manifest_entry_path,
+  ))
+  decode_manifest_entry(bytes)
+}
+
 pub fn read_manifest(storage: Storage, vault_id: String, rev: Int) -> Result(ManifestEntry, StoreError) {
   case v4_afk_auth.valid_hex(vault_id, 32) && rev >= 1 {
     False -> Error(InvalidInput("invalid_manifest_ref"))
     True -> {
       use #(head, _) <- result.try(read_head(storage, vault_id))
-      use entry_hash <- result.try(dict.get(head.manifest_refs, rev) |> result.replace_error(NotFound))
-      use obj <- result.try(
-        storage.read_object(vault_manifest_entry_path(vault_id, entry_hash))
-        |> result.map_error(map_put_error),
-      )
-      decode_manifest_entry(obj.bytes)
+      read_manifest_at(storage, head, rev)
     }
   }
 }
 
-/// Returns active members with full public keys decoded from the committed manifest
-/// plus tracked `member_key_versions` and latest manifest's `rotation_proof`.
 pub fn read_vault_directory(storage: Storage, vault_id: String) -> Result(VaultDirectory, StoreError) {
   use #(head, _) <- result.try(read_head(storage, vault_id))
-  use entry <- result.try(read_manifest(storage, vault_id, head.manifest_rev))
+  read_vault_directory_at(storage, head)
+}
+
+/// Resolve both the directory and the member key versions at one revision.
+pub fn read_vault_directory_at(storage: Storage, head: VaultHead) -> Result(VaultDirectory, StoreError) {
+  let vault_id = head.vault_id
+  use entry <- result.try(read_manifest_at(storage, head, head.manifest_rev))
   use decoded <- result.map(decode_manifest_cbor(entry.manifest_cbor))
   let members =
     list.map(decoded.full_members, fn(dm) {
@@ -1250,16 +1304,16 @@ pub fn read_vault_directory(storage: Storage, vault_id: String) -> Result(VaultD
   )
 }
 
-/// Strictly serves committed commit logs (and manifest markers) referenced by `head.log_refs`.
+pub fn read_log_at(storage: Storage, head: VaultHead, seq: Int) -> Result(BitArray, StoreError) {
+  read_referenced(storage, head.vault_id, seq, head.seq, head.log_refs, vault_log_entry_path)
+}
+
 pub fn read_log(storage: Storage, vault_id: String, seq: Int) -> Result(BitArray, StoreError) {
   case v4_afk_auth.valid_hex(vault_id, 32) && seq >= 1 {
     False -> Error(InvalidInput("invalid_seq"))
     True -> {
       use #(head, _) <- result.try(read_head(storage, vault_id))
-      use commit_hash <- result.try(dict.get(head.log_refs, seq) |> result.replace_error(NotFound))
-      storage.read_object(vault_log_entry_path(vault_id, commit_hash))
-      |> result.map(fn(obj) { obj.bytes })
-      |> result.map_error(map_put_error)
+      read_log_at(storage, head, seq)
     }
   }
 }
@@ -1469,16 +1523,8 @@ pub fn create_vault(
                       case existing.manifest_rev == 1 && existing.manifest_hash == mhash {
                         True -> True
                         False ->
-                          case dict.get(existing.manifest_refs, 1) {
-                            Ok(rev1_hash) ->
-                              case storage.read_object(vault_manifest_entry_path(vault_id, rev1_hash)) {
-                                Ok(obj) ->
-                                  case decode_manifest_entry(obj.bytes) {
-                                    Ok(rev1) -> v4_afk_auth.sha256_hex(rev1.manifest_cbor) == mhash
-                                    Error(_) -> False
-                                  }
-                                Error(_) -> False
-                              }
+                          case read_manifest_at(storage, existing, 1) {
+                            Ok(rev1) -> v4_afk_auth.sha256_hex(rev1.manifest_cbor) == mhash
                             Error(_) -> False
                           }
                       }

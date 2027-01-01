@@ -229,6 +229,19 @@ fn make_endorsed_keyset(
       s
     }
   }
+  make_keyset_record(sub, kv, enc_pk, sign_pk, sign_sk, rec_pub, rec_pk, endorsement, kv, None)
+}
+
+fn make_keyset_record(
+  sub: String, kv: Int, enc_pk: BitArray, sign_pk: BitArray, sign_sk: BitArray,
+  rec_pub: String, rec_pk: BitArray, endorsement: BitArray, at_version: Int,
+  transfer: Option(BitArray),
+) -> v4_store.KeysetRecord {
+  let #(arity, trailer) = case transfer {
+    Some(proof) -> #(6, bit_array.concat([cbor_head(0, at_version), cbor_bytes(proof)]))
+    None if at_version != kv -> #(5, cbor_head(0, at_version))
+    None -> #(4, <<>>)
+  }
   let devices =
     bit_array.concat([
       cbor_head(4, 1),
@@ -245,11 +258,12 @@ fn make_endorsed_keyset(
       cbor_head(0, kv),
       cbor_bytes(enc_pk),
       cbor_bytes(sign_pk),
-      cbor_head(4, 4),
+      cbor_head(4, arity),
       cbor_text(rec_pub),
       cbor_text("sealed-root-b64"),
       cbor_bytes(rec_pk),
       cbor_bytes(endorsement),
+      trailer,
       devices,
       cbor_text("dev_a"),
     ])
@@ -342,6 +356,9 @@ fn afk_id_jwt_sessions_and_sidless_revoked_before() {
 }
 
 fn keyset_endorsed_cas_enc_pk_binding_and_jump_catchup() {
+  // Same deterministic CBOR vector as keyset_transition_test.pion.
+  let assert <<0x87, 4, 0x61, 0x73, 0x18, 0x18, 0x41, 0x61, 0x41, 0x62, 0x61, 0x72, 0x41, 0x63>> =
+    v4_store.encode_recovery_endorsement_body("s", 24, <<"a":utf8>>, <<"b":utf8>>, "r", <<"c":utf8>>)
   let storage = mem_storage()
   let alice1 = make_actor("usr_alice", "owner", 11)
   let alice2 = make_actor("usr_alice", "owner", 22)
@@ -386,8 +403,43 @@ fn keyset_endorsed_cas_enc_pk_binding_and_jump_catchup() {
   let assert Error(v4_store.InvalidSignature) = v4_store.update_keyset(storage, e3, unendorsed_jump)
   let lost_v4 = make_endorsed_keyset("usr_alice", 4, thief.enc_pk, alice1.sign_pk, alice1.sign_sk, rec_thief, thief.rec_pk, None)
   let assert Error(v4_store.InvalidSignature) = v4_store.update_keyset(storage, e3, lost_v4)
-  let routine_v4 = make_endorsed_keyset("usr_alice", 4, alice2.enc_pk, alice2.sign_pk, alice2.sign_sk, rec_owner, alice1.rec_pk, None)
-  let assert Ok(_) = v4_store.update_keyset(storage, e3, routine_v4)
+  let assert Ok(prev) = v4_store.decode_keyset_body(v3_jump.body_cbor)
+  let routine_v4 = make_keyset_record(
+    "usr_alice", 4, alice2.enc_pk, alice2.sign_pk, alice2.sign_sk, rec_owner, alice1.rec_pk,
+    prev.recovery_endorsement, 3, None,
+  )
+  let carried_jump = make_keyset_record(
+    "usr_alice", 5, alice2.enc_pk, alice2.sign_pk, alice2.sign_sk, rec_owner, alice1.rec_pk,
+    prev.recovery_endorsement, 3, None,
+  )
+  let assert Error(v4_store.InvalidSignature) = v4_store.update_keyset(storage, e3, carried_jump)
+  let assert Ok(e4) = v4_store.update_keyset(storage, e3, routine_v4)
+  let assert Error(v4_store.VersionConflict(_)) = v4_store.update_keyset(storage, e4, routine_v4)
+
+  let tuple = v4_store.encode_recovery_endorsement_body(
+    "usr_alice", 5, alice2.sign_pk, alice2.enc_pk, rec_other, alice2.rec_pk,
+  )
+  let ctx = <<"droppass/p4-recovery-endorse/v4":utf8>>
+  let assert Ok(prior) = v4_afk_auth.mldsa87_sign_domain(alice1.rec_sk, ctx, tuple)
+  let assert Ok(fresh) = v4_afk_auth.mldsa87_sign_domain(alice2.rec_sk, ctx, tuple)
+  let transfer = fn(self_sig, old_proof) {
+    make_keyset_record(
+      "usr_alice", 5, alice2.enc_pk, alice2.sign_pk, alice2.sign_sk, rec_other, alice2.rec_pk,
+      self_sig, 5, old_proof,
+    )
+  }
+  let assert Error(v4_store.InvalidSignature) = v4_store.update_keyset(storage, e4, transfer(fresh, None))
+  let assert Error(v4_store.InvalidSignature) = v4_store.update_keyset(storage, e4, transfer(prior, Some(prior)))
+  let assert Error(v4_store.InvalidSignature) = v4_store.update_keyset(storage, e4, transfer(fresh, Some(fresh)))
+  let assert Ok(e5) = v4_store.update_keyset(storage, e4, transfer(fresh, Some(prior)))
+  let post_transfer = fn(proof) {
+    make_keyset_record(
+      "usr_alice", 6, alice2.enc_pk, alice2.sign_pk, alice2.sign_sk, rec_other, alice2.rec_pk,
+      fresh, 5, proof,
+    )
+  }
+  let assert Error(v4_store.InvalidSignature) = v4_store.update_keyset(storage, e5, post_transfer(None))
+  let assert Ok(_) = v4_store.update_keyset(storage, e5, post_transfer(Some(prior)))
   io.println("v4_keyset_endorsed_cas_enc_pk_binding_and_jump_catchup OK")
 }
 
@@ -432,9 +484,28 @@ fn vault_cbor_cas_succession_rotation_38_members_and_limits() {
   let rec1 = v4_store.CommitRecord(vid, 1, "i1", "password", 1, 0, repeat_byte(12, 5), <<"ct":utf8>>)
   let c1_u = v4_store.CommitRequest(1, 1, 1, h0.manifest_hash, "alice", [rec1], <<>>)
   let c1 = v4_store.CommitRequest(..c1_u, author_signature: sign_commit(alice.sign_sk, vid, c1_u))
-  let assert Ok(#(_, _)) = v4_store.commit_vault(storage, vid, "alice", c1)
+  // Write immutable candidates, then lose the CAS on the head. Neither
+  // the candidate log nor the manifest and its marker may be observable.
+  let lose_cas = port.Storage(..storage, put_if_match: fn(path, etag, bytes) {
+    case path == v4_store.vault_head_path(vid) {
+      True -> Error(port.PreconditionFailed)
+      False -> storage.put_if_match(path, etag, bytes)
+    }
+  })
+  let assert Error(v4_store.VersionConflict("cas_conflict")) =
+    v4_store.commit_vault(lose_cas, vid, "alice", c1)
+  let staged_hash = v4_afk_auth.sha256_hex(v4_store.encode_commit_log(vid, c1))
+  let assert Ok(_) = storage.read_object(v4_store.vault_log_entry_path(vid, staged_hash))
+  let assert Error(v4_store.NotFound) = v4_store.read_log(storage, vid, 1)
+  let assert Ok(#(h1, _)) = v4_store.commit_vault(storage, vid, "alice", c1)
+  let assert Error(v4_store.NotFound) = v4_store.read_log_at(storage, h0, 1)
 
   let m2 = build_manifest_cbor(nonce, Some("org_1"), 2, 1, "alice", [alice, bob], [#("alice", 1), #("bob", 1)])
+  let assert Error(v4_store.VersionConflict("cas_conflict")) =
+    v4_store.update_manifest(lose_cas, vid, "alice", 1, sign_manifest(alice.sign_sk, m2),
+      v4_store.AutoJoin(v4_afk_auth.sha256_hex(m2), m2))
+  let assert Error(v4_store.NotFound) = v4_store.read_manifest(storage, vid, 2)
+  let assert Error(v4_store.NotFound) = v4_store.read_log(storage, vid, 2)
   let assert Ok(#(_, _, False, [])) =
     v4_store.update_manifest(storage, vid, "alice", 1, sign_manifest(alice.sign_sk, m2),
       v4_store.AutoJoin(v4_afk_auth.sha256_hex(m2), m2))
@@ -445,6 +516,21 @@ fn vault_cbor_cas_succession_rotation_38_members_and_limits() {
   let assert Ok(_) = v4_store.read_log(storage, vid, 1)
   let assert Ok(marker_bytes) = v4_store.read_log(storage, vid, 2)
   let assert True = string.contains(bit_array.to_string(marker_bytes) |> result.unwrap(""), "\"manifest\"")
+
+  let assert Error(v4_store.NotFound) = v4_store.read_manifest_at(storage, h1, 2)
+  let assert Error(v4_store.NotFound) = v4_store.read_log_at(storage, h1, 2)
+  let assert Ok(previous_dir) = v4_store.read_vault_directory_at(storage, h1)
+  let assert True = previous_dir.manifest_rev == 1
+  let assert Ok(_) = v4_store.read_manifest(storage, vid, 2)
+  // A path alone is insufficient. Reject a storage reply with unrelated bytes.
+  let swapped = port.Storage(..storage, read_object: fn(path) {
+    case path == v4_store.vault_head_path(vid) {
+      True -> storage.read_object(path)
+      False -> Ok(port.StoredObject(<<"unrelated":utf8>>, "etag"))
+    }
+  })
+  let assert Error(v4_store.StorageUnavailable) = v4_store.read_log(swapped, vid, 1)
+  let assert Error(v4_store.StorageUnavailable) = v4_store.read_manifest(swapped, vid, 2)
 
   // P2-F: changing immutable vault_nonce on manifest update is rejected!
   let bad_nonce_m3 = build_manifest_cbor(string.repeat("9", 32), Some("org_1"), 3, 1, "alice", [alice, bob, carol], [#("alice", 1), #("bob", 1), #("carol", 1)])

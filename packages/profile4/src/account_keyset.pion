@@ -41,17 +41,16 @@ pub struct DeviceEnvelope {
   pub wrapped_root : HybridBox
 }
 
-// Recovery envelope bound to the 24-word recovery entropy.
-// `recovery_sign_pk` is an ML-DSA-87 public key deterministically derived from the same
-// 24-word entropy; `recovery_endorsement` signs `[4, sub, key_version, user_sign_pk,
-// user_enc_pk, recovery_pub, recovery_sign_pk]` under P4_RECOVERY_ENDORSE_CTX on v1
-// creation and on every key rotation so a lost device holding an old user_sign_sk can
-// never forge updates, swap user_enc_pk, or replace recovery_pub.
+// The endorsed tuple is [4, sub, endorsed_key_version, user_sign_pk,
+// user_enc_pk, recovery_pub, recovery_sign_pk]. A device-only edit may keep
+// the exact envelope. Replacing a recovery signer requires both signatures.
 pub struct RecoveryEnvelope {
   pub recovery_pub : String
   pub sealed_root : String
   pub recovery_sign_pk : Bytes
   pub recovery_endorsement : Bytes
+  pub endorsed_key_version : UInt64
+  pub transfer_authorization : Option[Bytes]
 }
 
 // Server-visible AccountKeyset: strictly zero master password material,
@@ -135,6 +134,25 @@ pub fn p4_derive_recovery_sign_key(entropy : Bytes) -> Result[(Bytes, Bytes), Pr
 }
 
 // Binds user_enc_pk alongside user_sign_pk, recovery_pub, and recovery_sign_pk (P2-G).
+fn p4_endorsement_fields(
+  sub : String,
+  key_version : UInt64,
+  user_sign_pk : Bytes,
+  user_enc_pk : Bytes,
+  recovery_pub : String,
+  recovery_sign_pk : Bytes,
+) -> Array[cbor::CborValue] {
+  [
+    .Unsigned(PROFILE4_VERSION),
+    .Text(sub),
+    .Unsigned(key_version),
+    .Bytes(user_sign_pk),
+    .Bytes(user_enc_pk),
+    .Text(recovery_pub),
+    .Bytes(recovery_sign_pk),
+  ]
+}
+
 fn recovery_endorsement_body(
   sub : String,
   key_version : UInt64,
@@ -143,15 +161,9 @@ fn recovery_endorsement_body(
   recovery_pub : String,
   recovery_sign_pk : Bytes,
 ) -> Result[Bytes, Profile4Error] {
-  p4_cbor_encode(.Array([
-    .Unsigned(PROFILE4_VERSION),
-    .Text(sub),
-    .Unsigned(key_version),
-    .Bytes(user_sign_pk),
-    .Bytes(user_enc_pk),
-    .Text(recovery_pub),
-    .Bytes(recovery_sign_pk),
-  ]))
+  p4_cbor_encode(.Array(p4_endorsement_fields(
+    sub, key_version, user_sign_pk, user_enc_pk, recovery_pub, recovery_sign_pk,
+  )))
 }
 
 pub fn p4_sign_recovery_endorsement(
@@ -219,45 +231,55 @@ fn local_copy_aad(sub : String, key_version : UInt64) -> Result[Bytes, Profile4E
   ]))
 }
 
-pub fn p4_keyset_body_bytes(ks : AccountKeyset) -> Result[Bytes, Profile4Error] {
-  keyset_body_bytes(
-    ks.sub, ks.key_version, ks.user_enc_pk, ks.user_sign_pk,
-    ks.recovery_envelope, ks.device_envelopes, ks.updated_by_device,
-  )
+// Keep the original four fields for a current-version endorsement. A
+// carried endorsement needs the version that authenticated the sealed root.
+// A transfer also includes the prior signer's authorization.
+fn p4_recovery_fields(key_version : UInt64, r : RecoveryEnvelope) -> Array[cbor::CborValue] {
+  let pk : cbor::CborValue = .Text(r.recovery_pub)
+  let root : cbor::CborValue = .Text(r.sealed_root)
+  let signer : cbor::CborValue = .Bytes(r.recovery_sign_pk)
+  let proof : cbor::CborValue = .Bytes(r.recovery_endorsement)
+  match r.transfer_authorization {
+    Some(transfer) => [pk, root, signer, proof, .Unsigned(r.endorsed_key_version), .Bytes(transfer)]
+    None => if r.endorsed_key_version == key_version {
+      [pk, root, signer, proof]
+    } else {
+      [pk, root, signer, proof, .Unsigned(r.endorsed_key_version)]
+    }
+  }
 }
 
-fn keyset_body_bytes(
-  sub : String,
-  key_version : UInt64,
-  user_enc_pk : Bytes,
-  user_sign_pk : Bytes,
-  recovery : RecoveryEnvelope,
-  devices : Array[DeviceEnvelope],
-  updated_by_device : String,
-) -> Result[Bytes, Profile4Error] {
-  let encoded_devices : Array[cbor::CborValue] = []
-  for env in devices {
-    encoded_devices.push(.Array([
-      .Text(env.device_id),
-      .Text(env.device_enc_pk_hash),
-      hybrid_box_value(env.wrapped_root),
-    ]))
+fn p4_keyset_fields(
+  ks : AccountKeyset,
+  recovery : Array[cbor::CborValue],
+  devices : Array[cbor::CborValue],
+  include_signature : Bool,
+) -> Array[cbor::CborValue] {
+  let fields : Array[cbor::CborValue] = [
+    .Unsigned(ks.version), .Text(ks.sub), .Unsigned(ks.key_version),
+    .Bytes(ks.user_enc_pk), .Bytes(ks.user_sign_pk), .Array(recovery),
+    .Array(devices), .Text(ks.updated_by_device),
+  ]
+  if include_signature {
+    fields.push(.Bytes(ks.signature))
   }
-  p4_cbor_encode(.Array([
-    .Unsigned(PROFILE4_VERSION),
-    .Text(sub),
-    .Unsigned(key_version),
-    .Bytes(user_enc_pk),
-    .Bytes(user_sign_pk),
-    .Array([
-      .Text(recovery.recovery_pub),
-      .Text(recovery.sealed_root),
-      .Bytes(recovery.recovery_sign_pk),
-      .Bytes(recovery.recovery_endorsement),
-    ]),
-    .Array(encoded_devices),
-    .Text(updated_by_device),
-  ]))
+  fields
+}
+
+fn p4_device_fields(env : DeviceEnvelope, wrapped : cbor::CborValue) -> Array[cbor::CborValue] {
+  [.Text(env.device_id), .Text(env.device_enc_pk_hash), wrapped]
+}
+
+fn keyset_fields(ks : AccountKeyset, include_signature : Bool) -> Array[cbor::CborValue] {
+  let devices : Array[cbor::CborValue] = []
+  for env in ks.device_envelopes {
+    devices.push(.Array(p4_device_fields(env, hybrid_box_value(env.wrapped_root))))
+  }
+  p4_keyset_fields(ks, p4_recovery_fields(ks.key_version, ks.recovery_envelope), devices, include_signature)
+}
+
+pub fn p4_keyset_body_bytes(ks : AccountKeyset) -> Result[Bytes, Profile4Error] {
+  p4_cbor_encode(.Array(keyset_fields(ks, false)))
 }
 
 fn check_unique_devices(devices : Array[DeviceEnvelope]) -> Result[Unit, Profile4Error] {
@@ -295,6 +317,36 @@ pub fn create_account_keyset(
   device_nonces : Array[Bytes],
   recovery_eph_x25519 : Bytes,
   recovery_mlkem_coins : Bytes,
+  transfer_authorization? : Bytes,
+) -> Result[AccountKeyset, Profile4Error] {
+  if root_key.length() != P4_KEY_BYTES || key_version == 0UL || !p4_is_safe_ident(sub) {
+    return Err(.InvalidFormat)
+  }
+  let ctx = recovery_envelope_context(sub, key_version, recovery_pub)
+  let sealed_root = p4_seal_monoid_recovery(recovery_pub, root_key, ctx, recovery_eph_x25519, recovery_mlkem_coins)?
+  let recovery = RecoveryEnvelope::{
+    recovery_pub, sealed_root, recovery_sign_pk, recovery_endorsement,
+    endorsed_key_version: key_version, transfer_authorization,
+  }
+  sign_keyset_devices(
+    sub, key_version, root_key, user_enc_pk, user_sign_pk, user_sign_sk, recovery,
+    devices, updated_by_device, device_mlkem_rands, device_x25519_secrets, device_nonces,
+  )
+}
+
+fn sign_keyset_devices(
+  sub : String,
+  key_version : UInt64,
+  root_key : Bytes,
+  user_enc_pk : Bytes,
+  user_sign_pk : Bytes,
+  user_sign_sk : Bytes,
+  recovery : RecoveryEnvelope,
+  devices : Array[DeviceTarget],
+  updated_by_device : String,
+  device_mlkem_rands : Array[Bytes],
+  device_x25519_secrets : Array[Bytes],
+  device_nonces : Array[Bytes],
 ) -> Result[AccountKeyset, Profile4Error] {
   if !p4_is_safe_ident(sub) ||
      !p4_is_safe_ident(updated_by_device) ||
@@ -302,8 +354,8 @@ pub fn create_account_keyset(
      root_key.length() != P4_KEY_BYTES ||
      user_enc_pk.length() != P4_HYBRID_CLIENT_SHARE_BYTES ||
      user_sign_pk.length() != P4_MLDSA87_PK_BYTES ||
-     recovery_sign_pk.length() != P4_MLDSA87_PK_BYTES ||
-     (recovery_endorsement.length() != 0 && recovery_endorsement.length() != P4_MLDSA87_SIG_BYTES) ||
+     recovery.recovery_sign_pk.length() != P4_MLDSA87_PK_BYTES ||
+     (recovery.recovery_endorsement.length() != 0 && recovery.recovery_endorsement.length() != P4_MLDSA87_SIG_BYTES) ||
      devices.length() == 0 ||
      device_mlkem_rands.length() != devices.length() ||
      device_x25519_secrets.length() != devices.length() ||
@@ -333,72 +385,64 @@ pub fn create_account_keyset(
     })
   }
   check_unique_devices(envelopes)?
-  let rec_ctx = recovery_envelope_context(sub, key_version, recovery_pub)
-  let sealed_root = p4_seal_monoid_recovery(recovery_pub, root_key, rec_ctx, recovery_eph_x25519, recovery_mlkem_coins)?
-  let recovery = RecoveryEnvelope::{ recovery_pub, sealed_root, recovery_sign_pk, recovery_endorsement }
-  let body = keyset_body_bytes(sub, key_version, user_enc_pk, user_sign_pk, recovery, envelopes, updated_by_device)?
+  let unsigned = AccountKeyset::{
+    version: PROFILE4_VERSION, sub, key_version, user_enc_pk, user_sign_pk,
+    recovery_envelope: recovery, device_envelopes: envelopes, updated_by_device,
+    signature: Bytes::new(0),
+  }
+  let body = p4_keyset_body_bytes(unsigned)?
   let signature = p4_mldsa87_sign(body, user_sign_sk, P4_KEYSET_SIGN_CTX)?
-  Ok(AccountKeyset::{
-    version: PROFILE4_VERSION,
-    sub,
-    key_version,
-    user_enc_pk,
-    user_sign_pk,
-    recovery_envelope: recovery,
-    device_envelopes: envelopes,
-    updated_by_device,
-    signature,
-  })
+  Ok(AccountKeyset::{ ..unsigned, signature })
 }
 
 pub fn verify_account_keyset(ks : AccountKeyset) -> Result[Unit, Profile4Error] {
-  if ks.version != PROFILE4_VERSION ||
-     !p4_is_safe_ident(ks.sub) ||
+  let rec = ks.recovery_envelope
+  if !p4_is_safe_ident(ks.sub) ||
      !p4_is_safe_ident(ks.updated_by_device) ||
-     ks.key_version == 0UL ||
      ks.user_enc_pk.length() != P4_HYBRID_CLIENT_SHARE_BYTES ||
      ks.user_sign_pk.length() != P4_MLDSA87_PK_BYTES ||
-     ks.recovery_envelope.recovery_sign_pk.length() != P4_MLDSA87_PK_BYTES ||
-     ks.signature.length() != P4_MLDSA87_SIG_BYTES {
+     rec.recovery_sign_pk.length() != P4_MLDSA87_PK_BYTES ||
+     rec.sealed_root == "" || ks.signature.length() != P4_MLDSA87_SIG_BYTES {
     return Err(.InvalidFormat)
   }
-  if ks.key_version == 1UL {
-    if !p4_verify_recovery_endorsement(
-      ks.sub, ks.key_version, ks.user_sign_pk, ks.user_enc_pk,
-      ks.recovery_envelope.recovery_pub, ks.recovery_envelope.recovery_sign_pk,
-      ks.recovery_envelope.recovery_endorsement, ks.recovery_envelope.recovery_sign_pk,
-    ) {
-      return Err(.InvalidSignature)
-    }
-  } else if ks.recovery_envelope.recovery_endorsement.length() != 0 &&
-            ks.recovery_envelope.recovery_endorsement.length() != P4_MLDSA87_SIG_BYTES {
+  if rec.transfer_authorization is Some(transfer) && transfer.length() != P4_MLDSA87_SIG_BYTES {
     return Err(.InvalidFormat)
   }
   check_unique_devices(ks.device_envelopes)?
-  let _ = p4_parse_monoid_recovery_pub(ks.recovery_envelope.recovery_pub)?
-  let body = keyset_body_bytes(
-    ks.sub, ks.key_version, ks.user_enc_pk, ks.user_sign_pk,
-    ks.recovery_envelope, ks.device_envelopes, ks.updated_by_device,
-  )?
-  if !p4_mldsa87_verify(body, ks.signature, ks.user_sign_pk, P4_KEYSET_SIGN_CTX) {
-    return Err(.InvalidSignature)
-  }
-  Ok(())
+  let _ = p4_parse_monoid_recovery_pub(rec.recovery_pub)?
+  let body = p4_keyset_body_bytes(ks)?
+  let signed = p4_mldsa87_verify(body, ks.signature, ks.user_sign_pk, P4_KEYSET_SIGN_CTX)
+  let endorsed = p4_verify_recovery_endorsement(
+    ks.sub, rec.endorsed_key_version, ks.user_sign_pk, ks.user_enc_pk,
+    rec.recovery_pub, rec.recovery_sign_pk, rec.recovery_endorsement, rec.recovery_sign_pk,
+  )
+  p4_keyset_integrity(ks, signed, endorsed)
 }
 
-pub fn p4_decode_keyset_parts(body_cbor : Bytes, signature : Bytes) -> Result[AccountKeyset, Profile4Error] {
-  let parts = p4_expect_array(p4_cbor_decode(body_cbor)?, 8)?
+fn decode_keyset_fields(parts : Array[cbor::CborValue], signature : Bytes) -> Result[AccountKeyset, Profile4Error] {
   let version = p4_expect_u64(parts[0])?
   let sub = p4_expect_text(parts[1])?
   let key_version = p4_expect_u64(parts[2])?
   let user_enc_pk = p4_expect_bytes(parts[3])?
   let user_sign_pk = p4_expect_bytes(parts[4])?
-  let rec_parts = p4_expect_array(parts[5], 4)?
+  let rec_parts = p4_expect_var_array(parts[5])?
+  let endorsed_key_version = match rec_parts.length() {
+    4 => key_version
+    5 => {
+      let v = p4_expect_u64(rec_parts[4])?
+      if v >= key_version { return Err(.InvalidFormat) }
+      v
+    }
+    6 => p4_expect_u64(rec_parts[4])?
+    _ => return Err(.InvalidFormat)
+  }
   let recovery_envelope = RecoveryEnvelope::{
     recovery_pub: p4_expect_text(rec_parts[0])?,
     sealed_root: p4_expect_text(rec_parts[1])?,
     recovery_sign_pk: p4_expect_bytes(rec_parts[2])?,
     recovery_endorsement: p4_expect_bytes(rec_parts[3])?,
+    endorsed_key_version,
+    transfer_authorization: if rec_parts.length() == 6 { Some(p4_expect_bytes(rec_parts[5])?) } else { None },
   }
   let raw_devices = p4_expect_var_array(parts[6])?
   let device_envelopes : Array[DeviceEnvelope] = []
@@ -417,68 +461,20 @@ pub fn p4_decode_keyset_parts(body_cbor : Bytes, signature : Bytes) -> Result[Ac
   }
   verify_account_keyset(ks)?
   Ok(ks)
+}
+
+pub fn p4_decode_keyset_parts(body_cbor : Bytes, signature : Bytes) -> Result[AccountKeyset, Profile4Error] {
+  decode_keyset_fields(p4_expect_array(p4_cbor_decode(body_cbor)?, 8)?, signature)
 }
 
 pub fn encode_account_keyset(ks : AccountKeyset) -> Result[Bytes, Profile4Error] {
   verify_account_keyset(ks)?
-  let encoded_devices : Array[cbor::CborValue] = []
-  for env in ks.device_envelopes {
-    encoded_devices.push(.Array([
-      .Text(env.device_id),
-      .Text(env.device_enc_pk_hash),
-      hybrid_box_value(env.wrapped_root),
-    ]))
-  }
-  p4_cbor_encode(.Array([
-    .Unsigned(ks.version),
-    .Text(ks.sub),
-    .Unsigned(ks.key_version),
-    .Bytes(ks.user_enc_pk),
-    .Bytes(ks.user_sign_pk),
-    .Array([
-      .Text(ks.recovery_envelope.recovery_pub),
-      .Text(ks.recovery_envelope.sealed_root),
-      .Bytes(ks.recovery_envelope.recovery_sign_pk),
-      .Bytes(ks.recovery_envelope.recovery_endorsement),
-    ]),
-    .Array(encoded_devices),
-    .Text(ks.updated_by_device),
-    .Bytes(ks.signature),
-  ]))
+  p4_cbor_encode(.Array(keyset_fields(ks, true)))
 }
 
 pub fn decode_account_keyset(bytes : Bytes) -> Result[AccountKeyset, Profile4Error] {
   let parts = p4_expect_array(p4_cbor_decode(bytes)?, 9)?
-  let version = p4_expect_u64(parts[0])?
-  let sub = p4_expect_text(parts[1])?
-  let key_version = p4_expect_u64(parts[2])?
-  let user_enc_pk = p4_expect_bytes(parts[3])?
-  let user_sign_pk = p4_expect_bytes(parts[4])?
-  let rec_parts = p4_expect_array(parts[5], 4)?
-  let recovery_envelope = RecoveryEnvelope::{
-    recovery_pub: p4_expect_text(rec_parts[0])?,
-    sealed_root: p4_expect_text(rec_parts[1])?,
-    recovery_sign_pk: p4_expect_bytes(rec_parts[2])?,
-    recovery_endorsement: p4_expect_bytes(rec_parts[3])?,
-  }
-  let raw_devices = p4_expect_var_array(parts[6])?
-  let device_envelopes : Array[DeviceEnvelope] = []
-  for item in raw_devices {
-    let dparts = p4_expect_array(item, 3)?
-    device_envelopes.push(DeviceEnvelope::{
-      device_id: p4_expect_text(dparts[0])?,
-      device_enc_pk_hash: p4_expect_text(dparts[1])?,
-      wrapped_root: hybrid_box_from_value(dparts[2])?,
-    })
-  }
-  let updated_by_device = p4_expect_text(parts[7])?
-  let signature = p4_expect_bytes(parts[8])?
-  let ks = AccountKeyset::{
-    version, sub, key_version, user_enc_pk, user_sign_pk,
-    recovery_envelope, device_envelopes, updated_by_device, signature,
-  }
-  verify_account_keyset(ks)?
-  Ok(ks)
+  decode_keyset_fields(parts, p4_expect_bytes(parts[8])?)
 }
 
 pub fn open_device_envelope(
@@ -507,19 +503,29 @@ pub fn open_recovery_envelope(
   recovery_priv_key : Bytes,
   expected_recovery_sign_pk : Bytes,
 ) -> Result[Bytes, Profile4Error] {
-  verify_account_keyset(ks)?
-  if !p4_ct_eq(ks.recovery_envelope.recovery_sign_pk, expected_recovery_sign_pk) {
-    return Err(.InvalidSignature)
+  let rec = ks.recovery_envelope
+  p4_recovery_access(verify_account_keyset(ks), p4_ct_eq(rec.recovery_sign_pk, expected_recovery_sign_pk))?
+  let ctx = recovery_envelope_context(ks.sub, rec.endorsed_key_version, rec.recovery_pub)
+  let root = p4_open_monoid_recovery(recovery_priv_key, rec.sealed_root, ctx)?
+  let keys = match p4_derive_user_keys_from_root(root) {
+    Ok(k) => k
+    Err(e) => {
+      p4_zero_bytes(root)
+      return Err(e)
+    }
   }
-  if !p4_verify_recovery_endorsement(
-    ks.sub, ks.key_version, ks.user_sign_pk, ks.user_enc_pk,
-    ks.recovery_envelope.recovery_pub, ks.recovery_envelope.recovery_sign_pk,
-    ks.recovery_envelope.recovery_endorsement, expected_recovery_sign_pk,
-  ) {
-    return Err(.InvalidSignature)
+  let check = p4_check_root_keys(
+    p4_ct_eq(keys.user_enc_key.share, ks.user_enc_pk),
+    p4_ct_eq(keys.user_sign_pk, ks.user_sign_pk),
+  )
+  p4_zeroize_derived_keys(keys)
+  match check {
+    Ok(()) => Ok(root)
+    Err(e) => {
+      p4_zero_bytes(root)
+      Err(e)
+    }
   }
-  let ctx = recovery_envelope_context(ks.sub, ks.key_version, ks.recovery_envelope.recovery_pub)
-  p4_open_monoid_recovery(recovery_priv_key, ks.recovery_envelope.sealed_root, ctx)
 }
 
 fn check_local_kdf(memory_kib : Int, passes : Int, lanes : Int) -> Result[Unit, Profile4Error] {
@@ -619,7 +625,10 @@ pub fn update_keyset_devices(
       current.sub, next_kv, current.user_sign_pk, current.user_enc_pk,
       current.recovery_envelope.recovery_pub, current.recovery_envelope.recovery_sign_pk, rsk,
     )?
-    None => current.recovery_envelope.recovery_endorsement
+    None => return sign_keyset_devices(
+      current.sub, next_kv, root_key, current.user_enc_pk, current.user_sign_pk, user_sign_sk,
+      current.recovery_envelope, devices, updated_by_device, device_mlkem_rands, device_x25519_secrets, device_nonces,
+    )
   }
   create_account_keyset(
     current.sub, next_kv, root_key, current.user_enc_pk, current.user_sign_pk, user_sign_sk,
@@ -643,6 +652,7 @@ pub fn rotate_keyset_for_lost_device(
   device_nonces : Array[Bytes],
   recovery_eph_x25519 : Bytes,
   recovery_mlkem_coins : Bytes,
+  new_recovery_sign_sk? : Bytes,
 ) -> Result[AccountKeyset, Profile4Error] {
   verify_account_keyset(current)?
   if revoked_device_ids.length() == 0 || current.key_version == 0xFFFFFFFFFFFFFFFFUL {
@@ -665,27 +675,46 @@ pub fn rotate_keyset_for_lost_device(
     return Err(.InvalidKey)
   }
   let next_kv = current.key_version + 1UL
-  let endorse_res = p4_sign_recovery_endorsement(
+  let result = match rotation_signatures(
+    current, next_kv, derived, recovery_sign_sk, new_recovery_pub, new_recovery_sign_pk, new_recovery_sign_sk,
+  ) {
+    Err(e) => Err(e)
+    Ok((endorsement, transfer)) => create_account_keyset(
+      current.sub, next_kv, new_root_key, derived.user_enc_key.share,
+      derived.user_sign_pk, derived.user_sign_sk, new_recovery_pub, new_recovery_sign_pk, endorsement,
+      remaining_devices, updated_by_device, device_mlkem_rands, device_x25519_secrets, device_nonces,
+      recovery_eph_x25519, recovery_mlkem_coins, transfer_authorization?=transfer,
+    )
+  }
+  p4_zeroize_derived_keys(derived)
+  let candidate = result?
+  validate_keyset_update(Some(current), candidate)?
+  Ok(candidate)
+}
+
+fn rotation_signatures(
+  current : AccountKeyset,
+  next_kv : UInt64,
+  derived : DerivedUserKeys,
+  recovery_sign_sk : Bytes,
+  new_recovery_pub : String,
+  new_recovery_sign_pk : Bytes,
+  new_recovery_sign_sk : Option[Bytes],
+) -> Result[(Bytes, Option[Bytes]), Profile4Error] {
+  let prior = p4_sign_recovery_endorsement(
     current.sub, next_kv, derived.user_sign_pk, derived.user_enc_key.share,
     new_recovery_pub, new_recovery_sign_pk, recovery_sign_sk,
-  )
-  let endorsement = match endorse_res {
-    Ok(sig) => sig
-    Err(e) => {
-      p4_zeroize_derived_keys(derived)
-      return Err(e)
-    }
+  )?
+  if p4_ct_eq(current.recovery_envelope.recovery_sign_pk, new_recovery_sign_pk) {
+    Ok((prior, None))
+  } else {
+    guard new_recovery_sign_sk is Some(sk) else { return Err(.InvalidKey) }
+    let proof = p4_sign_recovery_endorsement(
+      current.sub, next_kv, derived.user_sign_pk, derived.user_enc_key.share,
+      new_recovery_pub, new_recovery_sign_pk, sk,
+    )?
+    Ok((proof, Some(prior)))
   }
-  let ks_res = create_account_keyset(
-    current.sub, next_kv, new_root_key, derived.user_enc_key.share,
-    derived.user_sign_pk, derived.user_sign_sk,
-    new_recovery_pub, new_recovery_sign_pk, endorsement,
-    remaining_devices, updated_by_device,
-    device_mlkem_rands, device_x25519_secrets, device_nonces,
-    recovery_eph_x25519, recovery_mlkem_coins,
-  )
-  p4_zeroize_derived_keys(derived)
-  ks_res
 }
 
 pub fn recovery_requires_root_rotation(reason : RecoveryReason) -> Bool {
@@ -695,61 +724,43 @@ pub fn recovery_requires_root_rotation(reason : RecoveryReason) -> Bool {
   }
 }
 
-// Validates keyset updates including offline device version catch-up (P2-J):
-// - Version jumps (> prev + 1) are accepted when carrying a valid recovery endorsement
-//   signed by prev.recovery_sign_pk (binding user_sign_pk, user_enc_pk, recovery_pub,
-//   and recovery_sign_pk).
-// - Any key change (even at prev + 1) requires the same valid recovery endorsement.
+fn same_recovery_proofs(prev : RecoveryEnvelope, next : RecoveryEnvelope) -> Bool {
+  if !p4_ct_eq(prev.recovery_endorsement, next.recovery_endorsement) { return false }
+  match (prev.transfer_authorization, next.transfer_authorization) {
+    (None, None) => true
+    (Some(a), Some(b)) => p4_ct_eq(a, b)
+    _ => false
+  }
+}
+
 pub fn validate_keyset_update(current : Option[AccountKeyset], candidate : AccountKeyset) -> Result[Unit, Profile4Error] {
-  verify_account_keyset(candidate)?
   match current {
     None => {
-      if candidate.key_version != 1UL {
-        return Err(.VersionConflict)
-      }
+      let _ = activate_keyset_cas(None, candidate)?
       Ok(())
     }
     Some(prev) => {
-      if candidate.sub != prev.sub {
-        return Err(.InvalidFormat)
+      let original = prev.recovery_envelope
+      let next = candidate.recovery_envelope
+      let verification = verify_account_keyset(candidate)
+      let same_signer = p4_ct_eq(next.recovery_sign_pk, original.recovery_sign_pk)
+      let transfer_ok = match next.transfer_authorization {
+        Some(proof) if !same_signer => p4_verify_recovery_endorsement(
+          candidate.sub, candidate.key_version, candidate.user_sign_pk, candidate.user_enc_pk,
+          next.recovery_pub, next.recovery_sign_pk, proof, original.recovery_sign_pk,
+        )
+        _ => false
       }
-      if candidate.key_version < prev.key_version {
-        return Err(.RollbackDetected)
-      }
-      if candidate.key_version == prev.key_version {
-        return Err(.VersionConflict)
-      }
-      let keys_changed =
-        !p4_ct_eq(candidate.user_sign_pk, prev.user_sign_pk) ||
-        !p4_ct_eq(candidate.user_enc_pk, prev.user_enc_pk) ||
-        candidate.recovery_envelope.recovery_pub != prev.recovery_envelope.recovery_pub ||
-        !p4_ct_eq(candidate.recovery_envelope.recovery_sign_pk, prev.recovery_envelope.recovery_sign_pk)
-      let skipped = candidate.key_version > prev.key_version + 1UL
-      if keys_changed || skipped {
-        if !p4_verify_recovery_endorsement(
-          candidate.sub,
-          candidate.key_version,
-          candidate.user_sign_pk,
-          candidate.user_enc_pk,
-          candidate.recovery_envelope.recovery_pub,
-          candidate.recovery_envelope.recovery_sign_pk,
-          candidate.recovery_envelope.recovery_endorsement,
-          prev.recovery_envelope.recovery_sign_pk,
-        ) {
-          return Err(.InvalidSignature)
-        }
-      }
-      Ok(())
+      p4_update_checked(
+        prev, candidate, verification,
+        p4_ct_eq(prev.user_sign_pk, candidate.user_sign_pk),
+        p4_ct_eq(prev.user_enc_pk, candidate.user_enc_pk),
+        same_signer, same_recovery_proofs(original, next), transfer_ok,
+      )
     }
   }
 }
 
 pub fn activate_keyset_cas(existing : Option[AccountKeyset], candidate : AccountKeyset) -> Result[AccountKeyset, Profile4Error] {
-  match existing {
-    Some(_) => Err(.VersionConflict)
-    None => {
-      validate_keyset_update(None, candidate)?
-      Ok(candidate)
-    }
-  }
+  p4_activate_checked(existing, candidate, verify_account_keyset(candidate))
 }
