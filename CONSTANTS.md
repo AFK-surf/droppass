@@ -449,3 +449,11 @@ same Node embedder ABI on each platform.
 | `proofs/members-approvals/lean-toolchain` | `leanprover/lean4:v4.36.0` | Match the Lean version and Lake dependency manifest used by the pinned Pion extractor. |
 | `proofs/members-approvals/verify.sh` | `PION_REV 052cf6d59dfa2d7e75afd29a7776168c477fe9b7` | Pin the `PionLean` semantics library restored by `verify.sh` to the same Pion source tree as `keyset-vault`. |
 | `proofs/members-approvals/verify.sh` | `AENEAS_REV 2e3d4488280bb8a95411db81019a7854a784861f` | Match PionLean's Aeneas backend. |
+
+## Mobile app
+
+| Source | Setting | Why |
+| --- | --- | --- |
+| `apps/mobile/src/model.pion` | `MOBILE_MAX_ACTIVITY_LOGS 200` | Caps encrypted mobile activity audit records persisted per local snapshot to bound CBOR size and full-snapshot encoding cost. |
+| `apps/mobile/src/model.pion` | `MOBILE_MAX_PENDING_APPROVALS 32` | Caps queued pending push-to-approve requests held in memory on mobile to avoid unbounded inbox growth. |
+| `apps/mobile/src/app_test.pion` | `deadline 5000000L` | 5-second guard preventing a failed background file-worker test from hanging indefinitely. |

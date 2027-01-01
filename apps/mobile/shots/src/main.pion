@@ -1,0 +1,112 @@
+///| Renders all 7 DropPass Mobile 3× Metal offscreen screenshots (`390×844pt @ 3× = 1170×2532 px`).
+
+import "droppass_mobile" as mobile
+import "film"
+import "host"
+import "mobile_tokens"
+import "signals"
+import "ui"
+import "view"
+
+///| Build a fresh isolated preview `MobileState` populated from `demo_fixture`.
+fn make_shot_state(dark : Bool, initial_tab : Int) -> mobile::MobileState {
+  let saved : signals::Ref[Option[ImmBytes]] = signals::ref_new(None)
+  let count : signals::Ref[Int] = signals::ref_new(0)
+  let worker = mobile::inline_memory_worker(mobile::MOBILE_VAULT_ID, saved, count)
+  mobile::make_demo_state(
+    worker,
+    platform=mobile_tokens::MobilePlatform::Ios,
+    system_dark=dark,
+    now_sec=mobile::MOBILE_DEFAULT_NOW_SEC,
+    initial_tab=initial_tab,
+    show_system_bars=true,
+  )
+}
+
+///| Render one 390×844pt @ 3× PNG via `film::picture`.
+fn render_shot(
+  dir : String,
+  name : String,
+  dark : Bool,
+  build : (view::View) -> Unit,
+  at~ : Double = 1000.0,
+) -> Bool {
+  let path = "\{dir}/\{name}.png"
+  let ok = film::picture(
+    build,
+    path=path,
+    w=mobile::dp_phone_w,
+    h=mobile::dp_phone_h,
+    scale=3.0,
+    platform=1,
+    dark=dark,
+    at=at,
+  )
+  film::say("droppass_mobile_shots: \{path} \{if ok { "ok" } else { "FAILED" }}")
+  ok
+}
+
+fn shot_approval_sheet(dark : Bool) -> (view::View) -> Unit {
+  fn(root : view::View) -> Unit {
+    let state = make_shot_state(dark, 0)
+    mobile::mobile_app_view(root, state)
+    if state.pending.untracked().length() > 0 {
+      state.open_approval_sheet(state.pending.untracked()[0])
+    }
+  }
+}
+
+fn shot_vault(dark : Bool) -> (view::View) -> Unit {
+  fn(root : view::View) -> Unit {
+    let state = make_shot_state(dark, 0)
+    mobile::mobile_app_view(root, state)
+  }
+}
+
+fn shot_item_detail(dark : Bool) -> (view::View) -> Unit {
+  fn(root : view::View) -> Unit {
+    let state = make_shot_state(dark, 0)
+    mobile::mobile_app_view(root, state)
+    state.open_item("stripe")
+  }
+}
+
+fn shot_approvals(dark : Bool) -> (view::View) -> Unit {
+  fn(root : view::View) -> Unit {
+    let state = make_shot_state(dark, 1)
+    mobile::mobile_app_view(root, state)
+  }
+}
+
+fn shot_account(dark : Bool) -> (view::View) -> Unit {
+  fn(root : view::View) -> Unit {
+    let state = make_shot_state(dark, 2)
+    mobile::mobile_app_view(root, state)
+  }
+}
+
+fn main() -> Int {
+  host::install()
+  let env_out = ui::env("DROPPASS_OUT")
+  let dir = if env_out != "" { env_out } else { "out" }
+  let shots : Array[(String, Bool, (view::View) -> Unit)] = [
+    ("mobile-approval-sheet-light", false, shot_approval_sheet(false)),
+    ("mobile-approval-sheet-dark", true, shot_approval_sheet(true)),
+    ("mobile-vault-light", false, shot_vault(false)),
+    ("mobile-vault-dark", true, shot_vault(true)),
+    ("mobile-item-detail-light", false, shot_item_detail(false)),
+    ("mobile-approvals-tab-light", false, shot_approvals(false)),
+    ("mobile-account-tab-light", false, shot_account(false)),
+  ]
+  let mut failed = 0
+  for s in shots {
+    if !render_shot(dir, s.0, s.1, s.2) {
+      failed = failed + 1
+    }
+  }
+  if !film::flush_pictures() {
+    failed = failed + 1
+  }
+  film::say("droppass_mobile_shots: \{failed} failed")
+  if failed > 0 { 1 } else { 0 }
+}

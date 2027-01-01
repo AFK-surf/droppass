@@ -1,0 +1,378 @@
+///| Pushed item detail screen (`NavPush`):
+///| - Inline pushed NavBar (`<` back, official brand mark + title + subtitle, `...` menu for Edit / Delete)
+///| - Live `tabular-nums` RFC 6238 TOTP card with countdown `ProgressRing` + Copy→Check feedback capsule
+///| - Credentials rows (no bullet masks; safe suffix preview, explicit Show/Hide toggle, Copy→Check)
+///| - Active grants for this item directly underneath with text-only `撤销`
+///| - Recent access audit records (ordered via `vault_service::order_activity`)
+
+import "droppass_core" as core
+import "invar_icons"
+import "mobile_tokens"
+import "mobile_ui"
+import "signals"
+import "view"
+
+///| Build a pushed ItemDetail page inside `NavStack` (hides the floating TabBar via `stands_over_tabs`).
+pub fn item_detail_page(root : view::View, state : MobileState, item_id : String) -> Unit {
+  mobile_ui::stands_over_tabs(root)
+  let _ = mobile_ui::screen(root)
+  item_detail_body(root, state, item_id, show_back=true)
+}
+
+///| Shared ItemDetail body (also used directly by offscreen shot capture).
+pub fn item_detail_body(root : view::View, state : MobileState, item_id : String, show_back~ : Bool = true) -> Unit {
+  let sc = view::Scroll::list()
+  let top = fn(col : view::View) -> Double { mobile_ui::nav_bar_room(col, mode=mobile_ui::TitleMode::Inline, leads=true) }
+  let foot = fn(col : view::View) -> Double { mobile_tokens::page_foot_of(col) + mobile_tokens::sp_24 }
+
+  let _ = mobile_ui::ScrollColumn(root, scroll=sc, top~, foot~, children=fn(col : view::View) -> Unit {
+    let _ = mobile_ui::Spacer(col, h=fn() { mobile_tokens::sp_8 })
+
+    let _ = col.box(fn(content_slot : view::View) -> Unit {
+      let sig_fn = fn() -> String {
+        let now = state.now_sec.get()
+        let copied = state.copied_field.get()
+        let rev = state.revealed_fields.get().to_array().join(",")
+        let entry_opt = state.find_entry(item_id)
+        let gr_count = active_grant_count_for(state.grants.get(), item_id, now)
+        let logs = logs_for_item(state.logs.get(), item_id, 2)
+        match entry_opt {
+          None => "missing"
+          Some(e) => {
+            let mut s = e.id + "|" + e.name + "|" + e.updated_at.to_string() + "|" + now.to_string() + "|" + copied + "|" + rev + "|" + gr_count.to_string() + "|"
+            for l in logs { s = s + l.id + "," }
+            s
+          }
+        }
+      }
+      content_slot.switch_by(sig_fn, fn(wrap : view::View, _k : String) -> Unit {
+        let (entry_opt, now, copied_now, item_grants, records, rev_list) = signals::untracked(fn() {
+          let entry_opt = state.find_entry(item_id)
+          let now = state.now_sec.get()
+          let copied_now = state.copied_field.get()
+          let rev_list = state.revealed_fields.get()
+          let item_grants : Array[core::AuthorizationRecord] = []
+          for gr in state.grants.get() {
+            let live = match gr.grant.expires_at { Some(dl) => now < dl; None => true }
+            if live && grant_item_id(gr) == item_id {
+              item_grants.push(gr)
+            }
+          }
+          let records = logs_for_item(state.logs.get(), item_id, 2)
+          (entry_opt, now, copied_now, item_grants, records, rev_list)
+        })
+        guard entry_opt is Some(entry) else {
+          let _ = mobile_ui::EmptyState(
+            wrap,
+            icon=invar_icons::info(),
+            title=fn() { "条目已移除" },
+            message=fn() { "返回密钥列表查看其他条目" },
+            action=(fn() { "返回列表" }, fn() { let _ = state.vault_nav.pop() }),
+          )
+          return
+        }
+        let totp_raw = entry_field_value(entry, "totp")
+        let totp_state = compute_totp(totp_raw, now)
+        let kind = entry_kind(entry)
+
+        // 1. Live RFC 6238 TOTP Hero Card (when entry has a valid TOTP secret)
+        if totp_state is Some(code) {
+          let is_copied = copied_now == "totp"
+          let _ = mobile_ui::Surface(
+            wrap,
+            kind=mobile_ui::SurfaceKind::Well,
+            radius=mobile_ui::SurfaceRadius::R(mobile_tokens::r_l),
+            clips=true,
+            children=fn(card : view::View) -> Unit {
+              let _ = card.box(fn(inner : view::View) -> Unit {
+                let _ = inner
+                .padding(view::Live::Is((mobile_tokens::sp_20, mobile_tokens::sp_16, mobile_tokens::sp_16, mobile_tokens::sp_16)))
+                .gap(view::Live::Is(mobile_tokens::sp_8))
+                // Top row: label + seconds + countdown ring
+                let _ = inner.box(fn(top_row : view::View) -> Unit {
+                  let _ = top_row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(mobile_tokens::sp_8))
+                  let _ = top_row.box(fn(l : view::View) -> Unit {
+                    let _ = mobile_ui::gives_way(l)
+                    let _ = mobile_ui::Label(l, text=fn() { "动态验证码" }, style=mobile_tokens::TextStyle::Footnote, ink=mobile_ui::Ink::Secondary, weight=mobile_tokens::w_medium)
+                  })
+                  let secs_text = "\{code.remaining_sec} 秒"
+                  let _ = mobile_ui::Label(
+                    top_row,
+                    text=fn() { secs_text },
+                    style=mobile_tokens::TextStyle::Footnote,
+                    ink=if code.expiring { mobile_ui::Ink::Danger } else { mobile_ui::Ink::Secondary },
+                    tabular=true,
+                    lines=mobile_ui::Lines::Clip,
+                  )
+                  let _ = mobile_ui::ProgressRing(
+                    top_row,
+                    value=fn() { code.fraction },
+                    size=20.0,
+                    ink=if code.expiring { mobile_ui::Ink::Danger } else { mobile_ui::Ink::Accent },
+                    label=fn() { "验证码剩余时间" },
+                  )
+                })
+                // Bottom row: large 6-digit tabular code + Copy→Check capsule
+                let _ = inner.box(fn(code_row : view::View) -> Unit {
+                  let _ = code_row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(mobile_tokens::sp_12))
+                  let _ = code_row.box(fn(digits : view::View) -> Unit {
+                    let _ = mobile_ui::gives_way(digits)
+                    let _ = mobile_ui::Label(
+                      digits,
+                      text=fn() { code.display_code },
+                      style=mobile_tokens::TextStyle::LargeTitle,
+                      weight=mobile_tokens::w_semibold,
+                      tabular=true,
+                      lines=mobile_ui::Lines::One,
+                    )
+                  })
+                  let _ = mobile_ui::Button(
+                    code_row,
+                    label=fn() { if is_copied { "已复制" } else { "复制" } },
+                    on_press=fn() { state.copy_value(item_id, "totp", code.raw_code, secret=true, label="已复制验证码") },
+                    kind=mobile_ui::ButtonKind::Ink,
+                    size=mobile_ui::ButtonSize::S,
+                    icon=if is_copied { invar_icons::check() } else { invar_icons::copy() },
+                    turned=invar_icons::check(),
+                    said_by=fn() { if is_copied { "已复制动态验证码" } else { "复制动态验证码" } },
+                  )
+                })
+              })
+            },
+          ).margin(view::Live::By(fn() {
+            let x = mobile_tokens::group_x(col.window_w())
+            (x, 0.0, x, 0.0)
+          }))
+          let _ = mobile_ui::Spacer(wrap, h=fn() { mobile_tokens::sp_12 })
+        }
+
+        // 2. Credentials group (sensitive fields safely previewed by suffix; tap `显示` to reveal, no bullet masks)
+        let secret_key = match kind { .Login => "password"; _ => "api_key" }
+        let secret_label = match kind { .Login => "密码"; _ => "API Key" }
+        let secret_val = entry_field_value(entry, secret_key)
+        let email_val = entry_field_value(entry, "email")
+        let note_val = entry_field_value(entry, "note")
+        let has_cred_rows = secret_val != "" || email_val != "" || note_val != ""
+        if has_cred_rows {
+          let _ = mobile_ui::WellGroup(wrap, label=fn() { "凭证" }, children=fn(g : view::View) -> Unit {
+            if secret_val != "" {
+              let revealed = rev_list.contains(secret_key)
+              let copied = copied_now == secret_key
+              let shown_text = if revealed { secret_val } else { secret_suffix_preview(secret_val) }
+              let _ = mobile_ui::ListRow(
+                g,
+                title=fn() { secret_label },
+                subtitle=fn() { shown_text },
+                density=mobile_ui::RowDensity::Well,
+                trailing=fn(e : view::View) -> Unit {
+                  let _ = e.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(mobile_tokens::sp_4))
+                  let _ = mobile_ui::IconButton(
+                    e,
+                    icon=if revealed { invar_icons::eye_off() } else { invar_icons::eye() },
+                    label=fn() { if revealed { "隐藏" + secret_label } else { "显示" + secret_label } },
+                    on_press=fn() { state.toggle_field_reveal(secret_key) },
+                    kind=mobile_ui::IconButtonKind::Plain,
+                    tier=mobile_ui::RoundTier::Compact,
+                  )
+                  let _ = dp_outline_button(
+                    e,
+                    label=fn() { if copied { "已复制" } else { "复制" } },
+                    on_press=fn() { state.copy_value(item_id, secret_key, secret_val, secret=true, label="已复制 " + secret_label) },
+                    size=mobile_ui::ButtonSize::S,
+                    icon=if copied { invar_icons::check() } else { invar_icons::copy() },
+                    said_by=fn() { if copied { "已复制 " + secret_label } else { "复制 " + secret_label } },
+                  )
+                },
+              )
+            }
+            if email_val != "" {
+              let copied = copied_now == "email"
+              let _ = mobile_ui::ListRow(
+                g,
+                title=fn() { "账号邮箱" },
+                subtitle=fn() { email_val },
+                density=mobile_ui::RowDensity::Well,
+                trailing=fn(e : view::View) -> Unit {
+                  let _ = dp_outline_button(
+                    e,
+                    label=fn() { if copied { "已复制" } else { "复制" } },
+                    on_press=fn() { state.copy_value(item_id, "email", email_val, secret=false, label="已复制邮箱") },
+                    size=mobile_ui::ButtonSize::S,
+                    icon=if copied { invar_icons::check() } else { invar_icons::copy() },
+                    said_by=fn() { if copied { "已复制账号邮箱" } else { "复制账号邮箱" } },
+                  )
+                },
+              )
+            }
+            if note_val != "" {
+              let revealed = rev_list.contains("note")
+              let copied = copied_now == "note"
+              let shown_note = if revealed { note_val } else { "已加密保存，点击显示" }
+              let _ = mobile_ui::ListRow(
+                g,
+                title=fn() { "安全笔记" },
+                subtitle=fn() { shown_note },
+                density=mobile_ui::RowDensity::Well,
+                trailing=fn(e : view::View) -> Unit {
+                  let _ = e.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(mobile_tokens::sp_4))
+                  let _ = mobile_ui::IconButton(
+                    e,
+                    icon=if revealed { invar_icons::eye_off() } else { invar_icons::eye() },
+                    label=fn() { if revealed { "隐藏笔记" } else { "显示笔记" } },
+                    on_press=fn() { state.toggle_field_reveal("note") },
+                    kind=mobile_ui::IconButtonKind::Plain,
+                    tier=mobile_ui::RoundTier::Compact,
+                  )
+                  let _ = dp_outline_button(
+                    e,
+                    label=fn() { if copied { "已复制" } else { "复制" } },
+                    on_press=fn() { state.copy_value(item_id, "note", note_val, secret=true, label="已复制笔记") },
+                    size=mobile_ui::ButtonSize::S,
+                    icon=if copied { invar_icons::check() } else { invar_icons::copy() },
+                    said_by=fn() { if copied { "已复制安全笔记" } else { "复制安全笔记" } },
+                  )
+                },
+              )
+            }
+          })
+          let _ = mobile_ui::Spacer(wrap, h=fn() { mobile_tokens::sp_8 })
+        }
+
+        // 3. Active grants directly underneath (hidden when empty) with text-only `撤销`
+        if item_grants.length() > 0 {
+          let _ = mobile_ui::SectionHeader(wrap, title=fn() { "已授权" }, style=mobile_ui::SectionStyle::Inset)
+          let _ = mobile_ui::WellGroup(wrap, label=fn() { "已授权" }, children=fn(g : view::View) -> Unit {
+            for gr in item_grants {
+              let gid = gr.id
+              let gname = gr.name
+              let gterm = grant_remaining_label(gr, now)
+              match grant_plugin_logo(gr) {
+                Some(pl) => {
+                  let _ = mobile_ui::ListRow(
+                    g,
+                    title=fn() { gname },
+                    subtitle=fn() { gr.reason },
+                    density=mobile_ui::RowDensity::Well,
+                    leading=fn(l : view::View) -> Unit {
+                      let _ = well_logo_lead(l, pl, size=22.0)
+                    },
+                    trailing=fn(e : view::View) -> Unit {
+                      let _ = e.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(mobile_tokens::sp_8))
+                      let _ = mobile_ui::Label(e, text=fn() { gterm }, style=mobile_tokens::TextStyle::Footnote, ink=mobile_ui::Ink::Secondary, tabular=true, lines=mobile_ui::Lines::Clip)
+                      let _ = text_danger_button(e, label="撤销", on_press=fn() { state.revoke_grant(gid) }, said_by=fn() { "撤销 " + gname })
+                    },
+                  )
+                }
+                None => {
+                  let _ = mobile_ui::ListRow(
+                    g,
+                    title=fn() { gname },
+                    subtitle=fn() { gr.reason },
+                    icon=grant_icon(gr),
+                    density=mobile_ui::RowDensity::Well,
+                    trailing=fn(e : view::View) -> Unit {
+                      let _ = e.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(mobile_tokens::sp_8))
+                      let _ = mobile_ui::Label(e, text=fn() { gterm }, style=mobile_tokens::TextStyle::Footnote, ink=mobile_ui::Ink::Secondary, tabular=true, lines=mobile_ui::Lines::Clip)
+                      let _ = text_danger_button(e, label="撤销", on_press=fn() { state.revoke_grant(gid) }, said_by=fn() { "撤销 " + gname })
+                    },
+                  )
+                }
+              }
+            }
+          })
+          let _ = mobile_ui::Spacer(wrap, h=fn() { mobile_tokens::sp_8 })
+        }
+
+        // 4. Compact single-line recent access records (2 most recent)
+        if records.length() > 0 {
+          let _ = mobile_ui::SectionHeader(wrap, title=fn() { "最近访问" }, style=mobile_ui::SectionStyle::Inset)
+          let _ = mobile_ui::WellGroup(wrap, label=fn() { "最近访问" }, children=fn(g : view::View) -> Unit {
+            for rec in records {
+              let line = rec.actor + " " + rec.record.action
+              let _ = mobile_ui::ListRow(
+                g,
+                title=fn() { line },
+                density=mobile_ui::RowDensity::Well,
+                trailing=fn(e : view::View) -> Unit {
+                  let _ = mobile_ui::Label(e, text=fn() { rec.when_label }, style=mobile_tokens::TextStyle::Footnote, ink=mobile_ui::Ink::Secondary, tabular=true, lines=mobile_ui::Lines::Clip)
+                },
+              )
+            }
+          })
+        }
+      })
+    })
+  })
+
+  // Inline pushed NavBar with `<` back, official brand mark + title + subtitle, and `...` menu
+  let _ = mobile_ui::NavBar(
+    root,
+    title=fn() {
+      match state.find_entry(item_id) {
+        Some(e) => e.name
+        None => "密钥详情"
+      }
+    },
+    subtitle=fn() {
+      match state.find_entry(item_id) {
+        Some(e) => entry_subtitle(e)
+        None => ""
+      }
+    },
+    mode=mobile_ui::TitleMode::Inline,
+    title_mark=fn(m : view::View) -> Unit {
+      m.switch_by(
+        fn() {
+          match state.find_entry(item_id) {
+            Some(e) => entry_brand(e)
+            None => ""
+          }
+        },
+        fn(slot : view::View, brand : String) -> Unit {
+          match brand_logo(brand) {
+            Some(lg) => { let _ = logo_mark(slot, lg, size=18.0) }
+            None => ()
+          }
+        },
+      )
+    },
+    scrolled=fn() { sc.drawn_now() },
+    leading=fn(l : view::View) -> Unit {
+      if show_back {
+        let _ = mobile_ui::IconButton(l, icon=invar_icons::chevron_left(), label=fn() { "返回" }, on_press=fn() { let _ = state.vault_nav.pop() })
+      }
+    },
+    trailing=fn(t : view::View) -> Unit {
+      let anchor : signals::Ref[Option[view::View]] = signals::ref_new(None)
+      let btn = mobile_ui::IconButton(
+        t,
+        icon=invar_icons::more_horizontal(),
+        label=fn() { "更多" },
+        on_press=fn() {
+          guard anchor.v is Some(from) else { return }
+          match state.find_entry(item_id) {
+            Some(entry) => {
+              state.detail_menu.show(from, fn() {
+                [
+                  mobile_ui::MenuItem::new(
+                    "编辑条目",
+                    icon=invar_icons::edit(),
+                    on_press=fn() { state.open_edit_sheet(entry) },
+                  ),
+                  mobile_ui::MenuItem::new(
+                    "删除条目",
+                    icon=invar_icons::trash(),
+                    destructive=true,
+                    on_press=fn() { state.confirm_delete_item(entry) },
+                  ),
+                ]
+              })
+            }
+            None => ()
+          }
+        },
+      )
+      anchor.v = Some(btn)
+    },
+  )
+}

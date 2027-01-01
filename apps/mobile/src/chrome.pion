@@ -1,0 +1,453 @@
+///| Shared mobile visual preset, official logo tiles, hairline separators, text-only `撤销` button,
+///| and optional simulated iOS status bar / home indicator strictly for offscreen screenshot framing.
+
+import "headless"
+import "invar_icons"
+import "invar_logos"
+import "mobile_tokens"
+import "mobile_ui"
+import "signals"
+import "ui_svg"
+import "view"
+
+///| Standard 390×844pt @ 3× viewport (`1170×2532 px`) used by `shots` and tests.
+pub let dp_phone_w : Double = 390.0
+pub let dp_phone_h : Double = 844.0
+pub let dp_safe_top : Double = 54.0
+pub let dp_safe_bottom : Double = 34.0
+
+///| Calm neutral preset: ≥95% Whisper greyscale, ink CTA, pure solid floating surfaces,
+///| floating capsule TabBar with labels, Invar's own icon set (filled when selected).
+pub fn droppass_preset(dark : Bool) -> mobile_tokens::MobilePreset {
+  mobile_tokens::MobilePreset::default()
+    .with_dark(dark)
+    .with_neutral(mobile_tokens::NeutralChroma::Whisper)
+    .with_cta(mobile_tokens::MobileCta::Ink)
+    .with_accent(mobile_tokens::MobileAccent::Blue)
+    .with_material(mobile_tokens::SurfaceMaterial::Solid)
+    .with_tab_bar(mobile_tokens::TabBarStyle::Floating, labels=true)
+    .with_icons(mobile_tokens::MobileIcons::invar())
+}
+
+///| Minimal simulated iOS status bar used strictly when `show_system_bars=true` (offscreen shots).
+pub fn dp_status_bar(p : view::View) -> Unit {
+  let _ = p.box(fn(bar : view::View) -> Unit {
+    let _ = bar
+    .words_scale_max(view::Live::Is(Some(1.0)))
+    .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None))
+    .height(view::Live::Is(Some(dp_safe_top)))
+    .row(view::Live::Is(true))
+    .padding(view::Live::Is((28.0, 14.0, 24.0, 10.0)))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .points(view::Live::Is(false))
+    let _ = bar.box(fn(l : view::View) -> Unit {
+      let _ = mobile_ui::gives_way(l)
+      let _ = mobile_ui::Label(l, text=fn() { "9:41" }, style=mobile_tokens::TextStyle::Subheadline, weight=mobile_tokens::w_semibold, tabular=true)
+    })
+    let _ = bar.box(fn(sig : view::View) -> Unit {
+      let _ = sig.row(view::Live::Is(true)).gap(view::Live::Is(2.0)).lines_up(view::Live::Is(Some(view::Along::End))).margin(view::Live::Is((0.0, 0.0, 6.0, 1.0))).shrink(view::Live::Is(0.0))
+      for h in [5.0, 7.0, 9.5, 12.0] {
+        let _ = sig.box(fn(b : view::View) -> Unit {
+          let _ = b.fixed(3.0, h).radius(view::Live::Is(1.0)).ground(view::Live::By(fn() { mobile_tokens::theme(b).ink }))
+        })
+      }
+    })
+    let _ = mobile_ui::Glyph(bar, name=invar_icons::wifi(), size=16.0, weight=.Semibold)
+    let _ = bar.box(fn(bat_wrap : view::View) -> Unit {
+      let _ = bat_wrap.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).margin(view::Live::Is((6.0, 0.0, 0.0, 0.0))).shrink(view::Live::Is(0.0))
+      let _ = bat_wrap.box(fn(b : view::View) -> Unit {
+        let _ = b
+        .width(view::Live::Is(Some(24.0)))
+        .height(view::Live::Is(Some(12.0)))
+        .radius(view::Live::Is(3.5))
+        .padding(view::Live::Is((2.0, 2.0, 2.0, 2.0)))
+        .edge(view::Live::By(fn() { (1.0, mobile_tokens::with_alpha(mobile_tokens::theme(b).ink, 0.4)) }))
+        let _ = b.box(fn(f : view::View) -> Unit {
+          let _ = f.width(view::Live::Is(Some(17.0))).height(view::Live::Is(Some(8.0))).radius(view::Live::Is(1.8)).ground(view::Live::By(fn() { mobile_tokens::theme(f).ink }))
+        })
+      })
+      let _ = bat_wrap.box(fn(cap : view::View) -> Unit {
+        let _ = cap.fixed(1.5, 4.5).margin(view::Live::Is((1.5, 0.0, 0.0, 0.0))).radius(view::Live::Is(1.0)).ground(view::Live::By(fn() { mobile_tokens::with_alpha(mobile_tokens::theme(cap).ink, 0.4) }))
+      })
+    })
+  })
+}
+
+///| Simulated iOS home indicator capsule (`134×5pt`, `8pt` above bottom) strictly for offscreen shots.
+pub fn dp_home_indicator(p : view::View) -> Unit {
+  let _ = p.box(fn(wrap : view::View) -> Unit {
+    let _ = wrap
+    .over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(8.0)))
+    .row(view::Live::Is(true))
+    .center()
+    .points(view::Live::Is(false))
+    let _ = wrap.box(fn(pill : view::View) -> Unit {
+      let _ = pill
+      .fixed(134.0, 5.0)
+      .radius(view::Live::Is(2.5))
+      .ground(view::Live::By(fn() { mobile_tokens::with_alpha(mobile_tokens::theme(pill).ink, 0.85) }))
+    })
+  })
+}
+
+///| Three core tabs for DropPass Mobile (all icons have native `-filled` twins in `invar_icons`).
+///| Badge is shown strictly when `pending_count > 0`.
+pub fn droppass_tabs(pending_count : () -> Int) -> Array[mobile_ui::TabItem] {
+  [
+    mobile_ui::TabItem::new("密钥", icon=invar_icons::lock()),
+    mobile_ui::TabItem::new(
+      "审批",
+      icon=invar_icons::shield(),
+      badge=fn() {
+        let n = pending_count()
+        if n > 0 {
+          mobile_ui::BadgeKind::Count("\{n}")
+        } else {
+          mobile_ui::BadgeKind::NoBadge
+        }
+      },
+    ),
+    mobile_ui::TabItem::new("我", icon=invar_icons::user()),
+  ]
+}
+
+///| Clean official brand logo tile (`40×40`, `r_s = 12pt`) — zero inner stroke box-in-box.
+pub fn logo_tile(parent : view::View, logo : invar_logos::Logo, size~ : Double = 40.0, glyph_size~ : Double = 22.0) -> view::View {
+  let r = if size >= 36.0 { mobile_tokens::r_s } else { 8.0 }
+  parent.box(fn(tile : view::View) -> Unit {
+    let _ = tile
+    .fixed(size, size)
+    .radius(view::Live::Is(r))
+    .shrink(view::Live::Is(0.0))
+    .center()
+    .ground(view::Live::By(fn() {
+      let th = mobile_tokens::theme(tile)
+      mobile_ui::surface_fill_on(th, mobile_ui::SurfaceKind::Well, mobile_ui::surface_on(tile))
+    }))
+    .points(view::Live::Is(false))
+    let _ = ui_svg::Svg(
+      tile,
+      xml_by=fn() { logo.svg(dark=mobile_tokens::theme(tile).dark) },
+      size=glyph_size,
+    )
+  })
+}
+
+///| Entry leading tile: official brand logo if known, else clean kind icon tile.
+pub fn entry_logo_tile(parent : view::View, brand : String, fallback_icon : invar_icons::Icon, size~ : Double = 40.0, glyph_size~ : Double = 22.0) -> view::View {
+  match brand_logo(brand) {
+    Some(logo) => logo_tile(parent, logo, size~, glyph_size~)
+    None => icon_tile(parent, fallback_icon, size~, glyph_size=20.0)
+  }
+}
+
+///| Inline bare brand logo mark without container tile.
+pub fn logo_mark(parent : view::View, logo : invar_logos::Logo, size~ : Double = 20.0) -> view::View {
+  parent.box(fn(m : view::View) -> Unit {
+    let _ = m.fixed(size, size).shrink(view::Live::Is(0.0)).center().points(view::Live::Is(false))
+    let _ = ui_svg::Svg(
+      m,
+      xml_by=fn() { logo.svg(dark=mobile_tokens::theme(m).dark) },
+      size=size,
+    )
+  })
+}
+
+///| Clean neutral icon tile (`40×40`, `r_s = 12pt`) for non-brand requesters and custom entries.
+pub fn icon_tile(parent : view::View, icon : invar_icons::Icon, size~ : Double = 40.0, glyph_size~ : Double = 20.0, ink~ : mobile_ui::Ink = mobile_ui::Ink::Primary) -> view::View {
+  let r = if size >= 36.0 { mobile_tokens::r_s } else { 8.0 }
+  parent.box(fn(tile : view::View) -> Unit {
+    let _ = tile
+    .fixed(size, size)
+    .radius(view::Live::Is(r))
+    .shrink(view::Live::Is(0.0))
+    .center()
+    .ground(view::Live::By(fn() {
+      let th = mobile_tokens::theme(tile)
+      mobile_ui::surface_fill_on(th, mobile_ui::SurfaceKind::Well, mobile_ui::surface_on(tile))
+    }))
+    .points(view::Live::Is(false))
+    let _ = mobile_ui::Glyph(tile, name=icon, size=glyph_size, ink~, weight=.Medium)
+  })
+}
+
+///| Monogram avatar disc visible on both Canvas and Well surfaces.
+pub fn mono_avatar(parent : view::View, initial : String, size~ : Double = 40.0) -> view::View {
+  parent.box(fn(disc : view::View) -> Unit {
+    let _ = disc
+    .fixed(size, size)
+    .radius(view::Live::Is(size / 2.0))
+    .shrink(view::Live::Is(0.0))
+    .center()
+    .ground(view::Live::By(fn() {
+      let th = mobile_tokens::theme(disc)
+      mobile_ui::surface_fill_on(th, mobile_ui::SurfaceKind::Pill, mobile_ui::surface_on(disc))
+    }))
+    .points(view::Live::Is(false))
+    let _ = mobile_ui::Label(
+      disc,
+      text=fn() { initial },
+      style=mobile_tokens::TextStyle::Subheadline,
+      weight=mobile_tokens::w_semibold,
+      ink=mobile_ui::Ink::Primary,
+      trim=true,
+    )
+  })
+}
+
+///| Logo tile stepped above a `Well` card (`sheet` fill, subtle separation without borders).
+pub fn card_logo_tile(parent : view::View, brand : String, fallback_icon : invar_icons::Icon, size~ : Double = 40.0, glyph_size~ : Double = 22.0) -> view::View {
+  parent.box(fn(tile : view::View) -> Unit {
+    let _ = tile
+    .fixed(size, size)
+    .radius(view::Live::Is(mobile_tokens::r_s))
+    .shrink(view::Live::Is(0.0))
+    .center()
+    .ground(view::Live::By(fn() { mobile_tokens::theme(tile).sheet }))
+    .points(view::Live::Is(false))
+    match brand_logo(brand) {
+      Some(logo) => {
+        let _ = ui_svg::Svg(
+          tile,
+          xml_by=fn() { logo.svg(dark=mobile_tokens::theme(tile).dark) },
+          size=glyph_size,
+        )
+      }
+      None => {
+        let _ = mobile_ui::Glyph(tile, name=fallback_icon, size=20.0, ink=mobile_ui::Ink::Primary, weight=.Medium)
+      }
+    }
+  })
+}
+
+///| Bare 24pt centered leading slot for logos inside a `WellGroup`.
+pub fn well_logo_lead(parent : view::View, logo : invar_logos::Logo, size~ : Double = 22.0) -> view::View {
+  parent.box(fn(m : view::View) -> Unit {
+    let _ = m.fixed(24.0, 24.0).shrink(view::Live::Is(0.0)).center().points(view::Live::Is(false))
+    let _ = ui_svg::Svg(
+      m,
+      xml_by=fn() { logo.svg(dark=mobile_tokens::theme(m).dark) },
+      size=size,
+    )
+  })
+}
+
+///| Inset hairline rule aligned precisely to the text column (`x = 72pt` = `page_x 20 + logo 40 + gap 12`).
+pub fn vault_hairline(parent : view::View) -> Unit {
+  let _ = parent.box(fn(sep : view::View) -> Unit {
+    let _ = sep
+    .height(view::Live::Is(Some(1.0)))
+    .margin(view::Live::Is((72.0, 0.0, 0.0, 0.0)))
+    .ground(view::Live::By(fn() { mobile_tokens::theme(sep).rule }))
+    .points(view::Live::Is(false))
+  })
+}
+
+///| Quiet hairline inside a verification card (`sheet` color on a `Well` ground).
+pub fn card_hairline(parent : view::View, start~ : Double = mobile_tokens::sp_16, end~ : Double = mobile_tokens::sp_16) -> Unit {
+  let _ = parent.box(fn(sep : view::View) -> Unit {
+    let _ = sep
+    .height(view::Live::Is(Some(1.0)))
+    .margin(view::Live::Is((start, 0.0, end, 0.0)))
+    .ground(view::Live::By(fn() { mobile_tokens::theme(sep).sheet }))
+    .points(view::Live::Is(false))
+  })
+}
+
+///| Quiet text-only `撤销` / `移除` action button (never icon-only).
+///| Expands hit target to ≥44pt (iOS) / ≥48dp (Android) automatically via `mobile_ui::Button`.
+///| Use `said_by` so repeated buttons on one screen carry distinct accessible names.
+pub fn text_danger_button(
+  parent : view::View,
+  label~ : String = "撤销",
+  on_press~ : () -> Unit,
+  said_by? : () -> String,
+) -> view::View {
+  let danger_plain = mobile_tokens::ButtonStyle::new(.Danger, .Plain)
+  mobile_ui::Button(
+    parent,
+    label=fn() { label },
+    on_press~,
+    kind=mobile_ui::ButtonKind::Text,
+    size=mobile_ui::ButtonSize::S,
+    style=danger_plain,
+    said_by?=said_by,
+  )
+}
+
+///| Crisp full-track segmented switcher with recessed grey track and elevated bordered selected pill.
+///| Exposes `Role::RadioGroup` / `Role::Radio` semantics and ≥44pt (iOS) / ≥48dp (Android) touch targets.
+pub fn dp_segmented(
+  parent : view::View,
+  labels~ : () -> Array[String],
+  selected~ : () -> Int,
+  on_select~ : (Int) -> Unit,
+  label~ : () -> String,
+  compact~ : Bool = false,
+) -> view::View {
+  let pill_h = if compact { 32.0 } else { 38.0 }
+  let pad = 3.0
+  let track_r = pill_h / 2.0 + pad
+  let text_style = if compact { mobile_tokens::TextStyle::Footnote } else { mobile_tokens::TextStyle::Subheadline }
+  let pick = fn(idx : Int) -> Unit {
+    if idx != signals::untracked(selected) {
+      mobile_tokens::haptic_select()
+      on_select(idx)
+    }
+  }
+  headless::radio_group(parent, label, selected, pick, fn(track : view::View, rg : headless::RadioGroup[Int]) -> Unit {
+    let _ = track
+    .row(view::Live::Is(true))
+    .fills_across(view::Live::Is(true))
+    .padding(view::Live::Is((pad, pad, pad, pad)))
+    .gap(view::Live::Is(2.0))
+    .radius(view::Live::Is(track_r))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .ground(view::Live::By(fn() {
+      if mobile_tokens::theme(track).dark { 0x1C1C1FFFL } else { 0xECEEF1FFL }
+    }))
+    .edge(view::Live::By(fn() {
+      if mobile_tokens::theme(track).dark { (1.0, 0xFFFFFF16L) } else { (1.0, 0x00000010L) }
+    }))
+    let count = signals::untracked(labels).length()
+    for i in 0 ..< count {
+      let idx = i
+      let text_of = fn() -> String {
+        let all = labels()
+        if idx < all.length() { all[idx] } else { "" }
+      }
+      let seg_v = rg.item(track, fn() { idx }, text_of, fn(it : view::View, _ri : headless::RadioItem) -> Unit {
+        let reach = mobile_ui::hit_of(it)
+        let extra_y = (reach - pill_h).max(0.0) / 2.0
+        let _ = mobile_ui::gives_way(it)
+        .min_height(view::Live::Is(Some(reach)))
+        .margin(view::Live::Is((0.0, -extra_y, 0.0, -extra_y)))
+        .center()
+        let _ = it.box(fn(pill : view::View) -> Unit {
+          let _ = pill
+          .fills_across(view::Live::Is(true))
+          .height(view::Live::Is(Some(pill_h)))
+          .radius(view::Live::Is(pill_h / 2.0))
+          .padding(view::Live::Is((mobile_tokens::sp_8, 0.0, mobile_tokens::sp_8, 0.0)))
+          .center()
+          .points(view::Live::Is(false))
+          .ground(view::Live::By(fn() {
+            if selected() == idx {
+              if mobile_tokens::theme(pill).dark { 0x4B4B50FFL } else { 0xFFFFFFFFL }
+            } else {
+              0L
+            }
+          }))
+          .edge(view::Live::By(fn() {
+            if selected() == idx {
+              if mobile_tokens::theme(pill).dark { (1.0, 0xFFFFFF2BL) } else { (1.0, 0x0000001FL) }
+            } else {
+              (0.0, 0L)
+            }
+          }))
+          .shadow(view::Live::By(fn() {
+            if selected() == idx {
+              if mobile_tokens::theme(pill).dark { (2.0, 1.0, 0x00000038L) } else { (2.0, 1.0, 0x00000014L) }
+            } else {
+              (0.0, 0.0, 0L)
+            }
+          }))
+          let _ = mobile_ui::Label(
+            pill,
+            text=text_of,
+            style=text_style,
+            weight=mobile_tokens::w_medium,
+            ink_by=fn() {
+              let th = mobile_tokens::theme(pill)
+              if selected() == idx { th.ink } else { th.ink2 }
+            },
+            lines=mobile_ui::Lines::One,
+            shrinks=true,
+            trim=true,
+          )
+        })
+      })
+      let _ = seg_v.on_press(fn() { pick(idx) })
+    }
+  })
+}
+
+///| Secondary capsule button with a crisp 1px hairline outline visible in both light and dark modes.
+///| Preserves ≥44pt (iOS) / ≥48dp (Android) hit targets and never blends into Well or Sheet surfaces.
+pub fn dp_outline_button(
+  parent : view::View,
+  label~ : () -> String,
+  on_press~ : () -> Unit,
+  size~ : mobile_ui::ButtonSize = mobile_ui::ButtonSize::S,
+  icon? : invar_icons::Icon,
+  fill~ : Bool = false,
+  said_by? : () -> String,
+) -> view::View {
+  let (h, pad_x, gap, glyph_sz, text_style) = match size {
+    mobile_ui::ButtonSize::Xs => (28.0, 10.0, 4.0, 14.0, mobile_tokens::TextStyle::Caption1)
+    mobile_ui::ButtonSize::S => (36.0, 12.0, 6.0, 16.0, mobile_tokens::TextStyle::Footnote)
+    mobile_ui::ButtonSize::M => (44.0, 16.0, 8.0, 18.0, mobile_tokens::TextStyle::Callout)
+    mobile_ui::ButtonSize::L => (50.0, 20.0, 8.0, 20.0, mobile_tokens::TextStyle::Body)
+  }
+  let accessible_name = match said_by { Some(f) => f; None => label }
+  parent.box(fn(node : view::View) -> Unit {
+    if fill {
+      let _ = node.fills_across(view::Live::Is(true))
+    }
+    let _ = headless::button(node, accessible_name, fn(_b : view::View) -> Unit {
+      mobile_tokens::haptic_select()
+      on_press()
+    }, fn(hit : view::View, _btn : headless::Button) -> Unit {
+      let reach = mobile_ui::hit_of(hit)
+      let extra_y = (reach - h).max(0.0) / 2.0
+      let _ = hit
+      .height(view::Live::Is(Some(reach.max(h))))
+      .min_width(view::Live::Is(Some(reach)))
+      .margin(view::Live::Is((0.0, -extra_y, 0.0, -extra_y)))
+      .center()
+      if fill {
+        let _ = hit.fills_across(view::Live::Is(true))
+      }
+      let _ = hit.box(fn(cap : view::View) -> Unit {
+        mobile_ui::pressable_sink_of(cap, by=hit)
+        let lead_pad = match icon {
+          Some(_) => (pad_x - 4.0).max(6.0)
+          None => pad_x
+        }
+        let _ = cap
+        .row(view::Live::Is(true))
+        .height(view::Live::Is(Some(h)))
+        .padding(view::Live::Is((lead_pad, 0.0, pad_x, 0.0)))
+        .gap(view::Live::Is(gap))
+        .radius(view::Live::Is(h / 2.0))
+        .center()
+        .cuts(view::Live::Is(true))
+        .points(view::Live::Is(false))
+        .ground(view::Live::By(fn() {
+          if mobile_tokens::theme(cap).dark { 0x323236FFL } else { 0xFFFFFFFFL }
+        }))
+        .edge(view::Live::By(fn() {
+          if mobile_tokens::theme(cap).dark { (1.0, 0xFFFFFF2EL) } else { (1.0, 0x00000024L) }
+        }))
+        if fill {
+          let _ = cap.fills_across(view::Live::Is(true))
+        }
+        match icon {
+          Some(ic) => {
+            let _ = mobile_ui::Glyph(cap, name=ic, size=glyph_sz, ink=mobile_ui::Ink::Primary, weight=.Medium)
+          }
+          None => ()
+        }
+        let _ = mobile_ui::Label(
+          cap,
+          text=label,
+          style=text_style,
+          weight=mobile_tokens::w_commit,
+          ink=mobile_ui::Ink::Primary,
+          lines=mobile_ui::Lines::One,
+          trim=true,
+        )
+      })
+    }, in_node=true)
+  })
+}

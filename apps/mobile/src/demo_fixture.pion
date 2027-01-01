@@ -1,0 +1,263 @@
+///| Fictional preview/test fixtures strictly isolated from production `run_mobile`.
+///| Used ONLY by `apps/mobile/shots` offscreen captures and unit/UI tests.
+
+import "droppass_core" as core
+import "mobile_tokens"
+import "signals"
+import "ui"
+
+///| Deterministic test/preview key bundle (NEVER used by production `run_mobile`).
+pub fn demo_key_bundle() -> ImmBytes {
+  let raw = Bytes::new(core::VAULT_KEY_BUNDLE_BYTES)
+  for i in 0 ..< core::VAULT_KEY_BUNDLE_BYTES {
+    raw[i] = ((i * 37 + 19) & 255).to_byte()
+  }
+  let imm = raw.to_imm()
+  core::zero_bytes(raw)
+  imm
+}
+
+///| Import the deterministic test/preview `core::VaultKeys` bundle.
+pub fn derive_demo_keys() -> Result[core::VaultKeys, String] {
+  let raw = demo_key_bundle().to_bytes()
+  let result = core::import_vault_keys(raw)
+  core::zero_bytes(raw)
+  match result {
+    Ok(keys) => Ok(keys)
+    Err(_) => Err("无法初始化测试密钥")
+  }
+}
+
+fn seed_entry(
+  id : String,
+  name : String,
+  brand : String,
+  owner_scope : VaultScope,
+  kind : ItemKind,
+  subtitle : String,
+  url : String,
+  fields : Array[core::Field],
+  now_sec : Int64,
+) -> core::SecretEntry {
+  let tags : Array[String] = [scope_tag(owner_scope), item_kind_tag(kind)]
+  if brand != "" { tags.push("brand:" + brand) }
+  let all_fields : Array[core::Field] = [inline_field("subtitle", "副标题", "text", subtitle, subtitle)]
+  for f in fields { all_fields.push(f) }
+  core::SecretEntry::{
+    wire_tail: None,
+    id,
+    name,
+    auth_method: None,
+    fields: all_fields,
+    url,
+    tags: tags.to_imm(),
+    favorite: id == "stripe",
+    trashed: false,
+    created_at: now_sec - 86400L,
+    updated_at: now_sec - 3600L,
+  }
+}
+
+pub fn seed_entries(now_sec : Int64) -> Array[core::SecretEntry] {
+  [
+    seed_entry("stripe", "Stripe Production", "stripe", .Team, .ApiKey, "AFK 研发", "https://dashboard.stripe.com", [
+      inline_field("api_key", "API Key", "api_key", "sk_live_example_demo_9f2a", "尾号 9f2a"),
+      inline_field("email", "账号邮箱", "email", "lin@example.com", "lin@example.com"),
+      inline_field("totp", "动态验证码", "totp", "JBSWY3DPEHPK3PXP", "TOTP"),
+    ], now_sec),
+    seed_entry("openai", "OpenAI API", "openai", .Personal, .ApiKey, "个人 API Key", "https://platform.openai.com", [
+      inline_field("api_key", "API Key", "api_key", "sk-example-openai-7c4d", "尾号 7c4d"),
+    ], now_sec),
+    seed_entry("github", "GitHub", "github", .Personal, .Login, "lin@example.com", "https://github.com", [
+      inline_field("email", "账号邮箱", "email", "lin@example.com", "lin@example.com"),
+      inline_field("password", "密码", "password", "example-pass-phrase-8k2m", "尾号 8k2m"),
+      inline_field("totp", "动态验证码", "totp", "GEZDGNBVGY3TQOJQ", "TOTP"),
+    ], now_sec),
+    seed_entry("cloudflare", "Cloudflare", "cloudflare", .Team, .ApiKey, "AFK 研发", "https://dash.cloudflare.com", [
+      inline_field("api_key", "API Token", "api_key", "cf_example_token_3e9b", "尾号 3e9b"),
+      inline_field("totp", "动态验证码", "totp", "MFRGGZDFMZTWQ2LK", "TOTP"),
+    ], now_sec),
+    seed_entry("aws", "AWS 生产账号", "aws", .Team, .Login, "AFK 研发", "https://console.aws.amazon.com", [
+      inline_field("email", "账号邮箱", "email", "ops@example.com", "ops@example.com"),
+      inline_field("password", "密码", "password", "example-aws-secret-5a1q", "尾号 5a1q"),
+      inline_field("totp", "动态验证码", "totp", "NB2W45DFOIZA", "TOTP"),
+    ], now_sec),
+    seed_entry("linear", "Linear", "linear", .Team, .Login, "lin@example.com", "https://linear.app", [
+      inline_field("email", "账号邮箱", "email", "lin@example.com", "lin@example.com"),
+      inline_field("password", "密码", "password", "example-linear-key-2w6r", "尾号 2w6r"),
+    ], now_sec),
+    seed_entry("vercel", "Vercel", "vercel", .Team, .ApiKey, "AFK 研发", "https://vercel.com", [
+      inline_field("api_key", "Access Token", "api_key", "vcp_example_token_4p8x", "尾号 4p8x"),
+    ], now_sec),
+    seed_entry("anthropic", "Anthropic API", "anthropic", .Personal, .ApiKey, "个人 API Key", "https://console.anthropic.com", [
+      inline_field("api_key", "API Key", "api_key", "sk-ant-example-6h3n", "尾号 6h3n"),
+    ], now_sec),
+    seed_entry("slack", "Slack", "slack", .Team, .Login, "lin@example.com", "https://slack.com", [
+      inline_field("email", "账号邮箱", "email", "lin@example.com", "lin@example.com"),
+      inline_field("totp", "动态验证码", "totp", "ORSXG5A=", "TOTP"),
+    ], now_sec),
+  ]
+}
+
+pub fn seed_grants(now_sec : Int64) -> Array[core::AuthorizationRecord] {
+  [
+    core::AuthorizationRecord::{
+      wire_tail: None,
+      id: "ag-1",
+      item_name: "Stripe Production",
+      reason: "代签调用",
+      caller: "codex-cli",
+      name: "Codex CLI",
+      description: "代签账单接口",
+      device: "Lin's MacBook Pro",
+      remote: false,
+      lease_id: None,
+      grant: core::Grant::{
+        wire_tail: None,
+        agent: "fp-codex-cli",
+        grant_scope: .Blob("stripe", ["api_key"]),
+        expires_at: Some(now_sec + 11L * 60L),
+        last_used_at: now_sec - 120L,
+      },
+    },
+    core::AuthorizationRecord::{
+      wire_tail: None,
+      id: "ag-2",
+      item_name: "OpenAI API",
+      reason: "接口调用",
+      caller: "monoid-agent",
+      name: "Monoid 支付重构",
+      description: "临时调用 OpenAI 接口",
+      device: "Lin's MacBook Pro",
+      remote: true,
+      lease_id: None,
+      grant: core::Grant::{
+        wire_tail: None,
+        agent: "fp-monoid-pay",
+        grant_scope: .Blob("openai", ["api_key"]),
+        expires_at: Some(now_sec + 4L * 60L),
+        last_used_at: now_sec - 300L,
+      },
+    },
+    core::AuthorizationRecord::{
+      wire_tail: None,
+      id: "ag-3",
+      item_name: "Stripe Production",
+      reason: "仅写入 Secrets",
+      caller: "github-sync-plugin",
+      name: "GitHub Sync 插件",
+      description: "仅写入仓库 Secrets",
+      device: "Cloud Runner",
+      remote: true,
+      lease_id: None,
+      grant: core::Grant::{
+        wire_tail: None,
+        agent: "fp-gh-sync",
+        grant_scope: .Blob("stripe", ["api_key"]),
+        expires_at: None,
+        last_used_at: now_sec - 18000L,
+      },
+    },
+  ]
+}
+
+pub fn seed_pending_approvals() -> Array[PendingApproval] {
+  [
+    PendingApproval::{
+      id: "req-stripe-1",
+      agent_fingerprint: "fp-monoid-pay-req",
+      requester_name: "Monoid",
+      requester_detail: "支付重构对话",
+      item_id: "stripe",
+      item_name: "Stripe Production",
+      item_brand: "stripe",
+      usage_title: "代签账单接口",
+      device_name: "Lin's MacBook Pro",
+      caller_label: "Codex CLI",
+      when_label: "刚刚",
+      fields: ["api_key"],
+      default_minutes: 15,
+      remote: true,
+    },
+  ]
+}
+
+pub fn seed_access_logs(now_sec : Int64) -> Array[AccessLogRow] {
+  [
+    AccessLogRow::{
+      id: "ar-1",
+      item_id: "stripe",
+      actor: "Codex CLI",
+      action: "代签调用 Stripe Production",
+      when_label: "14:28",
+      record: core::ItemActivityRecord::{ time: now_sec - 600L, action: "代签调用成功", fields: "api_key" },
+    },
+    AccessLogRow::{
+      id: "ar-2",
+      item_id: "openai",
+      actor: "Monoid 支付重构",
+      action: "调用 OpenAI API 接口",
+      when_label: "13:52",
+      record: core::ItemActivityRecord::{ time: now_sec - 2800L, action: "调用 OpenAI API 接口", fields: "api_key" },
+    },
+    AccessLogRow::{
+      id: "ar-3",
+      item_id: "stripe",
+      actor: "GitHub Sync 插件",
+      action: "同步 Stripe Production 密钥",
+      when_label: "09:15",
+      record: core::ItemActivityRecord::{ time: now_sec - 19000L, action: "复制验证码", fields: "totp" },
+    },
+    AccessLogRow::{
+      id: "ar-4",
+      item_id: "aws",
+      actor: "Lin's iPhone",
+      action: "查看 AWS 生产账号验证码",
+      when_label: "昨天 21:04",
+      record: core::ItemActivityRecord::{ time: now_sec - 62000L, action: "查看动态验证码", fields: "totp" },
+    },
+  ]
+}
+
+///| Construct a fully loaded preview/test `MobileState` populated with fictional fixtures.
+///| Immediately persists the initial demo snapshot through the inline worker so lock/unlock
+///| flows truly wipe decrypted RAM and decrypt back from the sealed envelope.
+pub fn make_demo_state(
+  worker : ui::Worker[MobileCommand, MobileEvent],
+  platform~ : mobile_tokens::MobilePlatform = mobile_tokens::MobilePlatform::Ios,
+  system_dark~ : Bool = false,
+  now_sec~ : Int64 = MOBILE_DEFAULT_NOW_SEC,
+  initial_tab~ : Int = 0,
+  show_system_bars~ : Bool = true,
+  clock_sec? : () -> Int64,
+  key_bundle~ : ImmBytes = demo_key_bundle(),
+) -> MobileState {
+  let effective_clock = match clock_sec {
+    Some(f) => f
+    None => fn() { now_sec }
+  }
+  let state = MobileState::new(
+    worker,
+    platform~,
+    system_dark~,
+    initial_tab~,
+    show_system_bars~,
+    clock_sec=effective_clock,
+    auth_check=fn() { true },
+    unlock_key_provider=fn() { Ok(key_bundle) },
+  )
+  // Activate worker with fixture key bundle and drain initial Load before seeding preview fixtures.
+  let _ = state.worker.send(.Load(key_bundle))
+  state.worker.drain(fn(ev : MobileEvent) { state.apply_event(ev) })
+  state.entries.set(seed_entries(now_sec))
+  state.grants.set(seed_grants(now_sec))
+  state.logs.set(seed_access_logs(now_sec))
+  state.replace_pending(seed_pending_approvals())
+  state.load_state.set(.Ready)
+  state.is_locked.set(false)
+  state.now_sec.set(now_sec)
+  state.last_active_sec.set(now_sec)
+  state.persist_silent()
+  state.worker.drain(fn(ev : MobileEvent) { state.apply_event(ev) })
+  state
+}

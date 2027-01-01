@@ -1,0 +1,1178 @@
+///| Complete reactive state machine for DropPass Mobile.
+///| Enforces:
+///| - Explicit load state machine (`Loading | Ready | LoadFailed(String)`) preventing writes before load
+///|   or over corrupt/undecryptable files.
+///| - Cross-restart unique IDs (CSPRNG entropy + process-wide monotonic counter + collision check).
+///| - Strict lock-state gating: clearing decrypted items, drafts, clipboard, and Worker keys on lock,
+///|   and refusing all vault mutations/writes while locked.
+///| - Real injectable wall clock (`hostapi::wall_ms()`) driving auto-lock, grant expiry, and TOTP.
+///| - Ack-gated save feedback + coalesced snapshot queue so errors are never reported as success.
+
+import "droppass_core" as core
+import "droppass_vault_service" as vault_service
+import "hostapi"
+import "mobile_tokens"
+import "mobile_ui"
+import "nav"
+import "signals"
+import "ui"
+
+///| Process-wide monotonic sequence keeping IDs unique even across multiple in-process states.
+let mobile_global_id_seq : signals::Ref[Int] = signals::ref_new(1)
+
+///| O(1) reactive box for mutable/non-`Eq` collections (avoids deep array equality checks).
+pub struct RevBox[T] {
+  inner : signals::Ref[T]
+  rev : signals::Signal[Int]
+}
+
+pub fn RevBox::new[T](initial : T) -> RevBox[T] {
+  RevBox::{ inner: signals::ref_new(initial), rev: signals::signal(0) }
+}
+
+pub fn RevBox::get[T](self : RevBox[T]) -> T {
+  let _ = self.rev.get()
+  self.inner.v
+}
+
+pub fn RevBox::untracked[T](self : RevBox[T]) -> T {
+  self.inner.v
+}
+
+pub fn RevBox::set[T](self : RevBox[T], next : T) -> Unit {
+  self.inner.v = next
+  self.rev.set(self.rev.untracked() + 1)
+}
+
+///| Explicit startup/load lifecycle guarding storage against premature or destructive overwrites.
+#derive(Eq)
+pub enum LoadState {
+  Loading
+  Ready
+  LoadFailed(String)
+}
+
+///| Routes pushed inside the `密钥` tab's `NavStack`.
+#derive(Eq)
+pub enum VaultRoute {
+  List
+  Detail(String)
+}
+
+///| Which picker sheet is open on `我` tab.
+#derive(Eq)
+pub enum PickerKind {
+  AutoLock
+  Appearance
+}
+
+///| Real UTC Unix epoch seconds via Invar's `hostapi::wall_ms()` (0 if no host is installed).
+pub fn real_unix_seconds() -> Int64 {
+  let ms = hostapi::wall_ms()
+  if ms <= 0.0 { 0L } else { (ms / 1000.0).to_int64() }
+}
+
+///| Full reactive state container shared across all screens and sheets.
+pub struct MobileState {
+  pub platform : mobile_tokens::MobilePlatform
+  pub show_system_bars : Bool
+  pub worker : ui::Worker[MobileCommand, MobileEvent]
+  pub clock_sec : () -> Int64
+  pub auth_check : () -> Bool
+  pub unlock_key_provider : () -> Result[ImmBytes, String]
+
+  pub id_entropy : signals::Ref[String]
+  pub next_seq : signals::Ref[Int]
+  pub save_seq : signals::Ref[UInt64]
+  pub last_dispatched_seq : signals::Ref[UInt64]
+  pub last_failed_seq : signals::Ref[UInt64]
+  pub save_in_flight_count : signals::Ref[Int]
+  pub save_in_flight : signals::Ref[Bool]
+  pub save_dirty : signals::Ref[Bool]
+  pub has_unsaved_changes : signals::Signal[Bool]
+  pub last_save_error : signals::Signal[String]
+  pub in_flight_notice : signals::Ref[Option[(UInt64, mobile_ui::ToastKind, String)]]
+  pub dirty_notice : signals::Ref[Option[(mobile_ui::ToastKind, String)]]
+  pub pending_notice_count : signals::Signal[Int]
+
+  pub load_state : signals::Signal[LoadState]
+  pub selected_tab : signals::Signal[Int]
+  pub now_sec : signals::Signal[Int64]
+  pub last_active_sec : signals::Signal[Int64]
+  pub system_dark : signals::Signal[Bool]
+  pub is_locked : signals::Signal[Bool]
+
+  // Core vault state (backed by `droppass_core` types)
+  pub entries : RevBox[Array[core::SecretEntry]]
+  pub grants : RevBox[Array[core::AuthorizationRecord]]
+  pub logs : RevBox[Array[AccessLogRow]]
+  pub pending : RevBox[Array[PendingApproval]]
+  pub inbox : signals::Ref[vault_service::ApprovalInbox[PendingApproval]]
+
+  // Vault tab controls
+  pub search_field : ui::Field
+  pub search_query : signals::Signal[String]
+  pub scope_idx : signals::Signal[Int]
+  pub vault_nav : nav::NavController[VaultRoute]
+
+  // Settings controls
+  pub prefs : signals::Signal[MobilePreferences]
+  pub picker_kind : signals::Signal[PickerKind]
+  pub picker_sheet : mobile_ui::SheetHost
+
+  // Item detail transient UI state
+  pub revealed_fields : signals::Signal[ImmArray[String]]
+  pub copied_field : signals::Signal[String]
+  pub detail_menu : mobile_ui::MenuHost
+  pub active_item_id : signals::Signal[String]
+
+  // Push-to-approve bottom sheet
+  pub approval_sheet : mobile_ui::SheetHost
+  pub approval_request : RevBox[Option[PendingApproval]]
+  pub approval_duration_idx : signals::Signal[Int]
+
+  // `+` Create / Edit item bottom sheet
+  pub editor_sheet : mobile_ui::SheetHost
+  pub editor_id : signals::Signal[Option[String]]
+  pub editor_kind_idx : signals::Signal[Int]
+  pub editor_scope_idx : signals::Signal[Int]
+  pub editor_name : ui::Field
+  pub editor_subtitle : ui::Field
+  pub editor_url : ui::Field
+  pub editor_username : ui::Field
+  pub editor_secret : ui::Field
+  pub editor_totp : ui::Field
+  pub editor_note : ui::Field
+  pub editor_error : signals::Signal[String]
+
+  // Shared overlay hosts
+  pub sheet_presence : mobile_ui::SheetPresence
+  pub alert_host : mobile_ui::AlertHost
+  pub toast_host : mobile_ui::ToastHost
+  pub last_notice : signals::Signal[String]
+}
+
+///| Create a clean production `MobileState`: empty vault, `Loading`, locked, zero demo fixtures.
+///| Only transitions to `Ready` after receiving a valid `MobileEvent::Loaded(Ok(...))` from Worker.
+pub fn MobileState::new(
+  worker : ui::Worker[MobileCommand, MobileEvent],
+  platform~ : mobile_tokens::MobilePlatform = mobile_tokens::MobilePlatform::Ios,
+  system_dark~ : Bool = false,
+  initial_tab~ : Int = 0,
+  show_system_bars~ : Bool = false,
+  clock_sec~ : () -> Int64 = real_unix_seconds,
+  auth_check~ : () -> Bool = fn() { false },
+  unlock_key_provider~ : () -> Result[ImmBytes, String] = fn() { Err("原生密钥库认证桥接尚未接入") },
+) -> MobileState {
+  let start_now = clock_sec()
+  let boot_seq = mobile_global_id_seq.v
+  mobile_global_id_seq.v = boot_seq + 1
+  let state = MobileState::{
+    platform,
+    show_system_bars,
+    worker,
+    clock_sec,
+    auth_check,
+    unlock_key_provider,
+    id_entropy: signals::ref_new("s\{boot_seq}"),
+    next_seq: signals::ref_new(1),
+    save_seq: signals::ref_new(0UL),
+    last_dispatched_seq: signals::ref_new(0UL),
+    last_failed_seq: signals::ref_new(0UL),
+    save_in_flight_count: signals::ref_new(0),
+    save_in_flight: signals::ref_new(false),
+    save_dirty: signals::ref_new(false),
+    has_unsaved_changes: signals::signal(false),
+    last_save_error: signals::signal(""),
+    in_flight_notice: signals::ref_new(None),
+    dirty_notice: signals::ref_new(None),
+    pending_notice_count: signals::signal(0),
+    load_state: signals::signal(LoadState::Loading),
+    selected_tab: signals::signal(initial_tab),
+    now_sec: signals::signal(start_now),
+    last_active_sec: signals::signal(start_now),
+    system_dark: signals::signal(system_dark),
+    is_locked: signals::signal(true),
+    entries: RevBox::new([]),
+    grants: RevBox::new([]),
+    logs: RevBox::new([]),
+    pending: RevBox::new([]),
+    inbox: signals::ref_new(vault_service::ApprovalInbox::new()),
+    search_field: ui::Field::new(),
+    search_query: signals::signal(""),
+    scope_idx: signals::signal(0),
+    vault_nav: nav::NavController::new("vault-root", VaultRoute::List),
+    prefs: signals::signal(default_preferences()),
+    picker_kind: signals::signal(.AutoLock),
+    picker_sheet: mobile_ui::SheetHost::new(),
+    revealed_fields: signals::signal([]),
+    copied_field: signals::signal(""),
+    detail_menu: mobile_ui::MenuHost::new(),
+    active_item_id: signals::signal(""),
+    approval_sheet: mobile_ui::SheetHost::new(),
+    approval_request: RevBox::new(None),
+    approval_duration_idx: signals::signal(1), // default: 15 分钟
+    editor_sheet: mobile_ui::SheetHost::new(),
+    editor_id: signals::signal(None),
+    editor_kind_idx: signals::signal(0),
+    editor_scope_idx: signals::signal(0),
+    editor_name: ui::Field::new(),
+    editor_subtitle: ui::Field::new(),
+    editor_url: ui::Field::new(),
+    editor_username: ui::Field::new(),
+    editor_secret: ui::Field::new(),
+    editor_totp: ui::Field::new(),
+    editor_note: ui::Field::new(),
+    editor_error: signals::signal(""),
+    sheet_presence: mobile_ui::SheetPresence::new(),
+    alert_host: mobile_ui::AlertHost::new(),
+    toast_host: mobile_ui::ToastHost::new(),
+    last_notice: signals::signal(""),
+  }
+  state.worker.bind(fn(ev : MobileEvent) -> Unit { state.apply_event(ev) })
+  state
+}
+
+///| Check whether `id` already exists across loaded entries, grants, or logs.
+fn MobileState::id_in_use(self : MobileState, candidate : String) -> Bool {
+  for e in self.entries.untracked() {
+    if e.id == candidate { return true }
+  }
+  for g in self.grants.untracked() {
+    if g.id == candidate { return true }
+  }
+  for l in self.logs.untracked() {
+    if l.id == candidate { return true }
+  }
+  false
+}
+
+///| Generate a cross-restart unique ID combining Worker CSPRNG entropy, process counter, and collision check.
+pub fn MobileState::fresh_id(self : MobileState, prefix : String) -> String {
+  let entropy = self.id_entropy.v
+  let mut candidate = ""
+  let mut unique = false
+  while !unique {
+    let n = self.next_seq.v
+    self.next_seq.v = n + 1
+    let g = mobile_global_id_seq.v
+    mobile_global_id_seq.v = g + 1
+    candidate = "\{prefix}-\{entropy}-\{g}-\{n}"
+    unique = !self.id_in_use(candidate)
+  }
+  candidate
+}
+
+///| Losslessly reassign unique IDs if a loaded snapshot contains duplicate entry IDs.
+fn MobileState::dedupe_loaded_entries(self : MobileState, raw : Array[core::SecretEntry]) -> Array[core::SecretEntry] {
+  let seen : Array[String] = []
+  let out : Array[core::SecretEntry] = []
+  for entry in raw {
+    if seen.contains(entry.id) {
+      let mut fresh = ""
+      let mut ok = false
+      while !ok {
+        let n = self.next_seq.v
+        self.next_seq.v = n + 1
+        let g = mobile_global_id_seq.v
+        mobile_global_id_seq.v = g + 1
+        let ent = self.id_entropy.v
+        fresh = "item-\{ent}-\{g}-\{n}"
+        ok = !seen.contains(fresh)
+      }
+      seen.push(fresh)
+      out.push(core::SecretEntry::{ ..entry, id: fresh })
+    } else {
+      seen.push(entry.id)
+      out.push(entry)
+    }
+  }
+  out
+}
+
+///| True only when storage finished loading validly AND the vault is currently unlocked.
+pub fn MobileState::can_mutate_vault(self : MobileState) -> Bool {
+  self.load_state.untracked() == LoadState::Ready && !self.is_locked.untracked()
+}
+
+///| Refresh `now_sec` from the injected/system clock and enforce auto-lock timeout immediately.
+pub fn MobileState::refresh_clock(self : MobileState) -> Unit {
+  let now = (self.clock_sec)()
+  if now > 0L && self.now_sec.untracked() != now {
+    self.now_sec.set(now)
+  }
+  if self.can_mutate_vault() {
+    let mins = self.prefs.untracked().auto_lock_minutes
+    let last = self.last_active_sec.untracked()
+    if mins > 0 && now > 0L && last > 0L && now >= last + mins.to_int64() * 60L {
+      self.lock_vault()
+    }
+  }
+}
+
+///| Compute the delay (ms) until the next required clock refresh, or `None` if idle/locked.
+///| - On a visible TOTP item detail page: ticks every 1s to drive countdown and 30s roll.
+///| - On all other unlocked pages: schedules a single one-shot wake at the earliest
+///|   temporary grant expiry or auto-lock deadline (0 idle frames inside a 2000ms rest window).
+pub fn MobileState::next_refresh_delay_ms(self : MobileState) -> Option[Double] {
+  if !self.can_mutate_vault() { return None }
+  let now = (self.clock_sec)()
+  if now <= 0L { return None }
+  // 1. Live TOTP countdown strictly when viewing a detail page with a valid TOTP secret.
+  if self.selected_tab.untracked() == 0 {
+    if self.vault_nav.current() is Some(cur) {
+      if cur.route is VaultRoute::Detail(item_id) {
+        if self.find_entry_untracked(item_id) is Some(entry) && entry_has_totp(entry) {
+          return Some(1000.0)
+        }
+      }
+    }
+  }
+  // 2. Earliest exact deadline between auto-lock timeout and live temporary grants.
+  let mut earliest : Option[Int64] = None
+  let auto_mins = self.prefs.untracked().auto_lock_minutes
+  let last = self.last_active_sec.untracked()
+  if auto_mins > 0 && last > 0L {
+    let lock_at = last + auto_mins.to_int64() * 60L
+    earliest = Some(lock_at)
+  }
+  for gr in self.grants.untracked() {
+    // Only schedule future expirations; grants at `deadline <= now` are already expired and hidden.
+    if gr.grant.expires_at is Some(deadline) && deadline > now {
+      earliest = match earliest {
+        None => Some(deadline)
+        Some(prev) => Some(if deadline < prev { deadline } else { prev })
+      }
+    }
+  }
+  match earliest {
+    None => None
+    Some(target_sec) => {
+      if target_sec <= now { Some(0.0) }
+      else { Some(((target_sec - now) * 1000L).to_double()) }
+    }
+  }
+}
+
+///| Reactive lookup without subscribing signals (for timer scheduling).
+fn MobileState::find_entry_untracked(self : MobileState, id : String) -> Option[core::SecretEntry] {
+  for entry in self.entries.untracked() {
+    if entry.id == id { return Some(entry) }
+  }
+  None
+}
+
+///| Record user activity timestamp for auto-lock tracking.
+pub fn MobileState::touch_activity(self : MobileState) -> Unit {
+  let now = (self.clock_sec)()
+  if now > 0L {
+    self.now_sec.set(now)
+    self.last_active_sec.set(now)
+  }
+}
+
+///| Foreground resume hook for native hosts (`sceneDidBecomeActive` / `onResume`).
+pub fn MobileState::on_app_foreground(self : MobileState) -> Unit {
+  self.refresh_clock()
+}
+
+///| Background hook: clears revealed secrets and clipboard hint immediately.
+pub fn MobileState::on_app_background(self : MobileState) -> Unit {
+  self.revealed_fields.set([])
+  self.copied_field.set("")
+  self.refresh_clock()
+}
+
+///| Check whether `agent_fp` currently holds a live (non-expired) grant for `item_id`.
+pub fn MobileState::has_live_grant(self : MobileState, item_id : String, agent_fp : String) -> Bool {
+  let now = (self.clock_sec)()
+  if now > 0L && self.now_sec.untracked() != now {
+    self.now_sec.set(now)
+  }
+  if !self.can_mutate_vault() { return false }
+  for gr in self.grants.untracked() {
+    if gr.grant.agent != agent_fp || grant_item_id(gr) != item_id { continue }
+    match gr.grant.expires_at {
+      Some(deadline) => if now < deadline { return true }
+      None => return true
+    }
+  }
+  false
+}
+
+///| Replace pending approval queue and inbox together, enforcing `MOBILE_MAX_PENDING_APPROVALS`.
+pub fn MobileState::replace_pending(self : MobileState, list : Array[PendingApproval]) -> Unit {
+  let next_inbox : vault_service::ApprovalInbox[PendingApproval] = vault_service::ApprovalInbox::new()
+  let capped : Array[PendingApproval] = []
+  for req in list {
+    if capped.length() >= MOBILE_MAX_PENDING_APPROVALS { break }
+    let _ = next_inbox.offer(req.id, req)
+    capped.push(req)
+  }
+  self.inbox.v = next_inbox
+  self.pending.set(capped)
+  self.approval_request.set(if capped.length() > 0 { Some(capped[0]) } else { None })
+}
+
+///| Enqueue a pending approval request, rejecting duplicates and overflow past `MOBILE_MAX_PENDING_APPROVALS`.
+pub fn MobileState::enqueue_pending(self : MobileState, req : PendingApproval) -> Bool {
+  let cur = self.pending.untracked()
+  if cur.length() >= MOBILE_MAX_PENDING_APPROVALS { return false }
+  for existing in cur {
+    if existing.id == req.id { return false }
+  }
+  let _ = self.inbox.v.offer(req.id, req)
+  let next : Array[PendingApproval] = []
+  for existing in cur { next.push(existing) }
+  next.push(req)
+  self.pending.set(next)
+  if self.approval_request.untracked().is_none() {
+    self.approval_request.set(Some(req))
+  }
+  true
+}
+
+pub fn MobileState::effective_dark(self : MobileState) -> Bool {
+  match self.prefs.get().appearance {
+    .Light => false
+    .Dark => true
+    .System => self.system_dark.get()
+  }
+}
+
+pub fn MobileState::pending_count(self : MobileState) -> Int {
+  self.pending.get().length()
+}
+
+pub fn MobileState::biometric_allow_label(self : MobileState) -> String {
+  match self.platform {
+    .Ios => "Face ID 允许"
+    .Android => "生物识别允许"
+  }
+}
+
+pub fn MobileState::biometric_setting_label(self : MobileState) -> String {
+  match self.platform {
+    .Ios => "Face ID 解锁"
+    .Android => "生物识别解锁"
+  }
+}
+
+pub fn MobileState::current_scope(self : MobileState) -> VaultScope {
+  match self.scope_idx.get() {
+    1 => .Personal
+    2 => .Team
+    _ => .All
+  }
+}
+
+pub fn MobileState::notify(self : MobileState, kind : mobile_ui::ToastKind, msg : String) -> Unit {
+  self.last_notice.set(msg)
+  self.toast_host.show(kind, fn() { msg })
+}
+
+pub fn MobileState::find_entry(self : MobileState, id : String) -> Option[core::SecretEntry] {
+  for entry in self.entries.get() {
+    if entry.id == id { return Some(entry) }
+  }
+  None
+}
+
+pub fn MobileState::snapshot(self : MobileState) -> MobileSnapshot {
+  MobileSnapshot::{
+    entries: self.entries.untracked(),
+    grants: self.grants.untracked(),
+    logs: cap_access_logs(self.logs.untracked()),
+    prefs: self.prefs.untracked(),
+  }
+}
+
+///| Keep `pending_notice_count` in sync with coalesced in-flight and dirty notices (at most 1 per batch).
+fn MobileState::sync_notice_count(self : MobileState) -> Unit {
+  let n = (if self.in_flight_notice.v.is_some() { 1 } else { 0 }) + (if self.dirty_notice.v.is_some() { 1 } else { 0 })
+  self.pending_notice_count.set(n)
+}
+
+///| Enqueue a snapshot write without emitting any premature success notice.
+///| Coalesces bursts into one dirty batch, retaining only the latest notice per batch.
+///| Refuses to write while `load_state != Ready` or `is_locked == true` so disk data is never clobbered.
+fn MobileState::persist_with_notice(
+  self : MobileState,
+  notice : Option[(mobile_ui::ToastKind, String)],
+) -> Bool {
+  if !self.can_mutate_vault() {
+    return false
+  }
+  if self.save_in_flight.v {
+    self.save_dirty.v = true
+    self.has_unsaved_changes.set(true)
+    if notice is Some(n) {
+      self.dirty_notice.v = Some(n)
+      self.sync_notice_count()
+    }
+    return true
+  }
+  let plain = match encode_snapshot_cbor(self.snapshot()) {
+    Ok(bytes) => bytes.to_imm()
+    Err(err) => {
+      let fail_seq = self.save_seq.v + 1UL
+      self.save_seq.v = fail_seq
+      self.last_failed_seq.v = fail_seq
+      self.has_unsaved_changes.set(true)
+      self.last_save_error.set(err)
+      self.notify(.Failure, err)
+      return false
+    }
+  }
+  let seq = self.save_seq.v + 1UL
+  self.save_seq.v = seq
+  self.last_dispatched_seq.v = seq
+  self.save_in_flight_count.v = self.save_in_flight_count.v + 1
+  self.save_in_flight.v = true
+  self.save_dirty.v = false
+  self.in_flight_notice.v = match notice {
+    Some((kind, msg)) => Some((seq, kind, msg))
+    None => None
+  }
+  self.sync_notice_count()
+  let sent = self.worker.send(.PersistSnapshot(seq, plain))
+  if !sent {
+    self.save_in_flight_count.v = (self.save_in_flight_count.v - 1).max(0)
+    self.save_in_flight.v = self.save_in_flight_count.v > 0
+    self.in_flight_notice.v = None
+    self.sync_notice_count()
+    if seq > self.last_failed_seq.v { self.last_failed_seq.v = seq }
+    self.has_unsaved_changes.set(true)
+    self.last_save_error.set("后台存储未就绪")
+    self.notify(.Failure, "保存失败：后台存储未就绪")
+    return false
+  }
+  true
+}
+
+pub fn MobileState::persist(self : MobileState) -> Unit {
+  let _ = self.persist_with_notice(None)
+}
+
+pub fn MobileState::persist_silent(self : MobileState) -> Unit {
+  let _ = self.persist_with_notice(None)
+}
+
+pub fn MobileState::retry_persist(self : MobileState) -> Unit {
+  if self.has_unsaved_changes.untracked() && self.can_mutate_vault() {
+    let _ = self.persist_with_notice(Some((mobile_ui::ToastKind::Success, "已保存更改")))
+  }
+}
+
+fn MobileState::take_notice(self : MobileState, seq : UInt64) -> Option[(mobile_ui::ToastKind, String)] {
+  match self.in_flight_notice.v {
+    Some((s, kind, msg)) if s == seq => {
+      self.in_flight_notice.v = None
+      self.sync_notice_count()
+      Some((kind, msg))
+    }
+    _ => None
+  }
+}
+
+pub fn MobileState::apply_event(self : MobileState, ev : MobileEvent) -> Unit {
+  match ev {
+    .Loaded(result, entropy) => {
+      if entropy != "" {
+        self.id_entropy.v = entropy
+      }
+      match result {
+        Ok(Some(bytes)) => {
+          match decode_snapshot_cbor(bytes.to_bytes()) {
+            Ok(snap) => {
+              let deduped = self.dedupe_loaded_entries(snap.entries)
+              self.entries.set(deduped)
+              self.grants.set(snap.grants)
+              self.logs.set(cap_access_logs(snap.logs))
+              self.prefs.set(snap.prefs)
+              // Never resurrect dismissed/fixture pending requests on restore.
+              self.replace_pending([])
+              self.load_state.set(.Ready)
+              self.is_locked.set(false)
+              let pending_err = self.last_save_error.untracked()
+              if pending_err != "" {
+                self.has_unsaved_changes.set(true)
+                self.notify(.Failure, "上次锁定前保存失败：" + pending_err)
+              } else {
+                self.has_unsaved_changes.set(self.save_in_flight_count.v > 0 || self.save_dirty.v)
+              }
+              self.touch_activity()
+            }
+            Err(err) => {
+              self.load_state.set(LoadState::LoadFailed(err))
+              self.is_locked.set(true)
+              self.notify(.Failure, "无法打开保险库：" + err)
+            }
+          }
+        }
+        Ok(None) => {
+          self.entries.set([])
+          self.grants.set([])
+          self.logs.set([])
+          self.replace_pending([])
+          self.load_state.set(.Ready)
+          self.is_locked.set(false)
+          let pending_err = self.last_save_error.untracked()
+          if pending_err != "" {
+            self.has_unsaved_changes.set(true)
+            self.notify(.Failure, "上次锁定前保存失败：" + pending_err)
+          } else {
+            self.has_unsaved_changes.set(self.save_in_flight_count.v > 0 || self.save_dirty.v)
+          }
+          self.touch_activity()
+        }
+        Err(err) => {
+          self.load_state.set(LoadState::LoadFailed(err))
+          self.is_locked.set(true)
+          self.notify(.Failure, "无法打开保险库：" + err)
+        }
+      }
+    }
+    .Persisted(seq, res) => {
+      if self.save_in_flight_count.v > 0 {
+        self.save_in_flight_count.v = self.save_in_flight_count.v - 1
+      }
+      self.save_in_flight.v = self.save_in_flight_count.v > 0
+      let notice = self.take_notice(seq)
+      match res {
+        Ok(_) => {
+          // A newer full snapshot completely supersedes any earlier failure with seq <= this ack.
+          if seq >= self.last_failed_seq.v && self.last_save_error.untracked() != "" {
+            self.last_save_error.set("")
+            if self.last_notice.untracked().starts_with("保存失败") {
+              self.last_notice.set("")
+            }
+          }
+          if self.save_dirty.v && self.can_mutate_vault() {
+            let next_notice = self.dirty_notice.v
+            self.dirty_notice.v = None
+            self.sync_notice_count()
+            if notice is Some((kind, msg)) {
+              self.notify(kind, msg)
+            }
+            let _ = self.persist_with_notice(next_notice)
+          } else {
+            if seq >= self.last_dispatched_seq.v && !self.save_dirty.v && self.save_in_flight_count.v == 0 && self.last_save_error.untracked() == "" {
+              self.has_unsaved_changes.set(false)
+            }
+            if notice is Some((kind, msg)) {
+              self.notify(kind, msg)
+            }
+          }
+        }
+        Err(err) => {
+          if seq > self.last_failed_seq.v {
+            self.last_failed_seq.v = seq
+          }
+          self.last_save_error.set(err)
+          self.has_unsaved_changes.set(true)
+          self.dirty_notice.v = None
+          self.sync_notice_count()
+          self.notify(.Failure, "保存失败：" + err)
+        }
+      }
+    }
+    .Locked => ()
+    .Tick(ts) => {
+      if ts > 0L {
+        self.now_sec.set(ts)
+        let mins = self.prefs.untracked().auto_lock_minutes
+        let last = self.last_active_sec.untracked()
+        if self.can_mutate_vault() && mins > 0 && last > 0L && ts >= last + mins.to_int64() * 60L {
+          self.lock_vault()
+        }
+      }
+    }
+    .Error(err) => self.notify(.Failure, err)
+  }
+}
+
+pub fn MobileState::sync_search(self : MobileState) -> Unit {
+  let next = self.search_field.text()
+  if self.search_query.untracked() != next {
+    self.search_query.set(next)
+  }
+}
+
+pub fn MobileState::open_item(self : MobileState, id : String) -> Unit {
+  self.refresh_clock()
+  if !self.can_mutate_vault() { return }
+  self.touch_activity()
+  self.active_item_id.set(id)
+  self.revealed_fields.set([])
+  self.copied_field.set("")
+  self.selected_tab.set(0)
+  self.vault_nav.push("detail:" + id, VaultRoute::Detail(id))
+}
+
+pub fn MobileState::toggle_field_reveal(self : MobileState, key : String) -> Unit {
+  self.refresh_clock()
+  if !self.can_mutate_vault() { return }
+  self.touch_activity()
+  let cur = self.revealed_fields.untracked()
+  let next : Array[String] = []
+  let mut found = false
+  for k in cur {
+    if k == key { found = true } else { next.push(k) }
+  }
+  if !found { next.push(key) }
+  self.revealed_fields.set(next.to_imm())
+}
+
+pub fn MobileState::is_field_revealed(self : MobileState, key : String) -> Bool {
+  self.revealed_fields.get().contains(key)
+}
+
+pub fn MobileState::copy_value(
+  self : MobileState,
+  item_id : String,
+  field_key : String,
+  value : String,
+  secret~ : Bool = true,
+  label~ : String = "已复制",
+) -> Unit {
+  self.refresh_clock()
+  if !self.can_mutate_vault() { return }
+  if value == "" { return }
+  self.touch_activity()
+  if secret {
+    hostapi::clipboard_set_secret(value, clear_ms=30000.0)
+  } else {
+    hostapi::clipboard_set(value)
+  }
+  self.copied_field.set(field_key)
+  let action_text = if field_key == "totp" { "复制验证码" } else { "复制 " + field_key }
+  self.prepend_log(item_id, "本机", action_text, "刚刚")
+  self.notify(.Success, label)
+}
+
+pub fn MobileState::prepend_log(
+  self : MobileState,
+  item_id : String,
+  actor : String,
+  action : String,
+  when_label : String,
+) -> Unit {
+  let now = self.now_sec.untracked()
+  let row = AccessLogRow::{
+    id: self.fresh_id("log"),
+    item_id,
+    actor,
+    action,
+    when_label,
+    record: core::ItemActivityRecord::{ time: now, action, fields: item_id },
+  }
+  let next : Array[AccessLogRow] = [row]
+  for existing in self.logs.untracked() {
+    if next.length() >= MOBILE_MAX_ACTIVITY_LOGS { break }
+    next.push(existing)
+  }
+  self.logs.set(next)
+}
+
+///| Clear all transient editor drafts (used when closing editor or locking vault).
+fn MobileState::clear_editor_fields(self : MobileState) -> Unit {
+  self.editor_id.set(None)
+  self.editor_name.set("")
+  self.editor_subtitle.set("")
+  self.editor_url.set("")
+  self.editor_username.set("")
+  self.editor_secret.set("")
+  self.editor_totp.set("")
+  self.editor_note.set("")
+  self.editor_error.set("")
+}
+
+///| Open the `+` Create sheet with blank fields.
+pub fn MobileState::open_create_sheet(self : MobileState) -> Unit {
+  self.refresh_clock()
+  if !self.can_mutate_vault() { return }
+  self.touch_activity()
+  self.clear_editor_fields()
+  self.editor_kind_idx.set(0)
+  self.editor_scope_idx.set(if self.scope_idx.untracked() == 2 { 1 } else { 0 })
+  self.editor_sheet.open(detent=.Large)
+}
+
+///| Open the Edit sheet pre-filled from an existing `core::SecretEntry`.
+pub fn MobileState::open_edit_sheet(self : MobileState, entry : core::SecretEntry) -> Unit {
+  self.refresh_clock()
+  if !self.can_mutate_vault() { return }
+  self.touch_activity()
+  let d = draft_from_entry(entry)
+  self.editor_id.set(Some(entry.id))
+  self.editor_kind_idx.set(item_kind_index(d.kind))
+  self.editor_scope_idx.set(if d.owner_scope == .Team { 1 } else { 0 })
+  self.editor_name.set(d.name)
+  self.editor_subtitle.set(d.subtitle)
+  self.editor_url.set(d.url)
+  self.editor_username.set(d.username)
+  self.editor_secret.set(d.secret_value)
+  self.editor_totp.set(d.totp_secret)
+  self.editor_note.set(d.note)
+  self.editor_error.set("")
+  self.editor_sheet.open(detent=.Large)
+}
+
+///| Validate and save the Create / Edit item form into `entries`.
+///| Reports success toast ONLY after Worker confirms `Persisted(seq, Ok(()))`.
+pub fn MobileState::save_editor_item(self : MobileState) -> Bool {
+  self.refresh_clock()
+  if !self.can_mutate_vault() {
+    self.editor_error.set("保险库未就绪或已锁定")
+    return false
+  }
+  let kind = item_kind_from_index(self.editor_kind_idx.untracked())
+  let owner_scope = if self.editor_scope_idx.untracked() == 1 { VaultScope::Team } else { VaultScope::Personal }
+  let draft = ItemFormDraft::{
+    id: self.editor_id.untracked(),
+    name: self.editor_name.text(),
+    kind,
+    owner_scope,
+    subtitle: self.editor_subtitle.text(),
+    url: self.editor_url.text(),
+    secret_value: self.editor_secret.text(),
+    username: self.editor_username.text(),
+    totp_secret: self.editor_totp.text(),
+    note: self.editor_note.text(),
+  }
+  match validate_item_draft(draft) {
+    Err(msg) => {
+      self.editor_error.set(msg)
+      return false
+    }
+    Ok(_) => ()
+  }
+  self.touch_activity()
+  let now = self.now_sec.untracked()
+  let cur = self.entries.untracked()
+  let next : Array[core::SecretEntry] = []
+  let is_edit = draft.id.is_some()
+  let saved_id = match draft.id {
+    Some(existing_id) => {
+      let mut replaced = false
+      for item in cur {
+        if !replaced && item.id == existing_id {
+          let built = build_entry_from_draft(draft, existing_id, now, Some(item))
+          let stamped = vault_service::timestamp_item_change(built, now)
+          replaced = true
+          next.push(stamped)
+        } else {
+          next.push(item)
+        }
+      }
+      if !replaced {
+        let built = build_entry_from_draft(draft, existing_id, now, None)
+        next.push(built)
+      }
+      existing_id
+    }
+    None => {
+      let new_id = self.fresh_id("item")
+      let built = build_entry_from_draft(draft, new_id, now, None)
+      next.push(built)
+      for item in cur { next.push(item) }
+      new_id
+    }
+  }
+  self.entries.set(next)
+  self.clear_editor_fields()
+  self.editor_sheet.close()
+  self.prepend_log(saved_id, "本机", if is_edit { "编辑条目" } else { "新建条目" }, "刚刚")
+  let ok_msg = if is_edit { "已更新条目" } else { "已保存密钥" }
+  self.persist_with_notice(Some((mobile_ui::ToastKind::Success, ok_msg)))
+}
+
+///| Delete the single exact entry matching `item_id`, removing its grants and popping detail route.
+pub fn MobileState::delete_item(self : MobileState, item_id : String) -> Unit {
+  self.refresh_clock()
+  if !self.can_mutate_vault() { return }
+  self.touch_activity()
+  let kept_entries : Array[core::SecretEntry] = []
+  let mut removed = false
+  for item in self.entries.untracked() {
+    if !removed && item.id == item_id {
+      removed = true
+    } else {
+      kept_entries.push(item)
+    }
+  }
+  if !removed { return }
+  self.entries.set(kept_entries)
+  let kept_grants : Array[core::AuthorizationRecord] = []
+  for gr in self.grants.untracked() {
+    if grant_item_id(gr) != item_id { kept_grants.push(gr) }
+  }
+  self.grants.set(kept_grants)
+  self.revealed_fields.set([])
+  self.copied_field.set("")
+  if self.vault_nav.current() is Some(cur_entry) && cur_entry.route == VaultRoute::Detail(item_id) {
+    let _ = self.vault_nav.pop()
+  }
+  let _ = self.persist_with_notice(Some((mobile_ui::ToastKind::Note, "已删除条目")))
+}
+
+///| Open the push-to-approve bottom sheet for a specific pending request.
+pub fn MobileState::open_approval_sheet(self : MobileState, req : PendingApproval) -> Unit {
+  self.refresh_clock()
+  if !self.can_mutate_vault() { return }
+  self.touch_activity()
+  self.approval_request.set(Some(req))
+  self.approval_duration_idx.set(if req.default_minutes == 0 { 2 } else if req.default_minutes > 0 { 1 } else { 0 })
+  self.approval_sheet.open(detent=.Large)
+}
+
+///| Approve a pending request after verifying user presence via `auth_check`.
+///| Uses `droppass_vault_service` (`ApprovalInbox::take`, `approval_expiry_choice`, `set_approval_grant`).
+pub fn MobileState::approve_request(self : MobileState, req_id : String, duration_idx : Int) -> Bool {
+  self.refresh_clock()
+  if !self.can_mutate_vault() { return false }
+  if !(self.auth_check)() {
+    self.notify(.Failure, "未完成身份验证")
+    return false
+  }
+  let taken = self.inbox.v.take(req_id)
+  guard taken is Some(req) else { return false }
+  self.touch_activity()
+  let now = self.now_sec.untracked()
+  let choice = approval_duration_minutes(duration_idx)
+  let _ = vault_service::approval_expiry_choice(now, choice)
+  let next_pending : Array[PendingApproval] = []
+  for p in self.pending.untracked() {
+    if p.id != req_id { next_pending.push(p) }
+  }
+  self.pending.set(next_pending)
+
+  let grant_list : Array[core::AuthorizationRecord] = []
+  for g in self.grants.untracked() { grant_list.push(g) }
+  let principal = vault_service::ApprovalPrincipal::{
+    fingerprint: req.agent_fingerprint,
+    name: "\{req.requester_name} \{req.requester_detail}",
+    description: req.usage_title,
+    device: req.device_name,
+    caller: req.caller_label,
+    reason: req.usage_title,
+    remote: req.remote,
+  }
+  let ok_msg = match choice {
+    None => {
+      // One-time authorization: log immediately without persisting a lingering grant.
+      self.prepend_log(req.item_id, "\{req.requester_name} \{req.requester_detail}", "仅本次允许 " + req.item_name, "刚刚")
+      "已允许本次请求"
+    }
+    Some(minutes) => {
+      let new_grant_id = self.fresh_id("grant")
+      vault_service::set_approval_grant(
+        grant_list,
+        principal,
+        req.item_id,
+        req.item_name,
+        req.fields.to_array(),
+        new_grant_id,
+        now,
+        minutes,
+      )
+      self.grants.set(grant_list)
+      self.prepend_log(
+        req.item_id,
+        "\{req.requester_name} \{req.requester_detail}",
+        "已允许 " + approval_duration_label(choice) + " " + req.item_name,
+        "刚刚",
+      )
+      "已允许 " + approval_duration_label(choice)
+    }
+  }
+  self.approval_request.set(if next_pending.length() > 0 { Some(next_pending[0]) } else { None })
+  self.approval_sheet.close()
+  let _ = self.persist_with_notice(Some((mobile_ui::ToastKind::Success, ok_msg)))
+  true
+}
+
+///| Deny a pending request: removes from inbox, decrements badge, records audit event.
+pub fn MobileState::deny_request(self : MobileState, req_id : String) -> Bool {
+  self.refresh_clock()
+  if !self.can_mutate_vault() { return false }
+  let taken = self.inbox.v.take(req_id)
+  guard taken is Some(req) else { return false }
+  self.touch_activity()
+  let next_pending : Array[PendingApproval] = []
+  for p in self.pending.untracked() {
+    if p.id != req_id { next_pending.push(p) }
+  }
+  self.pending.set(next_pending)
+  self.approval_request.set(if next_pending.length() > 0 { Some(next_pending[0]) } else { None })
+  self.approval_sheet.close()
+  self.prepend_log(req.item_id, "\{req.requester_name} \{req.requester_detail}", "已拒绝访问 " + req.item_name, "刚刚")
+  let _ = self.persist_with_notice(Some((mobile_ui::ToastKind::Note, "已拒绝授权请求")))
+  true
+}
+
+///| Revoke an active grant using `vault_service::edit_grants(..., .RevokeGrant(id))`.
+///| Reports success toast ONLY after Worker confirms persistence.
+pub fn MobileState::revoke_grant(self : MobileState, grant_id : String) -> Unit {
+  self.refresh_clock()
+  if !self.can_mutate_vault() { return }
+  self.touch_activity()
+  let before = self.grants.untracked()
+  let mut revoked_name = ""
+  let mut revoked_item = ""
+  for g in before {
+    if g.id == grant_id {
+      revoked_name = g.name
+      revoked_item = grant_item_id(g)
+      break
+    }
+  }
+  let after = vault_service::edit_grants(before, .RevokeGrant(grant_id))
+  if after.length() != before.length() {
+    self.grants.set(after)
+    if revoked_item != "" {
+      self.prepend_log(revoked_item, "本机", "已撤销 " + revoked_name + " 授权", "刚刚")
+    }
+    let _ = self.persist_with_notice(Some((mobile_ui::ToastKind::Note, "已撤销授权")))
+  }
+}
+
+///| Lock the vault immediately while guaranteeing FIFO delivery of the latest accepted edit:
+///| 1. If `save_dirty` is true while `can_mutate_vault()`, synchronously encode and enqueue one final
+///|    `PersistSnapshot(final_seq, latest)` onto the same FIFO Worker channel before `.Lock`.
+///| 2. Immediately clear UI overlays, drafts, clipboard, nav, and decrypted RAM.
+///| 3. Enqueue `.Lock` right after the final snapshot so Worker persists it before dropping keys.
+///| 4. Never falsely clear `has_unsaved_changes` while any write is still unacked or failed.
+pub fn MobileState::lock_vault(self : MobileState) -> Unit {
+  if self.can_mutate_vault() && self.save_dirty.v {
+    match encode_snapshot_cbor(self.snapshot()) {
+      Ok(bytes) => {
+        let final_seq = self.save_seq.v + 1UL
+        self.save_seq.v = final_seq
+        self.last_dispatched_seq.v = final_seq
+        self.save_in_flight_count.v = self.save_in_flight_count.v + 1
+        self.save_in_flight.v = true
+        self.has_unsaved_changes.set(true)
+        if self.worker.send(.PersistSnapshot(final_seq, bytes.to_imm())) {
+          self.save_dirty.v = false
+        } else {
+          self.save_in_flight_count.v = (self.save_in_flight_count.v - 1).max(0)
+          self.save_in_flight.v = self.save_in_flight_count.v > 0
+          if final_seq > self.last_failed_seq.v { self.last_failed_seq.v = final_seq }
+          self.last_save_error.set("锁定前保存未能送达后台存储")
+        }
+      }
+      Err(err) => {
+        let fail_seq = self.save_seq.v + 1UL
+        self.save_seq.v = fail_seq
+        self.last_failed_seq.v = fail_seq
+        self.has_unsaved_changes.set(true)
+        self.last_save_error.set(err)
+      }
+    }
+  }
+  self.approval_sheet.close()
+  self.editor_sheet.close()
+  self.picker_sheet.close()
+  self.detail_menu.close()
+  self.alert_host.close()
+  self.clear_editor_fields()
+  self.search_field.set("")
+  self.search_query.set("")
+  self.revealed_fields.set([])
+  if self.copied_field.untracked() != "" {
+    hostapi::clipboard_set("")
+  }
+  self.copied_field.set("")
+  self.active_item_id.set("")
+  self.entries.set([])
+  self.grants.set([])
+  self.logs.set([])
+  self.replace_pending([])
+  self.in_flight_notice.v = None
+  self.dirty_notice.v = None
+  self.sync_notice_count()
+  while self.vault_nav.current() is Some(cur) && cur.route != VaultRoute::List {
+    if !self.vault_nav.pop() { break }
+  }
+  self.is_locked.set(true)
+  let _ = self.worker.send(.Lock)
+}
+
+///| Request vault unlock via the injected key provider + Worker decrypt-and-reload.
+///| Fails closed honestly if native Keychain/biometric bridge is not connected.
+pub fn MobileState::unlock_vault(self : MobileState) -> Bool {
+  if self.load_state.untracked() is LoadState::LoadFailed(err) {
+    self.notify(.Failure, "无法解锁：" + err)
+    return false
+  }
+  let key_bundle = match (self.unlock_key_provider)() {
+    Ok(bytes) if bytes.length() == core::VAULT_KEY_BUNDLE_BYTES => bytes
+    Ok(_) => {
+      self.notify(.Failure, "设备密钥格式无效")
+      return false
+    }
+    Err(err) => {
+      self.notify(.Failure, err)
+      return false
+    }
+  }
+  self.load_state.set(.Loading)
+  let sent = self.worker.send(.Unlock(key_bundle))
+  if !sent {
+    self.load_state.set(LoadState::LoadFailed("后台存储未就绪"))
+    self.notify(.Failure, "解锁失败：后台存储未就绪")
+    return false
+  }
+  true
+}
+
+pub fn MobileState::set_biometric_unlock(self : MobileState, on : Bool) -> Unit {
+  if !self.can_mutate_vault() { return }
+  self.touch_activity()
+  let p = self.prefs.untracked()
+  self.prefs.set(MobilePreferences::{ ..p, biometric_unlock: on })
+  self.persist()
+}
+
+pub fn MobileState::set_auto_lock_minutes(self : MobileState, minutes : Int) -> Unit {
+  if !self.can_mutate_vault() { return }
+  self.touch_activity()
+  let p = self.prefs.untracked()
+  let next = MobilePreferences::{ ..p, auto_lock_minutes: minutes }
+  if validate_mobile_preferences(next) is Ok(_) {
+    self.prefs.set(next)
+    self.picker_sheet.close()
+    let _ = self.persist_with_notice(Some((mobile_ui::ToastKind::Note, "自动锁定已设为" + auto_lock_label(minutes))))
+  }
+}
+
+pub fn MobileState::set_appearance(self : MobileState, mode : AppearanceMode) -> Unit {
+  if !self.can_mutate_vault() { return }
+  self.touch_activity()
+  let p = self.prefs.untracked()
+  let next = MobilePreferences::{ ..p, appearance: mode }
+  if validate_mobile_preferences(next) is Ok(_) {
+    self.prefs.set(next)
+    self.picker_sheet.close()
+    self.persist()
+  }
+}
+
+///| Ask confirmation Alert before permanently deleting a vault entry.
+pub fn MobileState::confirm_delete_item(self : MobileState, entry : core::SecretEntry) -> Unit {
+  if !self.can_mutate_vault() { return }
+  let id = entry.id
+  let name = entry.name
+  self.alert_host.show(
+    title=fn() { "删除条目" },
+    message=fn() { "确定永久删除「" + name + "」及关联授权？此操作无法撤销。" },
+    actions=fn() {
+      [
+        mobile_ui::AlertAction::new("取消", on_press=fn() { () }, style=.AlertCancel),
+        mobile_ui::AlertAction::new("删除", on_press=fn() { self.delete_item(id) }, style=.AlertDestructive),
+      ]
+    },
+  )
+}

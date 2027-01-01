@@ -1,0 +1,180 @@
+///| Push-to-approve biometric bottom sheet (`r_sheet = 38pt`):
+///| - Grabber + centered short title `授权请求` (zero `<` / `×` per iOS 27 root sheet rule)
+///| - Concentric verification card (`r = concentric(38, 16) = 22pt`): requester, item, usage, device
+///| - Full-track duration segmented switcher (`仅本次 / 15 分钟 / 始终允许`)
+///| - Sticky thumb-zone 50pt capsule footer: `Face ID 允许` (iOS) / `生物识别允许` (Android) + outlined `拒绝`
+///| - Full interactive transition into `vault_service::ApprovalInbox` + `set_approval_grant` + badge sync!
+
+import "invar_icons"
+import "invar_logos"
+import "mobile_tokens"
+import "mobile_ui"
+import "view"
+
+///| One crisp aligned label/value row inside the verification card.
+fn verify_fact_row(
+  parent : view::View,
+  label : String,
+  value : String,
+  subvalue~ : String = "",
+  brand~ : String = "",
+) -> Unit {
+  let _ = parent.box(fn(row : view::View) -> Unit {
+    let _ = row
+    .row(view::Live::Is(true))
+    .padding(view::Live::Is((mobile_tokens::sp_16, 10.0, mobile_tokens::sp_16, 10.0)))
+    .gap(view::Live::Is(mobile_tokens::sp_12))
+    .lines_up(view::Live::Is(Some(if subvalue != "" { view::Along::Start } else { view::Along::Middle })))
+    let _ = row.box(fn(lc : view::View) -> Unit {
+      let _ = lc
+      .width(view::Live::Is(Some(64.0)))
+      .shrink(view::Live::Is(0.0))
+      .min_height(view::Live::Is(Some(22.0)))
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      let _ = mobile_ui::Label(lc, text=fn() { label }, style=mobile_tokens::TextStyle::Footnote, ink=mobile_ui::Ink::Secondary, lines=mobile_ui::Lines::Clip)
+    })
+    let _ = row.box(fn(vc : view::View) -> Unit {
+      let _ = mobile_ui::gives_way(vc).gap(view::Live::Is(mobile_tokens::sp_2))
+      let _ = vc.box(fn(main_line : view::View) -> Unit {
+        let _ = main_line.row(view::Live::Is(true)).gap(view::Live::Is(mobile_tokens::sp_8)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+        match brand_logo(brand) {
+          Some(l) => { let _ = logo_mark(main_line, l, size=18.0) }
+          None => ()
+        }
+        let _ = mobile_ui::Label(main_line, text=fn() { value }, style=mobile_tokens::TextStyle::Callout, weight=mobile_tokens::w_semibold, lines=mobile_ui::Lines::One)
+      })
+      if subvalue != "" {
+        let _ = mobile_ui::Label(vc, text=fn() { subvalue }, style=mobile_tokens::TextStyle::Footnote, ink=mobile_ui::Ink::Secondary, wrap=true)
+      }
+    })
+  })
+}
+
+///| Attach the interactive push-to-approve bottom sheet above the shell.
+pub fn approval_bottom_sheet(root : view::View, state : MobileState) -> Unit {
+  let _ = mobile_ui::Sheet(
+    root,
+    host=state.approval_sheet,
+    presence=state.sheet_presence,
+    detents=[mobile_ui::Detent::Medium, mobile_ui::Detent::Large],
+    fit=fn() { true },
+    scroll=false,
+    grabber=true,
+    // Root sheet header: grabber + centered short title, zero `<`, zero `×`
+    head=fn(hd : view::View) -> Unit {
+      let _ = hd
+      .padding(view::Live::By(fn() {
+        let x = mobile_tokens::sheet_x(hd.window_w())
+        (x, mobile_tokens::sp_16, x, mobile_tokens::sp_8)
+      }))
+      .row(view::Live::Is(true))
+      .center()
+      let _ = mobile_ui::Label(hd, text=fn() { "授权请求" }, style=mobile_tokens::TextStyle::Headline, centered=true, lines=mobile_ui::Lines::One)
+    },
+    content=fn(body : view::View) -> Unit {
+      let _ = body.box(fn(col : view::View) -> Unit {
+        let _ = col
+        .padding(view::Live::By(fn() {
+          let x = mobile_tokens::sheet_x(col.window_w())
+          (x, mobile_tokens::sp_4, x, mobile_tokens::sp_4)
+        }))
+        .gap(view::Live::Is(mobile_tokens::sp_12))
+
+        col.switch_by(
+          fn() { match state.approval_request.get() { Some(r) => r.id; None => "" } },
+          fn(slot : view::View, _id : String) -> Unit {
+            guard state.approval_request.untracked() is Some(req) else { return }
+            let _ = slot.gap(view::Live::Is(mobile_tokens::sp_12))
+            // Top concentric verification card (`r = concentric(38, 16) = 22pt`)
+            let _ = mobile_ui::Surface(
+              slot,
+              kind=mobile_ui::SurfaceKind::Well,
+              radius=mobile_ui::SurfaceRadius::Concentric(mobile_tokens::r_sheet, mobile_tokens::sp_16),
+              clips=true,
+              children=fn(card : view::View) -> Unit {
+                let _ = card.box(fn(hdr : view::View) -> Unit {
+                  let _ = hdr
+                  .row(view::Live::Is(true))
+                  .padding(view::Live::Is((mobile_tokens::sp_16, 14.0, mobile_tokens::sp_16, 14.0)))
+                  .gap(view::Live::Is(mobile_tokens::sp_12))
+                  .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                  let _ = hdr.box(fn(badge : view::View) -> Unit {
+                    let _ = badge
+                    .fixed(40.0, 40.0)
+                    .radius(view::Live::Is(mobile_tokens::r_s))
+                    .shrink(view::Live::Is(0.0))
+                    .center()
+                    .ground(view::Live::By(fn() { mobile_tokens::theme(badge).sheet }))
+                    let _ = mobile_ui::Glyph(badge, name=invar_icons::bot(), size=20.0, ink=mobile_ui::Ink::Primary, weight=.Medium)
+                  })
+                  let _ = hdr.box(fn(meta : view::View) -> Unit {
+                    let _ = mobile_ui::gives_way(meta).gap(view::Live::Is(mobile_tokens::sp_2))
+                    let _ = mobile_ui::Label(meta, text=fn() { req.requester_name }, style=mobile_tokens::TextStyle::Headline, lines=mobile_ui::Lines::One)
+                    let _ = mobile_ui::Label(meta, text=fn() { req.requester_detail }, style=mobile_tokens::TextStyle::Subheadline, ink=mobile_ui::Ink::Secondary, lines=mobile_ui::Lines::One)
+                  })
+                  let _ = mobile_ui::Label(hdr, text=fn() { req.when_label }, style=mobile_tokens::TextStyle::Footnote, ink=mobile_ui::Ink::Secondary, tabular=true, lines=mobile_ui::Lines::Clip)
+                })
+                card_hairline(card)
+                verify_fact_row(card, "请求密钥", req.item_name, brand=req.item_brand)
+                card_hairline(card, start=92.0)
+                verify_fact_row(card, "使用方式", req.usage_title)
+                card_hairline(card, start=92.0)
+                verify_fact_row(card, "来源设备", req.device_name, subvalue=req.caller_label)
+              },
+            )
+
+            // Duration full-track segmented switcher (`仅本次 / 15 分钟 / 始终允许`)
+            let _ = slot.box(fn(dur : view::View) -> Unit {
+              let _ = dur.gap(view::Live::Is(mobile_tokens::sp_8))
+              let _ = dur.box(fn(lbl : view::View) -> Unit {
+                let _ = lbl.padding(view::Live::Is((mobile_tokens::sp_4, 0.0, mobile_tokens::sp_4, 0.0)))
+                let _ = mobile_ui::Label(lbl, text=fn() { "授权时长" }, style=mobile_tokens::TextStyle::Footnote, ink=mobile_ui::Ink::Secondary, weight=mobile_tokens::w_medium)
+              })
+              let _ = dp_segmented(
+                dur,
+                labels=fn() { ["仅本次", "15 分钟", "始终允许"] },
+                selected=fn() { state.approval_duration_idx.get() },
+                on_select=fn(i) { state.approval_duration_idx.set(i) },
+                label=fn() { "授权时长" },
+                compact=false,
+              )
+            })
+          },
+        )
+      })
+    },
+    foot=fn(ft : view::View) -> Unit {
+      let _ = ft
+      .padding(view::Live::By(fn() {
+        let x = mobile_tokens::sheet_x(ft.window_w())
+        (x, mobile_tokens::sp_12, x, 0.0)
+      }))
+      .gap(view::Live::Is(mobile_tokens::sp_8))
+      let _ = mobile_ui::Button(
+        ft,
+        label=fn() { state.biometric_allow_label() },
+        on_press=fn() {
+          if state.approval_request.untracked() is Some(req) {
+            let _ = state.approve_request(req.id, state.approval_duration_idx.untracked())
+          }
+        },
+        kind=mobile_ui::ButtonKind::Ink,
+        size=mobile_ui::ButtonSize::L,
+        icon=invar_icons::scan(),
+        fill=true,
+      )
+      let _ = dp_outline_button(
+        ft,
+        label=fn() { "拒绝" },
+        on_press=fn() {
+          if state.approval_request.untracked() is Some(req) {
+            let _ = state.deny_request(req.id)
+          }
+        },
+        size=mobile_ui::ButtonSize::L,
+        fill=true,
+      )
+    },
+  )
+}

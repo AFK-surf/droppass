@@ -1,0 +1,220 @@
+///| `+` Create / Edit item bottom sheet (`r_sheet = 38pt`):
+///| Supports API Key / 登录 / 验证码 / 笔记 with full validation, scope choice (`个人 / 团队`),
+///| real `totp` secret validation, and sticky 50pt capsule footer (`保存` / `取消`).
+
+import "mobile_tokens"
+import "mobile_ui"
+import "view"
+
+///| Bottom sheet for creating a new vault entry or editing an existing one.
+pub fn item_editor_sheet(root : view::View, state : MobileState) -> Unit {
+  let _ = mobile_ui::Sheet(
+    root,
+    host=state.editor_sheet,
+    presence=state.sheet_presence,
+    detents=[mobile_ui::Detent::Large],
+    scroll=true,
+    grabber=true,
+    head=fn(hd : view::View) -> Unit {
+      let _ = hd
+      .padding(view::Live::By(fn() {
+        let x = mobile_tokens::sheet_x(hd.window_w())
+        (x, mobile_tokens::sp_16, x, mobile_tokens::sp_8)
+      }))
+      .row(view::Live::Is(true))
+      .center()
+      let _ = mobile_ui::Label(
+        hd,
+        text=fn() { if state.editor_id.get().is_some() { "编辑密钥" } else { "新建密钥" } },
+        style=mobile_tokens::TextStyle::Headline,
+        centered=true,
+        lines=mobile_ui::Lines::One,
+      )
+    },
+    content=fn(body : view::View) -> Unit {
+      let _ = body.box(fn(col : view::View) -> Unit {
+        let _ = col
+        .padding(view::Live::By(fn() {
+          let x = mobile_tokens::sheet_x(col.window_w())
+          (x, mobile_tokens::sp_8, x, mobile_tokens::sp_16)
+        }))
+        .gap(view::Live::Is(mobile_tokens::sp_12))
+
+        // Item type picker (`API Key / 登录 / 验证码 / 笔记`)
+        let _ = col.box(fn(kind_box : view::View) -> Unit {
+          let _ = kind_box.gap(view::Live::Is(mobile_tokens::sp_6))
+          let _ = mobile_ui::Label(kind_box, text=fn() { "类型" }, style=mobile_tokens::TextStyle::Footnote, ink=mobile_ui::Ink::Secondary, weight=mobile_tokens::w_medium)
+          let _ = dp_segmented(
+            kind_box,
+            labels=fn() { ["API Key", "登录", "验证码", "笔记"] },
+            selected=fn() { state.editor_kind_idx.get() },
+            on_select=fn(i) {
+              state.editor_kind_idx.set(i)
+              state.editor_error.set("")
+            },
+            label=fn() { "条目类型" },
+            compact=true,
+          )
+        })
+
+        // Scope picker (`个人 / 团队`)
+        let _ = col.box(fn(scope_box : view::View) -> Unit {
+          let _ = scope_box.gap(view::Live::Is(mobile_tokens::sp_6))
+          let _ = mobile_ui::Label(scope_box, text=fn() { "归属" }, style=mobile_tokens::TextStyle::Footnote, ink=mobile_ui::Ink::Secondary, weight=mobile_tokens::w_medium)
+          let _ = dp_segmented(
+            scope_box,
+            labels=fn() { ["个人", "团队"] },
+            selected=fn() { state.editor_scope_idx.get() },
+            on_select=fn(i) { state.editor_scope_idx.set(i) },
+            label=fn() { "归属范围" },
+            compact=true,
+          )
+        })
+
+        // Name field
+        let _ = mobile_ui::FieldGroup(col, label=fn() { "名称" }, children=fn(f : view::View) -> Unit {
+          let _ = mobile_ui::TextField(
+            f,
+            field=state.editor_name,
+            placeholder=fn() { "例如 OpenAI API 或 GitHub" },
+            label=fn() { "条目名称" },
+          )
+        })
+
+        // Dynamic fields depending on selected kind
+        let _ = col.box(fn(kind_fields : view::View) -> Unit {
+          let _ = kind_fields.gap(view::Live::Is(mobile_tokens::sp_12))
+          kind_fields.switch_by(fn() { state.editor_kind_idx.get() }, fn(slot : view::View, kind_idx : Int) -> Unit {
+            let _ = slot.gap(view::Live::Is(mobile_tokens::sp_12))
+            match item_kind_from_index(kind_idx) {
+              .ApiKey => {
+                let _ = mobile_ui::FieldGroup(slot, label=fn() { "API Key" }, children=fn(f : view::View) -> Unit {
+                  let _ = mobile_ui::PasswordField(
+                    f,
+                    field=state.editor_secret,
+                    placeholder=fn() { "粘贴或输入 API Key" },
+                    label=fn() { "API Key" },
+                  )
+                })
+                let _ = mobile_ui::FieldGroup(slot, label=fn() { "服务地址" }, children=fn(f : view::View) -> Unit {
+                  let _ = mobile_ui::TextField(
+                    f,
+                    field=state.editor_url,
+                    placeholder=fn() { "https://api.example.com" },
+                    label=fn() { "服务地址" },
+                    kind=.Url,
+                  )
+                })
+                let _ = mobile_ui::FieldGroup(slot, label=fn() { "动态验证码密钥" }, children=fn(f : view::View) -> Unit {
+                  let _ = mobile_ui::TextField(
+                    f,
+                    field=state.editor_totp,
+                    placeholder=fn() { "Base32 或 otpauth://（可选）" },
+                    label=fn() { "动态验证码密钥" },
+                  )
+                })
+              }
+              .Login => {
+                let _ = mobile_ui::FieldGroup(slot, label=fn() { "账号邮箱" }, children=fn(f : view::View) -> Unit {
+                  let _ = mobile_ui::TextField(
+                    f,
+                    field=state.editor_username,
+                    placeholder=fn() { "lin@example.com" },
+                    label=fn() { "账号邮箱" },
+                    kind=.Email,
+                  )
+                })
+                let _ = mobile_ui::FieldGroup(slot, label=fn() { "密码" }, children=fn(f : view::View) -> Unit {
+                  let _ = mobile_ui::PasswordField(
+                    f,
+                    field=state.editor_secret,
+                    placeholder=fn() { "输入登录密码" },
+                    label=fn() { "密码" },
+                    strength=true,
+                  )
+                })
+                let _ = mobile_ui::FieldGroup(slot, label=fn() { "动态验证码密钥" }, children=fn(f : view::View) -> Unit {
+                  let _ = mobile_ui::TextField(
+                    f,
+                    field=state.editor_totp,
+                    placeholder=fn() { "Base32 或 otpauth://（可选）" },
+                    label=fn() { "动态验证码密钥" },
+                  )
+                })
+              }
+              .Totp => {
+                let _ = mobile_ui::FieldGroup(slot, label=fn() { "动态验证码密钥" }, children=fn(f : view::View) -> Unit {
+                  let _ = mobile_ui::TextField(
+                    f,
+                    field=state.editor_totp,
+                    placeholder=fn() { "输入 Base32 密钥或 otpauth:// URI" },
+                    label=fn() { "动态验证码密钥" },
+                  )
+                })
+                let _ = mobile_ui::FieldGroup(slot, label=fn() { "账号邮箱" }, children=fn(f : view::View) -> Unit {
+                  let _ = mobile_ui::TextField(
+                    f,
+                    field=state.editor_username,
+                    placeholder=fn() { "lin@example.com（可选）" },
+                    label=fn() { "账号邮箱" },
+                    kind=.Email,
+                  )
+                })
+              }
+              .Note => {
+                let _ = mobile_ui::FieldGroup(slot, label=fn() { "安全笔记" }, children=fn(f : view::View) -> Unit {
+                  let _ = mobile_ui::TextArea(
+                    f,
+                    field=state.editor_note,
+                    placeholder=fn() { "记录恢复提示或机密备注" },
+                    label=fn() { "安全笔记" },
+                    min_lines=4,
+                    max_lines=8,
+                  )
+                })
+              }
+            }
+          })
+        })
+
+        // Validation error text (shown only when validation fails)
+        let _ = col.box(fn(err_slot : view::View) -> Unit {
+          err_slot.switch_by(fn() { state.editor_error.get() }, fn(e : view::View, msg : String) -> Unit {
+            if msg != "" {
+              let _ = mobile_ui::Label(
+                e,
+                text=fn() { msg },
+                style=mobile_tokens::TextStyle::Footnote,
+                ink=mobile_ui::Ink::Danger,
+                wrap=true,
+              )
+            }
+          })
+        })
+      })
+    },
+    foot=fn(ft : view::View) -> Unit {
+      let _ = ft
+      .padding(view::Live::By(fn() {
+        let x = mobile_tokens::sheet_x(ft.window_w())
+        (x, mobile_tokens::sp_12, x, 0.0)
+      }))
+      .gap(view::Live::Is(mobile_tokens::sp_8))
+      let _ = mobile_ui::Button(
+        ft,
+        label=fn() { if state.editor_id.get().is_some() { "保存修改" } else { "保存密钥" } },
+        on_press=fn() { let _ = state.save_editor_item() },
+        kind=mobile_ui::ButtonKind::Ink,
+        size=mobile_ui::ButtonSize::L,
+        fill=true,
+      )
+      let _ = dp_outline_button(
+        ft,
+        label=fn() { "取消" },
+        on_press=fn() { state.editor_sheet.close() },
+        size=mobile_ui::ButtonSize::L,
+        fill=true,
+      )
+    },
+  )
+}
