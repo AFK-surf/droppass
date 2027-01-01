@@ -1,0 +1,148 @@
+import "ui"
+import "view"
+
+// Redesign invariants kept on invar-ui: clean workspace (no naked Vault ID, no empty Trash, no 0 pending badge,
+// non-toggleable pubkey protection), keyboard focus stability, and 44pt compact touch targets.
+
+fn kept_page(page : String, compact : Bool) -> ui::Tester {
+  let (w, h) = if compact { (390.0, 844.0) } else { (1280.0, 900.0) }
+  let hand = if compact { ui::Pointing::Finger } else { ui::Pointing::Mouse }
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { reference_view(root, page, compact) }, w=w, h=h,
+    theme=fn() { legacy_theme(false) }, pointing=hand, native=hand)
+  settle(t)
+  t
+}
+
+fn tab_to(t : ui::Tester, label : String) -> Unit {
+  for _ in 0..<60 {
+    t.tab()
+    if focus_name(t) == label { return }
+  }
+  debug_assert(false, "the Tab key reaches " + label)
+}
+
+fn focus_name(t : ui::Tester) -> String {
+  match t.focused() {
+    Some(node) => node.label
+    None => "(nothing)"
+  }
+}
+
+fn pressed_at(t : ui::Tester, x : Double, y : Double) -> Int {
+  match t.press_target_at(x, y) {
+    .TreePressed(id) => id
+    _ => -1
+  }
+}
+
+fn reach_tall(t : ui::Tester, node : ui::SemNode) -> Double {
+  let (x, y, w, h) = node.rect
+  let (cx, cy) = (x + w / 2.0, y + h / 2.0)
+  let target = pressed_at(t, cx, cy)
+  if target < 0 { return 0.0 }
+  let mut up = 0.0
+  while up < 60.0 && pressed_at(t, cx, cy - up - 1.0) == target { up += 1.0 }
+  let mut down = 0.0
+  while down < 60.0 && pressed_at(t, cx, cy + down + 1.0) == target { down += 1.0 }
+  up + down + 1.0
+}
+
+test "workspace omits naked Vault ID, empty Trash and zero pending badge and keeps pubkey protection non-toggleable" {
+  let t = kept_page("items", false)
+  debug_assert(t.find("8c44b96A").is_none(), "naked 8-char Vault ID is removed from main workspace")
+  debug_assert(t.query(.Button, label="回收站").is_none(), "empty Trash is hidden in sidebar")
+  debug_assert(t.find("LOCAL ONLY").is_none(), "bottom Sync Status / Local only card is removed")
+  t.dispose()
+
+  let settings = kept_page("settings", false)
+  debug_assert(settings.find("Touch ID 解锁").is_none(), "auto-enabled Touch ID row removed from Settings")
+  debug_assert(settings.find("默认授权时长").is_none(), "default approval duration row removed from Settings")
+  debug_assert(settings.find("安全与解锁").is_none() && settings.find("同步与外观").is_none(), "Settings merged into one card")
+  debug_assert(settings.find("成员公钥变更保护").is_none(), "static pubkey protection promo row removed from Settings")
+  debug_assert(settings.query(.Switch, label="成员公钥变更保护").is_none(), "pubkey protection has no toggle switch")
+  debug_assert(settings.query(.Checkbox, label="成员公钥变更保护").is_none(), "pubkey protection has no checkbox")
+  debug_assert(settings.find("恢复密钥").is_none(), "unimplemented recovery placeholder removed from Settings")
+  debug_assert(settings.find("当前密钥库").is_none(), "duplicate vault switcher row removed from Settings")
+  debug_assert(settings.find("本机设备").is_none(), "read-only local device row removed from Settings")
+  settings.dispose()
+
+  let single = ui::Tester::tree(fn(root : view::View) -> Unit {
+    provide_droppass_suite(root, fn() { false }, zoom_keys=false)
+    let worker : ui::Worker[AppCommand, AppEvent] = ui::Worker::inline(fn(_, _) {})
+    app_sidebar(root, worker, signals::signal([]), signals::signal([("v1", "个人", false)]), fn() { "v1" },
+      fn() { 0 }, signals::signal(ItemFilter::All), "vault", fn() { false }, fn(_) {}, fn() {}, fn() {}, fn() {})
+  }, w=260.0, h=700.0, theme=fn() { legacy_theme(false) })
+  settle(single)
+  debug_assert(single.find("密钥库").is_none(), "single-vault workspace hides 密钥库 group")
+  debug_assert(single.find("含动态口令").is_none(), "empty smart view 含动态口令 hidden")
+  debug_assert(single.find("类型").is_none(), "empty 类型 group hidden")
+  single.dispose()
+}
+
+test "search field keeps keyboard focus when switching filters" {
+  let t = kept_page("items", false)
+  t.click(.TextField, label="搜索条目…")
+  settle(t)
+  debug_assert(focus_name(t) == "搜索条目…", "search field is focused")
+  t.click(.Button, label="常用")
+  settle(t)
+  debug_assert(focus_name(t) == "搜索条目…", "search field keeps focus across filter switch")
+  t.dispose()
+}
+
+test "a button that opens more keeps the keyboard's place" {
+  for how in [ui::key_enter, ui::key_space] {
+    let approval = kept_page("authorization-choice", false)
+    tab_to(approval, "详情")
+    approval.key(how)
+    settle(approval)
+    debug_assert(focus_name(approval) == "收起详情", "approval details: the keys are on " + focus_name(approval))
+    approval.dispose()
+    let agents = kept_page("agents-populated", false)
+    tab_to(agents, "撤销")
+    agents.key(how)
+    settle(agents)
+    agents.dispose()
+  }
+}
+
+test "unlock portal offers minimal single-column Touch ID and password unlock without marketing wall or dead entries" {
+  let t = kept_page("locked-vault", false)
+  debug_assert(t.query(.Button, label="使用 Touch ID 解锁").is_some(), "Touch ID unlock button is offered")
+  debug_assert(t.query(.Radio, label="个人").is_some() && t.query(.Radio, label="团队共享").is_some(), "multi-vault unlock uses Segmented switcher")
+  debug_assert(t.query(.TextField, label="输入主密码").is_some(), "master password field is present")
+  debug_assert(t.query(.Button, label="解锁").is_some(), "password unlock button is present")
+  debug_assert(t.find("本机优先的密钥库").is_none(), "marketing wall removed")
+  debug_assert(t.query(.Button, label="AFK ID 登录").is_none(), "unimplemented AFK ID dead link removed")
+  debug_assert(t.query(.Button, label="恢复密钥").is_none(), "unimplemented recovery key dead link removed")
+  debug_assert(t.query(.Button, label="新建密钥库").is_none(), "existing locked vault hides 新建密钥库 link")
+  debug_assert(t.query(.Button, label="同步已有密钥库").is_none(), "existing locked vault hides 同步已有密钥库 link")
+  debug_assert(t.query(.Radio, label="Create").is_none(), "old 3-tab gate is gone")
+  t.dispose()
+}
+
+test "compact rows and text fields are as tall as a finger needs" {
+  let sheet = kept_page("collections", true)
+  sheet.click(.Button, label="分类")
+  settle(sheet)
+  let sheet_dialog = sheet.get(.Dialog, label="分类与密钥库")
+  for label in ["全部条目", "常用", "授权管理", "生产环境"] {
+    let tall = reach_tall(sheet, sheet.get(.Button, label=label, within=sheet_dialog))
+    debug_assert(tall >= TOUCH_TARGET, label + " takes a press over " + tall.to_string() + " pt")
+  }
+  sheet.wheel(195.0, 500.0, 600.0)
+  settle(sheet)
+  let settings_tall = reach_tall(sheet, sheet.get(.Button, label="设置", within=sheet.get(.Dialog, label="分类与密钥库")))
+  debug_assert(settings_tall >= TOUCH_TARGET, "设置 takes a press over " + settings_tall.to_string() + " pt")
+  sheet.dispose()
+  let edit = kept_page("items", true)
+  edit.click(.Button, label="GitHub 工作账号")
+  settle(edit)
+  edit.click(.Button, label="编辑")
+  settle(edit)
+  for label in ["条目名称", "https://...", "标签一, 标签二"] {
+    let tall = reach_tall(edit, edit.get(.TextField, label=label))
+    debug_assert(tall >= TOUCH_TARGET, label + " takes a press over " + tall.to_string() + " pt")
+  }
+  edit.dispose()
+}

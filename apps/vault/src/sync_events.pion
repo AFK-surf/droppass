@@ -147,8 +147,12 @@ struct ActiveSync {
   client : SyncClient
 }
 
-fn sync_target(world : World, root : String, state : Mutex[Session]) -> Result[Option[ActiveSync], String] {
+fn sync_target(
+  world : World, root : String, state : Mutex[Session],
+  lock_lost~ : Option[Mutex[LockLossFlag]] = None,
+) -> Result[Option[ActiveSync], String] {
   state.with_lock(fn(session : Session) -> Result[Option[ActiveSync], String] {
+    if lock_lost is Some(flag) && is_session_lock_lost(flag) { return Ok(None) }
     let vault = match session.runtime.current { Some(vault) => vault; None => return Ok(None) }
     let dir = active_directory(root, session)?
     let server = match sync_server_for(world, dir)? { Some(server) => server; None => return Ok(None) }
@@ -342,12 +346,13 @@ fn watch_sync_events(
 
 fn run_sync_worker(
   world : World, root : String, state : Mutex[Session], wake : Channel[Unit], active : Mutex[ActiveSyncStream], approvals : Channel[(ActiveSync, String)], events : AppEvents,
+  lock_lost~ : Option[Mutex[LockLossFlag]] = None,
 ) -> Unit {
   // This worker is the only sender of queued lease changes.
   let retry = LeaseRetry::new()
   while true {
     let mut wait_ms = vault_service::SYNC_RECONNECT_MS
-    match sync_target(world, root, state) {
+    match sync_target(world, root, state, lock_lost=lock_lost) {
       Ok(None) => {
         if wake.recv().is_none() { return }
         continue

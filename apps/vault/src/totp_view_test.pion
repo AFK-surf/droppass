@@ -131,10 +131,12 @@ test "totp revealed view ticks with clock, toggles raw secret and stops timer on
   let t = ui::Tester::tree(fn(root : view::View) -> Unit {
     lend_touch_layout(root)
     let _ = root.ground(view::Live::By(tone_canvas))
+    let vaults : signals::Signal[ImmArray[(String, String, Bool)]] = signals::signal([("8c44b96A", "个人", false)])
     vault_content(root, ui::Worker::inline(fn(_, _) {}), signals::signal([item]), signals::signal([]),
       signals::signal(("", [])), signals::signal(("", None)), draft_inspection_view(), provider_connection_view(),
-      reveal, fn() { "My Vault" }, fn() { "8c44b96A" }, signals::signal(ItemFilter::All), signals::signal(item.id),
-      fn() {}, fn() {}, fn() {}, fn() {}, fn() { ("LOCAL ONLY", "") }, runtime=runtime,
+      reveal, vaults, fn() { "8c44b96A" }, fn() { "个人" }, fn() { 0 },
+      signals::signal(ItemFilter::All), signals::signal(item.id), ui::Field::new(),
+      fn() {}, fn() {}, fn() {}, runtime=runtime,
       on_copy=fn(text) { copied.push(text) })
   }, w=1280.0, h=900.0, theme=fn() { legacy_theme(false) }, pointing=ui::Pointing::Finger)
   settle(t)
@@ -147,26 +149,16 @@ test "totp revealed view ticks with clock, toggles raw secret and stops timer on
   t.frame(ms=16.0)
   debug_assert(t.find("005 924").is_some(), "revealed TOTP displays formatted live code")
   debug_assert(t.find("22s").is_some(), "revealed TOTP displays remaining seconds")
-  debug_assert(t.query(.Button, label="Copy Authenticator").is_none(), "generic Copy button is hidden when valid TOTP is revealed")
-  debug_assert(t.query(.Button, label="Copy code").is_some(), "Copy code button is shown")
-  debug_assert(t.query(.Button, label="Copy secret").is_some(), "Copy secret button is shown")
-  debug_assert(t.find(uri).is_none(), "raw URI stays hidden until Show secret is pressed")
+  debug_assert(t.query(.Button, label="复制 Authenticator").is_none(), "generic Copy button is hidden when valid TOTP is revealed")
+  debug_assert(t.query(.Button, label="复制验证码").is_some(), "single inline Copy button is shown")
+  debug_assert(t.query(.Button, label="复制密钥").is_none(), "inline Copy secret button moved to overflow menu")
+  debug_assert(t.query(.Button, label="显示密钥").is_none(), "inline Show secret button removed")
+  debug_assert(t.find(uri).is_none(), "raw URI stays hidden")
 
-  // Copy code writes only the 6-digit dynamic code; Copy secret writes the raw URI.
-  t.click(.Button, label="Copy code")
+  // Single Copy button writes only the 6-digit dynamic code.
+  t.click(.Button, label="复制验证码")
   t.frame(ms=16.0)
-  debug_assert(copied.length() == 1 && copied[0] == "005924", "Copy code writes 6-digit code once")
-  t.click(.Button, label="Copy secret")
-  t.frame(ms=16.0)
-  debug_assert(copied.length() == 2 && copied[1] == uri, "Copy secret writes raw URI once")
-
-  // Toggle Show secret -> raw URI is visible; Hide secret -> hidden again.
-  t.click(.Button, label="Show secret")
-  t.frame(ms=16.0)
-  debug_assert(t.find(uri).is_some(), "Show secret reveals raw URI")
-  t.click(.Button, label="Hide secret")
-  t.frame(ms=16.0)
-  debug_assert(t.find(uri).is_none(), "Hide secret hides raw URI again")
+  debug_assert(copied.length() == 1 && copied[0] == "005924", "Copy writes 6-digit code once")
 
   // Advance clock across the 1-second tick boundary.
   clock.v = 1234567899L
@@ -191,7 +183,7 @@ test "totp fallback HOTP view renders raw URI with neutral notice and no timer" 
   let item = totp_test_item(false)
   let hotp_uri = "otpauth://hotp/Example:lin@example.com?secret=JBSWY3DPEHPK3PXP&counter=0"
   let invalid_raw = "not-valid-base32!@#"
-  for pair in [(hotp_uri, "Counter-based (HOTP) codes aren't timed; showing raw URI."), (invalid_raw, "Unrecognized authenticator key; showing raw value.")] {
+  for pair in [(hotp_uri, "基于计数的 HOTP 口令不支持倒计时，已显示原始值。"), (invalid_raw, "无法识别该动态口令密钥，已显示原始值。")] {
     let (raw, expected_notice) = pair
     let reveal : signals::Signal[Option[(FieldReadDestination, String, String, String)]] =
       signals::signal(Some((.Detail, item.id, "totp", raw)))
@@ -199,21 +191,23 @@ test "totp fallback HOTP view renders raw URI with neutral notice and no timer" 
     let t = ui::Tester::tree(fn(root : view::View) -> Unit {
       lend_touch_layout(root)
       let _ = root.ground(view::Live::By(tone_canvas))
+      let vaults : signals::Signal[ImmArray[(String, String, Bool)]] = signals::signal([("8c44b96A", "个人", false)])
       vault_content(root, ui::Worker::inline(fn(_, _) {}), signals::signal([item]), signals::signal([]),
         signals::signal(("", [])), signals::signal(("", None)), draft_inspection_view(), provider_connection_view(),
-        reveal, fn() { "My Vault" }, fn() { "8c44b96A" }, signals::signal(ItemFilter::All), signals::signal(item.id),
-        fn() {}, fn() {}, fn() {}, fn() {}, fn() { ("LOCAL ONLY", "") }, runtime=runtime,
+        reveal, vaults, fn() { "8c44b96A" }, fn() { "个人" }, fn() { 0 },
+        signals::signal(ItemFilter::All), signals::signal(item.id), ui::Field::new(),
+        fn() {}, fn() {}, fn() {}, runtime=runtime,
         on_copy=fn(text) { copied.push(text) })
     }, w=1280.0, h=900.0, theme=fn() { legacy_theme(false) }, pointing=ui::Pointing::Finger)
     settle(t)
     debug_assert(t.find(raw).is_some(), "fallback shows raw value")
     debug_assert(t.find(expected_notice).is_some(), "fallback shows neutral notice")
-    debug_assert(t.query(.Button, label="Copy Authenticator").is_none(), "generic Copy button must be hidden for revealed fallback TOTP")
-    debug_assert(t.query(.Button, label="Copy code").is_none(), "Copy code must not appear for fallback TOTP")
-    debug_assert(t.query(.Button, label="Copy raw value").is_some(), "explicit Copy raw value button must appear")
+    debug_assert(t.query(.Button, label="复制 Authenticator").is_none(), "generic Copy button must be hidden for revealed fallback TOTP")
+    debug_assert(t.query(.Button, label="复制验证码").is_none(), "Copy code must not appear for fallback TOTP")
+    debug_assert(t.query(.Button, label="复制原始值").is_some(), "explicit Copy raw value button must appear")
     debug_assert(copied.length() == 0, "no clipboard write before clicking Copy raw value")
     t.assert_idle()
-    t.click(.Button, label="Copy raw value")
+    t.click(.Button, label="复制原始值")
     settle(t)
     debug_assert(copied.length() == 1 && copied[0] == raw, "clicking Copy raw value writes raw value once")
     t.assert_idle()
@@ -240,17 +234,19 @@ test "totp inline fallback field hides generic Copy and copies only via explicit
     let t = ui::Tester::tree(fn(root : view::View) -> Unit {
       lend_touch_layout(root)
       let _ = root.ground(view::Live::By(tone_canvas))
+      let vaults : signals::Signal[ImmArray[(String, String, Bool)]] = signals::signal([("8c44b96A", "个人", false)])
       vault_content(root, ui::Worker::inline(fn(_, _) {}), signals::signal([item]), signals::signal([]),
         signals::signal(("", [])), signals::signal(("", None)), draft_inspection_view(), provider_connection_view(),
-        signals::signal(None), fn() { "My Vault" }, fn() { "8c44b96A" }, signals::signal(ItemFilter::All), signals::signal(item.id),
-        fn() {}, fn() {}, fn() {}, fn() {}, fn() { ("LOCAL ONLY", "") }, runtime=runtime,
+        signals::signal(None), vaults, fn() { "8c44b96A" }, fn() { "个人" }, fn() { 0 },
+        signals::signal(ItemFilter::All), signals::signal(item.id), ui::Field::new(),
+        fn() {}, fn() {}, fn() {}, runtime=runtime,
         on_copy=fn(text) { copied.push(text) })
     }, w=1280.0, h=900.0, theme=fn() { legacy_theme(false) }, pointing=ui::Pointing::Finger)
     settle(t)
-    debug_assert(t.query(.Button, label="Copy Authenticator").is_none(), "inline fallback TOTP must hide generic Copy button")
-    debug_assert(t.query(.Button, label="Copy raw value").is_some(), "inline fallback TOTP must show explicit Copy raw value")
+    debug_assert(t.query(.Button, label="复制 Authenticator").is_none(), "inline fallback TOTP must hide generic Copy button")
+    debug_assert(t.query(.Button, label="复制原始值").is_some(), "inline fallback TOTP must show explicit Copy raw value")
     t.assert_idle()
-    t.click(.Button, label="Copy raw value")
+    t.click(.Button, label="复制原始值")
     settle(t)
     debug_assert(copied.length() == 1 && copied[0] == raw, "inline Copy raw value writes raw value once")
     t.assert_idle()
@@ -286,8 +282,8 @@ test "totp unrevealed HOTP and invalid fields trigger zero clipboard writes on g
     settle(t)
     t.click(.Button, label="Example TOTP")
     settle(t)
-    debug_assert(t.query(.Button, label="Copy Authenticator").is_some(), "unrevealed TOTP shows generic Copy button")
-    t.click(.Button, label="Copy Authenticator")
+    debug_assert(t.query(.Button, label="复制验证码").is_some(), "unrevealed TOTP shows Copy code button")
+    t.click(.Button, label="复制验证码")
     settle(t)
     debug_assert(copied.length() == 0, "unrevealed HOTP/invalid TOTP must trigger zero clipboard writes")
     t.dispose()
@@ -309,17 +305,19 @@ test "totp revealed fallback HOTP and invalid rows fit compact 390x844 without c
     let t = ui::Tester::tree(fn(root : view::View) -> Unit {
       lend_touch_layout(root)
       let _ = root.ground(view::Live::By(tone_canvas))
+      let vaults : signals::Signal[ImmArray[(String, String, Bool)]] = signals::signal([("8c44b96A", "个人", false)])
       vault_content(root, ui::Worker::inline(fn(_, _) {}), signals::signal([item]), signals::signal([]),
         signals::signal(("", [])), signals::signal(("", None)), draft_inspection_view(), provider_connection_view(),
-        reveal, fn() { "My Vault" }, fn() { "8c44b96A" }, signals::signal(ItemFilter::All), signals::signal(item.id),
-        fn() {}, fn() {}, fn() {}, fn() {}, fn() { ("LOCAL ONLY", "") }, runtime=runtime)
+        reveal, vaults, fn() { "8c44b96A" }, fn() { "个人" }, fn() { 0 },
+        signals::signal(ItemFilter::All), signals::signal(item.id), ui::Field::new(),
+        fn() {}, fn() {}, fn() {}, runtime=runtime)
     }, w=390.0, h=844.0, theme=fn() { legacy_theme(false) }, pointing=ui::Pointing::Finger)
     settle(t)
     t.assert_ui_craft(label="totp-fallback-compact")
     let scroll = t.scroll_faults()
     debug_assert(scroll.length() == 0, "compact fallback scroll faults: " + scroll.join("\n"))
-    debug_assert(t.query(.Button, label="Copy Authenticator").is_none(), "compact fallback hides generic Copy")
-    let (bx, by, bw, bh) = t.get(.Button, label="Copy raw value").rect
+    debug_assert(t.query(.Button, label="复制 Authenticator").is_none(), "compact fallback hides generic Copy")
+    let (bx, by, bw, bh) = t.get(.Button, label="复制原始值").rect
     debug_assert(bx >= 0.0 && by >= 0.0 && bw > 0.0 && bh > 0.0 && bx + bw <= 390.0 && by + bh <= 844.0,
       "compact Copy raw value button must fit cleanly within 390x844 viewport")
     t.dispose()
@@ -339,15 +337,17 @@ test "totp never renders code or secret for a trashed item" {
   let t = ui::Tester::tree(fn(root : view::View) -> Unit {
     lend_touch_layout(root)
     let _ = root.ground(view::Live::By(tone_canvas))
+    let vaults : signals::Signal[ImmArray[(String, String, Bool)]] = signals::signal([("8c44b96A", "个人", false)])
     vault_content(root, ui::Worker::inline(fn(_, _) {}), signals::signal([item]), signals::signal([]),
       signals::signal(("", [])), signals::signal(("", None)), draft_inspection_view(), provider_connection_view(),
-      reveal, fn() { "My Vault" }, fn() { "8c44b96A" }, signals::signal(ItemFilter::Trash), signals::signal(item.id),
-      fn() {}, fn() {}, fn() {}, fn() {}, fn() { ("LOCAL ONLY", "") }, runtime=runtime)
+      reveal, vaults, fn() { "8c44b96A" }, fn() { "个人" }, fn() { 0 },
+      signals::signal(ItemFilter::Trash), signals::signal(item.id), ui::Field::new(),
+      fn() {}, fn() {}, fn() {}, runtime=runtime)
   }, w=1280.0, h=900.0, theme=fn() { legacy_theme(false) })
   settle(t)
   debug_assert(t.find("005 924").is_none(), "trashed item never renders TOTP code")
   debug_assert(t.find(uri).is_none(), "trashed item never renders raw TOTP URI")
-  debug_assert(t.query(.Button, label="Copy code").is_none(), "trashed item offers no Copy code button")
+  debug_assert(t.query(.Button, label="复制验证码").is_none(), "trashed item offers no Copy code button")
   t.assert_idle()
   t.dispose()
 }
@@ -364,15 +364,10 @@ test "totp reference page passes UI craft audit in wide and compact light and da
       t.assert_ui_craft(label=label)
       let scroll = t.scroll_faults()
       debug_assert(scroll.length() == 0, label + ": " + scroll.join("\n"))
-      debug_assert(t.query(.Button, label="Copy Authenticator").is_none(), label + ": redundant row-end Copy icon is hidden when valid TOTP is revealed")
-      debug_assert(t.query(.Button, label="Reveal or hide Authenticator").is_some(), label + ": Eye hide toggle stays visible")
-      if compact {
-        let (_, y1, _, _) = t.get(.Button, label="Copy code").rect
-        let (_, y2, _, _) = t.get(.Button, label="Copy secret").rect
-        let (_, y3, _, _) = t.get(.Button, label="Show secret").rect
-        debug_assert((y1 - y2).abs() < 1.0 && (y2 - y3).abs() < 1.0,
-          label + ": Copy code, Copy secret and Show secret align on one row in compact 390x844")
-      }
+      debug_assert(t.query(.Button, label="复制 动态口令").is_none(), label + ": redundant row-end Copy icon is hidden when valid TOTP is revealed")
+      debug_assert(t.query(.Button, label="显示或隐藏 动态口令").is_none(), label + ": Eye hide toggle removed from TOTP row")
+      debug_assert(t.query(.Button, label="复制验证码").is_some(), label + ": single inline Copy code button stays visible")
+      debug_assert(t.query(.Button, label="复制密钥").is_none(), label + ": inline Copy secret button moved to overflow menu")
       t.dispose()
     }
   }
@@ -430,25 +425,25 @@ test "totp failed clipboard read or item switch does not corrupt a subsequent Ba
   settle(t)
 
   // 1) Failed TOTP clipboard read (.Error) -> next Base32-like password copies verbatim.
-  t.click(.Button, label="Copy Authenticator")
+  t.click(.Button, label="复制验证码")
   settle(t)
-  t.click(.Button, label="Copy Password")
+  t.click(.Button, label="复制 Password")
   settle(t)
   debug_assert(copied.length() == 1 && copied[0] == "MYSECRET2345",
     "after .Error, Base32-like password must be copied verbatim, got: " + (if copied.length() > 0 { copied[0] } else { "<none>" }))
 
   // 2) Unanswered TOTP clipboard read -> switch item -> next Base32-like password copies verbatim.
-  t.click(.Button, label="Copy Authenticator")
+  t.click(.Button, label="复制验证码")
   settle(t)
   t.click(.Button, label="Second Item")
   settle(t)
-  t.click(.Button, label="Copy Password")
+  t.click(.Button, label="复制 Password")
   settle(t)
   debug_assert(copied.length() == 2 && copied[1] == "MYSECRET2345",
     "after item switch, Base32-like password must be copied verbatim, got: " + (if copied.length() > 1 { copied[1] } else { "<none>" }))
 
   // 3) Normal unrevealed TOTP copy still computes live 6-digit code.
-  t.click(.Button, label="Copy Authenticator")
+  t.click(.Button, label="复制验证码")
   settle(t)
   debug_assert(copied.length() == 3 && copied[2] == "005924",
     "normal unrevealed TOTP copy computes live unspaced code, got: " + (if copied.length() > 2 { copied[2] } else { "<none>" }))
@@ -541,7 +536,7 @@ test "totp copy request correlation drops late, mismatched, locked and invalid r
   settle(t)
 
   // 1) Late TOTP reply after item switch must be silently dropped (never leak raw seed).
-  t.click(.Button, label="Copy Authenticator")
+  t.click(.Button, label="复制验证码")
   settle(t)
   debug_assert(captured_reads.length() == 1, "first TOTP read sent")
   let (late_req_1, _, _) = captured_reads[0]
@@ -553,9 +548,9 @@ test "totp copy request correlation drops late, mismatched, locked and invalid r
 
   // 2) Concurrent out-of-order: req A (TOTP) + req B (Password); req B returns first -> verbatim;
   //    then .Error arrives, then req A arrives late -> req A dropped (zero leak).
-  t.click(.Button, label="Copy Authenticator")
+  t.click(.Button, label="复制验证码")
   settle(t)
-  t.click(.Button, label="Copy Password")
+  t.click(.Button, label="复制 Password")
   settle(t)
   debug_assert(captured_reads.length() == 3, "concurrent TOTP + Password reads sent")
   let (totp_req, _, _) = captured_reads[1]
@@ -570,7 +565,7 @@ test "totp copy request correlation drops late, mismatched, locked and invalid r
   debug_assert(copied.length() == 1, "late TOTP reply after .Error must trigger zero clipboard writes")
 
   // 3) Late TOTP reply after vault switch must be silently dropped.
-  t.click(.Button, label="Copy Authenticator")
+  t.click(.Button, label="复制验证码")
   settle(t)
   let (vault_req, _, _) = captured_reads[3]
   (emit_ref.v)(.VaultOpened("vault-b", [("vault-a", "Vault A", false), ("vault-b", "Vault B", false)], [item_b], [], "LOCAL ONLY"))
@@ -582,7 +577,7 @@ test "totp copy request correlation drops late, mismatched, locked and invalid r
   // 4) Late TOTP reply after lock must be silently dropped.
   t.click(.Button, label="Second Item")
   settle(t)
-  t.click(.Button, label="Copy Authenticator")
+  t.click(.Button, label="复制验证码")
   settle(t)
   let (lock_req, _, _) = captured_reads[4]
   (emit_ref.v)(.VaultReady(true, false))

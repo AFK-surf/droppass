@@ -119,6 +119,17 @@ fn item_command(command : vault::AppCommand) -> Option[Array[json::JsonField]] {
         json::field("allow", .JBool(true)), json::field("selected", .JArr(choices)),
       ]
     }
+    .Decide(.AllowFor(id, selected, minutes)) => {
+      let choices : Array[json::JsonValue] = []
+      for item in selected { choices.push(.JStr(item)) }
+      let fields : Array[json::JsonField] = [
+        json::field("kind", .JStr("decide")), json::field("id", .JStr(id)),
+        json::field("allow", .JBool(true)), json::field("selected", .JArr(choices)),
+        json::field("one_time", .JBool(minutes.is_none())),
+      ]
+      if minutes is Some(value) { fields.push(json::field("minutes", .JInt(value.to_int64()))) }
+      fields
+    }
     .Decide(.Deny(id)) => [
       json::field("kind", .JStr("decide")), json::field("id", .JStr(id)),
       json::field("allow", .JBool(false)),

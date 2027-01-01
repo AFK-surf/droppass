@@ -1,8 +1,11 @@
-import "droppass_vault_service" as vault_service
-import "kit"
 import "collections"
+import "desktop_tokens"
+import "desktop_ui"
+import "droppass_vault_service" as vault_service
 import "headless"
+import "hostapi"
 import "http"
+import "invar_icons"
 import "signals"
 import "text"
 import "ui"
@@ -10,99 +13,154 @@ import "view"
 
 let COMPACT_WIDTH : Double = 860.0
 let NARROW_DESKTOP_WIDTH : Double = 1180.0
+let SIDEBAR_WIDTH : Double = 210.0
+let LIST_WIDTH : Double = 290.0
+let LIST_WIDTH_NARROW : Double = 268.0
 
-fn desktop_sidebar_width(window_width : Double) -> Double {
-  if window_width <= NARROW_DESKTOP_WIDTH { 220.0 } else { 240.0 }
+fn desktop_sidebar_width(_window_width : Double) -> Double {
+  SIDEBAR_WIDTH
 }
 
 fn desktop_list_width(window_width : Double) -> Double {
-  if window_width <= NARROW_DESKTOP_WIDTH { 280.0 } else { 300.0 }
+  if window_width <= NARROW_DESKTOP_WIDTH { LIST_WIDTH_NARROW } else { LIST_WIDTH }
 }
 
 fn desktop_field_colors() -> (Int64, Int64, Int64) {
-  (tone_ink(), tone_text_tertiary(), tone_ink())
+  let th = current_dt_theme()
+  (th.ink, th.ink3, th.ink)
+}
+
+fn display_vault_name(name : String) -> String {
+  let trimmed = name.trim()
+  if trimmed == "" || trimmed == "My Vault" { "个人" } else { trimmed }
+}
+
+fn display_activity_action(action : String) -> String {
+  if action == "Created" { return "已创建" }
+  if action == "Updated" { return "已更新" }
+  if action.ends_with(" viewed metadata") {
+    return action.slice(0, action.length() - " viewed metadata".length()) + " 查看了详情"
+  }
+  if action.ends_with(" accessed credentials") {
+    return action.slice(0, action.length() - " accessed credentials".length()) + " 读取了凭据"
+  }
+  action
+}
+
+fn display_activity_line(row : ActivityEvent) -> String {
+  if row.action.ends_with(" accessed credentials") {
+    let who = row.action.slice(0, row.action.length() - " accessed credentials".length())
+    let translated : Array[String] = []
+    for part in row.fields.split(",") {
+      let name = display_grant_field_name(part)
+      if name != "" { translated.push(name) }
+    }
+    return if !translated.is_empty() { who + " 读取了" + translated.join("、") } else { who + " 读取了凭据" }
+  }
+  display_activity_action(row.action)
 }
 
 #render_thread
 fn text_input(parent : view::View, fld : ui::Field, hint : String, secret : Bool, submit : (String) -> Unit) -> Unit {
-  desktop_input_frame(parent, fld, hint, submit, 36.0, SPACE_3, secret)
+  desktop_input_frame(parent, fld, hint, submit, 36.0, desktop_tokens::sp_12, secret)
 }
 
-// The look shared by every choosable card (gate modes, vault cards, approval options, method choices): a soft
-// neutral fill with ink text once chosen, a wash under the hand, a subtle hairline otherwise.
+// Neutral surface shared by choosable rows and cards (no heavy frames or loud brand fills).
 #render_thread
 fn choice_surface(node : view::View, state : headless::Button, selected : () -> Bool, radius~ : Double = RADIUS_CONTROL) -> Unit {
   let _ = node
     .corners(view::Live::Is(Some((radius, radius, radius, radius))))
     .ground(view::Live::By(fn() {
-      if selected() { tone_selected() } else if state.pressed() { tone_pressed() } else if state.hovered() { tone_soft() } else { tone_clear() }
+      let th = desktop_tokens::theme(node)
+      if selected() { th.pill } else if state.pressed() { th.press } else if state.hovered() { th.hover } else { 0L }
     }))
     .edge(view::Live::By(fn() {
-      (1.0, if state.focus_shown() { tone_focus_ring() } else if selected() { tone_hairline() } else { tone_hairline_subtle() })
+      let th = desktop_tokens::theme(node)
+      (if state.focus_shown() { desktop_tokens::focus_w } else { th.edge_w },
+       if state.focus_shown() { th.focus } else if selected() { th.hair } else { th.rule })
     }))
-  control_feel(node, fn() { false })
 }
 
-#render_thread
-fn gate_mode_button(
-  parent : view::View, label : String, description : String, selected : () -> Bool, choose : () -> Unit,
-) -> Unit {
-  let _ = headless::button(parent, fn() { label }, fn(_) { choose() },
-    fn(node : view::View, state : headless::Button) -> Unit {
-      let _ = node.padding(view::Live::Is((SPACE_3, SPACE_3, SPACE_3, SPACE_3)))
-      choice_surface(node, state, selected)
-      <ui::Col in={node} gap={SPACE_1}>
-        <DesktopText text={label} size={TYPE_BODY} weight={600} line_height={1.4} />
-        <DesktopText text={description} size={TYPE_CAPTION} line_height={1.45} color=>{ if selected() { tone_ink() } else { tone_muted() } } wrap />
-      </ui::Col>
-    })
-}
-
-fn nav_icon(label : String) -> String {
-  match label {
-    "All Items" => "List"
-    "Favorites" => "Star"
-    "Agents" => "Key"
-    "Settings" => "Settings"
-    "Trash" => "Trash2"
-    _ => "Tag"
-  }
-}
-
-// A navigation row: a soft neutral fill once selected, a wash under the hand. In the compact sheet the rows form a
-// grouped list, each at least TOUCH_TARGET tall.
 #render_thread
 fn nav_row_skin(node : view::View, state : headless::Button, active : () -> Bool, compact : () -> Bool) -> Unit {
   let _ = node
-    .padding(view::Live::By(fn() { if compact() { (SPACE_3, 0.0, SPACE_3, 0.0) } else { (SPACE_2, 0.0, SPACE_2, 0.0) } }))
+    .padding(view::Live::By(fn() {
+      if compact() { (desktop_tokens::sp_12, 0.0, desktop_tokens::sp_12, 0.0) }
+      else { (desktop_tokens::sp_8, 0.0, desktop_tokens::sp_8, 0.0) }
+    }))
     .min_height(view::Live::By(fn() { Some(if compact() { TOUCH_TARGET } else { CONTROL_HEIGHT }) }))
     .lies_along(view::Live::Is(.Middle))
-    .corners(view::Live::Is(Some((RADIUS_SMALL, RADIUS_SMALL, RADIUS_SMALL, RADIUS_SMALL))))
+    .corners(view::Live::Is(Some((desktop_tokens::r_s, desktop_tokens::r_s, desktop_tokens::r_s, desktop_tokens::r_s))))
     .ground(view::Live::By(fn() {
-      if active() { tone_selected() } else if state.pressed() { tone_pressed() } else if state.hovered() { tone_soft() } else { tone_clear() }
+      let th = desktop_tokens::theme(node)
+      if active() { th.pill } else if state.pressed() { th.press } else if state.hovered() { th.hover } else { 0L }
     }))
-    .edge(view::Live::By(fn() { (1.0, if state.focus_shown() { tone_focus_ring() } else { tone_clear() }) }))
-  control_feel(node, fn() { false })
+    .edge(view::Live::By(fn() {
+      let th = desktop_tokens::theme(node)
+      (if state.focus_shown() { desktop_tokens::focus_w } else { 0.0 }, if state.focus_shown() { th.focus } else { 0L })
+    }))
 }
 
 #render_thread
-fn nav_button(
-  parent : view::View, label : String, active : () -> Bool, press : () -> Unit,
-  compact~ : () -> Bool = fn() { false },
+fn nav_row_item(
+  parent : view::View, label : String, icon : invar_icons::Icon, active : () -> Bool, press : () -> Unit,
+  compact~ : () -> Bool = fn() { false }, count~ : () -> String = fn() { "" },
 ) -> Unit {
-  let _ = headless::button(parent, fn() { label }, fn(_) { press() },
-    fn(node : view::View, state : headless::Button) -> Unit {
-      nav_row_skin(node, state, active, compact)
-      <ui::Row in={node} align={.Middle} gap={SPACE_2} ref_view={fn(row : view::View) -> Unit {
-        let path = nav_icon(label)
-        if path != "" { desktop_icon(row, path, 16.0, fn() { if active() { tone_ink() } else { tone_muted() } }) }
-        <DesktopText in={row} text={label} size={TYPE_BODY} weight={500} color=>{ if active() { tone_ink() } else { tone_muted() } } />
-      }} />
-    })
+  let row = desktop_ui::SidebarRow(
+    parent,
+    label=fn() { label },
+    icon=icon,
+    count=count,
+    selected=active,
+    on_press=press,
+  )
+  let std_h = desktop_tokens::SidebarDensity::Standard.row_h()
+  let _ = row.height(view::Live::By(fn() {
+    Some(if compact() { TOUCH_TARGET } else { desktop_tokens::theme(row).row_h(std_h) })
+  }))
 }
 
-fn gate_shell_width(w : Double) -> Double {
-  min_d(800.0, w - (if w <= COMPACT_WIDTH { SPACE_8 } else { 56.0 }))
+#render_thread
+fn gate_input(parent : view::View, field : ui::Field, label : String, secret : Bool, submit : (String) -> Unit) -> Unit {
+  desktop_input_frame(parent, field, label, submit, 40.0, SPACE_3, secret)
+}
+
+#render_thread
+fn gate_submit(parent : view::View, action : String, submit : () -> Unit, disabled : () -> Bool) -> Unit {
+  let _ = desktop_ui::Button(
+    parent, label=fn() { action }, on_press=submit, kind=.Ink, size=.L, fill=true, disabled=disabled,
+  )
+}
+
+#render_thread
+fn gate_link_button(parent : view::View, label : String, on_press : () -> Unit) -> Unit {
+  let _ = desktop_ui::Button(
+    parent, label=fn() { label }, on_press=on_press, style=outline_button_style(), size=.S,
+  )
+}
+
+#render_thread
+fn gate_trust_line(parent : view::View, icon : invar_icons::Icon, text : String) -> Unit {
+  let _ = parent.box(fn(row : view::View) -> Unit {
+    let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_12)).align_items(.Start)
+    let _ = row.box(fn(tile : view::View) -> Unit {
+      let _ = tile.padding(view::Live::Is((0.0, 2.0, 0.0, 0.0))).shrink(view::Live::Is(0.0))
+      let _ = desktop_ui::Glyph(tile, name=icon, size=desktop_tokens::g_16, ink=.Secondary)
+    })
+    let _ = desktop_ui::Label(row, text=fn() { text }, style=.Body, ink=.Secondary, lines=.Wrap)
+  })
+}
+
+#render_thread
+fn gate_brand_header(parent : view::View) -> Unit {
+  let _ = parent.box(fn(row : view::View) -> Unit {
+    let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_8)).align_items(.Middle)
+    let _ = desktop_ui::Surface(row, kind=.Well, radius=.Step(.Sm), children=fn(mark : view::View) -> Unit {
+      let _ = mark.fixed(28.0, 28.0).center().shrink(view::Live::Is(0.0))
+      let _ = desktop_ui::Glyph(mark, name=invar_icons::shield_check(), size=desktop_tokens::g_16, ink=.Primary)
+    })
+    let _ = desktop_ui::Label(row, text=fn() { "DropPass" }, style=.Headline, weight=desktop_tokens::w_semibold)
+  })
 }
 
 #render_thread
@@ -110,90 +168,35 @@ fn vault_choices(
   parent : view::View, worker : ui::Worker[AppCommand, AppEvent], vaults : signals::Signal[ImmArray[(String, String, Bool)]],
   active : () -> String, idle_minutes : () -> Int, compact : () -> Bool, gate~ : Bool = true,
 ) -> Unit {
-  <ui::Col in={parent} gap={SPACE_2} ref_view={fn(list : view::View) -> Unit {
-    let _ = list.width(view::Live::By(fn() {
-      let width = gate_shell_width(parent.window_w())
-      if gate { Some(if compact() { width } else { (width - SPACE_4) * 0.55 }) } else { None }
-    }))
-    if gate { <SectionLabel in={list} text="Available vaults" /> }
+  let _ = idle_minutes
+  let _ = parent.box(fn(list : view::View) -> Unit {
+    let _ = list.gap(view::Live::Is(2.0))
+    if gate {
+      let _ = list.box(fn(title : view::View) -> Unit {
+        let _ = title.padding(view::Live::Is((desktop_tokens::sp_8, 0.0, 0.0, desktop_tokens::sp_4)))
+        let _ = SectionLabel(title, text="本机密钥库")
+      })
+    }
     list.each(fn() { vaults.get().to_array() }, fn(row : (String, String, Bool)) { row.0 },
       fn(cell : view::View, row : signals::Signal[(String, String, Bool)]) -> Unit {
         let id = row.untracked().0
         let current = fn() { active() == id }
-        let _ = headless::button(cell, fn() { row.get().1 }, fn(_) { let _ = worker.send(.SwitchVault(id)) },
-          fn(card : view::View, state : headless::Button) -> Unit {
-            let _ = card.padding(view::Live::Is((SPACE_3, SPACE_3, SPACE_3, SPACE_3))).gap(view::Live::Is(SPACE_2))
-            choice_surface(card, state, current, radius=RADIUS_CARD)
-            <ui::Row in={card} gap={SPACE_2} align={.Start} ref_view={fn(header : view::View) -> Unit {
-              // (room for the copy button over the card's top right corner)
-              let _ = header.padding(view::Live::Is((0.0, 0.0, 40.0, 0.0)))
-              <ui::Col in={header} grow={1.0} min_width={0.0} gap={SPACE_1}>
-                <ui::Row gap={SPACE_2} align={.Middle}>
-                  <DesktopText text_by=>{ row.get().1 } size={if gate { TYPE_HEADLINE } else { TYPE_CALLOUT }} weight={600} />
-                  <StatusBadge text=>{ if current() { "Current" } else { "Locked" } }
-                    wash_by=>{ if current() { tone_success_wash() } else { tone_neutral_wash() } }
-                    ink_by=>{ if current() { tone_success() } else { tone_muted() } } />
-                </ui::Row>
-                <DesktopText text={id} mono size={TYPE_CAPTION} lines={1} color_by={tone_muted} />
-              </ui::Col>
-            }} />
-            <ui::Row in={card} gap={SPACE_3} align={.Middle} ref_view={fn(meta : view::View) -> Unit {
-              let _ = meta.wraps(view::Live::Is(Some(SPACE_1)))
-              <ui::Row in={meta} gap={SPACE_1} align={.Middle}>
-                <DesktopText text="Auto-lock" size={TYPE_CAPTION} color_by={tone_text_tertiary} />
-                <DesktopText text=>{
-                  let minutes = idle_minutes()
-                  if minutes == 0 { "Never" } else { minutes.to_string() + " min" }
-                } size={TYPE_CAPTION} tabular color_by={tone_muted} />
-              </ui::Row>
-              <ui::Spacer in={meta} />
-              <DesktopText in={meta} text=>{ if row.get().2 { "Cloud sync" } else { "Local only" } } size={TYPE_CAPTION} color_by={tone_muted} />
-            }} />
-          }, disabled=fn() { current() })
-        <ui::Col in={cell} ref_view={fn(copy : view::View) -> Unit {
-          let _ = copy.over_at(view::Live::Is((None, Some(SPACE_1), Some(SPACE_1), None)))
-          // (4 pt in from the 12 pt card's corner: an 8 pt corner, concentric)
-          icon_action(copy, "Copy Vault ID", "Copy", 14.0, fn() { ui::clipboard_set_then(id, fn(_) {}) }, radius=RADIUS_CONTROL)
-        }} />
+        let label = fn() { display_vault_name(row.get().1) }
+        let origin = fn() { if row.get().2 { "已同步" } else { "仅本机" } }
+        let _ = desktop_ui::SidebarRow(
+          cell,
+          label=label,
+          value=origin,
+          icon=if row.untracked().2 { invar_icons::users() } else { invar_icons::lock() },
+          selected=current,
+          on_press=fn() { if !signals::untracked(current) { let _ = worker.send(.SwitchVault(id)) } },
+        )
+        let _ = cell.min_height(view::Live::By(fn() { if compact() { Some(TOUCH_TARGET) } else { None } }))
       })
-  }} />
+  })
 }
 
-#render_thread
-fn gate_input(parent : view::View, field : ui::Field, label : String, secret : Bool, submit : (String) -> Unit) -> Unit {
-  desktop_input_frame(parent, field, label, submit, CONTROL_HEIGHT, SPACE_3, secret)
-}
-
-#render_thread
-fn gate_sync_choices(parent : view::View, cloud : signals::Signal[Bool], form_width~ : Option[() -> Double] = None) -> Unit {
-  <ui::Col in={parent} gap={SPACE_2} ref_view={fn(options : view::View) -> Unit {
-    let _ = options.row(view::Live::By(fn() { parent.window_w() > 640.0 }))
-    <ui::Col in={options} grow={1.0} min_width={0.0} ref_view={fn(local : view::View) -> Unit {
-      if form_width is Some(width) {
-        let _ = local.width(view::Live::By(fn() { Some(if parent.window_w() > 640.0 { (width() - SPACE_2) / 2.0 } else { width() }) }))
-      }
-      gate_mode_button(local, "Local only", "Use this vault only with local agents on this device.",
-        fn() { !cloud.get() }, fn() { cloud.set(false) })
-    }} />
-    <ui::Col in={options} grow={1.0} min_width={0.0} ref_view={fn(sync : view::View) -> Unit {
-      if form_width is Some(width) {
-        let _ = sync.width(view::Live::By(fn() { Some(if parent.window_w() > 640.0 { (width() - SPACE_2) / 2.0 } else { width() }) }))
-      }
-      gate_mode_button(sync, "Enable sync", "Use this vault with all your local and remote agents.",
-        fn() { cloud.get() }, fn() { cloud.set(true) })
-    }} />
-  }} />
-  <ui::Show in={parent} when=>{ cloud.get() }>
-    <DesktopText text="You'll get a Vault ID after setup. Save it so you can connect this vault on other devices."
-      size={TYPE_BODY} line_height={1.45} color=>{ tone_muted() } wrap />
-  </ui::Show>
-}
-
-#render_thread
-fn gate_submit(parent : view::View, action : String, submit : () -> Unit, disabled : () -> Bool) -> Unit {
-  let _ = desktop_button(parent, action, submit, disabled=disabled, primary=true)
-}
-
+// Single-column centered minimal unlock / create / connect portal (zero marketing wall, zero dead entries).
 #render_thread
 fn vault_gate(
   parent : view::View, existing : Bool, worker : ui::Worker[AppCommand, AppEvent],
@@ -201,14 +204,22 @@ fn vault_gate(
   vaults : signals::Signal[ImmArray[(String, String, Bool)]], active : () -> String, idle_minutes : () -> Int,
   error : signals::Signal[String], browser~ : Bool = false,
 ) -> Unit {
+  let _ = manage
+  let _ = idle_minutes
+  let _ = browser
+  // Modes: "unlock" | "create" | "connect"
   let mode = signals::signal(if existing { "unlock" } else { "create" })
   let cloud = signals::signal(false)
   let master = ui::Field::new()
+  let vault_name_field = ui::Field::new()
   let remote_id = ui::Field::new()
   let compact = fn() -> Bool { touch_layout(parent) }
-  let form_width = fn() -> Double {
-    let width = gate_shell_width(parent.window_w())
-    if compact() { width } else { (width - 16.0) * (if existing { 0.55 } else { 0.45 }) }
+  let active_name = fn() -> String {
+    let id = active()
+    for v in vaults.get() {
+      if v.0 == id { return display_vault_name(v.1) }
+    }
+    "个人"
   }
   let select = fn(next : String) -> Unit {
     master.set("")
@@ -226,94 +237,185 @@ fn vault_gate(
     if current == "connect" {
       let _ = worker.send(.ConnectVault(remote_id.text().trim(), value))
     } else if current == "create" && cloud.untracked() {
-      let _ = worker.send(.CreateSynced(value))
+      let _ = worker.send(.CreateSynced(vault_name_field.text().trim(), value))
+    } else if current == "unlock" {
+      let _ = worker.send(.Unlock(value))
     } else {
-      let _ = worker.send(if current == "unlock" { .Unlock(value) } else { .Create("", value) })
+      let _ = worker.send(.Create(vault_name_field.text().trim(), value))
     }
   }
-  <ui::Col in={parent} fill center bg_by={tone_canvas}>
-    <ui::Col gap={SPACE_5} ref_view={fn(shell : view::View) -> Unit {
-      let _ = shell.width(view::Live::By(fn() {
-        Some(gate_shell_width(parent.window_w()))
+  let _ = parent.box(fn(shell : view::View) -> Unit {
+    let _ = shell.fill().center()
+      .ground(view::Live::By(tone_canvas))
+      .padding(view::Live::By(fn() {
+        if compact() { (desktop_tokens::sp_16, desktop_tokens::sp_24, desktop_tokens::sp_16, desktop_tokens::sp_24) }
+        else { (desktop_tokens::sp_32, desktop_tokens::sp_32, desktop_tokens::sp_32, desktop_tokens::sp_32) }
       }))
-    }}>
-      <ui::Row>
-        <ui::Spacer />
-        <ui::Col ref_view={fn(action : view::View) -> Unit {
-          detail_toolbar_action(action, "Settings", manage, icon="Settings")
-        }} />
-      </ui::Row>
-      <ui::Col gap={SPACE_4} ref_view={fn(panel : view::View) -> Unit {
-        let _ = panel.row(view::Live::By(fn() { !compact() })).align_items(.Start)
-          .wraps(view::Live::By(fn() { if compact() { None } else { Some(SPACE_4) } }))
-        if existing { vault_choices(panel, worker, vaults, active, idle_minutes, compact) }
-      }}>
-        <ui::Col min_width={0.0} shrink={0.0} gap={SPACE_4} pad={SPACE_5} radius={RADIUS_CARD} bg_by={tone_surface}
-          ref_view={fn(card : view::View) -> Unit {
-            settings_subtle_border(card)
-            let _ = card.width(view::Live::By(fn() {
-              let width = gate_shell_width(parent.window_w())
-              Some(if compact() { width } else { (width - SPACE_4) * (if existing { 0.45 } else { 0.55 }) })
-            }))
-          }}>
-          <ui::Col gap={SPACE_2}>
-            <ui::Col ref_view={fn(title : view::View) -> Unit {
-              title.switch_by(fn() { (mode.get(), compact()) }, fn(header : view::View, state : (String, Bool)) -> Unit {
-                let (current, narrow) = state
-                let text = match current { "unlock" => "Unlock your vault"; "connect" => "Connect an existing vault"; _ => "Create a new vault" }
-                <DesktopText in={header} text={text} size={if narrow { TYPE_TITLE } else { TYPE_DISPLAY }} weight={600} line_height={1.2} wrap />
-              })
-            }} />
-            <DesktopText size={if browser { TYPE_BODY } else { TYPE_CALLOUT }} line_height={1.5} color=>{ tone_muted() } wrap text=>{
-              match mode.get() {
-                "unlock" => "Enter your master password to open the current vault on this device."
-                "connect" => "Use a Vault ID and master password to connect a synced vault on this device."
-                _ => "Set a master password, then choose whether this vault stays local or syncs across agents."
-              }
-            } />
-          </ui::Col>
-          <ui::Row gap={SPACE_1} pad={SPACE_1} radius={RADIUS_CARD} bg_by={tone_well}
-            ref_view={fn(tabs : view::View) -> Unit {
-              for tab in [("unlock", "Unlock Vault"), ("create", "Create"), ("connect", "Connect")] {
-                let (key, label) = tab
-                if key == "unlock" && !existing { continue }
-                settings_segment(tabs, label, fn() { mode.get() == key }, fn() { select(key) }, grow=true)
-              }
-            }} />
-        </ui::Col>
-        <ui::Col min_width={0.0} shrink={0.0} gap={SPACE_3} pad={SPACE_5} radius={RADIUS_CARD} bg_by={tone_surface}
-          ref_view={fn(form : view::View) -> Unit {
-            settings_subtle_border(form)
-            let _ = form.width(view::Live::By(fn() { Some(form_width()) }))
-            form.switch_by(fn() { mode.get() }, fn(section : view::View, current : String) -> Unit {
-              let _ = section.gap(view::Live::Is(SPACE_3))
-              if current == "connect" { gate_input(section, remote_id, "Vault ID", false, fn(_) {}) }
-              gate_input(section, master, "Master password", true, submit)
-              if current == "connect" { remote_id.focus() } else { master.focus() }
-              if current == "create" {
-                gate_sync_choices(section, cloud, form_width=if browser { Some(fn() { form_width() - 2.0 * SPACE_5 }) } else { None })
-              }
-              if current == "unlock" {
-                <ui::Show in={section} when={touch_id}>
-                  <DesktopButton label="Unlock with Touch ID" on_press=>{ let _ = worker.send(.UnlockTouchId) } />
-                </ui::Show>
-              }
-              let action = match current { "unlock" => "Unlock with Password"; "connect" => "Connect Vault"; _ => "Create Vault" }
-              let disabled = fn() { master.text() == "" || (current == "connect" && remote_id.text().trim() == "") }
-              gate_submit(section, action, fn() { submit("") }, disabled)
-              <ui::Show in={section} when=>{ error.get() != "" }>
-                <DesktopText text=>{ error.get() } color=>{ tone_danger() } size={TYPE_BODY} wrap />
-              </ui::Show>
+    let _ = desktop_ui::Surface(shell, kind=.Dialog, lift=.Overlay, radius=.Step(.Xl), children=fn(card : view::View) -> Unit {
+      let _ = card.gap(view::Live::Is(desktop_tokens::sp_16))
+        .padding(view::Live::Is((desktop_tokens::sp_24, desktop_tokens::sp_24, desktop_tokens::sp_24, desktop_tokens::sp_24)))
+        .width(view::Live::By(fn() {
+          Some(min_d(380.0, (parent.window_w() - 32.0).max(260.0)))
+        }))
+      let _ = card.box(fn(brand : view::View) -> Unit {
+        let _ = brand.row(view::Live::Is(true)).center()
+        gate_brand_header(brand)
+      })
+      card.switch_by(fn() { mode.get() }, fn(section : view::View, current : String) -> Unit {
+        let _ = section.gap(view::Live::Is(desktop_tokens::sp_16))
+        if current != (if existing { "unlock" } else { "create" }) {
+          let _ = section.box(fn(back_row : view::View) -> Unit {
+            nav_back_button(back_row, "返回", "返回", fn() {
+              select(if existing { "unlock" } else { "create" })
             })
+          })
+        }
+        let title_by = fn() -> String {
+          match current {
+            "unlock" => active_name()
+            "create" => "创建密钥库"
+            _ => "同步已有密钥库"
+          }
+        }
+        let _ = section.box(fn(head : view::View) -> Unit {
+          let _ = head.gap(view::Live::Is(desktop_tokens::sp_8))
+          if current == "unlock" {
+            // Single vault: show vault name only. Multi-vault: show clear Segmented switcher (<=3) or outlined buttons (>3).
+            head.switch_by(fn() -> Int {
+              let n = vaults.get().length()
+              if !existing || n <= 1 { 0 } else if n <= 3 { 1 } else { 2 }
+            }, fn(slot : view::View, kind : Int) -> Unit {
+              if kind == 1 {
+                let _ = desktop_ui::Segmented(
+                  slot,
+                  labels=fn() {
+                    let out : Array[String] = []
+                    for row in vaults.get() { out.push(display_vault_name(row.1)) }
+                    out
+                  },
+                  selected=fn() {
+                    let id = active()
+                    let rows = vaults.get()
+                    for i in 0..<rows.length() {
+                      if rows[i].0 == id { return i }
+                    }
+                    0
+                  },
+                  on_select=fn(idx : Int) {
+                    let rows = vaults.untracked()
+                    if idx >= 0 && idx < rows.length() {
+                      let target_id = rows[idx].0
+                      if signals::untracked(active) != target_id { let _ = worker.send(.SwitchVault(target_id)) }
+                    }
+                  },
+                  label=fn() { "切换密钥库" },
+                  fill=true,
+                )
+              } else if kind == 2 {
+                let _ = slot.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_8))
+                  .wraps(view::Live::Is(Some(desktop_tokens::sp_8))).center()
+                slot.each(fn() { vaults.get().to_array() }, fn(row : (String, String, Bool)) { row.0 },
+                  fn(cell : view::View, row : signals::Signal[(String, String, Bool)]) -> Unit {
+                    let id = row.untracked().0
+                    let selected = fn() { active() == id }
+                    cell.switch_by(selected, fn(btn_slot : view::View, is_sel : Bool) -> Unit {
+                      let _ = desktop_ui::Button(btn_slot,
+                        label=fn() { display_vault_name(row.get().1) },
+                        style=desktop_tokens::ButtonStyle::new(.Neutral, if is_sel { .Tinted } else { .Outline }),
+                        size=.S,
+                        on_press=fn() { if signals::untracked(active) != id { let _ = worker.send(.SwitchVault(id)) } },
+                      )
+                    })
+                  })
+              } else {
+                let _ = desktop_ui::Label(slot, text=title_by, style=.Title22, weight=desktop_tokens::w_semibold, centered=true)
+              }
+            })
+          } else {
+            let _ = desktop_ui::Label(head, text=title_by, style=.Title22, weight=desktop_tokens::w_semibold, centered=true)
+          }
+        })
+        if current == "unlock" {
+          <ui::Show in={section} when={touch_id} children={fn(bio : view::View) -> Unit {
+            let _ = desktop_ui::Button(bio, label=fn() { "使用 Touch ID 解锁" },
+              icon=invar_icons::fingerprint(), kind=.Ink, size=.L, fill=true,
+              on_press=fn() { let _ = worker.send(.UnlockTouchId) })
           }} />
-      </ui::Col>
-    </ui::Col>
-  </ui::Col>
+        }
+        let _ = section.box(fn(fields : view::View) -> Unit {
+          let _ = fields.gap(view::Live::Is(desktop_tokens::sp_12))
+          if current == "create" {
+            let _ = desktop_ui::Field(fields, label=fn() { "密钥库名称（可选）" }, children=fn(slot : view::View) -> Unit {
+              gate_input(slot, vault_name_field, "个人", false, fn(_) {})
+            })
+          }
+          if current == "connect" {
+            let _ = desktop_ui::Field(fields, label=fn() { "同步库凭证" }, children=fn(slot : view::View) -> Unit {
+              gate_input(slot, remote_id, "输入同步库标识", false, fn(_) {})
+            })
+          }
+          let _ = desktop_ui::Field(fields, label=fn() { "主密码" }, children=fn(slot : view::View) -> Unit {
+            gate_input(slot, master, "输入主密码", true, submit)
+          })
+          if current == "create" {
+            let _ = fields.box(fn(sync_row : view::View) -> Unit {
+              let _ = sync_row.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_12)).align_items(.Middle)
+              let _ = sync_row.box(fn(copy : view::View) -> Unit {
+                let _ = copy.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                let _ = desktop_ui::Label(copy, text=fn() { "开启多设备同步" }, style=.Body, weight=desktop_tokens::w_medium)
+              })
+              let _ = desktop_ui::Switch(sync_row, label=fn() { "开启多设备同步" },
+                on=fn() { cloud.get() }, on_change=fn(next : Bool) { cloud.set(next) })
+            })
+          }
+        })
+        let action = match current {
+          "unlock" => "解锁"
+          "create" => "创建密钥库"
+          _ => "连接"
+        }
+        let disabled = fn() {
+          master.text() == "" || (current == "connect" && remote_id.text().trim() == "")
+        }
+        if current == "unlock" {
+          section.switch_by(touch_id, fn(btn_slot : view::View, has_touch : Bool) -> Unit {
+            if has_touch {
+              let _ = desktop_ui::Button(btn_slot, label=fn() { action }, on_press=fn() { submit("") },
+                style=outline_button_style(), size=.L, fill=true, disabled=disabled)
+            } else {
+              let _ = desktop_ui::Button(btn_slot, label=fn() { action }, on_press=fn() { submit("") },
+                kind=.Ink, size=.L, fill=true, disabled=disabled)
+            }
+          })
+        } else {
+          gate_submit(section, action, fn() { submit("") }, disabled)
+        }
+        <ui::Show in={section} when=>{ error.get() != "" } children={fn(err : view::View) -> Unit {
+          let _ = desktop_ui::Alert(err, tone=.Danger, title=fn() { error.get() })
+        }} />
+        if (current == "unlock" && !existing) || current == "create" {
+          let _ = section.box(fn(links : view::View) -> Unit {
+            let _ = links.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_8)).center()
+            if current == "unlock" {
+              gate_link_button(links, "新建密钥库", fn() { select("create") })
+              gate_link_button(links, "同步已有密钥库", fn() { select("connect") })
+            } else {
+              gate_link_button(links, "同步已有密钥库", fn() { select("connect") })
+            }
+          })
+        }
+        if current == "connect" {
+          let _ = remote_id.focus()
+        } else {
+          let _ = master.focus()
+        }
+      })
+    })
+  })
 }
 
 fn min_d(a : Double, b : Double) -> Double { if a < b { a } else { b } }
 
-// Whether `id` names an item of `items` that is not in the Trash.
 fn item_is_live(items : ImmArray[ItemSummary], id : String) -> Bool {
   match find_item(items, id) {
     Some(item) => !item.trashed
@@ -330,8 +432,63 @@ fn find_item(items : ImmArray[ItemSummary], id : String) -> Option[ItemSummary] 
 enum ItemFilter {
   All
   Favorites
+  TypeApiKey
+  TypeLogin
+  TypeEnv
+  TypeTotp
   Trash
   Tag(String)
+}
+
+fn item_is_api_key(item : ItemSummary) -> Bool {
+  if item.auth_method is Some(m) {
+    if m.contains("api-key") || m.contains("token") || m.contains("pat") || m.contains("access-keys") {
+      return true
+    }
+  }
+  for field in item.fields {
+    if field.kind == "api_key" || field.kind == "token" || field.kind == "ssh_key" { return true }
+  }
+  false
+}
+
+fn item_is_totp(item : ItemSummary) -> Bool {
+  for field in item.fields {
+    if field.kind == "totp" { return true }
+  }
+  false
+}
+
+fn item_is_env(item : ItemSummary) -> Bool {
+  for tag in item.tags {
+    let lower = http::ascii_lower(tag)
+    if lower == "env" || tag == "环境变量" { return true }
+  }
+  for field in item.fields {
+    if field.kind == "env" || field.kind == "json" { return true }
+    let key_l = http::ascii_lower(field.key)
+    if key_l == "env" || key_l.ends_with("_env") || key_l.starts_with("env_") { return true }
+  }
+  let name_l = http::ascii_lower(item.name)
+  name_l.contains(".env") || name_l.contains("环境变量")
+}
+
+fn item_is_login(item : ItemSummary) -> Bool {
+  if item.auth_method is Some(m) {
+    if m.contains("cookie") || m.contains("manual") || m.contains("oauth") { return true }
+  }
+  for field in item.fields {
+    if field.kind == "password" || field.kind == "website_auth" { return true }
+  }
+  false
+}
+
+fn item_kind_label(item : ItemSummary) -> String {
+  if item_is_api_key(item) { "API 密钥" }
+  else if item_is_env(item) { "环境变量" }
+  else if item_is_login(item) { "账号登录" }
+  else if item_is_totp(item) { "动态口令" }
+  else { "自定义凭据" }
 }
 
 fn filter_items(items : ImmArray[ItemSummary], filter : ItemFilter, term : String) -> Array[ItemSummary] {
@@ -342,6 +499,10 @@ fn filter_items(items : ImmArray[ItemSummary], filter : ItemFilter, term : Strin
       .Trash => item.trashed
       .All => !item.trashed
       .Favorites => !item.trashed && item.favorite
+      .TypeApiKey => !item.trashed && item_is_api_key(item)
+      .TypeLogin => !item.trashed && item_is_login(item)
+      .TypeEnv => !item.trashed && item_is_env(item)
+      .TypeTotp => !item.trashed && item_is_totp(item)
       .Tag(tag) => !item.trashed && item.tags.contains(tag)
     }
     if !category_match { continue }
@@ -371,117 +532,168 @@ fn trash_count(items : ImmArray[ItemSummary]) -> Int {
   count
 }
 
+fn clean_inline_subtitle(value : String) -> String {
+  let trimmed = value.trim()
+  if trimmed == "" || trimmed.contains("•") || trimmed.contains("...") { "" } else { trimmed }
+}
+
+// Single-line list subtitle with zero pseudo-masks (`••••••••`).
 fn item_subtitle(item : ItemSummary) -> String {
-  if item.auth_method.is_some() {
-    for field in item.fields {
-      if field.key == "usage_summary" && field.value is Some(value) && value != "" { return value }
-    }
-    if item.auth_method == Some("openai-codex-oauth") {
-      let labels : Array[String] = []
-      for key in ["email", "plan_type"] {
-        for field in item.fields {
-          if field.key == key && field.value is Some(value) && value != "" { labels.push(value) }
+  if item.auth_method == Some("openai-codex-oauth") {
+    for key in ["email", "plan_type"] {
+      for field in item.fields {
+        if field.key == key && field.value is Some(value) {
+          let clean = clean_inline_subtitle(value)
+          if clean != "" { return clean }
         }
       }
-      if labels.length() > 0 { return labels[0] }
     }
-    if desktop_auth_method(item.auth_method) is Some(method) {
-      for field in item.fields {
-        if field.kind == "website_auth" { return vault_service::safe_website_preview(field.preview) }
-        if field.value is Some(value) && value != "" { return value }
+  }
+  for field in item.fields {
+    if field.kind == "email" || field.key == "username" || field.key == "user_name" {
+      if field.value is Some(value) {
+        let clean = clean_inline_subtitle(value)
+        if clean != "" { return clean }
       }
-      for field in item.fields { if field.preview != "" { return field.preview } }
-      return method.service
     }
   }
   let service = desktop_service_for_url(item.url)
   if service.name != "Custom" { return service.name }
-  for field in item.fields {
-    if field.value is Some(value) && value != "" { return value }
+  if item.auth_method.is_some() {
+    if desktop_auth_method(item.auth_method) is Some(method) {
+      if method.service != "Custom" && method.service != "Website" { return method.service }
+    }
   }
-  for field in item.fields { if field.preview != "" { return field.preview } }
-  "Custom"
-}
-
-#render_thread
-fn copy_vault_id(parent : view::View, vault_id : () -> String, size : Double) -> Unit {
-  let copied = signals::signal(false)
-  let _ = headless::button(parent, fn() { "Copy Vault ID" }, fn(_) {
-    ui::clipboard_set_then(signals::untracked(vault_id), fn(ok) { copied.set(ok) })
-  }, fn(button : view::View, state : headless::Button) -> Unit {
-    let _ = button.min_height(view::Live::By(fn() { Some(if touch_layout(button) { TOUCH_TARGET } else { 20.0 }) }))
-      .lies_along(view::Live::Is(.Middle))
-    control_feel(button, fn() { false })
-    <ui::Row in={button} gap={SPACE_1} align={.Middle} ref_view={fn(row : view::View) -> Unit {
-      <DesktopText in={row} size={size} mono color=>{ if state.hovered() { tone_ink() } else { tone_muted() } } text=>{
-        let id = vault_id()
-        if id.length() <= 8 { id } else { id.slice(0, 8) }
-      } />
-      <ui::Show in={row} when=>{ !copied.get() }>
-        <ui::Col ref_view={fn(icon : view::View) -> Unit {
-          desktop_icon(icon, "Copy", 12.0, fn() { tone_text_tertiary() })
-        }} />
-      </ui::Show>
-      <ui::Show in={row} when=>{ copied.get() }>
-        <DesktopText text="Copied" size={TYPE_CAPTION} weight={500} color=>{ tone_success() } />
-      </ui::Show>
-    }} />
-  })
+  for field in item.fields {
+    if field.kind == "website_auth" {
+      let safe = vault_service::safe_website_preview(field.preview)
+      if safe != "" && !safe.contains("•") { return safe }
+    }
+    if field.value is Some(value) {
+      let clean = clean_inline_subtitle(value)
+      if clean != "" { return clean }
+    }
+  }
+  item_kind_label(item)
 }
 
 fn item_count_label(count : Int) -> String {
-  count.to_string() + (if count == 1 { " item" } else { " items" })
+  count.to_string() + " 项"
 }
 
 fn collection_name(filter : ItemFilter) -> String {
   match filter {
-    .All => "All Items"
-    .Favorites => "Favorites"
-    .Trash => "Trash"
-    .Tag(name) => "Tag: " + name
+    .All => "全部条目"
+    .Favorites => "常用"
+    .TypeApiKey => "API 密钥"
+    .TypeLogin => "账号登录"
+    .TypeEnv => "环境变量"
+    .TypeTotp => "动态口令"
+    .Trash => "回收站"
+    .Tag(name) => name
   }
 }
 
 fn detail_relative_time(timestamp : Int64, runtime : VaultViewRuntime) -> String {
   let minutes = (runtime.now_seconds() - timestamp) / 60L
-  if minutes < 1L { return "just now" }
-  let (count, unit) = if minutes < 60L { (minutes, "minute") }
-    else if minutes < 1440L { (minutes / 60L, "hour") }
-    else { (minutes / 1440L, "day") }
-  count.to_string() + " " + unit + (if count == 1L { "" } else { "s" }) + " ago"
+  if minutes < 1L { return "刚刚" }
+  if minutes < 60L { return minutes.to_string() + " 分钟前" }
+  if minutes < 1440L { return (minutes / 60L).to_string() + " 小时前" }
+  (minutes / 1440L).to_string() + " 天前"
 }
 
 fn detail_grant_expiry(deadline : Option[Int64], runtime : VaultViewRuntime) -> String {
-  let time = match deadline { Some(time) => time; None => return "never re-ask" }
+  let time = match deadline { Some(time) => time; None => return "始终允许" }
   let remaining = time - runtime.now_seconds()
-  if remaining <= 0L { return "ask again now" }
+  if remaining <= 0L { return "已过期" }
   let minutes = remaining / SECONDS_PER_MINUTE
-  let duration = if minutes < 1L { "<1 min" }
-    else if minutes < 60L { minutes.to_string() + " min" }
-    else if minutes < 1440L { (minutes / 60L).to_string() + "h" }
-    else { (minutes / 1440L).to_string() + "d" }
-  "ask again in " + duration
+  let duration = if minutes < 1L { "1 分钟内" }
+    else if minutes < 60L { minutes.to_string() + " 分钟" }
+    else if minutes < 1440L { (minutes / 60L).to_string() + " 小时" }
+    else { (minutes / 1440L).to_string() + " 天" }
+  "剩余 " + duration
+}
+
+fn display_grant_scope(grant : GrantSummary) -> String {
+  if grant.fields != "" {
+    let translated : Array[String] = []
+    for part in grant.fields.split(",") {
+      let name = display_grant_field_name(part)
+      if name != "" { translated.push(name) }
+    }
+    if !translated.is_empty() { return translated.join("、") }
+  }
+  grant.scope_label
 }
 
 fn detail_grant_activity(timestamp : Int64, runtime : VaultViewRuntime) -> String {
+  if timestamp <= 0L { return "" }
   let minutes = (runtime.now_seconds() - timestamp) / SECONDS_PER_MINUTE
   let hours = minutes / 60L
   let days = hours / 24L
-  if minutes < 1L { "just now" }
-  else if hours < 1L { minutes.to_string() + " min ago" }
-  else if days < 1L { hours.to_string() + "h ago" }
-  else if days < 7L { days.to_string() + "d ago" }
-  else { runtime.month_day(timestamp) }
+  if minutes < 1L { "刚刚使用" }
+  else if hours < 1L { minutes.to_string() + " 分钟前使用" }
+  else if days < 1L { hours.to_string() + " 小时前使用" }
+  else if days < 7L { days.to_string() + " 天前使用" }
+  else { runtime.month_day(timestamp) + " 使用" }
+}
+
+fn display_grant_field_name(key : String) -> String {
+  match key.trim() {
+    "password" => "密码"
+    "username" => "用户名"
+    "api_key" => "API 密钥"
+    "totp" => "动态口令"
+    "token" => "令牌"
+    "note" | "notes" => "备注"
+    "url" => "网址"
+    "email" => "邮箱"
+    "ssh_key" => "SSH 密钥"
+    "file" => "文件"
+    other => other
+  }
 }
 
 fn detail_grant_metadata(method : Option[String], grant : GrantSummary) -> Array[String] {
+  let _ = method
   let labels : Array[String] = []
-  if method is Some(id) {
-    labels.push(match desktop_auth_method(method) { Some(entry) => entry.name; None => id })
-  }
+  labels.push(if grant.remote { "远程" } else { "本机" })
   if grant.requester != "" { labels.push(grant.requester) }
-  labels.push(grant.scope_label)
+  if grant.fields != "" {
+    let translated : Array[String] = []
+    for part in grant.fields.split(",") {
+      let name = display_grant_field_name(part)
+      if name != "" { translated.push(name) }
+    }
+    if !translated.is_empty() { labels.push(translated.join("、")) }
+    else { labels.push(grant.scope_label) }
+  } else { labels.push(grant.scope_label) }
   labels
+}
+
+fn detail_field_is_empty(field : DisplayField) -> Bool {
+  if field.kind == "website_auth" { return vault_service::safe_website_preview(field.preview).trim() == "" }
+  if field.kind == "file" { return field.value.is_none() && field.preview == "" }
+  match field.value {
+    Some(value) => value.trim() == ""
+    None => false
+  }
+}
+
+fn primary_copy_field_index(fields : Array[DisplayField]) -> Int {
+  for i in 0..<fields.length() {
+    let k = fields[i].kind
+    if k == "api_key" || k == "token" || k == "password" || k == "ssh_key" || k == "env" { return i }
+  }
+  for i in 0..<fields.length() {
+    let k = fields[i].kind
+    if k == "totp" { return i }
+  }
+  for i in 0..<fields.length() {
+    let k = fields[i].kind
+    if k != "file" && k != "website_auth" { return i }
+  }
+  -1
 }
 
 #render_thread
@@ -495,26 +707,26 @@ fn detail_field_value(
       Some(displayed) => (if field.kind == "date" { detail_date_display(displayed, runtime) } else { displayed }, false)
       None => {
         if field.kind == "file" {
-          (if field.preview == "" { "File attachment" } else { field.preview }, false)
+          (if field.preview == "" { "附件文件" } else { field.preview }, false)
         } else {
           match reveal.get() {
-            // (never a revealed value for an item in the Trash, whatever is left in `reveal`)
             Some((.Detail, id, key, value)) if !trashed && id == item_id && key == field.key => (value, false),
-            _ => ("••••••••••••••••", true),
+            _ => ("••••••••••••", true),
           }
         }
       }
     }
   }
   if field.kind == "website_auth" {
-    <MetaLine in={parent} text_by=>{ vault_service::safe_website_preview(field.preview) } size={TYPE_BODY} color_by={tone_ink} wrap />
+    let _ = desktop_ui::Label(parent, text=fn() { vault_service::safe_website_preview(field.preview) },
+      style=.Body, ink=.Primary, lines=.Wrap)
     return
   }
   if field.kind == "totp" {
     totp_detail_field_value(parent, field, item_id, runtime, reveal, trashed=trashed)
     return
   }
-  let monospace = field.value.is_none() || ["file", "password", "api_key", "token", "ssh_key", "json"].contains(field.kind)
+  let monospace = field.value.is_none() || ["file", "password", "api_key", "token", "ssh_key", "json", "env"].contains(field.kind)
   <ui::Col in={parent} grow={1.0} min_width={0.0} ref_view={fn(label : view::View) -> Unit {
     let _ = label.words_runs(view::Live::By(fn() {
       let (displayed, masked) = value()
@@ -522,7 +734,7 @@ fn detail_field_value(
     }))
       .words_look(view::Live::By(fn() {
         let (_, masked) = value()
-        view::WordsLook::of(TYPE_BODY, line= -1.45, tracking=if masked { .Points(2.0) } else { .Points(0.0) })
+        view::WordsLook::of(TYPE_BODY, line= -1.45, tracking=if masked { .Points(1.8) } else { .Points(0.0) })
       }))
       .ink(view::Live::By(fn() {
         let (_, masked) = value()
@@ -533,29 +745,25 @@ fn detail_field_value(
 
 #render_thread
 fn provider_details_panel(parent : view::View, info : ProviderDetails) -> Unit {
-  let _ = parent.gap(view::Live::Is(SPACE_3)).radius(view::Live::Is(RADIUS_CARD))
-    .padding(view::Live::Is((SPACE_4, SPACE_3, SPACE_4, SPACE_3))).ground(view::Live::By(tone_raised))
-  settings_subtle_border(parent)
+  let _ = parent.gap(view::Live::Is(SPACE_3))
+    .padding(view::Live::Is((0.0, SPACE_3, 0.0, SPACE_3)))
+  let _ = desktop_ui::Separator(parent, tone=.RuleHair)
   <ui::Col in={parent} gap={SPACE_1}>
     <DesktopText text={info.display_name} size={TYPE_BODY} weight={600} lines={1} />
     if info.subtitle != "" {
-      <MetaLine text_by=>{ info.subtitle } wrap />
+      <DesktopText text={info.subtitle} size={TYPE_CAPTION} color_by={tone_muted} wrap />
     }
     if info.expiration != "" {
-      <DesktopText text={"Expires " + info.expiration} size={TYPE_CAPTION} color=>{ tone_muted() } wrap />
+      <DesktopText text={"有效期至 " + info.expiration} size={TYPE_CAPTION} color=>{ tone_muted() } wrap />
     }
   </ui::Col>
   for group in info.groups {
     if group.1.length() == 0 { continue }
     <ui::Col in={parent} gap={SPACE_2}>
-      if group.0 != "" {
-        <SectionLabel text={group.0} />
-      }
+      if group.0 != "" { <SectionLabel text={group.0} /> }
       <ui::Row gap={SPACE_1} ref_view={fn(row : view::View) -> Unit {
         let _ = row.wraps(view::Live::Is(Some(SPACE_1))).min_width(view::Live::Is(Some(0.0)))
-        for tag in group.1 {
-          <StatusBadge in={row} text={tag} />
-        }
+        for tag in group.1 { <StatusBadge in={row} text={tag} /> }
       }} />
     </ui::Col>
   }
@@ -577,20 +785,23 @@ fn item_icon_color(item : ItemSummary, opacity : Int) -> Int64 {
   else { desktop_service_color(item_icon_service(item), opacity) }
 }
 
+// De-carded detail inspector: clean typography, hairline dividers, one solid Ink copy action, and live access list.
 #render_thread
 fn item_detail(
   parent : view::View, worker : ui::Worker[AppCommand, AppEvent], item : ItemSummary,
-  reveal : signals::Signal[Option[(FieldReadDestination, String, String, String)]], records : signals::Signal[ImmArray[AgentSummary]], activity : signals::Signal[(String, ImmArray[ActivityEvent])], inspection : signals::Signal[(String, Option[Result[ProviderDetails, String]])], edit : () -> Unit, clear : () -> Unit,
-  runtime : VaultViewRuntime, vault_id : () -> String, copy_requests~ : CopyRequestState = copy_request_state(),
+  reveal : signals::Signal[Option[(FieldReadDestination, String, String, String)]],
+  records : signals::Signal[ImmArray[AgentSummary]],
+  activity : signals::Signal[(String, ImmArray[ActivityEvent])],
+  inspection : signals::Signal[(String, Option[Result[ProviderDetails, String]])],
+  edit : () -> Unit, clear : () -> Unit,
+  runtime : VaultViewRuntime, vault_id : () -> String,
+  open_agents~ : () -> Unit = fn() {},
+  copy_requests~ : CopyRequestState = copy_request_state(),
   on_copy~ : (String) -> Unit = fn(text) { ui::clipboard_set_then(text, fn(_) {}) },
 ) -> Unit {
   let service = item_icon_service(item)
   let codex_icon = codex_item_icon(item)
-  let (method_service, method_name) = match desktop_auth_method(item.auth_method) {
-    Some(method) => (method.service, method.name)
-    None => if item.url == "" { ("Custom", "Custom Secret") } else { (service.name, "Account Login") }
-  }
-  // (an item in the Trash is never sent to its provider: the vault no longer reads its credentials)
+  let kind_subtitle = if service.name != "Custom" { service.name } else { item_kind_label(item) }
   let inspect = !item.trashed && runtime.privileged_http && match desktop_auth_method(item.auth_method) {
     Some(method) => provider_probe_endpoint(method.id).is_some()
     None => false
@@ -599,22 +810,29 @@ fn item_detail(
   let confirming = signals::signal(false)
   let modify = fn(change : ItemChange) -> Unit { let _ = worker.send(.ModifyItem(item.id, change)) }
   let compact = fn() -> Bool { touch_layout(parent) }
-  let inset = fn() -> Double { if compact() { SPACE_4 } else { SPACE_6 } }
+  let inset = fn() -> Double { if compact() { SPACE_4 } else { desktop_tokens::sp_24 } }
+  let visible_fields : Array[DisplayField] = []
+  for field in item.fields {
+    if item.auth_method == Some("openai-codex-oauth") && codex_usage_field(field.key) { continue }
+    if detail_field_is_empty(field) { continue }
+    visible_fields.push(field)
+  }
+  let primary_idx = primary_copy_field_index(visible_fields)
   <ui::Col in={parent} fill bg_by={tone_surface}>
-    // Toolbar: a native navigation bar in the compact layout (back on the left, actions on the right).
+    // Compact top toolbar (back button on narrow; star, Edit, and `···` overflow menu on live items).
     <ui::Row gap={SPACE_2} align={.Middle} ref_view={fn(toolbar : view::View) -> Unit {
       let _ = toolbar.padding(view::Live::By(fn() {
-        if compact() { (SPACE_1, 0.0, SPACE_2, 0.0) } else { (SPACE_4, SPACE_3, SPACE_4, 0.0) }
+        if compact() { (SPACE_1, 0.0, SPACE_2, 0.0) } else { (desktop_tokens::sp_24, SPACE_3, desktop_tokens::sp_20, 0.0) }
       })).min_height(view::Live::By(fn() { Some(if compact() { TOUCH_TARGET } else { CONTROL_HEIGHT }) }))
       <ui::Show in={toolbar} when={compact} children={fn(back : view::View) -> Unit {
-        nav_back_button(back, "Back to list", "Back", clear)
+        nav_back_button(back, "返回列表", "返回", clear)
       }} />
       <ui::Spacer in={toolbar} />
       if item.trashed {
         <ui::Row in={toolbar} gap={SPACE_2} align={.Middle} ref_view={fn(actions : view::View) -> Unit {
-          detail_toolbar_action(actions, "Restore", fn() { modify(.Trash(false)); clear() })
+          detail_toolbar_action(actions, "恢复", fn() { modify(.Trash(false)); clear() })
           <ui::Show in={actions} when=>{ !confirming.get() } children={fn(delete : view::View) -> Unit {
-            detail_toolbar_action(delete, "Delete Forever", fn() {
+            detail_toolbar_action(delete, "彻底删除", fn() {
               match runtime.confirm_delete {
                 Some(confirm) => if confirm() { modify(.Delete); clear() }
                 None => confirming.set(true)
@@ -623,58 +841,84 @@ fn item_detail(
           }} />
         }} />
       } else {
-        detail_toolbar_action(toolbar, "Edit", edit, icon="Pencil")
+        <ui::Row in={toolbar} gap={SPACE_1} align={.Middle} ref_view={fn(actions : view::View) -> Unit {
+          icon_action(actions, if item.favorite { "取消常用" } else { "设为常用" }, "Star", 16.0,
+            fn() { modify(.Favorite(!item.favorite)) }, filled=item.favorite)
+          detail_toolbar_action(actions, "编辑", edit, icon="Pencil")
+          let _ = desktop_ui::DropdownMenu(
+            actions,
+            label=fn() { "更多操作" },
+            along=.End,
+            entries=fn() {
+              let menu : Array[desktop_ui::MenuEntry] = [
+                desktop_ui::MenuEntry::item("复制条目名称", icon=invar_icons::copy(), on_press=fn() { on_copy(item.name) }),
+                desktop_ui::MenuEntry::item("管理授权", icon=invar_icons::shield_check(), on_press=open_agents),
+              ]
+              for f in visible_fields {
+                if totp_is_valid_revealed(f, item.id, reveal, item.trashed) is Some(raw) {
+                  let secret_raw = raw
+                  menu.push(desktop_ui::MenuEntry::item("复制动态口令密钥", icon=invar_icons::key(), on_press=fn() { on_copy(secret_raw) }))
+                  break
+                }
+              }
+              menu.push(desktop_ui::MenuEntry::rule())
+              menu.push(desktop_ui::MenuEntry::item("移至回收站", icon=invar_icons::trash(), destructive=true, on_press=fn() {
+                modify(.Trash(true))
+                clear()
+              }))
+              menu
+            },
+            trigger=fn(trigger : view::View) -> Unit {
+              let _ = trigger.fixed(28.0, 28.0).center()
+              let _ = desktop_ui::Glyph(trigger, name=invar_icons::more(), size=desktop_tokens::g_16, ink=.Secondary)
+            },
+          )
+        }} />
       }
     }} />
     <ui::Scroll children={fn(content : view::View) -> Unit {
       <ui::Col in={content} gap={SPACE_6} ref_view={fn(body : view::View) -> Unit {
-        let _ = body.padding(view::Live::By(fn() { (inset(), SPACE_4, inset(), SPACE_6) }))
+        let _ = body.padding(view::Live::By(fn() { (inset(), SPACE_3, inset(), SPACE_8) }))
           .width(view::Live::By(fn() {
             let width = parent.window_w()
             Some(if compact() { width } else { width - desktop_sidebar_width(width) - desktop_list_width(width) })
           }))
       }}>
+        // Item identity header (official brand mark + title + quiet subtitle).
         <ui::Row gap={SPACE_3} align={.Start} ref_view={fn(header : view::View) -> Unit {
-          <ui::Col in={header} center radius={RADIUS_CONTROL} bg_by=>{ item_icon_color(item, 26) } ref_view={fn(frame : view::View) -> Unit {
+          <ui::Col in={header} center radius={RADIUS_CONTROL} bg_by=>{ item_icon_color(item, 24) } ref_view={fn(frame : view::View) -> Unit {
             let _ = frame.width(view::Live::Is(Some(44.0))).height(view::Live::Is(Some(44.0))).shrink(view::Live::Is(0.0))
-            desktop_icon(frame, if codex_icon { "SquareTerminal" } else { service.icon }, if codex_icon { 44.0 } else { 24.0 },
+            desktop_icon(frame, if codex_icon { "OpenAI" } else { service.icon }, if codex_icon { 26.0 } else { 22.0 },
               fn() { item_icon_color(item, 255) })
           }} />
           <ui::Col in={header} grow={1.0} min_width={0.0} gap={SPACE_1}>
-            <DesktopText text={item.name} size={TYPE_TITLE} weight={600} line_height={1.3} wrap />
+            <DesktopText text={item.name} size={TYPE_DISPLAY} weight={600} line_height={1.25} wrap />
             <ui::Row gap={SPACE_2} align={.Middle} ref_view={fn(meta : view::View) -> Unit {
               let _ = meta.wraps(view::Live::Is(Some(SPACE_1)))
-              <DesktopText in={meta} text={method_service} size={TYPE_BODY} color=>{ tone_muted() } />
-              if method_name != method_service {
-                <StatusBadge in={meta} text={method_name} />
-              }
+              <DesktopText in={meta} text={kind_subtitle} size={TYPE_BODY} color=>{ tone_muted() } />
               if item.trashed {
-                <StatusBadge in={meta} text="In Trash" wash_by={tone_danger_wash} ink_by={tone_danger} />
+                <StatusBadge in={meta} text="回收站中" wash_by={tone_danger_wash} ink_by={tone_danger} />
               }
             }} />
           </ui::Col>
-          if !item.trashed {
-            icon_action(header, if item.favorite { "Unfavorite" } else { "Favorite" }, "Star", 18.0,
-              fn() { modify(.Favorite(!item.favorite)) }, filled=item.favorite)
-          }
         }} />
         if item.auth_method == Some("openai-codex-oauth") {
           <ui::Col ref_view={fn(usage : view::View) -> Unit { codex_detail_usage(usage, item, runtime) }} />
         }
-        <ui::Col radius={RADIUS_CARD} bg_by={tone_raised} ref_view={fn(list : view::View) -> Unit {
-          settings_subtle_border(list)
-          let mut index = 0
-          for field in item.fields {
-            if item.auth_method == Some("openai-codex-oauth") && codex_usage_field(field.key) { continue }
-            if index > 0 {
-              <ui::Col in={list} height={1.0} bg_by={tone_hairline_subtle} ref_view={fn(rule : view::View) -> Unit {
-                let _ = rule.margin(view::Live::Is((SPACE_4, 0.0, 0.0, 0.0)))
-              }} />
+        // De-carded field table separated solely by hairlines (empty fields hidden).
+        if !visible_fields.is_empty() {
+          <ui::Col ref_view={fn(list : view::View) -> Unit {
+            let _ = desktop_ui::Separator(list, tone=.RuleHair)
+            for index in 0..<visible_fields.length() {
+              if index > 0 {
+                let _ = desktop_ui::Separator(list, tone=.RuleHair)
+              }
+              detail_field_row(list, worker, item, visible_fields[index], reveal, runtime, compact, vault_id,
+                is_primary=(index == primary_idx), copy_requests=copy_requests, on_copy=on_copy)
             }
-            index = index + 1
-            detail_field_row(list, worker, item, field, reveal, runtime, compact, vault_id, copy_requests=copy_requests, on_copy=on_copy)
-          }
-        }} />
+            let _ = desktop_ui::Separator(list, tone=.RuleHair)
+          }} />
+        }
         if inspect {
           <ui::Col ref_view={fn(panel : view::View) -> Unit {
             panel.switch_by(fn() { inspection.get() }, fn(content : view::View, state : (String, Option[Result[ProviderDetails, String]])) -> Unit {
@@ -684,7 +928,7 @@ fn item_detail(
                   <DesktopText in={content} text={error} size={TYPE_BODY} color=>{ tone_muted() } wrap />
                 }
                 _ => {
-                  <DesktopText in={content} text="Checking key..." size={TYPE_BODY} color=>{ tone_muted() } />
+                  <DesktopText in={content} text="正在校验密钥状态…" size={TYPE_BODY} color=>{ tone_muted() } />
                 }
               }
             })
@@ -692,16 +936,16 @@ fn item_detail(
         }
         <ui::Show when=>{ !item.tags.is_empty() }>
           <ui::Col gap={SPACE_2}>
-            <SectionLabel text="Tags" />
+            <SectionLabel text="标签" />
             <ui::Row gap={SPACE_1} ref_view={fn(row : view::View) -> Unit {
               let _ = row.wraps(view::Live::Is(Some(SPACE_1)))
               for tag in item.tags { <StatusBadge in={row} text={tag} /> }
             }} />
           </ui::Col>
         </ui::Show>
-        <ui::Col gap={SPACE_2} ref_view={fn(section : view::View) -> Unit {
-          <SectionLabel in={section} text="Authorization records" />
-          section.pick(fn() { records.get() }, fn(list : view::View, agents : ImmArray[AgentSummary]) -> Unit {
+        // 「谁有权访问」and「最近使用记录」: single reactive block each, completely empty (zero gap) when no matches.
+        <ui::Col ref_view={fn(tail : view::View) -> Unit {
+          tail.pick(fn() { records.get() }, fn(list : view::View, agents : ImmArray[AgentSummary]) -> Unit {
             let matches : Array[GrantSummary] = []
             for agent in agents {
               for grant in agent.grants {
@@ -709,109 +953,103 @@ fn item_detail(
               }
             }
             collections::arr_sort_by(matches, fn(a, b) { b.last_used_at.compare(a.last_used_at) })
-            if matches.is_empty() {
-              <DesktopText in={list} text="No saved authorizations for this item yet." size={TYPE_BODY} color=>{ tone_text_tertiary() } />
-              return
-            }
-            let _ = list.ground(view::Live::By(tone_raised)).radius(view::Live::Is(RADIUS_CARD))
-            settings_subtle_border(list)
+            if matches.is_empty() { return }
+            let _ = list.gap(view::Live::Is(SPACE_2))
+              .padding(view::Live::Is((0.0, 0.0, 0.0, SPACE_6)))
+            <ui::Row in={list} align={.Middle} gap={SPACE_2}>
+              <SectionLabel text="谁有权访问" />
+              <ui::Spacer />
+            </ui::Row>
+            let _ = desktop_ui::Separator(list, tone=.RuleHair)
             for index in 0..<matches.length() {
               let grant = matches[index]
-              if index > 0 {
-                <ui::Col in={list} height={1.0} bg_by={tone_hairline_subtle} ref_view={fn(rule : view::View) -> Unit {
-                  let _ = rule.margin(view::Live::Is((SPACE_4, 0.0, 0.0, 0.0)))
-                }} />
-              }
-              <ui::Row in={list} gap={SPACE_3} align={.Start} ref_view={fn(row : view::View) -> Unit {
-                let _ = row.row(view::Live::By(fn() { !compact() }))
-                  .padding(view::Live::Is((SPACE_4, SPACE_3, SPACE_4, SPACE_3)))
-              }}>
-                <ui::Col grow={1.0} min_width={0.0} gap={SPACE_1}>
+              let grant_id = grant.id
+              if index > 0 { let _ = desktop_ui::Separator(list, tone=.RuleHair) }
+              <ui::Row in={list} gap={SPACE_3} align={.Middle} ref_view={fn(row : view::View) -> Unit {
+                let _ = row.padding(view::Live::Is((0.0, SPACE_3, 0.0, SPACE_3)))
+                  .min_height(view::Live::By(fn() { if compact() { Some(TOUCH_TARGET) } else { None } }))
+                <ui::Col in={row} grow={1.0} min_width={0.0} gap={2.0}>
                   <ui::Row gap={SPACE_2} align={.Middle}>
-                    <DesktopText text={grant.name} size={TYPE_BODY} weight={500} />
-                    <StatusBadge text={if grant.remote { "Remote" } else { "Local" }}
-                      wash_by=>{ if grant.remote { tone_neutral_wash() } else { tone_success_wash() } }
-                      ink_by=>{ if grant.remote { tone_muted() } else { tone_success() } } />
-                  </ui::Row>
-                  <ui::Row gap={SPACE_3} ref_view={fn(meta : view::View) -> Unit {
-                    let _ = meta.wraps(view::Live::Is(Some(SPACE_1)))
-                    for label in detail_grant_metadata(item.auth_method, grant) {
-                      <DesktopText in={meta} text={label} size={TYPE_CAPTION} color=>{ tone_muted() } />
+                    <DesktopText text={grant.name} size={TYPE_BODY} weight={500} lines={1} />
+                    if grant.remote {
+                      <StatusBadge text="远程" wash_by={tone_warning_wash} ink_by={tone_warning} />
                     }
+                  </ui::Row>
+                  <ui::Row gap={SPACE_2} ref_view={fn(meta : view::View) -> Unit {
+                    let _ = meta.wraps(view::Live::Is(Some(SPACE_1)))
+                    <DesktopText in={meta} text={display_grant_scope(grant)} size={TYPE_CAPTION} color=>{ tone_muted() } />
+                    <DesktopText in={meta} text={detail_grant_expiry(grant.expires_at, runtime)} size={TYPE_CAPTION} tabular color=>{ tone_text_tertiary() } />
                   }} />
                 </ui::Col>
-                <ui::Col gap={SPACE_1} ref_view={fn(side : view::View) -> Unit {
-                  let _ = side.lines_up(view::Live::By(fn() { Some(if compact() { .Start } else { .End }) }))
-                }}>
-                  <DesktopText text=>{ detail_grant_expiry(grant.expires_at, runtime) } size={TYPE_CAPTION} weight={500} tabular />
-                  <DesktopText text={"used " + detail_grant_activity(grant.last_used_at, runtime)} size={TYPE_CAPTION} tabular color=>{ tone_text_tertiary() } />
-                </ui::Col>
-              </ui::Row>
+                if !item.trashed {
+                  let _ = desktop_ui::Button(row, label=fn() { "撤销" },
+                    style=desktop_tokens::ButtonStyle::new(.Danger, .Plain), size=.S,
+                    on_press=fn() { let _ = worker.send(.RevokeGrant(grant_id)) })
+                }
+              }} />
             }
+            let _ = desktop_ui::Separator(list, tone=.RuleHair)
           })
-        }} />
-        <ui::Col ref_view={fn(timeline : view::View) -> Unit {
-          timeline.pick(fn() {
+          tail.pick(fn() {
             let (id, rows) = activity.get()
             if id == item.id { rows } else { [] }
           }, fn(list : view::View, rows : ImmArray[ActivityEvent]) -> Unit {
-            if rows.is_empty() { return }
+            let access_rows : Array[ActivityEvent] = []
+            for row in rows {
+              if row.action != "Created" && row.action != "Updated" {
+                access_rows.push(row)
+              }
+            }
+            if access_rows.is_empty() { return }
             let _ = list.gap(view::Live::Is(SPACE_2))
-            <SectionLabel in={list} text="Activity" />
+            <SectionLabel in={list} text="最近使用记录" />
             <ui::Col in={list} ref_view={fn(events : view::View) -> Unit {
-              for index in 0..<rows.length() {
-                let row = rows[index]
-                <ui::Col in={events} min_height={36.0} gap={SPACE_1} ref_view={fn(event : view::View) -> Unit {
-                  let _ = event.padding(view::Live::Is((SPACE_5, 0.0, 0.0, SPACE_2)))
-                  <ui::Col in={event} width={8.0} height={8.0} radius={RADIUS_SMALL} bg_by={tone_text_tertiary}
+              for index in 0..<access_rows.length() {
+                let row = access_rows[index]
+                <ui::Col in={events} min_height={28.0} ref_view={fn(event : view::View) -> Unit {
+                  let _ = event.padding(view::Live::Is((SPACE_4, 0.0, 0.0, SPACE_2)))
+                  <ui::Col in={event} width={6.0} height={6.0} radius={3.0} bg_by={tone_text_tertiary}
                     ref_view={fn(dot : view::View) -> Unit {
-                      let _ = dot.over_at(view::Live::Is((Some(3.0), Some(5.0), None, None)))
+                      let _ = dot.over_at(view::Live::Is((Some(2.0), Some(7.0), None, None)))
                     }} />
-                  if index + 1 < rows.length() {
+                  if index + 1 < access_rows.length() {
                     <ui::Col in={event} width={1.0} bg_by={tone_hairline}
                       ref_view={fn(rule : view::View) -> Unit {
-                        let _ = rule.over_at(view::Live::Is((Some(6.5), Some(17.0), None, Some(0.0))))
+                        let _ = rule.over_at(view::Live::Is((Some(4.5), Some(15.0), None, Some(0.0))))
                       }} />
                   }
-                  <ui::Row in={event} gap={SPACE_2} align={.Start}>
-                    <DesktopText text={row.action} size={TYPE_BODY} wrap />
-                    <ui::Col ref_view={fn(time : view::View) -> Unit {
-                      // (first-line baseline of the 12 pt time beside 13 pt text)
-                      let _ = time.padding(view::Live::Is((0.0, 1.0, 0.0, 0.0)))
-                      <DesktopText in={time} text={detail_relative_time(row.time, runtime)} size={TYPE_CAPTION} tabular color=>{ tone_text_tertiary() } />
-                    }} />
+                  <ui::Row in={event} gap={SPACE_2} align={.Middle}>
+                    <ui::Col grow={1.0} min_width={0.0}>
+                      <DesktopText text={display_activity_line(row)} size={TYPE_BODY} wrap />
+                    </ui::Col>
+                    <DesktopText text={detail_relative_time(row.time, runtime)} size={TYPE_CAPTION} tabular color=>{ tone_text_tertiary() } />
                   </ui::Row>
-                  if row.fields != "" {
-                    <DesktopText in={event} text={row.fields} size={TYPE_CAPTION} color=>{ tone_text_tertiary() } wrap />
-                  }
                 }} />
               }
             }} />
           })
         }} />
-        <ui::Show when=>{ item.updated_at > 0L }>
-          <DesktopText text={"Last edited " + detail_relative_time(item.updated_at, runtime)} size={TYPE_CAPTION} tabular color=>{ tone_text_tertiary() } />
-        </ui::Show>
       </ui::Col>
     }} />
     <ModalShow when=>{ confirming.get() } children={fn(layer : view::View) -> Unit {
-      desktop_modal(layer, "delete confirmation", fn() { confirming.set(false) }, fn() { false }, fn(overlay : view::View) -> Unit {
+      desktop_modal(layer, "确认彻底删除", fn() { confirming.set(false) }, fn() { false }, fn(overlay : view::View) -> Unit {
         <ui::Col in={overlay} gap={SPACE_3} pad={SPACE_5} radius={RADIUS_PANEL} bg_by={tone_elevated}
           ref_view={fn(card : view::View) -> Unit {
             let _ = card.width(view::Live::By(fn() {
               Some(min_d(380.0, if touch_layout(parent) { parent.window_w() - 2.0 * SPACE_5 }
                 else { parent.window_w() - desktop_sidebar_width(parent.window_w()) - desktop_list_width(parent.window_w()) - 2.0 * SPACE_5 }))
             }))
-              .says(view::Live::Is(Some(view::said(.Dialog, label="Delete Forever")))).on_press(fn() {})
+              .says(view::Live::Is(Some(view::said(.Dialog, label="彻底删除"))))
+              .on_press(fn() {})
             floating_panel(card)
           }}>
-          <DesktopText text="Delete Forever" size={TYPE_HEADLINE} weight={600} />
-          <DesktopText text="This will permanently delete this secret. This action cannot be undone." size={TYPE_CALLOUT} line_height={1.45} color=>{ tone_muted() } wrap />
+          <DesktopText text="彻底删除" size={TYPE_HEADLINE} weight={600} />
+          <DesktopText text="删除后无法恢复该条目及其加密凭据。" size={TYPE_CALLOUT} line_height={1.45} color=>{ tone_muted() } wrap />
           <ui::Row gap={SPACE_2} ref_view={fn(footer : view::View) -> Unit {
             let _ = footer.margin(view::Live::Is((0.0, SPACE_2, 0.0, 0.0)))
             <ui::Spacer in={footer} />
-            <DesktopButton in={footer} label="Cancel" on_press=>{ confirming.set(false) } />
-            <DesktopButton in={footer} label="Delete Forever" primary danger on_press=>{ modify(.Delete); clear() } />
+            <DesktopButton in={footer} label="取消" on_press=>{ confirming.set(false) } />
+            <DesktopButton in={footer} label="彻底删除" primary danger on_press=>{ modify(.Delete); clear() } />
           }} />
         </ui::Col>
       })
@@ -819,45 +1057,67 @@ fn item_detail(
   </ui::Col>
 }
 
-// A back button of a navigation bar: a chevron and a short title, at least TOUCH_TARGET tall.
 #render_thread
 fn nav_back_button(parent : view::View, label : String, title : String, press : () -> Unit) -> Unit {
-  let _ = headless::button(parent, fn() { label }, fn(_) { press() },
-    fn(button : view::View, state : headless::Button) -> Unit {
-      control_skin(button, state, .Quiet, fn() { false }, inset=SPACE_2)
-      <ui::Row in={button} gap={SPACE_1} align={.Middle} ref_view={fn(row : view::View) -> Unit {
-        desktop_icon(row, "ChevronLeft", 20.0, tone_ink)
-        <DesktopText in={row} text={title} size={TYPE_CALLOUT} weight={500} color_by={tone_ink} />
-      }} />
-    })
+  let _ = desktop_ui::Button(
+    parent, label=fn() { title }, said_by=fn() { label },
+    icon=invar_icons::chevron_left(), kind=.Ghost, size=.S, on_press=press,
+  )
 }
 
-// One field of the item detail: its label, its value and its actions. The actions show under the pointer, with the
-// keyboard's focus in the row, and always on touch; hidden, they take no presses. A trashed item's fields have none:
-// the vault refuses to read or export an item in the Trash.
+// One field row in the de-carded inspector. Primary credential row gets the sole solid Ink「复制」button;
+// secondary row actions remain hover/focus/touch-shown and take zero presses while hidden.
 #render_thread
 fn detail_field_row(
   parent : view::View, worker : ui::Worker[AppCommand, AppEvent], item : ItemSummary, field : DisplayField,
   reveal : signals::Signal[Option[(FieldReadDestination, String, String, String)]], runtime : VaultViewRuntime,
-  compact : () -> Bool, vault_id : () -> String, copy_requests~ : CopyRequestState = copy_request_state(),
+  compact : () -> Bool, vault_id : () -> String,
+  is_primary~ : Bool = false,
+  copy_requests~ : CopyRequestState = copy_request_state(),
   on_copy~ : (String) -> Unit = fn(text) { ui::clipboard_set_then(text, fn(_) {}) },
 ) -> Unit {
   let target = field.value.unwrap_or("")
   let link = field.kind == "url" && (target.starts_with("https://") || target.starts_with("http://"))
   let actions = !item.trashed
+  let do_copy = fn() -> Unit {
+    match field.value {
+      Some(value) => {
+        if field.kind == "totp" {
+          if totp_clipboard_value(value, runtime.now_seconds()) is Some(code) { on_copy(code) }
+        } else {
+          on_copy(value)
+        }
+      }
+      None => match reveal.untracked() {
+        Some((.Detail, id, key, value)) if !item.trashed && id == item.id && key == field.key => {
+          if field.kind == "totp" {
+            if totp_clipboard_value(value, runtime.now_seconds()) is Some(code) { on_copy(code) }
+          } else {
+            on_copy(value)
+          }
+        }
+        _ => {
+          let request_id = register_copy_request(
+            copy_requests, signals::untracked(vault_id), item.id, field.key, field.kind == "totp",
+          )
+          let _ = worker.send(.ReadItemField(item.id, field.key, .Clipboard(request_id)))
+        }
+      }
+    }
+  }
   <ui::Col in={parent} gap={SPACE_1} ref_view={fn(row : view::View) -> Unit {
-    let _ = row.padding(view::Live::Is((SPACE_4, SPACE_3, SPACE_3, SPACE_3)))
+    let _ = row.padding(view::Live::Is((0.0, SPACE_3, 0.0, SPACE_3)))
     <DesktopText in={row} text={field.label} size={TYPE_CAPTION} weight={500} color_by={tone_muted} />
     <ui::Row in={row} gap={SPACE_2} align={.Start} ref_view={fn(line : view::View) -> Unit {
-      // The value's first line centred on the actions beside it.
-      let control = fn() { if compact() { TOUCH_TARGET } else { CONTROL_HEIGHT_SMALL } }
       <ui::Col in={line} grow={1.0} min_width={0.0} ref_view={fn(value : view::View) -> Unit {
         if actions {
-          let _ = value.padding(view::Live::By(fn() { (0.0, (control() - TYPE_BODY * 1.45) / 2.0, 0.0, 0.0) }))
+          let _ = value.padding(view::Live::By(fn() { (0.0, 4.0, 0.0, 0.0) }))
         }
         if link {
           let _ = headless::button(value, fn() { target }, fn(_) { let _ = ui::open_url(target) },
             fn(anchor : view::View, state : headless::Button) -> Unit {
+              let _ = anchor.min_height(view::Live::By(fn() { Some(if compact() { TOUCH_TARGET } else { 24.0 }) }))
+                .lies_along(view::Live::Is(.Middle))
               <DesktopText in={anchor} text={target} size={TYPE_BODY} line_height={1.45} wrap
                 color=>{ if state.hovered() { tone_muted() } else { tone_ink() } } />
             })
@@ -866,14 +1126,16 @@ fn detail_field_row(
         }
       }} />
       if actions {
-        <ui::Row in={line} gap={SPACE_1} ref_view={fn(controls : view::View) -> Unit {
+        <ui::Row in={line} gap={SPACE_1} align={.Middle} ref_view={fn(controls : view::View) -> Unit {
+          let always_show = is_primary || field.kind == "file" || field.kind == "totp"
           let shown = fn() {
-            compact() || ui::pointing() is ui::Pointing::Finger || row.pointer_within() || controls.focus_within()
+            always_show || compact() || ui::pointing() is ui::Pointing::Finger || row.pointer_within() || controls.focus_within()
           }
-          let _ = controls.alpha(view::Live::By(fn() { if shown() { 1.0 } else { 0.0 } }))
+          let _ = controls.min_height(view::Live::Is(Some(CONTROL_HEIGHT_SMALL)))
+            .alpha(view::Live::By(fn() { if shown() { 1.0 } else { 0.0 } }))
             .presses(view::Live::By(shown))
           if field.kind == "file" {
-            <DesktopButton in={controls} label="Save File" on_press=>{
+            <DesktopButton in={controls} label="保存文件" on_press=>{
               if runtime.confirm_delete.is_some() {
                 let _ = worker.send(.ExportAttachment(item.id, field.key, ""))
               } else {
@@ -885,49 +1147,40 @@ fn detail_field_row(
               }
             } />
           } else {
-            if field.value.is_none() && field.kind != "website_auth" {
-              icon_action(controls, "Reveal or hide " + field.label, "Eye", 14.0, fn() {
+            if field.value.is_none() && field.kind != "website_auth" && field.kind != "totp" {
+              icon_action(controls, "显示或隐藏 " + field.label, "Eye", 14.0, fn() {
                 match reveal.untracked() {
                   Some((.Detail, id, key, _)) if id == item.id && key == field.key => reveal.set(None),
                   _ => { let _ = worker.send(.ReadItemField(item.id, field.key, .Detail)) }
                 }
               }, field_control=true)
             }
-            <ui::Show in={controls} when=>{ field.kind != "totp" || totp_revealed_raw(field, item.id, reveal, item.trashed).is_none() }
-              children={fn(copy_slot : view::View) -> Unit {
-                icon_action(copy_slot, "Copy " + field.label, "Copy", 14.0, fn() {
-                  match field.value {
-                    Some(value) => {
-                      if field.kind == "totp" {
-                        if totp_clipboard_value(value, runtime.now_seconds()) is Some(code) {
-                          on_copy(code)
-                        }
-                      } else {
-                        on_copy(value)
-                      }
-                    }
-                    None => {
-                      match reveal.untracked() {
-                        Some((.Detail, id, key, value)) if !item.trashed && id == item.id && key == field.key => {
-                          if field.kind == "totp" {
-                            if totp_clipboard_value(value, runtime.now_seconds()) is Some(code) {
-                              on_copy(code)
-                            }
-                          } else {
-                            on_copy(value)
-                          }
-                        }
-                        _ => {
-                          let request_id = register_copy_request(
-                            copy_requests, signals::untracked(vault_id), item.id, field.key, field.kind == "totp",
-                          )
-                          let _ = worker.send(.ReadItemField(item.id, field.key, .Clipboard(request_id)))
-                        }
-                      }
-                    }
-                  }
-                }, field_control=true)
-              }} />
+            <ui::Show in={controls} when=>{
+              field.kind != "totp" ||
+              totp_revealed_raw(field, item.id, reveal, item.trashed).is_none() ||
+              totp_is_valid_revealed(field, item.id, reveal, item.trashed).is_some()
+            } children={fn(copy_slot : view::View) -> Unit {
+              if field.kind == "totp" {
+                if is_primary {
+                  let _ = desktop_ui::Button(
+                    copy_slot, label=fn() { "复制" }, said_by=fn() { "复制验证码" },
+                    icon=invar_icons::copy(), kind=.Ink, size=.S, on_press=do_copy,
+                  )
+                } else {
+                  let _ = desktop_ui::Button(
+                    copy_slot, label=fn() { "复制" }, said_by=fn() { "复制验证码" },
+                    icon=invar_icons::copy(), style=outline_button_style(), size=.S, on_press=do_copy,
+                  )
+                }
+              } else if is_primary {
+                let _ = desktop_ui::Button(
+                  copy_slot, label=fn() { "复制" }, said_by=fn() { "复制 " + field.label },
+                  icon=invar_icons::copy(), kind=.Ink, size=.S, on_press=do_copy,
+                )
+              } else {
+                icon_action(copy_slot, "复制 " + field.label, "Copy", 14.0, do_copy, field_control=true)
+              }
+            }} />
           }
         }} />
       }
@@ -936,145 +1189,218 @@ fn detail_field_row(
   }} />
 }
 
-fn sync_badge(status : String) -> String {
-  match status {
-    "SYNCED" => "Synced"
-    "SYNCING" => "Syncing"
-    "OFFLINE" => "Offline"
-    _ => "Local only"
-  }
-}
-
+// Left sidebar (~210pt, Zinc + Whisper, IconStyle::Invar).
+// Zero Vault ID, zero Setup Agent header button, zero Sync Status footer card.
 #render_thread
 fn app_sidebar(
-  parent : view::View, worker : ui::Worker[AppCommand, AppEvent], items : signals::Signal[ImmArray[ItemSummary]],
-  vault_name : () -> String, vault_id : () -> String, filter : signals::Signal[ItemFilter], view_name : String, compact : () -> Bool,
-  select_filter : (ItemFilter) -> Unit, manage : () -> Unit, settings : () -> Unit, agents : () -> Unit,
-  setup : () -> Unit, sync_status : () -> (String, String), browser : Bool,
+  parent : view::View, worker : ui::Worker[AppCommand, AppEvent],
+  items : signals::Signal[ImmArray[ItemSummary]],
+  vaults : signals::Signal[ImmArray[(String, String, Bool)]],
+  active_vault : () -> String,
+  pending_count : () -> Int,
+  filter : signals::Signal[ItemFilter],
+  view_name : String,
+  compact : () -> Bool,
+  select_filter : (ItemFilter) -> Unit,
+  manage : () -> Unit,
+  settings : () -> Unit,
+  agents : () -> Unit,
 ) -> Unit {
-  let _ = (manage, browser)
-  <ui::Col in={parent} shrink={0.0} gap={SPACE_4} bg_by=>{ if compact() { tone_elevated() } else { tone_sidebar() } }
+  <ui::Col in={parent} shrink={0.0} gap={SPACE_4}
     ref_view={fn(sidebar : view::View) -> Unit {
+      let sidebar_fill = fn() { if compact() { tone_elevated() } else { tone_sidebar() } }
+      let _ = desktop_ui::surface(sidebar, .Sidebar, fill_by=sidebar_fill)
+      desktop_ui::provide_fill_under(sidebar, sidebar_fill)
       let _ = sidebar.width(view::Live::By(fn() { if compact() { None } else { Some(desktop_sidebar_width(parent.window_w())) } }))
         .height(view::Live::By(fn() { if compact() { None } else { Some(parent.window_h()) } }))
-        .padding(view::Live::By(fn() { if compact() { (SPACE_4, SPACE_1, SPACE_4, SPACE_4) } else { (SPACE_3, SPACE_8, SPACE_3, SPACE_3) } }))
-    }}>
-    <ui::Row gap={SPACE_2} align={.Middle} ref_view={fn(vault_header : view::View) -> Unit {
-      let _ = vault_header.padding(view::Live::By(fn() { if compact() { (0.0, 0.0, 0.0, 0.0) } else { (SPACE_2, 0.0, 0.0, 0.0) } }))
-    }}>
-      <ui::Col gap={2.0} grow={1.0} min_width={0.0}>
-        <DesktopText text_by={vault_name} size={TYPE_CALLOUT} weight={600} lines={1} />
-        <ui::Row ref_view={fn(copy : view::View) -> Unit { copy_vault_id(copy, vault_id, TYPE_CAPTION) }} />
-      </ui::Col>
-      <ui::Col shrink={0.0} ref_view={fn(action : view::View) -> Unit {
-        setup_agent_button(action, fn() { "Setup Agent" }, CONTROL_HEIGHT_SMALL, TYPE_CAPTION, setup)
+        .padding(view::Live::By(fn() {
+          if compact() { (SPACE_4, SPACE_1, SPACE_4, SPACE_4) }
+          else { (desktop_tokens::sp_12, desktop_tokens::sp_16, desktop_tokens::sp_12, desktop_tokens::sp_12) }
+        }))
+      <ui::Show in={sidebar} when=>{ !compact() } children={fn(slot : view::View) -> Unit {
+        let _ = slot.over_at(view::Live::Is((None, Some(0.0), Some(0.0), Some(0.0))))
+        <ui::Col in={slot} width={1.0} grow={1.0} bg_by={tone_hairline_subtle} />
       }} />
-    </ui::Row>
-    <ui::Col gap={2.0} ref_view={fn(nav : view::View) -> Unit {
-      nav_button(nav, "All Items", fn() { view_name == "vault" && filter.get() == .All }, fn() { select_filter(.All) }, compact=compact)
-      nav_button(nav, "Favorites", fn() { view_name == "vault" && filter.get() == .Favorites }, fn() { select_filter(.Favorites) }, compact=compact)
-      nav_button(nav, "Agents", fn() { view_name == "agents" }, agents, compact=compact)
-      nav_button(nav, "Settings", fn() { view_name == "settings" }, settings, compact=compact)
+    }}>
+    <ui::Show when=>{ !compact() } children={fn(head : view::View) -> Unit {
+      let _ = head.padding(view::Live::Is((desktop_tokens::sp_8, 0.0, 0.0, 0.0)))
+      gate_brand_header(head)
     }} />
+    // Vaults first when multiple vaults exist (single-vault users never need to learn the concept)
+    <ui::Show when=>{ vaults.get().length() > 1 }>
+      <ui::Col gap={2.0} ref_view={fn(group : view::View) -> Unit {
+        let _ = group.box(fn(title_row : view::View) -> Unit {
+          let _ = title_row.row(view::Live::Is(true)).align_items(.Middle)
+            .padding(view::Live::Is((desktop_tokens::sp_8, 0.0, 0.0, desktop_tokens::sp_2)))
+          let _ = SectionLabel(title_row, text="密钥库")
+          <ui::Spacer in={title_row} />
+          let _ = desktop_ui::IconButton(title_row, icon=invar_icons::plus(),
+            label=fn() { "新建或连接密钥库" }, kind=.Ghost, size=.Small, compact_layout=false, on_press=manage)
+        })
+        group.each(fn() { vaults.get().to_array() }, fn(v : (String, String, Bool)) { v.0 },
+          fn(row : view::View, vault : signals::Signal[(String, String, Bool)]) -> Unit {
+            let id = vault.untracked().0
+            let synced = vault.untracked().2
+            let item = desktop_ui::SidebarRow(
+              row,
+              label=fn() { display_vault_name(vault.get().1) },
+              icon=if synced { invar_icons::users() } else { invar_icons::folder() },
+              selected=fn() { view_name == "vault" && active_vault() == id },
+              on_press=fn() { if active_vault() != id { let _ = worker.send(.SwitchVault(id)) } },
+            )
+            let std_h = desktop_tokens::SidebarDensity::Standard.row_h()
+            let _ = item.height(view::Live::By(fn() {
+              Some(if compact() { TOUCH_TARGET } else { desktop_tokens::theme(item).row_h(std_h) })
+            }))
+          })
+      }} />
+    </ui::Show>
+    // Smart views (含动态口令 shown only when present or active)
+    let has_totp = fn() -> Bool {
+      if view_name == "vault" && filter.get() == .TypeTotp { return true }
+      for item in items.get() { if !item.trashed && item_is_totp(item) { return true } }
+      false
+    }
+    let has_api_key = fn() -> Bool {
+      if view_name == "vault" && filter.get() == .TypeApiKey { return true }
+      for item in items.get() { if !item.trashed && item_is_api_key(item) { return true } }
+      false
+    }
+    let has_login = fn() -> Bool {
+      if view_name == "vault" && filter.get() == .TypeLogin { return true }
+      for item in items.get() { if !item.trashed && item_is_login(item) { return true } }
+      false
+    }
+    let has_env = fn() -> Bool {
+      if view_name == "vault" && filter.get() == .TypeEnv { return true }
+      for item in items.get() { if !item.trashed && item_is_env(item) { return true } }
+      false
+    }
+    <ui::Col gap={2.0} ref_view={fn(nav : view::View) -> Unit {
+      nav_row_item(nav, "全部条目", invar_icons::list(),
+        fn() { view_name == "vault" && filter.get() == .All },
+        fn() { select_filter(.All) }, compact=compact)
+      nav_row_item(nav, "常用", invar_icons::star(),
+        fn() { view_name == "vault" && filter.get() == .Favorites },
+        fn() { select_filter(.Favorites) }, compact=compact)
+      <ui::Show in={nav} when={has_totp} children={fn(totp_slot : view::View) -> Unit {
+        nav_row_item(totp_slot, "含动态口令", invar_icons::clock(),
+          fn() { view_name == "vault" && filter.get() == .TypeTotp },
+          fn() { select_filter(.TypeTotp) }, compact=compact)
+      }} />
+    }} />
+    // Item type filters (actual entry types only; empty rows and empty section hidden)
+    <ui::Show when=>{ has_api_key() || has_login() || has_env() }>
+      <ui::Col gap={2.0} ref_view={fn(types : view::View) -> Unit {
+        let _ = types.box(fn(title_row : view::View) -> Unit {
+          let _ = title_row.padding(view::Live::Is((desktop_tokens::sp_8, 0.0, 0.0, desktop_tokens::sp_2)))
+          let _ = SectionLabel(title_row, text="类型")
+        })
+        <ui::Show in={types} when={has_api_key} children={fn(slot : view::View) -> Unit {
+          nav_row_item(slot, "API 密钥", invar_icons::key(),
+            fn() { view_name == "vault" && filter.get() == .TypeApiKey },
+            fn() { select_filter(.TypeApiKey) }, compact=compact)
+        }} />
+        <ui::Show in={types} when={has_login} children={fn(slot : view::View) -> Unit {
+          nav_row_item(slot, "账号登录", invar_icons::globe(),
+            fn() { view_name == "vault" && filter.get() == .TypeLogin },
+            fn() { select_filter(.TypeLogin) }, compact=compact)
+        }} />
+        <ui::Show in={types} when={has_env} children={fn(slot : view::View) -> Unit {
+          nav_row_item(slot, "环境变量", invar_icons::terminal(),
+            fn() { view_name == "vault" && filter.get() == .TypeEnv },
+            fn() { select_filter(.TypeEnv) }, compact=compact)
+        }} />
+      }} />
+    </ui::Show>
+    // User-defined tags (shown only when present)
     <ui::Show when=>{ !collection_tags(items.get()).is_empty() }>
       <ui::Col gap={2.0} ref_view={fn(list : view::View) -> Unit {
         <ui::Row in={list} ref_view={fn(label : view::View) -> Unit {
-          let _ = label.padding(view::Live::Is((SPACE_2, 0.0, 0.0, SPACE_1)))
-          <SectionLabel in={label} text="Tags" />
+          let _ = label.padding(view::Live::Is((desktop_tokens::sp_8, 0.0, 0.0, desktop_tokens::sp_2)))
+          <SectionLabel in={label} text="标签" />
         }} />
         list.each(fn() { collection_tags(items.get()) }, fn(tag : String) { tag },
           fn(row : view::View, tag : signals::Signal[String]) -> Unit {
             let label = tag.untracked()
-            nav_button(row, label, fn() { filter.get() == .Tag(label) }, fn() { select_filter(.Tag(label)) }, compact=compact)
+            nav_row_item(row, label, invar_icons::tag(),
+              fn() { view_name == "vault" && filter.get() == .Tag(label) },
+              fn() { select_filter(.Tag(label)) }, compact=compact)
           })
       }} />
     </ui::Show>
     <ui::Col ref_view={fn(spacer : view::View) -> Unit {
       let _ = spacer.grow(view::Live::By(fn() { if compact() { 0.0 } else { 1.0 } }))
     }} />
-    <ui::Col gap={SPACE_2} pad={SPACE_3} radius={RADIUS_CARD} bg_by={tone_neutral_wash}>
-      <ui::Row align={.Middle} gap={SPACE_2}>
-        <DesktopText text="Sync Status" size={TYPE_BODY} weight={500} />
-        <ui::Spacer />
-        <StatusBadge text_by=>{ sync_badge(sync_status().0) }
-          wash_by=>{ if sync_status().0 == "SYNCED" { tone_success_wash() } else if sync_status().0 == "OFFLINE" { tone_warning_wash() } else { tone_neutral_wash() } }
-          ink_by=>{ if sync_status().0 == "SYNCED" { tone_success() } else if sync_status().0 == "OFFLINE" { tone_warning() } else { tone_muted() } } />
-      </ui::Row>
-      <DesktopText text=>{
-        match sync_status().0 {
-          "SYNCED" => "Up to date."
-          "SYNCING" => "A sync cycle is currently running."
-          "OFFLINE" => sync_status().1
-          _ => "This vault is only stored locally."
-        }
-      } size={TYPE_CAPTION} line_height={1.4} color=>{ tone_muted() } wrap />
-      <ui::Show when=>{ sync_status().0 == "LOCAL ONLY" }>
-        <DesktopText text="Sync will use the server configured in Settings." size={TYPE_CAPTION} line_height={1.4} color=>{ tone_text_tertiary() } wrap />
-      </ui::Show>
-      <ui::Col ref_view={fn(action : view::View) -> Unit {
-        let label = fn() {
-          match sync_status().0 {
-            "LOCAL ONLY" => "Enable Sync"
-            "OFFLINE" => "Retry Sync"
-            "SYNCING" => "Syncing…"
-            _ => "Sync Now"
-          }
-        }
-        let syncing = fn() { sync_status().0 == "SYNCING" }
-        let _ = headless::button(action, label, fn(_) {
-          let _ = worker.send(if signals::untracked(sync_status).0 == "LOCAL ONLY" { .EnableSync } else { .SyncNow })
-        }, fn(button : view::View, state : headless::Button) -> Unit {
-          control_skin(button, state, .Secondary, syncing, height=CONTROL_HEIGHT_SMALL, fill=true)
-          <DesktopText in={button} text_by={label} size={TYPE_CAPTION} weight={500} />
-        }, disabled=syncing)
-      }} />
-    </ui::Col>
-    <ui::Col ref_view={fn(nav : view::View) -> Unit {
-      let trash_selected = fn() { view_name == "vault" && filter.get() == .Trash }
-      let _ = headless::button(nav, fn() { "Trash" }, fn(_) { select_filter(.Trash) },
-        fn(button : view::View, state : headless::Button) -> Unit {
-          nav_row_skin(button, state, trash_selected, compact)
-          <ui::Row in={button} gap={SPACE_2} align={.Middle} ref_view={fn(row : view::View) -> Unit {
-            desktop_icon(row, "Trash2", 16.0, fn() { if trash_selected() { tone_ink() } else { tone_muted() } })
-            <DesktopText in={row} text="Trash" size={TYPE_BODY} weight={500} color=>{ if trash_selected() { tone_ink() } else { tone_muted() } } />
-            <ui::Spacer in={row} />
-            <ui::Show in={row} when=>{ trash_count(items.get()) > 0 }>
-              <StatusBadge text_by=>{ trash_count(items.get()).to_string() } />
-            </ui::Show>
-          }} />
-        })
+    // Bottom global actions: Trash (hidden when empty), 授权管理 (live count badge), Settings, Lock.
+    <ui::Col gap={2.0} ref_view={fn(footer : view::View) -> Unit {
+      <ui::Show in={footer} when=>{ trash_count(items.get()) > 0 || (view_name == "vault" && filter.get() == .Trash) }
+        children={fn(trash_slot : view::View) -> Unit {
+          nav_row_item(trash_slot, "回收站", invar_icons::trash(),
+            fn() { view_name == "vault" && filter.get() == .Trash },
+            fn() { select_filter(.Trash) }, compact=compact,
+            count=fn() { let n = trash_count(items.get()); if n > 0 { n.to_string() } else { "" } })
+        }} />
+      nav_row_item(footer, "授权管理", invar_icons::shield_check(),
+        fn() { view_name == "agents" },
+        agents, compact=compact,
+        count=fn() { let n = pending_count(); if n > 0 { n.to_string() } else { "" } })
+      nav_row_item(footer, "设置", invar_icons::settings(),
+        fn() { view_name == "settings" }, settings, compact=compact)
+      nav_row_item(footer, "锁定", invar_icons::lock(),
+        fn() { false }, fn() { let _ = worker.send(.Lock) }, compact=compact)
     }} />
   </ui::Col>
 }
 
-// The compact list's actions: a grouped row of touch-sized buttons.
 #render_thread
 fn compact_list_button(parent : view::View, label : String, press : () -> Unit, primary~ : Bool = false) -> Unit {
-  let _ = headless::button(parent, fn() { label }, fn(_) { press() },
-    fn(button : view::View, state : headless::Button) -> Unit {
-      let tone = if primary { ControlTone::Primary } else { ControlTone::Secondary }
-      control_skin(button, state, tone, fn() { false }, height=TOUCH_TARGET, radius=RADIUS_CARD, fill=true)
-      <DesktopText in={button} text={label} size={TYPE_CALLOUT} weight={500} color=>{ control_ink(tone) } />
-    })
+  if primary {
+    touch_tall(desktop_ui::Button(
+      parent, label=fn() { label }, kind=.Ink, size=.L, fill=true, on_press=press,
+    ))
+  } else {
+    touch_tall(desktop_ui::Button(
+      parent, label=fn() { label }, style=outline_button_style(), size=.L, fill=true, on_press=press,
+    ))
+  }
 }
 
 #render_thread
 fn vault_content(
-  parent : view::View, worker : ui::Worker[AppCommand, AppEvent], items : signals::Signal[ImmArray[ItemSummary]], records : signals::Signal[ImmArray[AgentSummary]],
+  parent : view::View, worker : ui::Worker[AppCommand, AppEvent],
+  items : signals::Signal[ImmArray[ItemSummary]],
+  records : signals::Signal[ImmArray[AgentSummary]],
   activity : signals::Signal[(String, ImmArray[ActivityEvent])],
   inspection : signals::Signal[(String, Option[Result[ProviderDetails, String]])],
   draft_inspection : DraftInspectionView,
   connections : ProviderConnectionView,
-  reveal : signals::Signal[Option[(FieldReadDestination, String, String, String)]], vault_name : () -> String, vault_id : () -> String, filter : signals::Signal[ItemFilter], active : signals::Signal[String],
-  manage : () -> Unit, settings : () -> Unit, agents : () -> Unit, setup : () -> Unit, sync_status : () -> (String, String),
+  reveal : signals::Signal[Option[(FieldReadDestination, String, String, String)]],
+  vaults : signals::Signal[ImmArray[(String, String, Bool)]],
+  active_vault : () -> String,
+  vault_name : () -> String,
+  pending_count : () -> Int,
+  filter : signals::Signal[ItemFilter],
+  active : signals::Signal[String],
+  search : ui::Field,
+  manage : () -> Unit, settings : () -> Unit, agents : () -> Unit,
+  update_banner~ : (view::View) -> Unit = fn(_) {},
   initial_method~ : String = "",
+  initial_import~ : Bool = false,
+  on_import_opened~ : () -> Unit = fn() {},
   runtime~ : VaultViewRuntime = desktop_view_runtime(),
   copy_requests~ : CopyRequestState = copy_request_state(),
   on_copy~ : (String) -> Unit = fn(text) { ui::clipboard_set_then(text, fn(_) {}) },
 ) -> Unit {
-  let editing = signals::signal(initial_method != "")
+  let editing = signals::signal(initial_method != "" || initial_import)
+  filter.set_broadcast(true)
+  active.set_broadcast(true)
   let inline_draft = signals::signal(false)
-  let search = ui::Field::new()
+  let open_import_flag = signals::signal(initial_import)
+  if initial_import {
+    connections.importing.set(.Choose)
+    on_import_opened()
+  }
   let filtered = signals::memo(fn() { (items.get(), filter.get(), search.text()) },
     fn(input : (ImmArray[ItemSummary], ItemFilter, String)) { filter_items(input.0, input.1, input.2) })
   let browsing = signals::signal(false)
@@ -1084,7 +1410,6 @@ fn vault_content(
   let list_open = fn() -> Bool { !compact() || !detail_open() }
   let clear = fn() -> Unit { active.set(""); editing.set(false); reveal.set(None); clear_pending_copies(copy_requests) }
   let select_filter = fn(next : ItemFilter) -> Unit { clear(); compact_selected.set(""); filter.set(next); browsing.set(false) }
-  // Rows look their item up by key in O(1): the index is rebuilt once each time the filtered list changes.
   let index : signals::Ref[Map[String, ItemSummary]] = signals::ref_new(Map::new())
   let index_version = signals::ref_new(0)
   let indexed = signals::memo(fn() { filtered.get() }, fn(rows : Array[ItemSummary]) {
@@ -1103,9 +1428,13 @@ fn vault_content(
     for row in rows { keys.push(row.id) }
     keys
   })
-  let new_item = fn() -> Unit { clear(); editing.set(true) }
-  // The open item as the vault now holds it: gone (deleted on another device) leaves the detail for the list; moved
-  // to the Trash it stops being edited and drops any revealed value, which the vault would no longer read.
+  let new_item = fn() -> Unit { clear(); open_import_flag.set(false); editing.set(true) }
+  let open_import = fn() -> Unit {
+    clear()
+    connections.importing.set(.Choose)
+    open_import_flag.set(true)
+    editing.set(true)
+  }
   parent.reacts(fn() -> Int {
     let id = active.get()
     if id == "" { return 0 }
@@ -1126,124 +1455,149 @@ fn vault_content(
   })
   <ui::Row in={parent} fill>
     <ui::Show when=>{ !compact() }>
-    <ui::Col ref_view={fn(sidebar : view::View) -> Unit {
-      app_sidebar(sidebar, worker, items, vault_name, vault_id, filter, "vault", compact, select_filter,
-        manage, settings, agents, setup, sync_status, runtime.confirm_delete.is_some())
-    }} />
+      <ui::Col ref_view={fn(sidebar : view::View) -> Unit {
+        app_sidebar(sidebar, worker, items, vaults, active_vault, pending_count, filter, "vault",
+          compact, select_filter, manage, settings, agents)
+      }} />
     </ui::Show>
     <ui::Show when={list_open}>
-    <ui::Col gap={SPACE_3} bg_by=>{ if compact() { tone_canvas() } else { tone_surface() } } ref_view={fn(list : view::View) -> Unit {
-      let _ = list
-        .width(view::Live::By(fn() { Some(if compact() { parent.window_w() } else { desktop_list_width(parent.window_w()) }) }))
-        .height(view::Live::By(fn() { Some(parent.window_h()) }))
-        .padding(view::Live::By(fn() { if compact() { (SPACE_4, SPACE_3, SPACE_4, 0.0) } else { (SPACE_3, SPACE_3, SPACE_3, 0.0) } }))
-      <ui::Show in={list} when=>{ !compact() } children={fn(slot : view::View) -> Unit {
-        let _ = slot.over_at(view::Live::Is((None, Some(0.0), Some(0.0), Some(0.0))))
-        <ui::Col in={slot} width={1.0} grow={1.0} bg_by={tone_hairline_subtle} />
-      }} />
-    }}>
-      <ui::Show when={compact}>
-        <ui::Col gap={SPACE_3}>
-          <ui::Row gap={SPACE_2} align={.Middle}>
-            <ui::Col grow={1.0} min_width={0.0} gap={2.0}>
-              <DesktopText text_by={vault_name} size={TYPE_DISPLAY} weight={600} lines={1} />
-              <ui::Row ref_view={fn(copy : view::View) -> Unit { copy_vault_id(copy, vault_id, TYPE_CAPTION) }} />
-            </ui::Col>
-          </ui::Row>
-          <ui::Row gap={SPACE_2}>
-            <ui::Col grow={1.0} ref_view={fn(cell : view::View) -> Unit {
-              compact_list_button(cell, "Collections", fn() { browsing.set(true) })
-            }} />
-            <ui::Col grow={1.0} ref_view={fn(cell : view::View) -> Unit {
-              compact_list_button(cell, "Settings", settings)
-            }} />
-          </ui::Row>
-        </ui::Col>
-      </ui::Show>
-      <ui::Row align={.Middle} gap={SPACE_2} ref_view={fn(heading : view::View) -> Unit {
-        let _ = heading.min_height(view::Live::Is(Some(CONTROL_HEIGHT)))
-          .padding(view::Live::By(fn() { if compact() { (0.0, 0.0, 0.0, 0.0) } else { (SPACE_1, 0.0, 0.0, 0.0) } }))
-        <DesktopText in={heading} text=>{ if compact() { collection_name(filter.get()) } else if filter.get() == .Trash { "Trash" } else { "Items" } }
-          size={TYPE_TITLE} weight={600} lines={1} />
-        <StatusBadge in={heading} text_by=>{ item_count_label(filtered.get().length()) } />
-        <ui::Spacer in={heading} />
-        <ui::Show in={heading} when=>{ filter.get() != .Trash } children={fn(button : view::View) -> Unit {
-          new_item_button(button, new_item)
+      <ui::Col gap={desktop_tokens::sp_12} bg_by=>{ if compact() { tone_canvas() } else { tone_surface() } }
+        ref_view={fn(list : view::View) -> Unit {
+          let _ = list
+            .width(view::Live::By(fn() { Some(if compact() { parent.window_w() } else { desktop_list_width(parent.window_w()) }) }))
+            .height(view::Live::By(fn() { Some(parent.window_h()) }))
+            .padding(view::Live::By(fn() {
+              if compact() { (SPACE_4, SPACE_3, SPACE_4, 0.0) }
+              else { (desktop_tokens::sp_12, desktop_tokens::sp_12, desktop_tokens::sp_12, 0.0) }
+            }))
+          <ui::Show in={list} when=>{ !compact() } children={fn(slot : view::View) -> Unit {
+            let _ = slot.over_at(view::Live::Is((None, Some(0.0), Some(0.0), Some(0.0))))
+            <ui::Col in={slot} width={1.0} grow={1.0} bg_by={tone_hairline_subtle} />
+          }} />
+        }}>
+        <ui::Show when={compact}>
+          <ui::Col gap={SPACE_3}>
+            <ui::Row gap={SPACE_2} align={.Middle}>
+              <DesktopText text_by=>{ display_vault_name(vault_name()) } size={TYPE_TITLE} weight={600} lines={1} />
+            </ui::Row>
+            <ui::Row gap={SPACE_2}>
+              <ui::Col grow={1.0} ref_view={fn(cell : view::View) -> Unit {
+                compact_list_button(cell, "分类", fn() { browsing.set(true) })
+              }} />
+              <ui::Col grow={1.0} ref_view={fn(cell : view::View) -> Unit {
+                compact_list_button(cell, "设置", settings)
+              }} />
+            </ui::Row>
+          </ui::Col>
+        </ui::Show>
+        // Single-mount search bar + `+` create/import menu (never unmounted on filter or selection changes).
+        <ui::Row align={.Middle} gap={desktop_tokens::sp_8} ref_view={fn(heading : view::View) -> Unit {
+          let _ = heading.min_height(view::Live::Is(Some(CONTROL_HEIGHT)))
+          <DesktopText in={heading} text=>{ collection_name(filter.get()) } size={TYPE_HEADLINE} weight={600} lines={1} />
+          <ui::Spacer in={heading} />
+          <ui::Show in={heading} when=>{ filter.get() != .Trash } children={fn(slot : view::View) -> Unit {
+            let _ = desktop_ui::DropdownMenu(
+              slot,
+              label=fn() { "新建或导入" },
+              along=.End,
+              entries=fn() {
+                [
+                  desktop_ui::MenuEntry::item("新建条目", icon=invar_icons::plus(), on_press=new_item),
+                  desktop_ui::MenuEntry::item("导入密码文件…", icon=invar_icons::download(), on_press=open_import),
+                ]
+              },
+              trigger=fn(trigger : view::View) -> Unit {
+                let _ = trigger.fixed(28.0, 28.0).center()
+                let _ = desktop_ui::Glyph(trigger, name=invar_icons::plus(), size=desktop_tokens::g_16, ink=.Primary)
+              },
+            )
+          }} />
         }} />
-      }} />
-      <ui::Row gap={SPACE_2} align={.Middle} radius={RADIUS_CONTROL} ref_view={fn(search_bar : view::View) -> Unit {
-        let touch = fn() { touch_layout(search_bar) }
-        let _ = search_bar.min_height(view::Live::By(fn() { Some(if touch() { TOUCH_TARGET } else { CONTROL_HEIGHT }) }))
-          .padding(view::Live::Is((SPACE_3, 0.0, SPACE_3, 0.0)))
-          .ground(view::Live::By(fn() { if compact() { tone_surface() } else { tone_well() } }))
-          .shadow(view::Live::By(fn() { (2.0, 0.0, if search.focused() { tone_focus_ring() } else { tone_clear() }) }))
-        desktop_icon(search_bar, "Search", 14.0, tone_text_tertiary)
-        let _ = ui::field(search_bar, search, placeholder="Search...", label="Search...", font_size=TYPE_BODY, min_lines=1, max_lines=1, colors_by=desktop_field_colors).grow(view::Live::Is(1.0))
-      }} />
-      <ui::Show when=>{ filtered.get().is_empty() }>
-        <ui::Col pad_y={SPACE_6} pad_x={SPACE_4} center>
-          <DesktopText text="No items found" size={TYPE_BODY} color=>{ tone_muted() } />
-        </ui::Col>
-      </ui::Show>
-      <ui::Col grow={1.0} min_height={0.0} ref_view={fn(window : view::View) -> Unit {
-        // Only the rows in sight (and a little past them) are made; scrolled out of sight a row is taken again for the
-        // next item, so the list costs the same for 20 items or 2,000.
-        let _ = window.list_reused(fn() { row_keys.get() }, fn(row : view::View, key : () -> String) {
-          item_row(row, fn() { lookup(key()) }, key, compact, active, compact_selected, clear)
-        }, est=ITEM_ROW_HEIGHT + 2.0, gap=2.0)
-      }} />
-    </ui::Col>
+        <ui::Col ref_view={fn(search_bar : view::View) -> Unit {
+          touch_tall(desktop_ui::SearchField(
+            search_bar,
+            field=search,
+            placeholder=fn() { "搜索条目…" },
+            label=fn() { "搜索条目…" },
+            size=.Regular,
+          ))
+        }} />
+        <ui::Show when=>{ filtered.get().is_empty() }>
+          <ui::Col pad_y={SPACE_6} pad_x={SPACE_4} center ref_view={fn(empty : view::View) -> Unit {
+            let _ = desktop_ui::EmptyState(
+              empty,
+              glyph=invar_icons::search(),
+              title=fn() { if search.text().trim() != "" { "没有匹配的条目" } else { "暂无条目" } },
+              description=fn() {
+                if search.text().trim() != "" { "试试换个关键词搜索。" }
+                else if filter.get() == .All { "点击右上角 + 新建或导入凭据。" }
+                else { "" }
+              },
+            )
+          }} />
+        </ui::Show>
+        <ui::Col grow={1.0} min_height={0.0} ref_view={fn(window : view::View) -> Unit {
+          let _ = window.list_reused(fn() { row_keys.get() }, fn(row : view::View, key : () -> String) {
+            item_row(row, fn() { lookup(key()) }, key, compact, active, compact_selected, fn() { row_keys.get() }, clear)
+          }, est=ITEM_ROW_HEIGHT, gap=0.0)
+        }} />
+      </ui::Col>
     </ui::Show>
     <ui::Show when=>{ !compact() || detail_open() }>
-    <ui::Col grow={1.0} bg_by={tone_surface}
-      ref_view={fn(v : view::View) -> Unit {
-        let _ = v.width(view::Live::By(fn() {
-          Some(if compact() { parent.window_w() } else { parent.window_w() - desktop_sidebar_width(parent.window_w()) - desktop_list_width(parent.window_w()) })
-        })).height(view::Live::By(fn() { Some(parent.window_h()) }))
-        v.switch_by(fn() {
-          let item = find_item(items.get(), active.get())
-          (item, editing.get())
-        }, fn(node : view::View, state : (Option[ItemSummary], Bool)) -> Unit {
-          let _ = node.fill()
-          match state {
-            (Some(item), true) => editor(node, worker, editing, draft_inspection, connections, Some(item), inline_draft, reveal, runtime=runtime)
-            (Some(item), false) => item_detail(node, worker, item, reveal, records, activity, inspection, fn() { editing.set(true); reveal.set(None) }, clear, runtime, vault_id, copy_requests=copy_requests, on_copy=on_copy)
-            _ => {
-              <ui::Col in={node} fill center gap={SPACE_2}>
-                <DesktopText text="Select an item to view details" size={TYPE_BODY} color=>{ tone_text_tertiary() } />
-              </ui::Col>
-            }
-          }
-        })
-      }} />
+      <ui::Col grow={1.0} bg_by={tone_surface}
+        ref_view={fn(v : view::View) -> Unit {
+          let _ = v.width(view::Live::By(fn() {
+            Some(if compact() { parent.window_w() } else { parent.window_w() - desktop_sidebar_width(parent.window_w()) - desktop_list_width(parent.window_w()) })
+          })).height(view::Live::By(fn() { Some(parent.window_h()) }))
+          let _ = v.box(fn(banner_slot : view::View) -> Unit { update_banner(banner_slot) })
+          let _ = v.box(fn(detail_area : view::View) -> Unit {
+            let _ = detail_area.grow(view::Live::Is(1.0)).min_height(view::Live::Is(Some(0.0)))
+            detail_area.switch_by(fn() {
+              let item = find_item(items.get(), active.get())
+              (item, editing.get())
+            }, fn(node : view::View, state : (Option[ItemSummary], Bool)) -> Unit {
+              let _ = node.fill()
+              match state {
+                (Some(item), true) => editor(node, worker, editing, draft_inspection, connections, Some(item), inline_draft, reveal, runtime=runtime)
+                (Some(item), false) => item_detail(node, worker, item, reveal, records, activity, inspection,
+                  fn() { editing.set(true); reveal.set(None) }, clear, runtime, active_vault,
+                  open_agents=agents, copy_requests=copy_requests, on_copy=on_copy)
+                _ => {
+                  <ui::Col in={node} fill center gap={SPACE_2}>
+                    <DesktopText text="选择条目查看详情" size={TYPE_BODY} color=>{ tone_text_tertiary() } />
+                  </ui::Col>
+                }
+              }
+            })
+          })
+        }} />
     </ui::Show>
   </ui::Row>
   modal_show(parent, fn() { compact() && browsing.get() }, fn(layer : view::View) -> Unit {
     let close = fn() { browsing.set(false) }
-    desktop_modal(layer, "collections", close, fn() { true }, fn(stage : view::View) -> Unit {
+    desktop_modal(layer, "分类与密钥库", close, fn() { true }, fn(stage : view::View) -> Unit {
       <ui::Col in={stage} bg_by={tone_elevated} ref_view={fn(sheet : view::View) -> Unit {
         let _ = sheet.clips(view::Live::Is(true))
           .width(view::Live::By(fn() { Some(parent.window_w()) }))
           .corners(view::Live::Is(Some((RADIUS_SHEET, RADIUS_SHEET, 0.0, 0.0))))
           .max_height(view::Live::By(fn() { Some(parent.window_h() * 0.9) }))
-          .says(view::Live::Is(Some(view::said(.Dialog, label="Collections & tools"))))
+          .says(view::Live::Is(Some(view::said(.Dialog, label="分类与密钥库"))))
           .on_press(fn() {})
         floating_panel(sheet)
         sheet_grabber(sheet)
         <ui::Row in={sheet} gap={SPACE_3} align={.Middle} ref_view={fn(header : view::View) -> Unit {
-          // (the close button 12 pt in from the 24 pt corner: a 12 pt corner, concentric)
-          let _ = header.padding(view::Live::Is((SPACE_4, SPACE_3, SPACE_3, 0.0)))
+          let _ = header.padding(view::Live::Is((SPACE_4, SPACE_5, SPACE_3, 0.0)))
           <ui::Col in={header} grow={1.0}>
-            <DesktopText text="Collections & tools" size={TYPE_HEADLINE} weight={600} />
+            <DesktopText text="分类与密钥库" size={TYPE_HEADLINE} weight={600} />
           </ui::Col>
           <ui::Col in={header} ref_view={fn(action : view::View) -> Unit {
-            icon_action(action, "Close", "X", 16.0, close, radius=RADIUS_CARD)
+            icon_action(action, "关闭", "X", 16.0, close, radius=RADIUS_CARD)
           }} />
         }} />
         <ui::Col in={sheet} ref_view={fn(sheet_sidebar : view::View) -> Unit {
           let viewport = ui::scroll_box(sheet_sidebar, fn(content : view::View) -> Unit {
-            app_sidebar(content, worker, items, vault_name, vault_id, filter, "vault", compact, select_filter,
-              manage, settings, agents, setup, sync_status, runtime.confirm_delete.is_some())
+            app_sidebar(content, worker, items, vaults, active_vault, pending_count, filter, "vault",
+              compact, select_filter, manage, settings, agents)
           }, fill=false)
           let _ = viewport.max_height(view::Live::By(fn() {
             let available = parent.window_h() * 0.9 - 64.0
@@ -1256,19 +1610,21 @@ fn vault_content(
   <ui::Show in={parent} when=>{ editing.get() && active.get() == "" }
     children={fn(overlay : view::View) -> Unit {
       let _ = overlay.over(view::Live::Is(true)).center()
-        // (a modal layer while it is a dialog; inline, the draft is part of the page)
         .modal(view::Live::By(fn() { !inline_draft.get() }))
       <ui::Show in={overlay} when=>{ !inline_draft.get() } children={fn(backdrop : view::View) -> Unit {
         let _ = backdrop.over(view::Live::Is(true)).ground(view::Live::By(tone_scrim))
-          .says(view::Live::Is(Some(view::said(.Button, label="Dismiss new secret"))))
+          .says(view::Live::Is(Some(view::said(.Button, label="关闭新建窗口"))))
           .on_press(fn() {
             if connections.importing.untracked() is .Progress(_, _) { return }
             let _ = worker.send(.DiscardImport)
             editing.set(false)
+            open_import_flag.set(false)
           })
       }} />
-      editor(overlay, worker, editing, draft_inspection, connections, None, inline_draft, reveal, initial_method=initial_method,
+      editor(overlay, worker, editing, draft_inspection, connections, None, inline_draft, reveal,
+        initial_method=initial_method, start_import=open_import_flag.untracked(),
         on_import_done=fn(first) {
+          open_import_flag.set(false)
           if first != "" {
             filter.set(.All)
             active.set(first)
@@ -1277,27 +1633,15 @@ fn vault_content(
     }} />
 }
 
-// The list's one main action: the ink button with a plus.
-#render_thread
-fn new_item_button(parent : view::View, press : () -> Unit) -> Unit {
-  let _ = headless::button(parent, fn() { "New Item" }, fn(_) { press() },
-    fn(button : view::View, state : headless::Button) -> Unit {
-      control_skin(button, state, .Primary, fn() { false }, inset=SPACE_3, height=CONTROL_HEIGHT_SMALL)
-      <ui::Row in={button} gap={SPACE_1} align={.Middle} ref_view={fn(row : view::View) -> Unit {
-        desktop_icon(row, "Plus", 14.0, tone_on_ink)
-        <DesktopText in={row} text="New Item" size={TYPE_BODY} weight={500} color_by={tone_on_ink} />
-      }} />
-    })
-}
-
-let ITEM_ROW_HEIGHT : Double = 48.0
+let ITEM_ROW_HEIGHT : Double = 52.0
 let ITEM_ROW_HEIGHT_TOUCH : Double = 60.0
 
-// One row of the item list, made once and taken again for whichever item `key` names as the list scrolls.
+// Hairline-separated compact list row (brand mark + name + single-line subtitle, zero pseudo-masks).
 #render_thread
 fn item_row(
   row : view::View, item : () -> Option[ItemSummary], key : () -> String, compact : () -> Bool,
-  active : signals::Signal[String], compact_selected : signals::Signal[String], clear : () -> Unit,
+  active : signals::Signal[String], compact_selected : signals::Signal[String],
+  keys : () -> Array[String], clear : () -> Unit,
 ) -> Unit {
   let current = fn() -> ItemSummary {
     match item() {
@@ -1307,6 +1651,20 @@ fn item_row(
     }
   }
   let selected = fn() { if compact() { compact_selected.get() == key() } else { active.get() == key() } }
+  let is_last = fn() -> Bool {
+    let list = keys()
+    list.length() > 0 && list[list.length() - 1] == key()
+  }
+  let next_selected = fn() -> Bool {
+    let cur_key = key()
+    let target = if compact() { compact_selected.get() } else { active.get() }
+    if target == "" { return false }
+    let list = keys()
+    for i in 0..<(list.length() - 1) {
+      if list[i] == cur_key && list[i + 1] == target { return true }
+    }
+    false
+  }
   let _ = headless::button(row, fn() { current().name }, fn(_) {
     let id = key()
     clear()
@@ -1315,33 +1673,45 @@ fn item_row(
   }, fn(button : view::View, state : headless::Button) -> Unit {
     let _ = button
       .min_height(view::Live::By(fn() { Some(if compact() { ITEM_ROW_HEIGHT_TOUCH } else { ITEM_ROW_HEIGHT }) }))
-      .padding(view::Live::Is((SPACE_2, 0.0, SPACE_2, 0.0)))
+      .padding(view::Live::Is((desktop_tokens::sp_8, 0.0, desktop_tokens::sp_8, 0.0)))
       .lies_along(view::Live::Is(.Middle))
-      .corners(view::Live::Is(Some((RADIUS_CONTROL, RADIUS_CONTROL, RADIUS_CONTROL, RADIUS_CONTROL))))
+      .corners(view::Live::Is(Some((desktop_tokens::r_s, desktop_tokens::r_s, desktop_tokens::r_s, desktop_tokens::r_s))))
       .ground(view::Live::By(fn() {
-        if selected() { tone_selected() } else if state.pressed() { tone_pressed() } else if state.hovered() { tone_soft() } else { tone_clear() }
+        let th = desktop_tokens::theme(button)
+        if selected() { th.pill } else if state.pressed() { th.press } else if state.hovered() { th.hover } else { 0L }
       }))
-      .edge(view::Live::By(fn() { (1.0, if state.focus_shown() { tone_focus_ring() } else { tone_clear() }) }))
-    control_feel(button, fn() { false })
-    <ui::Row in={button} gap={SPACE_3} align={.Middle}>
-      <ui::Col width={32.0} height={32.0} center radius={RADIUS_CONTROL} bg_by=>{ item_icon_color(current(), 26) }
+      .edge(view::Live::By(fn() {
+        let th = desktop_tokens::theme(button)
+        (if state.focus_shown() { desktop_tokens::focus_w } else { 0.0 }, if state.focus_shown() { th.focus } else { 0L })
+      }))
+    <ui::Row in={button} gap={desktop_tokens::sp_12} align={.Middle}>
+      <ui::Col width={30.0} height={30.0} center radius={desktop_tokens::r_s} bg_by=>{ item_icon_color(current(), 24) }
         ref_view={fn(icon : view::View) -> Unit {
           let _ = icon.shrink(view::Live::Is(0.0))
           icon.switch_by(fn() { codex_item_icon(current()) }, fn(slot : view::View, codex : Bool) -> Unit {
             if codex {
-              desktop_icon(slot, "SquareTerminal", 32.0, fn() { item_icon_color(current(), 255) })
+              desktop_icon(slot, "OpenAI", desktop_tokens::g_16, fn() { item_icon_color(current(), 255) })
             } else {
               slot.switch_by(fn() { item_icon_service(current()).icon }, fn(glyph : view::View, name : String) -> Unit {
-                desktop_icon(glyph, name, 18.0, fn() { item_icon_color(current(), 255) })
+                desktop_icon(glyph, name, desktop_tokens::g_16, fn() { item_icon_color(current(), 255) })
               })
             }
           })
         }} />
-      <ui::Col grow={1.0} min_width={0.0} gap={2.0}>
+      <ui::Col grow={1.0} min_width={0.0} gap={1.0}>
         <DesktopText text=>{ current().name } size={TYPE_BODY} weight={500} lines={1} />
-        <MetaLine text_by=>{ item_subtitle(current()) } />
+        <DesktopText text=>{ item_subtitle(current()) } size={TYPE_CAPTION} lines={1} color_by={tone_muted} />
       </ui::Col>
     </ui::Row>
+    // Quiet hairline divider inset to text start; hidden beside selected rows (no double rules or corner gaps).
+    <ui::Col in={button} ref_view={fn(rule : view::View) -> Unit {
+      let _ = rule.over_at(view::Live::Is((Some(50.0), None, Some(desktop_tokens::sp_8), Some(0.0))))
+        .height(view::Live::By(fn() { Some(desktop_tokens::hair_w) }))
+        .ground(view::Live::By(fn() {
+          if selected() || state.hovered() || is_last() || next_selected() { 0L }
+          else { desktop_tokens::theme(rule).rule }
+        }))
+    }} />
   })
 }
 
@@ -1353,6 +1723,7 @@ pub fn build_view(
 ) -> Unit {
   let filter = signals::signal(ItemFilter::All)
   let active_item = signals::signal("")
+  let search = ui::Field::new()
   let activity : signals::Signal[(String, ImmArray[ActivityEvent])] = signals::signal(("", []))
   let inspection : signals::Signal[(String, Option[Result[ProviderDetails, String]])] = signals::signal(("", None))
   let draft_inspection = draft_inspection_view()
@@ -1375,6 +1746,11 @@ pub fn build_view(
   let agents_open = signals::signal(false)
   let setup_open = signals::signal(false)
   let agent_code : signals::Signal[AgentCodeState] = signals::signal(.Idle)
+  let pending_import_open = signals::signal(false)
+  let update_details_open = signals::signal(false)
+  let update_banner_dismissed = signals::signal(false)
+  let update_state : signals::Signal[UpdateCheckState] = signals::signal(.Idle)
+  let app_version = signals::signal("0.1.0")
   let agents : signals::Signal[ImmArray[AgentSummary]] = signals::signal([])
   let open_agents = fn() -> Unit {
     let _ = worker.send(.LoadAgents)
@@ -1384,10 +1760,12 @@ pub fn build_view(
   let settings = signals::signal(desktop_defaults())
   let appearance = signals::signal(desktop_defaults().appearance)
   appearance.set_broadcast(true)
-  ui::set_tree_theme(fn() {
+  let is_dark = fn() {
     let mode = appearance.get()
-    legacy_theme(if mode == "system" { ui::system_dark_now() } else { mode == "dark" })
-  })
+    if mode == "system" { ui::system_dark_now() } else { mode == "dark" }
+  }
+  ui::set_tree_theme(fn() { legacy_theme(is_dark()) })
+  provide_droppass_suite(root, is_dark)
   let touch = fn() -> Unit {
     if unlocked.untracked() { let _ = worker.send(.Touch) }
   }
@@ -1395,6 +1773,7 @@ pub fn build_view(
   let _ = root.on_key(fn(key) {
     touch()
     if key.code != ui::key_escape || key.mods != 0 { return false }
+    if update_details_open.untracked() { update_details_open.set(false); return true }
     if setup_open.untracked() { setup_open.set(false); return true }
     if managing.untracked() { managing.set(false); return true }
     if settings_open.untracked() { settings_open.set(false); return true }
@@ -1413,7 +1792,7 @@ pub fn build_view(
   let vault_name = fn() -> String {
     let id = active_vault.get()
     for vault in vaults.get() { if vault.0 == id { return vault.1 } }
-    "My Vault"
+    "个人"
   }
   let reveal : signals::Signal[Option[(FieldReadDestination, String, String, String)]] = signals::signal(None)
   let copy_requests = copy_request_state()
@@ -1429,17 +1808,27 @@ pub fn build_view(
   let close_manager = fn() -> Unit { managing.set(false) }
   let items : signals::Signal[ImmArray[ItemSummary]] = signals::signal([])
   let prompt : signals::Signal[Option[Prompt]] = signals::signal(None)
+  let pending_prompts : signals::Signal[ImmArray[Prompt]] = signals::signal([])
   let create_requests : signals::Signal[ImmArray[(String, String, String)]] = signals::signal([])
-  let update_notice : signals::Signal[Option[DesktopUpdateNotice]] = signals::signal(None)
+  let pending_count = fn() -> Int {
+    pending_prompts.get().length() + create_requests.get().length()
+  }
 
   let approval_window = signals::signal(0)
   let queue : Array[Prompt] = []
+  let refresh_pending_prompts = fn() -> Unit {
+    let list : Array[Prompt] = []
+    if prompt.untracked() is Some(p) { list.push(p) }
+    for q in queue { list.push(q) }
+    pending_prompts.set(list.to_imm())
+  }
 
   let present = fn(pending : Prompt) -> Unit {
     prompt.set(Some(pending))
+    refresh_pending_prompts()
     if runtime.native_approval_window && ui::windows_here() {
       let window = ui::window_open_spec(ui::WindowSpec::new(
-        what=pending.request_id, title="Droppass Authorization", w=440.0, h=620.0,
+        what=pending.request_id, title="授权请求", w=440.0, h=600.0,
       ))
       approval_window.set(window)
       if window > 0 { let _ = ui::window_front_here(window) }
@@ -1451,16 +1840,35 @@ pub fn build_view(
     prompt.set(None)
     if window > 0 { ui::window_close_here(window) }
     if queue.length() > 0 { present(queue.remove(0)) }
+    else { refresh_pending_prompts() }
   }
   let answer = fn(decision : Decision) -> Unit {
-    close_approval()
+    let target_id = match decision {
+      .Allow(id, _) => id
+      .AllowFor(id, _, _) => id
+      .Deny(id) => id
+    }
+    if prompt.untracked() is Some(cur) && cur.request_id == target_id {
+      close_approval()
+    } else {
+      for i in 0..<queue.length() {
+        if queue[i].request_id == target_id {
+          let _ = queue.remove(i)
+          break
+        }
+      }
+      refresh_pending_prompts()
+    }
     let _ = worker.send(.Decide(decision))
   }
   ui::set_window_tree(fn(_ : Int, what : String) -> (view::View) -> Unit {
     fn(window_root : view::View) -> Unit {
+      provide_droppass_suite(window_root, is_dark, zoom_keys=false)
       lend_touch_layout(window_root)
       match prompt.untracked() {
-        Some(pending) => if pending.request_id == what { approval_dialog(window_root, pending, answer) }
+        Some(pending) => if pending.request_id == what {
+          approval_dialog(window_root, pending, answer, default_minutes=settings.untracked().approval_minutes)
+        }
         None => ()
       }
     }
@@ -1475,8 +1883,6 @@ pub fn build_view(
     }
   })
 
-  // The open item against the vault's items as they now are, whatever page shows (the item list may not be mounted
-  // while Settings or Agents is open): gone, it is let go; in the Trash, its revealed value is dropped.
   let reconcile_open_item = fn(values : ImmArray[ItemSummary]) -> Unit {
     let id = active_item.untracked()
     if id == "" { return }
@@ -1502,6 +1908,7 @@ pub fn build_view(
     for pending in queue { let _ = worker.send(.Decide(.Deny(pending.request_id))) }
     while queue.length() > 0 { let _ = queue.remove(queue.length() - 1) }
     if prompt.untracked() is Some(pending) { answer(.Deny(pending.request_id)) }
+    refresh_pending_prompts()
   }
   worker.bind(fn(event : AppEvent) -> Unit {
     ui::answered_from_outside(fn() -> Unit {
@@ -1530,8 +1937,7 @@ pub fn build_view(
           error.set("")
         }
         .TouchIdAvailable(available) => touch_id.set(available)
-        // Worker replies replace a complete set of rows in one step. Mark
-        // these loads as answers so Invar settles their dependent layout.
+        .AppVersion(ver) => app_version.set(ver)
         .Agents(values) => view::answering(fn() { agents.set(values) })
         .SettingsLoaded(value) => {
           appearance.set(value.appearance)
@@ -1546,7 +1952,6 @@ pub fn build_view(
           active_vault.set(active_id)
           vaults.set(values)
         }
-        // (a value that arrives once its item is gone or in the Trash is dropped, never shown)
         .ItemField(destination, id, field, value) => if active_item.untracked() == id && item_is_live(items.untracked(), id) {
           reveal.set(Some((destination, id, field, value)))
         },
@@ -1582,15 +1987,40 @@ pub fn build_view(
           Ok((code, expires, server)) => agent_code.set(.Ready(code, expires, server))
           Err(message) => agent_code.set(.Failed(message))
         }
-        .UpdateAvailable(update) => if update_notice.untracked().is_none() { update_notice.set(Some(.Offer(update))) }
-        .UpdateDownloaded(result) => update_notice.set(Some(.Finished(result)))
+        .UpdateAvailable(update) => {
+          let prev = update_state.untracked()
+          let next = next_update_state(prev, .Available(update))
+          if next != prev {
+            update_banner_dismissed.set(false)
+            update_state.set(next)
+          }
+        }
+        .UpdateDownloaded(result) => {
+          update_banner_dismissed.set(false)
+          match result {
+            Ok(ver) => update_state.set(.ReadyToRestart(ver))
+            Err(err) => update_state.set(.Failed(err))
+          }
+        }
+        .UpdateState(incoming) => {
+          let prev = update_state.untracked()
+          let next = next_update_state(prev, incoming)
+          if next != prev {
+            match next {
+              .Available(_) | .ReadyToRestart(_) | .Failed(_) => update_banner_dismissed.set(false)
+              _ => ()
+            }
+            update_state.set(next)
+          }
+        }
+        .ExitAfterUpdate => hostapi::exit(0)
         .Error(message) => {
           clear_pending_copies(copy_requests)
           view::answering(fn() { error.set(message) })
         }
         .Prompt(pending) => {
           if prompt.untracked().is_none() { present(pending) }
-          else { queue.push(pending) }
+          else { queue.push(pending); refresh_pending_prompts() }
         }
         .CreateRequested(id, provider, name) => {
           let requests = create_requests.untracked().to_array()
@@ -1610,6 +2040,7 @@ pub fn build_view(
                   break
                 }
               }
+              refresh_pending_prompts()
             }
           }
         }
@@ -1619,102 +2050,128 @@ pub fn build_view(
   let _ = worker.send(.Load)
   lend_touch_layout(root)
   let _ = root.ground(view::Live::By(tone_canvas))
-  // Built once the window's width is known (from its first frame), so no control is made for one layout and made
-  // again for the other.
+  let render_banner = fn(slot : view::View) -> Unit {
+    desktop_update_banner(slot, worker, update_state, update_banner_dismissed,
+      fn() { update_details_open.set(true) })
+  }
   root.switch_by(fn() { root.window_w() > 0.0 }, fn(stage : view::View, known : Bool) -> Unit {
-  if !known { return }
-  let _ = stage.fill()
-  <ui::Col in={stage} fill>
-    <ui::Col grow={1.0} ref_view={fn(v : view::View) -> Unit {
-      v.switch_by(fn() -> String {
-        match prompt.get() {
-          Some(pending) if approval_window.get() <= 0 => pending.request_id
-          _ => {
-            if !ready.get() { "loading" }
-            else if settings_open.get() { "settings" }
-            else if unlocked.get() && agents_open.get() { "agents" }
-            else if unlocked.get() { "vault" }
-            else if exists.get() { "locked" }
-            else { "new" }
+    if !known { return }
+    let _ = stage.fill()
+    <ui::Col in={stage} fill>
+      <ui::Col grow={1.0} ref_view={fn(v : view::View) -> Unit {
+        v.switch_by(fn() -> String {
+          match prompt.get() {
+            Some(pending) if approval_window.get() <= 0 => pending.request_id
+            _ => {
+              if !ready.get() { "loading" }
+              else if settings_open.get() { "settings" }
+              else if unlocked.get() && agents_open.get() { "agents" }
+              else if unlocked.get() { "vault" }
+              else if exists.get() { "locked" }
+              else { "new" }
+            }
           }
-        }
-      }, fn(node : view::View, stage : String) -> Unit {
-        match stage {
-          "loading" => {
-            <ui::Col in={node} fill center>
-              <DesktopText text="Opening vault…" />
-            </ui::Col>
-          },
-          "vault" => vault_content(node, worker, items, agents, activity, inspection, draft_inspection, connections, reveal, vault_name, vault_id, filter, active_item, open_manager, open_settings, open_agents, open_setup, current_sync, runtime=runtime, copy_requests=copy_requests, on_copy=on_copy),
-          "agents" | "settings" => {
-            let is_unlocked = unlocked.untracked()
-            <ui::Row in={node} fill>
-              <ui::Show when=>{ is_unlocked && !touch_layout(node) }>
-                <ui::Col ref_view={fn(sidebar : view::View) -> Unit {
-                  app_sidebar(sidebar, worker, items, vault_name, vault_id, filter, stage, fn() { false }, select_from_sidebar,
-                    open_manager, open_settings, open_agents, open_setup, current_sync, runtime.confirm_delete.is_some())
+        }, fn(node : view::View, stage_name : String) -> Unit {
+          match stage_name {
+            "loading" => {
+              <ui::Col in={node} fill center>
+                <DesktopText text="正在打开密钥库…" color_by={tone_muted} />
+              </ui::Col>
+            },
+            "vault" => vault_content(node, worker, items, agents, activity, inspection, draft_inspection, connections,
+              reveal, vaults, vault_id, vault_name, pending_count, filter, active_item, search,
+              open_manager, open_settings, open_agents, update_banner=render_banner,
+              initial_import=pending_import_open.untracked(),
+              on_import_opened=fn() { pending_import_open.set(false) },
+              runtime=runtime, copy_requests=copy_requests, on_copy=on_copy),
+            "agents" | "settings" => {
+              let is_unlocked = unlocked.untracked()
+              <ui::Row in={node} fill>
+                <ui::Show when=>{ is_unlocked && !touch_layout(node) }>
+                  <ui::Col ref_view={fn(sidebar : view::View) -> Unit {
+                    app_sidebar(sidebar, worker, items, vaults, vault_id, pending_count, filter, stage_name,
+                      fn() { false }, select_from_sidebar, open_manager, open_settings, open_agents)
+                  }} />
+                </ui::Show>
+                <ui::Col grow={1.0} min_width={0.0} bg_by=>{ tone_surface() } ref_view={fn(pane : view::View) -> Unit {
+                  if stage_name != "settings" {
+                    let _ = pane.box(fn(banner_slot : view::View) -> Unit { render_banner(banner_slot) })
+                  }
+                  let _ = pane.box(fn(body_slot : view::View) -> Unit {
+                    let _ = body_slot.grow(view::Live::Is(1.0)).min_height(view::Live::Is(Some(0.0)))
+                    if stage_name == "settings" {
+                      settings_view(body_slot, worker, settings, active_vault.untracked(),
+                        signals::untracked(vault_name), vaults, is_unlocked, open_manager, close_settings,
+                        current_sync, touch_id=fn() { touch_id.get() }, agents=agents,
+                        update_state=update_state, app_version=fn() { app_version.get() },
+                        on_open_import=fn() {
+                          active_item.set("")
+                          filter.set(.All)
+                          connections.importing.set(.Choose)
+                          pending_import_open.set(true)
+                          settings_open.set(false)
+                          agents_open.set(false)
+                        },
+                        runtime=runtime)
+                    } else {
+                      agents_view(body_slot, worker, agents, pending_prompts, answer,
+                        fn() { agents_open.set(false) },
+                        fn(id) { filter.set(.All); active_item.set(id); agents_open.set(false) },
+                        open_setup,
+                        default_minutes=settings.untracked().approval_minutes,
+                        show_connect=fn() { current_sync().0 != "LOCAL ONLY" },
+                        runtime=runtime)
+                    }
+                  })
                 }} />
-              </ui::Show>
-              <ui::Col grow={1.0} min_width={0.0} bg_by=>{ tone_surface() } ref_view={fn(pane : view::View) -> Unit {
-                if stage == "settings" {
-                  settings_view(pane, worker, settings, active_vault.untracked(), signals::untracked(vault_name), vaults.untracked().length(), is_unlocked, open_manager, close_settings, current_sync)
-                } else {
-                  agents_view(pane, worker, agents, fn() { agents_open.set(false) }, fn(id) {
-                    filter.set(.All)
-                    active_item.set(id)
-                    agents_open.set(false)
-                  }, runtime=runtime)
-                }
-              }} />
-            </ui::Row>
-          },
-          "locked" | "new" => {
-            let browser = runtime.confirm_delete.is_some()
-            if browser { let _ = node.height(view::Live::By(fn() { Some(node.window_h()) })) }
-            vault_gate(node, stage == "locked", worker, open_settings, fn() { touch_id.get() }, vaults, vault_id,
-              fn() { settings.get().auto_lock_minutes }, error, browser=browser)
-          },
-          _ => match prompt.untracked() {
-            Some(pending) => approval_dialog(node, pending, answer)
-            None => ()
-          },
-        }
-      })
-    }} />
-    <ModalShow when=>{ managing.get() } children={fn(modal : view::View) -> Unit {
-      manage_vaults(modal, worker, vaults, active_vault, fn() { settings.get().auto_lock_minutes }, close_manager, error)
-    }} />
-    <ModalShow when=>{ setup_open.get() } children={fn(modal : view::View) -> Unit {
-      setup_agent_view(
-        modal, active_vault.untracked(), fn() { setup_open.set(false) },
-        sync_status=current_sync, sync_server=fn() { settings.get().sync_server },
-        agent_code=agent_code, on_issue_code=fn() { let _ = worker.send(.IssueAgentCode) },
-        runtime=runtime,
-      )
-    }} />
-    <ui::Col ref_view={fn(slot : view::View) -> Unit {
-      let _ = slot.over(view::Live::Is(true))
-      slot.switch_by(fn() -> Option[(String, String, String)] {
-        let requests = create_requests.get()
-        if unlocked.get() && !requests.is_empty() { Some(requests[0]) } else { None }
-      }, fn(overlay : view::View, request : Option[(String, String, String)]) -> Unit {
-        if request.is_some() {
-          let _ = overlay.fill().center().ground(view::Live::By(tone_scrim)).on_press(fn() {}).modal(view::Live::Is(true))
-          editor(overlay, worker, signals::signal(true), draft_inspection, connections, None,
-            signals::signal(false), reveal, requested=request, runtime=runtime)
-        }
-      })
-    }} />
-    <ModalShow when=>{ update_notice.get().is_some() && prompt.get().is_none() && !managing.get() && !setup_open.get()
-      && create_requests.get().is_empty() && !(connections.importing.get() is .Progress(_, _)) }
-      children={fn(modal : view::View) -> Unit {
-        desktop_update_notice(modal, worker, update_notice)
+              </ui::Row>
+            },
+            "locked" | "new" => {
+              let browser = runtime.confirm_delete.is_some()
+              if browser { let _ = node.height(view::Live::By(fn() { Some(node.window_h()) })) }
+              vault_gate(node, stage_name == "locked", worker, open_settings, fn() { touch_id.get() }, vaults, vault_id,
+                fn() { settings.get().auto_lock_minutes }, error, browser=browser)
+            },
+            _ => match prompt.untracked() {
+              Some(pending) => approval_dialog(node, pending, answer, default_minutes=settings.untracked().approval_minutes)
+              None => ()
+            },
+          }
+        })
       }} />
-    <ui::Show when=>{ error.get() != "" && !managing.get() && (unlocked.get() || settings_open.get()) }>
-      <ui::Row gap={SPACE_2} pad={SPACE_3} align={.Start} bg_by={tone_danger_wash}>
-        <DesktopText text={error} size={TYPE_BODY} line_height={1.45} color=>{ tone_danger() } wrap />
-      </ui::Row>
-    </ui::Show>
-  </ui::Col>
+      <ModalShow when=>{ managing.get() } children={fn(modal : view::View) -> Unit {
+        manage_vaults(modal, worker, vaults, active_vault, fn() { settings.get().auto_lock_minutes }, close_manager, error)
+      }} />
+      <ModalShow when=>{ setup_open.get() } children={fn(modal : view::View) -> Unit {
+        setup_agent_view(
+          modal, active_vault.untracked(), fn() { setup_open.set(false) },
+          sync_status=current_sync, sync_server=fn() { settings.get().sync_server },
+          agent_code=agent_code, on_issue_code=fn() { let _ = worker.send(.IssueAgentCode) },
+          runtime=runtime,
+        )
+      }} />
+      <ModalShow when=>{ update_details_open.get() } children={fn(modal : view::View) -> Unit {
+        desktop_update_detail_modal(modal, worker, update_state, fn() { app_version.get() },
+          fn() { update_details_open.set(false) })
+      }} />
+      <ui::Col ref_view={fn(slot : view::View) -> Unit {
+        let _ = slot.over(view::Live::Is(true))
+        slot.switch_by(fn() -> Option[(String, String, String)] {
+          let requests = create_requests.get()
+          if unlocked.get() && !requests.is_empty() { Some(requests[0]) } else { None }
+        }, fn(overlay : view::View, request : Option[(String, String, String)]) -> Unit {
+          if request.is_some() {
+            let _ = overlay.fill().center().ground(view::Live::By(tone_scrim)).on_press(fn() {}).modal(view::Live::Is(true))
+            editor(overlay, worker, signals::signal(true), draft_inspection, connections, None,
+              signals::signal(false), reveal, requested=request, runtime=runtime)
+          }
+        })
+      }} />
+      <ui::Show when=>{ error.get() != "" && !managing.get() && (unlocked.get() || settings_open.get()) }>
+        <ui::Col pad={SPACE_2} ref_view={fn(slot : view::View) -> Unit {
+          let _ = desktop_ui::Alert(slot, tone=.Danger, title=fn() { error.get() })
+        }} />
+      </ui::Show>
+    </ui::Col>
   })
 }

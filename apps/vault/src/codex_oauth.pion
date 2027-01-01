@@ -152,10 +152,11 @@ fn codex_usage(world : World, endpoint : String, access : String, account : Opti
     None => codex_number_text(json::obj_get(credits, "balance"))
   }
   let labels : Array[String] = []
-  if codex_remaining(primary, primary_seconds, "5h") is Some(label) { labels.push(label) }
-  if codex_remaining(secondary, secondary_seconds, "Weekly") is Some(label) { labels.push(label) }
+  if codex_remaining(primary, primary_seconds, "5 小时") is Some(label) { labels.push(label) }
+  if codex_remaining(secondary, secondary_seconds, "本周") is Some(label) { labels.push(label) }
   Ok(CodexUsage::{ plan: provider_json_string(value, "plan_type"), primary_percent, secondary_percent,
-    primary_reset, secondary_reset, primary_seconds, secondary_seconds, balance, has_credits, summary: labels.join(" · ") })
+    primary_reset, secondary_reset, primary_seconds, secondary_seconds, balance, has_credits,
+    summary: if labels.is_empty() { "" } else { "剩余：" + labels.join("，") } })
 }
 
 fn codex_remaining(window : json::JsonValue, span : Option[Int64], fallback : String) -> Option[String] {
@@ -170,9 +171,9 @@ fn codex_remaining(window : json::JsonValue, span : Option[Int64], fallback : St
 
 fn codex_quota_label(used : Double, seconds : Int64, fallback : String) -> (String, String) {
   let label = if seconds <= 0L { fallback }
-    else if seconds % 604800L == 0L { "Weekly" }
-    else if seconds % 86400L == 0L { (seconds / 86400L).to_string() + "d" }
-    else if seconds % 3600L == 0L { (seconds / 3600L).to_string() + "h" }
+    else if seconds % 604800L == 0L { "本周" }
+    else if seconds % 86400L == 0L { (seconds / 86400L).to_string() + " 天" }
+    else if seconds % 3600L == 0L { (seconds / 3600L).to_string() + " 小时" }
     else { fallback }
   let remaining = if used < 0.0 { 100.0 } else if used > 100.0 { 0.0 } else { 100.0 - used }
   (label, ((remaining + 0.5) as Int).to_string() + "%")

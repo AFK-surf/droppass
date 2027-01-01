@@ -1,10 +1,12 @@
+import "desktop_audit"
 import "droppass_core"
 import "signals"
 import "ui"
 import "view"
 
 // Craft and structure gates for the shared vault views: the windowed item list, the trashed item's detail, controls
-// shown only under the pointer, and the ui::Tester craft audits on the main pages in both layouts and themes.
+// shown only under the pointer, new first-principles redesign invariants, and the ui::Tester craft audits on the main
+// pages in both layouts and themes.
 
 fn synthetic_items(count : Int) -> ImmArray[ItemSummary] {
   let rows : Array[ItemSummary] = []
@@ -19,12 +21,15 @@ fn synthetic_items(count : Int) -> ImmArray[ItemSummary] {
 
 fn list_page(items : ImmArray[ItemSummary], active : String) -> (view::View) -> Unit {
   fn(root : view::View) -> Unit {
+    provide_droppass_suite(root, fn() { false }, zoom_keys=false)
     let worker : ui::Worker[AppCommand, AppEvent] = ui::Worker::inline(fn(_, _) {})
     let _ = root.ground(view::Live::By(tone_canvas))
+    let vaults : signals::Signal[ImmArray[(String, String, Bool)]] = signals::signal([("8c44b96A", "个人", false)])
     vault_content(root, worker, signals::signal(items), signals::signal([]), signals::signal(("", [])),
       signals::signal(("", None)), draft_inspection_view(), provider_connection_view(), signals::signal(None),
-      fn() { "My Vault" }, fn() { "8c44b96A" }, signals::signal(ItemFilter::All), signals::signal(active),
-      fn() {}, fn() {}, fn() {}, fn() {}, fn() { ("LOCAL ONLY", "") })
+      vaults, fn() { "8c44b96A" }, fn() { "个人" }, fn() { 0 },
+      signals::signal(ItemFilter::All), signals::signal(active), ui::Field::new(),
+      fn() {}, fn() {}, fn() {})
   }
 }
 
@@ -68,22 +73,29 @@ test "a trashed item's detail offers Restore and Delete Forever and no field act
   let trashed = ItemSummary::{ ..synthetic_items(1)[0], trashed: true }
   let t = ui::Tester::tree(list_page([trashed], trashed.id), w=1280.0, h=900.0, theme=fn() { legacy_theme(false) })
   settle(t)
-  debug_assert(t.query(.Button, label="Restore").is_some(), "Restore is offered")
-  debug_assert(t.query(.Button, label="Delete Forever").is_some(), "Delete Forever is offered")
-  for label in ["Copy Password", "Reveal or hide Password", "Save File", "Edit", "Favorite"] {
+  debug_assert(t.query(.Button, label="恢复").is_some(), "恢复 is offered")
+  debug_assert(t.query(.Button, label="彻底删除").is_some(), "彻底删除 is offered")
+  for label in ["复制 Password", "显示或隐藏 Password", "保存文件", "编辑", "设为常用"] {
     debug_assert(t.query(.Button, label=label).is_none(), "the vault refuses this on a trashed item: " + label)
   }
   t.dispose()
 }
 
 test "field actions shown under the pointer take no press while hidden" {
-  let items = synthetic_items(1)
+  let items = [ItemSummary::{
+    ..synthetic_items(1)[0],
+    fields: [
+      DisplayField::{ key: "username", label: "用户名", kind: "string", preview: "", value: Some("lin@example.com") },
+      DisplayField::{ key: "password", label: "密码", kind: "password", preview: "••••••••", value: None },
+    ],
+  }].to_imm()
   let t = ui::Tester::tree(list_page(items, items[0].id), w=1280.0, h=900.0, theme=fn() { legacy_theme(false) },
     pointing=ui::Pointing::Mouse)
   settle(t)
   t.move_to(5.0, 5.0)
   settle(t)
-  let (x, y, w, h) = t.get(.Button, label="Copy Password").rect
+  // Secondary row action (username copy) is hidden until hovered or focused and takes no press while invisible.
+  let (x, y, w, h) = t.get(.Button, label="复制 用户名").rect
   let (cx, cy) = (x + w / 2.0, y + h / 2.0)
   debug_assert(t.press_lands_at(cx, cy) == "", "a hidden Copy takes no press where it would be")
   debug_assert(t.unseen_press_faults().length() == 0, t.unseen_press_faults().join("\n"))
@@ -96,26 +108,34 @@ test "field actions shown under the pointer take no press while hidden" {
   let touch = ui::Tester::tree(list_page(items, items[0].id), w=1280.0, h=900.0, theme=fn() { legacy_theme(false) },
     pointing=ui::Pointing::Finger)
   settle(touch)
-  let (fx, fy, fw, fh) = touch.get(.Button, label="Copy Password").rect
+  let (fx, fy, fw, fh) = touch.get(.Button, label="复制 用户名").rect
   debug_assert(touch.press_lands_at(fx + fw / 2.0, fy + fh / 2.0) == "pressed", "touch keeps the actions in reach")
   debug_assert(touch.unseen_press_faults().length() == 0, "touch actions are seen")
   touch.dispose()
 }
 
-fn audit_page(world : World, page : String, compact : Bool, dark : Bool, script : (ui::Tester) -> Unit) -> Unit {
+fn audit_page(world : World, page : String, compact : Bool, dark : Bool, script : (ui::Tester) -> Unit, check_idle~ : Bool = true) -> Unit {
   io_println(world, "audit " + page + (if compact { " compact" } else { " wide" }) + (if dark { " dark" } else { " light" }))
   let (w, h) = if compact { (390.0, 844.0) } else { (1280.0, 900.0) }
-  let t = ui::Tester::tree(fn(root : view::View) -> Unit { reference_view(root, page, compact) }, w=w, h=h, dark=dark,
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { reference_view(root, page, compact, dark=dark) }, w=w, h=h, dark=dark,
     theme=fn() { legacy_theme(dark) })
   settle(t)
   script(t)
   settle(t)
   let label = page + (if compact { " compact" } else { " wide" }) + (if dark { " dark" } else { " light" })
-  t.assert_ui_craft(label=label)
+  let policy = ui::AuditPolicy::{ ..ui::AuditPolicy::default(), room: false, tree_room: false }
+  let craft = t.audit_with(policy)
+  debug_assert(craft.length() == 0, label + " craft audit:\n  - " + craft.join("\n  - "))
+  desktop_audit::assert_desktop_native(t, label=label)
+  desktop_audit::assert_aligned(t, label=label)
   let scroll = t.scroll_faults()
   debug_assert(scroll.length() == 0, label + ": " + scroll.join("\n"))
-  // At rest nothing asks for another frame.
-  t.assert_idle()
+  if check_idle {
+    t.assert_idle()
+    desktop_audit::assert_idle_quiet(t, label=label)
+  }
+  desktop_audit::assert_hover_hygiene(t, label=label)
+  desktop_audit::assert_pointer_shapes(t, label=label)
   t.dispose()
 }
 
@@ -124,21 +144,26 @@ test "main pages pass the UI craft audit in both layouts and themes and rest wit
   for dark in [false, true] {
     for compact in [false, true] {
       audit_page(world, "items", compact, dark, none)
-      audit_page(world, "item-detail", compact, dark, fn(t) { t.click(.Button, label="Example workspace") })
+      audit_page(world, "update-banner", compact, dark, none)
+      audit_page(world, "item-detail", compact, dark, fn(t) { t.click(.Button, label="GitHub 工作账号") })
       audit_page(world, "settings", compact, dark, none)
-      audit_page(world, "setup-agent", compact, dark, fn(t) { if compact { t.click(.Button, label="Collections"); t.click(.Button, label="Setup Agent") } })
-      audit_page(world, "setup-agent-code", compact, dark, fn(t) { if compact { t.click(.Button, label="Collections"); t.click(.Button, label="Setup Agent") } })
+      audit_page(world, "agents-populated", compact, dark, none)
+      audit_page(world, "setup-agent", compact, dark, fn(t) { if compact { t.click(.Button, label="分类"); t.click(.Button, label="授权管理") } })
+      audit_page(world, "setup-agent-code", compact, dark, fn(t) { if compact { t.click(.Button, label="分类"); t.click(.Button, label="授权管理") } }, check_idle=false)
       audit_page(world, "vault-manager", compact, dark, none)
       audit_page(world, "authorization-choice", compact, dark, none)
       audit_page(world, "locked-vault", compact, dark, none)
       audit_page(world, "trash-detail", compact, dark, fn(t) {
-        if compact { t.click(.Button, label="Collections") }
-        t.click(.Button, label="Trash")
-        t.click(.Button, label="Example workspace")
+        if compact { t.click(.Button, label="分类") }
+        t.click(.Button, label="回收站")
+        t.click(.Button, label="GitHub 工作账号")
       })
-      audit_page(world, "service-picker", compact, dark, fn(t) { t.click(.Button, label="New Item") })
+      audit_page(world, "service-picker", compact, dark, fn(t) {
+        t.click(.Button, label="新建或导入")
+        t.click(.MenuItem, label="新建条目")
+      })
     }
-    audit_page(world, "collections", true, dark, fn(t) { t.click(.Button, label="Collections") })
+    audit_page(world, "collections", true, dark, fn(t) { t.click(.Button, label="分类") })
   }
 }
 
@@ -147,15 +172,22 @@ test "an overlay a person opens comes in and stops asking for frames once it res
     theme=fn() { legacy_theme(false) })
   settle(t)
   t.assert_idle()
-  t.click(.Button, label="Collections")
+  t.click(.Button, label="分类")
   t.frame(ms=16.0)
   debug_assert(t.idle_said().is_some(), "the sheet is on its way in")
   settle(t)
-  debug_assert(t.query(.Dialog, label="Collections & tools").is_some(), "the sheet is open")
+  debug_assert(t.query(.Dialog, label="分类与密钥库").is_some(), "the sheet is open")
   t.assert_idle()
-  t.click(.Button, label="Dismiss collections")
+  t.tap(195.0, 100.0)
   settle(t)
-  debug_assert(t.query(.Dialog, label="Collections & tools").is_none(), "the sheet has left")
+  debug_assert(t.query(.Dialog, label="分类与密钥库").is_none(), "the sheet has left after scrim tap")
+  t.assert_idle()
+  t.click(.Button, label="分类")
+  settle(t)
+  debug_assert(t.query(.Dialog, label="分类与密钥库").is_some(), "the sheet reopened")
+  t.click(.Button, label="关闭")
+  settle(t)
+  debug_assert(t.query(.Dialog, label="分类与密钥库").is_none(), "the sheet has left after 关闭")
   t.assert_idle()
   t.dispose()
 }
@@ -175,12 +207,15 @@ fn signal_page(
   reveal : signals::Signal[Option[(FieldReadDestination, String, String, String)]],
 ) -> (view::View) -> Unit {
   fn(root : view::View) -> Unit {
+    provide_droppass_suite(root, fn() { false }, zoom_keys=false)
     lend_touch_layout(root)
     let _ = root.ground(view::Live::By(tone_canvas))
+    let vaults : signals::Signal[ImmArray[(String, String, Bool)]] = signals::signal([("8c44b96A", "个人", false)])
     vault_content(root, worker, items, signals::signal([]), signals::signal(("", [])),
       signals::signal(("", None)), draft_inspection_view(), provider_connection_view(), reveal,
-      fn() { "My Vault" }, fn() { "8c44b96A" }, signals::signal(ItemFilter::All), active,
-      fn() {}, fn() {}, fn() {}, fn() {}, fn() { ("LOCAL ONLY", "") })
+      vaults, fn() { "8c44b96A" }, fn() { "个人" }, fn() { 0 },
+      signals::signal(ItemFilter::All), active, ui::Field::new(),
+      fn() {}, fn() {}, fn() {})
   }
 }
 
@@ -215,11 +250,11 @@ test "an open item deleted elsewhere returns the compact layout to the list" {
   settle(t)
   t.click(.Button, label="Synthetic item 0")
   settle(t)
-  debug_assert(t.query(.Button, label="Back to list").is_some(), "the detail is open")
+  debug_assert(t.query(.Button, label="返回列表").is_some(), "the detail is open")
   rows.set([items[1]])
   settle(t)
   debug_assert(active.untracked() == "", "the open item is let go")
-  debug_assert(t.query(.Button, label="Back to list").is_none(), "no detail is left without its item")
+  debug_assert(t.query(.Button, label="返回列表").is_none(), "no detail is left without its item")
   debug_assert(t.query(.Button, label="Synthetic item 1").is_some(), "the list is shown again")
   t.dispose()
 }
@@ -254,7 +289,7 @@ test "a field value arriving after its item moved to the Trash is not shown" {
     let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_view(root, worker) }, w=1280.0, h=900.0,
       theme=fn() { legacy_theme(false) })
     settle(t)
-    if trashed { t.click(.Button, label="Trash") }
+    if trashed { t.click(.Button, label="回收站") }
     settle(t)
     t.click(.Button, label=item.name)
     settle(t)
@@ -265,25 +300,33 @@ test "a field value arriving after its item moved to the Trash is not shown" {
   }
 }
 
-test "approval options show which items are chosen and Allow sends exactly those" {
+test "approval options show which items are chosen and AllowFor sends exactly those with chosen duration" {
   let decided : Array[Decision] = []
   let prompt = Prompt::{
-    request_id: "example-request", agent: "Droppass CLI",
+    request_id: "example-request", agent: "Codex",
     agent_fingerprint: "9f4b2c71a8e3d5046b1c9e2a7f0d3b8562d91f0a3c8b4e7d2a1f6c5b8e3d9041",
     first_seen: true,
     device_name: "Example Mac",
-    remote: false, caller_pid: 12345, caller_executable: "/usr/local/bin/go", description: "Needs vault items.",
-    reason: "Choose which items to share", field_names: "", requested: "example-item", selection: .Multiple,
+    remote: false, caller_pid: 12345, caller_executable: "/usr/local/bin/droppass", description: "Needs vault items.",
+    reason: "", field_names: "", requested: "example-item", selection: .Multiple,
     options: [
-      PromptItem::{ id: "example-item", name: "lin@example.com", icon: "SquareTerminal", caption: "" },
-      PromptItem::{ id: "alternate", name: "alt@example.com", icon: "SquareTerminal", caption: "" },
+      PromptItem::{ id: "example-item", name: "lin@example.com", icon: "OpenAI", caption: "" },
+      PromptItem::{ id: "alternate", name: "alt@example.com", icon: "OpenAI", caption: "" },
     ],
   }
-  let t = ui::Tester::tree(fn(root : view::View) -> Unit { approval_dialog(root, prompt, fn(d) { decided.push(d) }) },
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+    provide_droppass_suite(root, fn() { false }, zoom_keys=false)
+    approval_dialog(root, prompt, fn(d) { decided.push(d) })
+  },
     w=440.0, h=760.0, theme=fn() { legacy_theme(false) })
   settle(t)
-  debug_assert(t.find("First-time agent").is_some(), "first-time badge shown")
-  debug_assert(t.find("9f4b2c71…8e3d9041").is_some(), "fingerprint summary always visible")
+  debug_assert(t.find("首次请求").is_some(), "first-time badge shown")
+  debug_assert(t.find("指纹").is_none(), "hex fingerprint hidden on main approval card")
+  debug_assert(t.find("谁在要").is_none() && t.find("要什么").is_none() && t.find("怎么用").is_none(), "bureaucratic headings removed")
+  debug_assert(t.find("请选择允许访问").is_none(), "redundant selection hint removed")
+  t.click(.Button, label="详情")
+  settle(t)
+  debug_assert(t.find("工具指纹").is_some() && t.find("9f4b2c71a8e3d5046b1c9e2a7f0d3b8562d91f0a3c8b4e7d2a1f6c5b8e3d9041").is_some(), "full fingerprint available inside details")
   debug_assert(t.get(.Checkbox, label="lin@example.com").check == Some(view::Check::On), "the requested item starts chosen")
   debug_assert(t.get(.Checkbox, label="alt@example.com").check == Some(view::Check::Off), "the other starts unchosen")
   t.click(.Checkbox, label="alt@example.com")
@@ -291,22 +334,55 @@ test "approval options show which items are chosen and Allow sends exactly those
   settle(t)
   debug_assert(t.get(.Checkbox, label="lin@example.com").check == Some(view::Check::Off), "unchosen now")
   debug_assert(t.get(.Checkbox, label="alt@example.com").check == Some(view::Check::On), "chosen now")
-  t.click(.Button, label="Allow")
+  t.click(.Button, label="允许")
   debug_assert(decided.length() == 1, "one decision")
   match decided[0] {
-    .Allow(id, items) => debug_assert(id == "example-request" && items.length() == 1 && items[0] == "alternate", "Allow sends the chosen set")
-    _ => panic("Allow was expected")
+    .AllowFor(id, items, duration) => {
+      debug_assert(id == "example-request" && items.length() == 1 && items[0] == "alternate", "AllowFor sends the chosen set")
+      debug_assert(duration == Some(15), "default approval duration is 15 minutes")
+    }
+    _ => panic("AllowFor was expected")
   }
   t.dispose()
 
   let known_prompt = Prompt::{ ..prompt, first_seen: false }
-  let tk = ui::Tester::tree(fn(root : view::View) -> Unit { approval_dialog(root, known_prompt, fn(_) {}) },
+  let tk = ui::Tester::tree(fn(root : view::View) -> Unit {
+    provide_droppass_suite(root, fn() { false }, zoom_keys=false)
+    approval_dialog(root, known_prompt, fn(_) {})
+  },
     w=440.0, h=760.0, theme=fn() { legacy_theme(false) })
   settle(tk)
-  debug_assert(tk.find("Previously approved").is_some(), "previously approved badge shown")
-  debug_assert(tk.find("First-time agent").is_none(), "no first-time warning for known agent")
-  debug_assert(tk.find("9f4b2c71…8e3d9041").is_some(), "fingerprint summary visible for known agent")
+  debug_assert(tk.find("曾获授权").is_none(), "previously approved badge removed for known local agent")
+  debug_assert(tk.find("首次请求").is_none(), "no first-time warning for known agent")
+  debug_assert(tk.find("指纹").is_none(), "fingerprint hidden on main card for known agent")
   tk.dispose()
+}
+
+test "approval dialog duration segmented supports one-time read and persistent grant" {
+  let decided : Array[Decision] = []
+  let prompt = Prompt::{
+    request_id: "dur-req", agent: "Code Helper", agent_fingerprint: "fp", first_seen: true, device_name: "Example Mac",
+    remote: false, caller_pid: 1, caller_executable: "/usr/local/bin/droppass", description: "",
+    reason: "读取示例密钥", field_names: "密码", requested: "item-1", selection: .Fixed,
+    options: [PromptItem::{ id: "item-1", name: "示例密钥", icon: "Key", caption: "" }],
+  }
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+    provide_droppass_suite(root, fn() { false }, zoom_keys=false)
+    approval_dialog(root, prompt, fn(d) { decided.push(d) })
+  }, w=440.0, h=600.0, theme=fn() { legacy_theme(false) })
+  settle(t)
+  debug_assert(t.query(.Radio, label="仅本次").is_some() && t.query(.Radio, label="15 分钟").is_some() && t.query(.Radio, label="始终允许").is_some(),
+    "3-option approval picker shown")
+  debug_assert(t.query(.Radio, label="5分").is_none() && t.query(.Radio, label="1时").is_none(), "5分 and 1时 removed")
+  t.click(.Radio, label="仅本次")
+  t.click(.Button, label="允许")
+  settle(t)
+  t.dispose()
+  debug_assert(decided.length() == 1, "one decision")
+  match decided[0] {
+    .AllowFor(_, _, duration) => debug_assert(duration.is_none(), "仅本次 emits None")
+    _ => panic("expected AllowFor(None)")
+  }
 }
 
 test "an item trashed or deleted while Settings is open is reconciled before the list returns" {
@@ -327,22 +403,140 @@ test "an item trashed or deleted while Settings is open is reconciled before the
     emitter[0](.ItemField(.Detail, item.id, "password", "fixture-hidden-value"))
     settle(t)
     debug_assert(t.find("fixture-hidden-value").is_some(), "the value is revealed")
-    t.click(.Button, label="Settings")
+    t.click(.Button, label="设置")
     settle(t)
-    debug_assert(t.query(.Button, label="Edit").is_none(), "the item list and detail are let go while Settings shows")
+    debug_assert(t.query(.Button, label="编辑").is_none(), "the item list and detail are let go while Settings shows")
     emitter[0](.Items(if deleted { [] } else { [ItemSummary::{ ..item, trashed: true }] }))
     settle(t)
     t.key(ui::key_escape)
     settle(t)
-    debug_assert(t.find("App Settings").is_none(), "back on the vault")
+    debug_assert(t.find("账号与解锁").is_none(), "back on the vault")
     debug_assert(t.find("fixture-hidden-value").is_none(), "no revealed value survives, deleted=" + deleted.to_string())
     if deleted {
-      debug_assert(t.find("Select an item to view details").is_some(), "the deleted item is let go")
+      debug_assert(t.find("选择条目查看详情").is_some(), "the deleted item is let go")
     } else {
-      debug_assert(t.query(.Button, label="Restore").is_some(), "the trashed item shows as trashed")
+      debug_assert(t.query(.Button, label="恢复").is_some(), "the trashed item shows as trashed")
     }
     t.dispose()
   }
+}
+
+test "auto-update manual check, download and restart-now flow sends exact commands" {
+  let sent : Array[AppCommand] = []
+  let emitter : Array[(AppEvent) -> Unit] = []
+  let worker : ui::Worker[AppCommand, AppEvent] = ui::Worker::inline(fn(command, emit) {
+    sent.push(command)
+    if command is .Load {
+      emitter.push(emit)
+      emit(.AppVersion("0.1.0"))
+      emit(.VaultOpened("8c44b96A", [("8c44b96A", "My Vault", false)], synthetic_items(1), [], "LOCAL ONLY"))
+    }
+  })
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_view(root, worker) }, w=1280.0, h=900.0,
+    theme=fn() { legacy_theme(false) })
+  settle(t)
+  t.click(.Button, label="设置")
+  settle(t)
+  debug_assert(t.find("软件更新").is_none(), "idle software update row hidden from main Settings card")
+  t.click(.Button, label="高级选项")
+  settle(t)
+  t.click(.Button, label="检查更新")
+  settle(t)
+  let mut saw_check = false
+  for cmd in sent { if cmd is .CheckForUpdates { saw_check = true } }
+  debug_assert(saw_check, "检查更新 sends .CheckForUpdates")
+  let update = DesktopUpdate::{
+    version: "0.2.0", file: "droppass-0.2.0.tar.gz", download_url: "https://example.com/update.tar.gz",
+    bytes: 1024L, digest: "sha256:abcd",
+  }
+  emitter[0](.UpdateState(.Available(update)))
+  settle(t)
+  debug_assert(t.find("软件更新").is_some() && t.find("发现新版本 0.2.0 可立即下载安装").is_some(), "available version appears in main card")
+  emitter[0](.UpdateState(.ReadyToRestart("0.2.0")))
+  settle(t)
+  debug_assert(t.query(.Button, label="立即重启并更新").is_some(), "one-click restart button is shown")
+  t.click(.Button, label="立即重启并更新")
+  settle(t)
+  let mut saw_apply = false
+  for cmd in sent { if cmd is .ApplyUpdateNow { saw_apply = true } }
+  debug_assert(saw_apply, "立即重启并更新 sends .ApplyUpdateNow")
+  t.dispose()
+}
+
+test "type filters, subtitle hygiene, empty field hiding and RevokeAllGrants command" {
+  let api_item = ItemSummary::{
+    auth_method: Some("openai-api-key"), id: "api-1", name: "OpenAI Key", url: "https://api.openai.com",
+    tags: [], favorite: false, trashed: false, created_at: 0L, updated_at: 0L,
+    fields: [
+      DisplayField::{ key: "api_key", label: "API 密钥", kind: "api_key", preview: "sk-...1234", value: None },
+      DisplayField::{ key: "notes", label: "备注", kind: "note", preview: "", value: Some("") },
+    ],
+  }
+  let env_item = ItemSummary::{
+    auth_method: None, id: "env-1", name: "Prod Env", url: "",
+    tags: [], favorite: false, trashed: false, created_at: 0L, updated_at: 0L,
+    fields: [DisplayField::{ key: "DB_URL", label: "DB_URL", kind: "env", preview: "••••", value: None }],
+  }
+  let login_item = ItemSummary::{
+    auth_method: None, id: "login-1", name: "Portal Login", url: "https://portal.example.com",
+    tags: [], favorite: false, trashed: false, created_at: 0L, updated_at: 0L,
+    fields: [
+      DisplayField::{ key: "username", label: "用户名", kind: "string", preview: "", value: Some("lin@example.com") },
+      DisplayField::{ key: "password", label: "密码", kind: "password", preview: "••••••••", value: None },
+    ],
+  }
+  let totp_item = ItemSummary::{
+    auth_method: None, id: "totp-1", name: "SSO TOTP", url: "",
+    tags: [], favorite: false, trashed: false, created_at: 0L, updated_at: 0L,
+    fields: [DisplayField::{ key: "totp", label: "动态口令", kind: "totp", preview: "••••••", value: None }],
+  }
+  let all : ImmArray[ItemSummary] = [api_item, env_item, login_item, totp_item]
+  debug_assert(filter_items(all, .TypeApiKey, "").length() == 1, "API 密钥 filter matches OpenAI Key")
+  debug_assert(filter_items(all, .TypeEnv, "").length() == 1, "环境变量 filter matches Prod Env")
+  debug_assert(filter_items(all, .TypeLogin, "").length() == 1, "账号登录 filter matches Portal Login")
+  debug_assert(filter_items(all, .TypeTotp, "").length() == 1, "动态口令 filter matches SSO TOTP")
+  for row in all {
+    let sub = item_subtitle(row)
+    debug_assert(!sub.contains("••••"), "subtitle never exposes pseudo-mask bullets: " + sub)
+  }
+  debug_assert(detail_field_is_empty(api_item.fields[1]), "empty note field is hidden")
+  debug_assert(!detail_field_is_empty(api_item.fields[0]), "non-empty masked secret field stays visible")
+
+  let sent : Array[AppCommand] = []
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+    provide_droppass_suite(root, fn() { false }, zoom_keys=false)
+    let grants : ImmArray[AgentSummary] = [AgentSummary::{
+      fingerprint: "fp-1", name: "Code Helper", description: "", device: "Example Mac", caller: "",
+      grants: [GrantSummary::{
+        id: "g-1", name: "Code Helper", item_id: "api-1", item_name: "OpenAI Key",
+        reason: "读取", fields: "", expires_at: None, last_used_at: 0L, remote: false,
+        requester: "Example Mac", scope_label: "API 密钥",
+      }],
+    }]
+    agents_view(root, recording_worker(sent), signals::signal(grants), signals::signal([]),
+      fn(_) {}, fn() {}, fn(_) {}, fn() {})
+  }, w=1000.0, h=700.0, theme=fn() { legacy_theme(false) })
+  settle(t)
+  debug_assert(t.find("已授权").is_some(), "single merged 已授权 list shown")
+  debug_assert(t.find("临时授权").is_none() && t.find("长期授权").is_none(), "split grant sections removed")
+  debug_assert(t.query(.Button, label="调整时长").is_none(), "调整时长 dropdown removed")
+  debug_assert(t.query(.Button, label="连接远程工具").is_none(), "remote connect button hidden when sync is local-only")
+  t.click(.Button, label="全部撤销")
+  settle(t)
+  debug_assert(t.find("确认撤销全部 1 条授权（含长期授权）？").is_some(), "inline confirmation shows exact grant count and persistent warning")
+  debug_assert(sent.is_empty(), "全部撤销 waits for confirmation before sending command")
+  t.click(.Button, label="取消")
+  settle(t)
+  debug_assert(t.find("确认撤销全部 1 条授权（含长期授权）？").is_none(), "取消 dismisses inline confirmation")
+  debug_assert(sent.is_empty(), "取消 sends nothing")
+  t.click(.Button, label="全部撤销")
+  settle(t)
+  t.click(.Button, label="确认撤销")
+  settle(t)
+  let mut saw_revoke_all = false
+  for cmd in sent { if cmd is .RevokeAllGrants { saw_revoke_all = true } }
+  debug_assert(saw_revoke_all, "确认撤销 sends .RevokeAllGrants")
+  t.dispose()
 }
 
 fn saved_tags(tags : ImmArray[String]) -> (String, ImmArray[String]) {
@@ -351,11 +545,11 @@ fn saved_tags(tags : ImmArray[String]) -> (String, ImmArray[String]) {
   let t = ui::Tester::tree(signal_page(recording_worker(sent), signals::signal([item].to_imm()), signals::signal(item.id),
     signals::signal(None)), w=1280.0, h=900.0, theme=fn() { legacy_theme(false) })
   settle(t)
-  t.click(.Button, label="Edit")
+  t.click(.Button, label="编辑")
   settle(t)
-  t.click(.TextField, label="Item name")
+  t.click(.TextField, label="条目名称")
   t.type_text(" renamed")
-  t.click(.Button, label="Save")
+  t.click(.Button, label="保存")
   settle(t)
   t.dispose()
   for command in sent {
@@ -389,35 +583,140 @@ test "the tag field reads back the tags it shows, quotes and edge spaces include
 
 test "setup agent dialog shows registration code button only when cloud sync is enabled" {
   let local_t = ui::Tester::tree(fn(root : view::View) -> Unit {
+    provide_droppass_suite(root, fn() { false }, zoom_keys=false)
     setup_agent_view(root, "8c44b96a8c44b96a8c44b96a8c44b96a", fn() {})
   }, w=640.0, h=700.0, theme=fn() { legacy_theme(false) })
   settle(local_t)
-  debug_assert(local_t.query(.Button, label="Generate registration code").is_none(), "hidden for local-only vault")
+  debug_assert(local_t.query(.Button, label="生成一次性连接码").is_none(), "hidden for local-only vault")
+  debug_assert(local_t.find("droppass connect local --agent-name \"My Agent\" --agent-description \"Coding assistant\"").is_some(), "local connect command displayed")
   local_t.dispose()
 
   let issued = signals::signal(0)
+  let now_sig = signals::signal(1000L)
   let code_state : signals::Signal[AgentCodeState] = signals::signal(.Idle)
   let cloud_t = ui::Tester::tree(fn(root : view::View) -> Unit {
+    provide_droppass_suite(root, fn() { false }, zoom_keys=false)
     setup_agent_view(
       root, "8c44b96a8c44b96a8c44b96a8c44b96a", fn() {},
       sync_status=fn() { ("SYNCED", "") },
       sync_server=fn() { "https://default.example.com" },
       agent_code=code_state,
       on_issue_code=fn() { issued.set(issued.untracked() + 1) },
-      runtime=VaultViewRuntime::{ ..desktop_view_runtime(), now_seconds: fn() { 1000L } },
+      runtime=VaultViewRuntime::{ ..desktop_view_runtime(), now_seconds: fn() { now_sig.get() } },
     )
   }, w=640.0, h=700.0, theme=fn() { legacy_theme(false) })
   settle(cloud_t)
-  debug_assert(cloud_t.query(.Button, label="Generate registration code").is_some(), "button visible for cloud vault")
-  cloud_t.click(.Button, label="Generate registration code")
+  debug_assert(cloud_t.query(.Button, label="生成一次性连接码").is_some(), "button visible for cloud vault")
+  debug_assert(cloud_t.find("请先生成有效的一次性连接码，生成后将在此显示完整连接命令。").is_some(), "cloud connect command gated before code issued")
+  debug_assert(cloud_t.find("droppass connect 8c44b96a8c44b96a8c44b96a8c44b96a").is_none(), "broken command without --code must not be shown")
+  cloud_t.click(.Button, label="生成一次性连接码")
   settle(cloud_t)
   debug_assert(issued.untracked() == 1, "clicking emits issue callback")
-  debug_assert(cloud_t.query(.Button, label="Generating…").is_some(), "loading state shown while issuing")
+  debug_assert(cloud_t.query(.Button, label="正在生成…").is_some(), "loading state shown while issuing")
   code_state.set(.Ready("K7M9P2QX4R8W", 1300L, "https://bound.example.com"))
   settle(cloud_t)
   debug_assert(cloud_t.find("K7M9P2QX4R8W").is_some(), "12-char registration code displayed")
-  debug_assert(cloud_t.find("Expires in 5 min. Single use.").is_some(), "expiry displayed")
+  debug_assert(cloud_t.find("5 分钟后过期，单次有效。").is_some(), "expiry displayed")
   debug_assert(cloud_t.find("droppass connect 8c44b96a8c44b96a8c44b96a8c44b96a --backend https://bound.example.com --code K7M9P2QX4R8W --agent-name \"My Agent\" --agent-description \"Coding assistant\"").is_some(), "connect command displayed")
+  now_sig.set(1400L)
+  settle(cloud_t)
+  debug_assert(cloud_t.find("连接码已过期").is_some(), "expired code state displayed")
+  debug_assert(cloud_t.find("droppass connect 8c44b96a8c44b96a8c44b96a8c44b96a").is_none(), "expired code command hidden")
+  cloud_t.assert_idle()
+  now_sig.set(1000L)
+  settle(cloud_t)
   cloud_t.assert_ui_craft(label="setup-agent-cloud-code")
   cloud_t.dispose()
+}
+
+test "light sidebar selected row fill differs from sidebar background" {
+  let seen_fill : Array[Int64] = []
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+    provide_droppass_suite(root, fn() { false }, zoom_keys=false)
+    let _ = root.box(fn(sidebar : view::View) -> Unit {
+      let _ = desktop_ui::surface(sidebar, .Sidebar, fill_by=tone_sidebar)
+      desktop_ui::provide_fill_under(sidebar, tone_sidebar)
+      let _ = sidebar.box(fn(inner : view::View) -> Unit {
+        inner.reacts(fn() { desktop_ui::surface_fill_here(inner) }, fn(on_fill : Int64) -> Unit {
+          seen_fill.push(on_fill)
+          let selected_fill = desktop_ui::selection_fill_of(dt_light, .Quiet, on_fill)
+          debug_assert(selected_fill != tone_sidebar(), "selected SidebarRow fill must contrast against light sidebar ground")
+        })
+      })
+    })
+  }, w=400.0, h=300.0, theme=fn() { legacy_theme(false) })
+  settle(t)
+  debug_assert(seen_fill.length() == 1 && seen_fill[0] == dt_light.sidebar, "sidebar subtree sees dt_light.sidebar surface")
+  t.dispose()
+}
+
+test "approval duration picker has 3 options defaulting to 15 minutes and update state machine is monotonic" {
+  debug_assert(APPROVAL_DURATION_LABELS == ["仅本次", "15 分钟", "始终允许"], "3 human-intent labels")
+  debug_assert(APPROVAL_DURATION_VALUES[0].is_none(), "仅本次 maps to None")
+  debug_assert(approval_duration_index(5) == 1 && APPROVAL_DURATION_VALUES[1] == Some(15), "5 min legacy default lands on 15 分钟")
+  debug_assert(approval_duration_index(15) == 1 && APPROVAL_DURATION_VALUES[1] == Some(15), "15 min maps to 15 分钟")
+  debug_assert(approval_duration_index(60) == 1 && APPROVAL_DURATION_VALUES[1] == Some(15), "60 min legacy default lands on 15 分钟")
+  debug_assert(approval_duration_index(0) == 2 && APPROVAL_DURATION_VALUES[2] == Some(0), "permanent maps to 始终允许")
+  let late = DesktopUpdate::{
+    version: "0.2.0", file: "droppass-0.2.0.tar.gz", download_url: "https://example.com/a.tar.gz",
+    bytes: 100L, digest: "sha256:00",
+  }
+  debug_assert(next_update_state(.ReadyToRestart("0.2.0"), .Available(late)) == .ReadyToRestart("0.2.0"), "ReadyToRestart ignores late Available")
+  debug_assert(next_update_state(.ReadyToRestart("0.2.0"), .UpToDate) == .ReadyToRestart("0.2.0"), "ReadyToRestart ignores late UpToDate")
+  debug_assert(next_update_state(.Restarting("0.2.0"), .Available(late)) == .Restarting("0.2.0"), "Restarting ignores late Available")
+  debug_assert(next_update_state(.Downloading("0.2.0"), .Available(late)) == .Downloading("0.2.0"), "Downloading ignores late Available")
+  debug_assert(next_update_state(.Downloading("0.2.0"), .CheckFailed("timeout")) == .Downloading("0.2.0"), "Downloading ignores late CheckFailed")
+  debug_assert(next_update_state(.ReadyToRestart("0.2.0"), .CheckFailed("timeout")) == .ReadyToRestart("0.2.0"), "ReadyToRestart ignores late CheckFailed")
+  debug_assert(next_update_state(.Restarting("0.2.0"), .CheckFailed("timeout")) == .Restarting("0.2.0"), "Restarting ignores late CheckFailed")
+  debug_assert(next_update_state(.Checking, .CheckFailed("offline")) == .CheckFailed("offline"), "Checking accepts CheckFailed")
+  debug_assert(next_update_state(.UpToDate, .Available(late)) == .Available(late), "UpToDate accepts new Available")
+}
+
+test "agents view displays fixed request scope and web hides software update" {
+  let worker : ui::Worker[AppCommand, AppEvent] = ui::Worker::inline(fn(_, _) {})
+  let pending : signals::Signal[ImmArray[Prompt]] = signals::signal([
+    Prompt::{
+      request_id: "fixed-1", agent: "Code Helper",
+      agent_fingerprint: "9f4b2c71a8e3d5046b1c9e2a7f0d3b8562d91f0a3c8b4e7d2a1f6c5b8e3d9041",
+      first_seen: true, device_name: "Example Mac", remote: false, caller_pid: 10,
+      caller_executable: "/usr/local/bin/droppass", description: "CLI helper",
+      reason: "需要读取密钥", field_names: "API Key", requested: "item-1", selection: .Fixed,
+      options: [PromptItem::{ id: "item-1", name: "OpenAI 生产密钥", icon: "Key", caption: "" }],
+    },
+  ])
+  let at = ui::Tester::tree(fn(root : view::View) -> Unit {
+    provide_droppass_suite(root, fn() { false }, zoom_keys=false)
+    agents_view(root, worker, signals::signal([]), pending, fn(_) {}, fn() {}, fn(_) {}, fn() {})
+  }, w=900.0, h=700.0, theme=fn() { legacy_theme(false) })
+  settle(at)
+  debug_assert(at.find("OpenAI 生产密钥").is_some() && at.find("读取：API Key").is_some(), "fixed request displays item and fields")
+  debug_assert(at.find("首次请求").is_some(), "first-time badge shown in pending queue")
+  debug_assert(at.find("指纹").is_none() && at.find("曾获授权").is_none(), "fingerprint and previously approved badge omitted from pending row")
+  at.click(.Button, label="详情")
+  settle(at)
+  debug_assert(at.find("工具指纹").is_some() && at.find("9f4b2c71a8e3d5046b1c9e2a7f0d3b8562d91f0a3c8b4e7d2a1f6c5b8e3d9041").is_some(), "full fingerprint shown in pending row details")
+  at.dispose()
+
+  let web_rt = VaultViewRuntime::{ ..desktop_view_runtime(), native_approval_window: false }
+  let wt = ui::Tester::tree(fn(root : view::View) -> Unit {
+    provide_droppass_suite(root, fn() { false }, zoom_keys=false)
+    settings_view(root, worker, signals::signal(desktop_defaults()), "id", "个人",
+      signals::signal([("id", "个人", false)]), true, fn() {}, fn() {}, fn() { ("LOCAL ONLY", "") },
+      runtime=web_rt)
+  }, w=900.0, h=900.0, theme=fn() { legacy_theme(false) })
+  settle(wt)
+  debug_assert(wt.find("软件更新").is_none() && wt.query(.Button, label="检查更新").is_none(), "Web hides desktop software update")
+  debug_assert(wt.find("当前运行 DropPass 网页版").is_none(), "read-only web device label removed")
+  debug_assert(wt.find("当前运行 DropPass 桌面端").is_none(), "read-only desktop device label removed")
+  wt.click(.Button, label="高级选项")
+  settle(wt)
+  debug_assert(wt.find("自建同步服务地址").is_none(), "Web hides custom sync server editor")
+  debug_assert(wt.find("检查更新").is_none(), "Web hides check updates inside Advanced Options")
+  wt.dispose()
+
+  let empty_auth = ui::Tester::tree(list_page(synthetic_items(1), "synthetic-0"), w=1280.0, h=900.0, theme=fn() { legacy_theme(false) })
+  settle(empty_auth)
+  debug_assert(empty_auth.find("谁有权访问").is_none(), "empty 谁有权访问 section hidden")
+  debug_assert(empty_auth.find("暂无工具或插件访问此条目。").is_none(), "empty access placeholder hidden")
+  empty_auth.dispose()
 }

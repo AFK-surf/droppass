@@ -1,12 +1,15 @@
-import "text"
+import "desktop_tokens"
+import "desktop_ui"
 import "headless"
+import "hostapi"
+import "invar_icons"
 import "motion"
 import "signals"
+import "text"
 import "ui"
 import "view"
 
-// Mounts `build`'s overlay over `parent` while `when` holds, kept as it leaves for its exit motion. Laid out at once
-// where it rests: its own presence (modal_presence) is its only motion, never a layout making its way in.
+// Mounts `build`'s overlay over `parent` while `when` holds, kept as it leaves for its exit motion.
 #render_thread
 fn modal_show(parent : view::View, when : () -> Bool, build : (view::View) -> Unit) -> Unit {
   parent.show(when, fn(layer : view::View) {
@@ -15,93 +18,94 @@ fn modal_show(parent : view::View, when : () -> Bool, build : (view::View) -> Un
   }, leave=MOTION_EXIT_MS, at_once=true)
 }
 
-// modal_show as a JSX child of `parent`.
 #render_thread
 fn ModalShow(parent : view::View, when~ : () -> Bool, children~ : (view::View) -> Unit) -> view::View {
   modal_show(parent, when, children)
   parent
 }
 
-// How far a modal layer is in, 0 to 1: it fades and rises in as a person opens it and leaves faster than it came.
-// Reduced motion puts it at its end at once.
-// A layer made with the window's first frame (the app opening on it, a restored state) is there at once: only one a
-// person opens later comes in.
 #render_thread
 fn modal_presence(node : view::View) -> () -> Double {
   motion::presence_in(node, motion::tween(MOTION_ENTER_MS, ease=ui::Ease::Out),
     exit=motion::tween(MOTION_EXIT_MS, ease=ui::Ease::Leave), from=if tree_settled(node) { 0.0 } else { 1.0 })
 }
 
-// Whether the tree holding `node` has been laid out at least once.
 fn tree_settled(node : view::View) -> Bool {
   let mut top = node
   while top.parent() is Some(up) { top = up }
   top.was_placed()
 }
 
-// A floating panel's elevation: a soft shadow and a hairline rim (light in dark mode, so the panel never sinks into
-// the dark backdrop).
 #render_thread
 fn floating_panel(panel : view::View) -> Unit {
-  let _ = panel.shadow(view::Live::By(fn() { (24.0, 12.0, tone_shadow()) }))
-    .edge(view::Live::By(fn() { (1.0, tone_rim()) }))
+  let _ = panel
+    .shadow(view::Live::By(fn() {
+      let s = desktop_tokens::theme(panel).shadow_float
+      (s.blur, s.dy, s.ink)
+    }))
+    .edge(view::Live::By(fn() {
+      let th = desktop_tokens::theme(panel)
+      (th.edge_w, th.rim)
+    }))
 }
 
-// The grabber at the top of a compact sheet, drawn over its top edge (it takes no room from the sheet's header).
 #render_thread
 fn sheet_grabber(parent : view::View) -> Unit {
-  <ui::Row in={parent} ref_view={fn(bar : view::View) -> Unit {
-    let _ = bar.lies_along(view::Live::Is(.Middle)).over_at(view::Live::Is((Some(0.0), Some(6.0), Some(0.0), None)))
+  let _ = parent.box(fn(bar : view::View) -> Unit {
+    let _ = bar.row(view::Live::Is(true)).lies_along(view::Live::Is(.Middle))
+      .over_at(view::Live::Is((Some(0.0), Some(6.0), Some(0.0), None)))
       .presses(view::Live::Is(false))
-    <ui::Col in={bar} width={36.0} height={4.0} radius={2.0} bg_by={tone_grabber} />
-  }} />
+    let _ = bar.box(fn(handle : view::View) -> Unit {
+      let _ = handle.fixed(36.0, 4.0).radius(view::Live::Is(2.0))
+        .ground(view::Live::By(fn() { desktop_tokens::theme(handle).ink3 }))
+    })
+  })
 }
 
-// A dialog over `parent` (a sheet from the bottom when `bottom` holds), with its dimmed backdrop. Escape and a press
-// on the backdrop close it. From the first frame it leaves it takes no presses, so a press goes to what is under it.
 #render_thread
 fn desktop_modal(
   parent : view::View, label : String, close : () -> Unit, bottom : () -> Bool, content : (view::View) -> Unit,
 ) -> Unit {
-  <ui::Col in={parent} ref_view={fn(overlay : view::View) -> Unit {
+  let _ = parent.box(fn(overlay : view::View) -> Unit {
     let shown = modal_presence(overlay)
-    // (what the panel holds is laid out where it rests from its first frame: its lists and sections do not make their
-    // way in one by one; the presence above is the panel's one motion)
     let _ = overlay.transitions_only()
     let _ = overlay.over(view::Live::Is(true)).align_items(.Middle)
       .lies_along(view::Live::By(fn() { if bottom() { .End } else { .Middle } }))
       .presses(view::Live::By(fn() { !overlay.leaving() }))
-      // (a modal layer while it is open: what is under it takes no keys, Tab stops or presses; let go as it leaves)
       .modal(view::Live::By(fn() { !overlay.leaving() }))
       .on_key(fn(key) {
         if key.code != ui::key_escape || key.mods != 0 { return false }
         close()
         true
       })
-    <ui::Col in={overlay} bg_by={tone_scrim} ref_view={fn(backdrop : view::View) -> Unit {
+    let _ = overlay.box(fn(backdrop : view::View) -> Unit {
       let _ = backdrop.over(view::Live::Is(true))
+        .ground(view::Live::By(fn() { desktop_tokens::theme(backdrop).scrim }))
         .alpha(view::Live::By(shown))
-        .says(view::Live::Is(Some(view::said(.Button, label="Dismiss " + label))))
+        .says(view::Live::Is(Some(view::said(.Button, label="关闭" + label))))
         .on_press(close)
-    }} />
-    <ui::Col in={overlay} align={.Middle} ref_view={fn(stage : view::View) -> Unit {
-      // (the panel stays opaque as it moves, so its words never show through the page's: only the backdrop fades)
-      let _ = stage.scale(view::Live::By(fn() { if bottom() { 1.0 } else { 0.98 + 0.02 * shown() } }), moves_besides=false)
+    })
+    let _ = overlay.box(fn(stage : view::View) -> Unit {
+      let _ = stage.align_items(.Middle)
+        .scale(view::Live::By(fn() { if bottom() { 1.0 } else { 0.98 + 0.02 * shown() } }), moves_besides=false)
         .offset_snapped(view::Live::By(fn() {
           (0.0, (1.0 - shown()) * (if bottom() { MOTION_SHEET_SHIFT } else { MOTION_SHIFT }))
         }))
       content(stage)
-    }} />
-  }} />
+    })
+  })
 }
 
+// Lightweight vault switch / create / connect dialog (no naked Vault ID wall).
 #render_thread
 fn manage_vaults(
   parent : view::View, worker : ui::Worker[AppCommand, AppEvent],
-  vaults : signals::Signal[ImmArray[(String, String, Bool)]], active : signals::Signal[String], idle_minutes : () -> Int, close : () -> Unit, message : signals::Signal[String],
+  vaults : signals::Signal[ImmArray[(String, String, Bool)]], active : signals::Signal[String],
+  idle_minutes : () -> Int, close : () -> Unit, message : signals::Signal[String],
 ) -> Unit {
   let panel = signals::signal("list")
   let cloud = signals::signal(false)
+  let name_field = ui::Field::new()
   let password = ui::Field::new()
   let remote_id = ui::Field::new()
   let create = fn(_ : String) -> Unit {
@@ -109,7 +113,7 @@ fn manage_vaults(
     if value == "" { return }
     password.set("")
     message.set("")
-    let _ = worker.send(if cloud.untracked() { .CreateSynced(value) } else { .Create("", value) })
+    let _ = worker.send(if cloud.untracked() { .CreateSynced(name_field.text().trim(), value) } else { .Create(name_field.text().trim(), value) })
   }
   let connect = fn(_ : String) -> Unit {
     let id = remote_id.text().trim()
@@ -120,106 +124,117 @@ fn manage_vaults(
     let _ = worker.send(.ConnectVault(id, value))
   }
   let compact = fn() -> Bool { touch_layout(parent) }
-  // Closing by any way (×, the backdrop, Escape) forgets what was typed first: the panel stays drawn a moment as it
-  // leaves, and is never opened again holding a master password or a half-filled sub-page.
   let dismiss = fn() -> Unit {
     password.set("")
+    name_field.set("")
     remote_id.set("")
     panel.set("list")
     close()
   }
-  desktop_modal(parent, "vault management", dismiss, compact, fn(overlay : view::View) -> Unit {
-    <ui::Col in={overlay} gap={SPACE_4} bg_by={tone_elevated}
-      ref_view={fn(shell : view::View) -> Unit {
-        let _ = shell.width(view::Live::By(fn() {
-          Some(if compact() { parent.window_w() } else { min_d(720.0, parent.window_w() - 2.0 * SPACE_6) })
-        })).corners(view::Live::By(fn() {
-          Some(if compact() { (RADIUS_SHEET, RADIUS_SHEET, 0.0, 0.0) } else { (RADIUS_PANEL, RADIUS_PANEL, RADIUS_PANEL, RADIUS_PANEL) })
+  desktop_modal(parent, "密钥库管理", dismiss, compact, fn(overlay : view::View) -> Unit {
+    let _ = desktop_ui::Surface(overlay, kind=.Dialog, lift=.Overlay, radius=.Keep, children=fn(shell : view::View) -> Unit {
+      let _ = shell.gap(view::Live::Is(desktop_tokens::sp_16))
+        .width(view::Live::By(fn() {
+          Some(if compact() { parent.window_w() } else { min_d(460.0, parent.window_w() - 2.0 * desktop_tokens::sp_24) })
         }))
-          .padding(view::Live::By(fn() { if compact() { (SPACE_4, SPACE_2, SPACE_4, SPACE_6) } else { (SPACE_6, SPACE_5, SPACE_6, SPACE_6) } }))
-          .says(view::Live::Is(Some(view::said(.Dialog, label="Manage Vaults")))).on_press(fn() {})
-        floating_panel(shell)
-        <ui::Show in={shell} when={compact} children={sheet_grabber} />
-      }}>
-      <ui::Row gap={SPACE_4} align={.Middle}>
-        <ui::Col grow={1.0} min_width={0.0}>
-          <DesktopText text="Manage Vaults" size={TYPE_TITLE} weight={600} wrap />
-        </ui::Col>
-        <ui::Col ref_view={fn(action : view::View) -> Unit { icon_action(action, "Close", "X", 16.0, dismiss) }} />
-      </ui::Row>
-      <ui::Col gap={SPACE_2} ref_view={fn(v : view::View) -> Unit {
+        .corners(view::Live::By(fn() {
+          Some(if compact() { (desktop_tokens::r_xl, desktop_tokens::r_xl, 0.0, 0.0) }
+            else { (desktop_tokens::r_xl, desktop_tokens::r_xl, desktop_tokens::r_xl, desktop_tokens::r_xl) })
+        }))
+        .padding(view::Live::By(fn() {
+          if compact() { (desktop_tokens::sp_16, desktop_tokens::sp_8, desktop_tokens::sp_16, desktop_tokens::sp_24) }
+          else { (desktop_tokens::sp_24, desktop_tokens::sp_20, desktop_tokens::sp_24, desktop_tokens::sp_24) }
+        }))
+        .says(view::Live::Is(Some(view::said(.Dialog, label="密钥库"))))
+        .on_press(fn() {})
+      <ui::Show in={shell} when={compact} children={sheet_grabber} />
+      let _ = shell.box(fn(head : view::View) -> Unit {
+        let _ = head.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_16)).align_items(.Middle)
+        let _ = head.box(fn(title_slot : view::View) -> Unit {
+          let _ = title_slot.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+          let _ = desktop_ui::Label(title_slot, text=fn() { "密钥库" }, style=.Title3, weight=desktop_tokens::w_semibold, lines=.Wrap)
+        })
+        let _ = desktop_ui::IconButton(head, icon=invar_icons::close(), label=fn() { "关闭" }, on_press=dismiss, kind=.Ghost, size=.Compact)
+      })
+      let _ = shell.box(fn(v : view::View) -> Unit {
+        let _ = v.gap(view::Live::Is(desktop_tokens::sp_12))
         v.switch_by(fn() { panel.get() }, fn(section : view::View, tab : String) -> Unit {
-          let _ = section.gap(view::Live::Is(SPACE_3))
+          let _ = section.gap(view::Live::Is(desktop_tokens::sp_12))
           if tab != "list" {
-            <ui::Col in={section} gap={SPACE_2}>
-              <ui::Row ref_view={fn(back : view::View) -> Unit {
-                nav_back_button(back, "Back to Vaults", "Vaults", fn() {
-                  password.set("")
-                  message.set("")
-                  panel.set("list")
-                })
-              }} />
-              <DesktopText text={if tab == "create" { "Create a new vault" } else { "Connect an existing vault" }} size={TYPE_CALLOUT} weight={600} wrap />
-            </ui::Col>
+            let _ = section.box(fn(subhead : view::View) -> Unit {
+              nav_back_button(subhead, "返回密钥库", "返回", fn() {
+                password.set("")
+                message.set("")
+                panel.set("list")
+              })
+            })
           }
           match tab {
             "create" => {
-              gate_input(section, password, "Master password", true, create)
-              password.focus()
-              gate_sync_choices(section, cloud)
-              <ui::Show in={section} when=>{ message.get() != "" }>
-                <DesktopText text=>{ message.get() } size={TYPE_BODY} color=>{ tone_danger() } wrap />
-              </ui::Show>
-              gate_submit(section, "Create Vault", fn() { create("") }, fn() { password.text() == "" })
+              let _ = desktop_ui::Field(section, label=fn() { "密钥库名称" }, children=fn(slot : view::View) -> Unit {
+                gate_input(slot, name_field, "例如：工作或团队", false, fn(_) {})
+              })
+              let _ = desktop_ui::Field(section, label=fn() { "主密码" }, children=fn(slot : view::View) -> Unit {
+                gate_input(slot, password, "设置主密码", true, create)
+              })
+              let _ = section.box(fn(sync_row : view::View) -> Unit {
+                let _ = sync_row.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_12)).align_items(.Middle)
+                let _ = sync_row.box(fn(copy : view::View) -> Unit {
+                  let _ = copy.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(2.0))
+                  let _ = desktop_ui::Label(copy, text=fn() { "开启多设备同步" }, style=.Body, weight=desktop_tokens::w_medium)
+                  let _ = desktop_ui::Label(copy, text=fn() { "关闭时仅保存在本机" }, style=.Footnote, ink=.Secondary)
+                })
+                let _ = desktop_ui::Switch(sync_row, label=fn() { "开启多设备同步" },
+                  on=fn() { cloud.get() }, on_change=fn(next : Bool) { cloud.set(next) })
+              })
+              let _ = password.focus()
+              <ui::Show in={section} when=>{ message.get() != "" } children={fn(slot : view::View) -> Unit {
+                let _ = desktop_ui::Alert(slot, tone=.Danger, title=fn() { message.get() })
+              }} />
+              gate_submit(section, "创建密钥库", fn() { create("") }, fn() { password.text() == "" })
             }
             "connect" => {
-              gate_input(section, remote_id, "Vault ID", false, fn(_) {})
-              gate_input(section, password, "Master password", true, connect)
-              remote_id.focus()
-              <DesktopText in={section} text="Connect uses the sync server configured in Settings. Change it first if this vault lives on another backend."
-                size={TYPE_CAPTION} line_height={1.45} color=>{ tone_muted() } wrap />
-              <ui::Show in={section} when=>{ message.get() != "" }>
-                <DesktopText text=>{ message.get() } size={TYPE_BODY} color=>{ tone_danger() } wrap />
-              </ui::Show>
-              gate_submit(section, "Connect Vault", fn() { connect("") }, fn() {
+              let _ = desktop_ui::Field(section, label=fn() { "同步库标识" }, children=fn(slot : view::View) -> Unit {
+                gate_input(slot, remote_id, "输入同步库标识", false, fn(_) {})
+              })
+              let _ = desktop_ui::Field(section, label=fn() { "主密码" }, children=fn(slot : view::View) -> Unit {
+                gate_input(slot, password, "输入主密码", true, connect)
+              })
+              let _ = remote_id.focus()
+              <ui::Show in={section} when=>{ message.get() != "" } children={fn(slot : view::View) -> Unit {
+                let _ = desktop_ui::Alert(slot, tone=.Danger, title=fn() { message.get() })
+              }} />
+              gate_submit(section, "连接", fn() { connect("") }, fn() {
                 remote_id.text().trim() == "" || password.text() == ""
               })
             }
             _ => {
-              <ui::Col in={section} gap={SPACE_2} ref_view={fn(list : view::View) -> Unit {
+              let _ = section.box(fn(list : view::View) -> Unit {
                 vault_choices(list, worker, vaults, fn() { active.get() }, idle_minutes, compact, gate=false)
-              }} />
-              <ui::Col in={section} gap={SPACE_2} ref_view={fn(actions : view::View) -> Unit {
-                let _ = actions.row(view::Live::By(fn() { parent.window_w() > 640.0 }))
-              }}>
-                <ui::Col grow={1.0} min_width={0.0} ref_view={fn(action : view::View) -> Unit {
-                  vault_manager_action(action, "Create New Vault", fn() { panel.set("create") }, true)
-                }} />
-                <ui::Col grow={1.0} min_width={0.0} ref_view={fn(action : view::View) -> Unit {
-                  vault_manager_action(action, "Connect Vault", fn() { panel.set("connect") }, false)
-                }} />
-              </ui::Col>
+              })
+              let _ = desktop_ui::Separator(section, tone=.RuleHair)
+              let _ = section.box(fn(actions : view::View) -> Unit {
+                let _ = actions.row(view::Live::By(fn() { parent.window_w() > 520.0 })).gap(view::Live::Is(desktop_tokens::sp_8))
+                let _ = actions.box(fn(left : view::View) -> Unit {
+                  let _ = left.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+                  let _ = desktop_ui::Button(left, label=fn() { "新建密钥库" }, kind=.Ink, fill=true, on_press=fn() { panel.set("create") })
+                })
+                let _ = actions.box(fn(right : view::View) -> Unit {
+                  let _ = right.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+                  let _ = desktop_ui::Button(right, label=fn() { "连接同步库" }, style=outline_button_style(), fill=true, on_press=fn() { panel.set("connect") })
+                })
+              })
             }
           }
         })
-      }} />
-    </ui::Col>
+      })
+    })
   })
 }
 
 #render_thread
-fn vault_manager_action(parent : view::View, label : String, press : () -> Unit, primary : Bool) -> Unit {
-  let _ = headless::button(parent, fn() { label }, fn(_) { press() },
-    fn(button : view::View, state : headless::Button) -> Unit {
-      let tone = if primary { ControlTone::Primary } else { ControlTone::Secondary }
-      control_skin(button, state, tone, fn() { false }, fill=true)
-      <DesktopText in={button} text={label} size={TYPE_BODY} weight={500} color=>{ control_ink(tone) } />
-    })
-}
-
-#render_thread
 fn settings_input(parent : view::View, field : ui::Field, label : String, submit : (String) -> Unit) -> Unit {
-  desktop_input_frame(parent, field, label, submit, CONTROL_HEIGHT, SPACE_3, false)
+  desktop_input_frame(parent, field, label, submit, CONTROL_HEIGHT, desktop_tokens::sp_12, false)
 }
 
 #render_thread
@@ -232,364 +247,661 @@ fn preference_field(parent : view::View, field : ui::Field, label : String, save
 
 #render_thread
 fn settings_card_border(card : view::View) -> Unit {
-  let _ = card.edge(view::Live::By(fn() { (1.0, tone_hairline()) }))
+  let _ = card.edge(view::Live::By(fn() {
+    let th = desktop_tokens::theme(card)
+    (th.edge_w, th.hair)
+  }))
 }
 
 #render_thread
 fn settings_subtle_border(card : view::View) -> Unit {
   let _ = card.edge(view::Live::By(fn() {
-    (1.0, tone_hairline_subtle())
+    let th = desktop_tokens::theme(card)
+    (th.edge_w, th.rule)
   }))
 }
 
 #render_thread
-fn settings_id_help(parent : view::View, before : String, id : String, after : String, badge~ : Bool = false) -> Unit {
-  let _ = parent.box(fn(label : view::View) -> Unit {
-    let _ = label.words_runs(view::Live::By(fn() {
-      let id_span = if badge {
-        text::span(id, mono=true, color=tone_ink(), bg=tone_neutral_wash(),
-          ground=Some(text::ground(room=4.0 / 13.0, height=1.5, corner=4.0 / 13.0)))
-      } else { text::span(id, mono=true) }
-      [text::span(before), id_span, text::span(after)]
-    }), look=view::WordsLook::of(TYPE_BODY, line= -1.5))
-      .ink(view::Live::By(fn() { tone_muted() }))
+fn settings_group(parent : view::View, title : String, body : (view::View) -> Unit) -> Unit {
+  let _ = parent.box(fn(group : view::View) -> Unit {
+    let _ = group.gap(view::Live::Is(desktop_tokens::sp_8))
+    let _ = SectionLabel(group, text=title)
+    let _ = desktop_ui::Surface(group, kind=.Raised, radius=.Step(.Lg), children=fn(card : view::View) -> Unit {
+      let _ = card.padding(view::Live::Is((desktop_tokens::sp_16, desktop_tokens::sp_4, desktop_tokens::sp_16, desktop_tokens::sp_4)))
+      body(card)
+    })
   })
 }
 
-// A titled settings section: one card, its heading and help above its controls.
 #render_thread
-fn settings_section(parent : view::View, title : String, help : String, edge~ : () -> Int64 = tone_hairline_subtle,
-  title_ink~ : () -> Int64 = tone_ink, body : (view::View) -> Unit) -> Unit {
-  <ui::Col in={parent} gap={SPACE_3} pad={SPACE_5} radius={RADIUS_CARD} ref_view={fn(card : view::View) -> Unit {
-    let _ = card.edge(view::Live::By(fn() { (1.0, edge()) }))
-    <ui::Col in={card} gap={SPACE_1}>
-      <DesktopText text={title} size={TYPE_CALLOUT} weight={600} color_by={title_ink} />
-      if help != "" {
-        <DesktopText text={help} size={TYPE_BODY} line_height={1.5} color=>{ tone_muted() } wrap />
+fn settings_row(
+  parent : view::View, title : String, subtitle : () -> String, trailing : (view::View) -> Unit,
+  first~ : Bool = false, icon? : invar_icons::Icon,
+) -> Unit {
+  if !first { let _ = desktop_ui::Separator(parent, tone=.RuleHair) }
+  let _ = parent.box(fn(row : view::View) -> Unit {
+    let _ = row.gap(view::Live::Is(desktop_tokens::sp_12))
+      .padding(view::Live::Is((0.0, desktop_tokens::sp_12, 0.0, desktop_tokens::sp_12)))
+      .row(view::Live::By(fn() { !touch_layout(parent) }))
+      .lines_up(view::Live::By(fn() { Some(if touch_layout(parent) { .Start } else { .Middle }) }))
+      .min_height(view::Live::By(fn() { if touch_layout(parent) { Some(TOUCH_TARGET) } else { None } }))
+    let _ = row.box(fn(info : view::View) -> Unit {
+      let _ = info.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_12)).align_items(.Start)
+        .grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      if icon is Some(glyph) {
+        let _ = info.box(fn(icon_slot : view::View) -> Unit {
+          let _ = icon_slot.padding(view::Live::Is((0.0, 2.0, 0.0, 0.0))).shrink(view::Live::Is(0.0))
+          let _ = desktop_ui::Glyph(icon_slot, name=glyph, size=desktop_tokens::g_16, ink=.Secondary)
+        })
       }
-    </ui::Col>
-    body(card)
-  }} />
+      let _ = info.box(fn(copy : view::View) -> Unit {
+        let _ = copy.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(2.0))
+        let _ = desktop_ui::Label(copy, text=fn() { title }, style=.Body, weight=desktop_tokens::w_medium, lines=.Wrap)
+        let _ = copy.box(fn(sub : view::View) -> Unit {
+          <ui::Show in={sub} when=>{ subtitle() != "" } children={fn(s : view::View) -> Unit {
+            let _ = desktop_ui::Label(s, text=subtitle, style=.Footnote, ink=.Secondary, lines=.Wrap, tabular=true)
+          }} />
+        })
+      })
+    })
+    let _ = row.box(fn(right : view::View) -> Unit {
+      let _ = right.shrink(view::Live::Is(0.0))
+      trailing(right)
+    })
+  })
 }
 
+// Slim 1-screen settings page (actionable controls only) + collapsed「高级选项」.
 #render_thread
 fn settings_view(
-  parent : view::View, worker : ui::Worker[AppCommand, AppEvent], settings : signals::Signal[DesktopSettings],
-  vault_id : String, vault_name : String, vault_count : Int, unlocked : Bool, manage : () -> Unit, close : () -> Unit, sync_status : () -> (String, String),
+  parent : view::View, worker : ui::Worker[AppCommand, AppEvent],
+  settings : signals::Signal[DesktopSettings],
+  vault_id : String, vault_name : String,
+  vaults : signals::Signal[ImmArray[(String, String, Bool)]],
+  unlocked : Bool, manage : () -> Unit, close : () -> Unit,
+  sync_status : () -> (String, String),
+  touch_id~ : () -> Bool = fn() { false },
+  agents~ : signals::Signal[ImmArray[AgentSummary]] = signals::signal([]),
+  update_state~ : signals::Signal[UpdateCheckState] = signals::signal(.Idle),
+  app_version~ : () -> String = fn() { "0.1.0" },
+  on_open_import~ : () -> Unit = fn() {},
+  runtime~ : VaultViewRuntime = desktop_view_runtime(),
 ) -> Unit {
-  let name = ui::Field::new()
-  name.set(vault_name)
+  let _ = vault_name
+  let _ = vaults
+  let _ = agents
+  let _ = touch_id
   let confirmation = ui::Field::new()
   let server = ui::Field::new()
   server.set(settings.untracked().sync_server)
+  let advanced_open = signals::signal(false)
   let save = fn(next : DesktopSettings) -> Unit { let _ = worker.send(.Settings(next)) }
   let compact = fn() -> Bool { touch_layout(parent) }
-  <ui::Scroll in={parent} children={fn(content : view::View) -> Unit {
-    <ui::Col in={content} gap={SPACE_4} bg_by={tone_surface}
-      ref_view={fn(page : view::View) -> Unit {
-        let _ = page.width(view::Live::By(fn() {
+  let _ = desktop_ui::ScrollArea(parent, children=fn(content : view::View) -> Unit {
+    let _ = content.box(fn(page : view::View) -> Unit {
+      let _ = page.gap(view::Live::Is(desktop_tokens::sp_24))
+        .ground(view::Live::By(fn() { desktop_tokens::theme(page).sheet }))
+        .width(view::Live::By(fn() {
           let width = parent.window_w()
           Some(if unlocked && width > COMPACT_WIDTH { width - desktop_sidebar_width(width) } else { width })
-        })).padding(view::Live::By(fn() {
-          if compact() { (SPACE_4, SPACE_2, SPACE_4, SPACE_6) } else { (SPACE_6, SPACE_8, SPACE_6, SPACE_6) }
         }))
-      <ui::Row in={page} gap={SPACE_4} align={.Middle} ref_view={fn(header : view::View) -> Unit {
-        let _ = header.min_height(view::Live::By(fn() { Some(if compact() { TOUCH_TARGET } else { CONTROL_HEIGHT }) }))
-        <ui::Col in={header} grow={1.0} min_width={0.0}>
-          <DesktopText text={if unlocked { "App Settings" } else { "Edit Settings" }} size={TYPE_DISPLAY} weight={600} wrap />
-        </ui::Col>
-        <ui::Show in={header} when=>{ !unlocked || compact() }
-          children={fn(close_row : view::View) -> Unit {
-            detail_toolbar_action(close_row, "Close", close)
-          }} />
-      }} />
-      if unlocked {
-        settings_section(page, "Vaults", "Keep the settings page clean and open vault management only when you need it.", fn(card) {
-          <ui::Col in={card} gap={SPACE_3} pad={SPACE_4} radius={RADIUS_CONTROL} bg_by={tone_well}
-            ref_view={fn(summary : view::View) -> Unit {
-              let _ = summary.row(view::Live::By(fn() { !compact() }))
-                .lines_up(view::Live::By(fn() { Some(if compact() { .Start } else { .Middle }) }))
-            }}>
-            <ui::Col gap={SPACE_1} grow={1.0} min_width={0.0}>
-              <DesktopText text="Current vault" size={TYPE_CAPTION} weight={500} color=>{ tone_muted() } />
-              <DesktopText text={vault_id} mono size={TYPE_BODY} lines={1} />
-            </ui::Col>
-            <ui::Row gap={SPACE_2} align={.Middle} ref_view={fn(badges : view::View) -> Unit {
-              let _ = badges.wraps(view::Live::Is(Some(SPACE_1)))
-              <StatusBadge in={badges} text={vault_count.to_string() + (if vault_count == 1 { " vault on this device" } else { " vaults on this device" })} />
-              <StatusBadge in={badges} text_by=>{ if sync_status().0 == "LOCAL ONLY" { "Local only" } else { "Sync enabled" } } />
-            }} />
-            <ui::Col ref_view={fn(row : view::View) -> Unit {
-              let _ = desktop_button(row, "Manage Vaults", manage, primary=true)
-            }} />
-          </ui::Col>
+        .padding(view::Live::By(fn() {
+          if compact() { (desktop_tokens::sp_16, desktop_tokens::sp_12, desktop_tokens::sp_16, desktop_tokens::sp_24) }
+          else { (desktop_tokens::sp_32, desktop_tokens::sp_24, desktop_tokens::sp_32, desktop_tokens::sp_32) }
+        }))
+      let _ = page.box(fn(header : view::View) -> Unit {
+        let _ = header.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_16)).align_items(.Middle)
+          .min_height(view::Live::By(fn() { Some(if compact() { TOUCH_TARGET } else { CONTROL_HEIGHT }) }))
+        let _ = header.box(fn(title_slot : view::View) -> Unit {
+          let _ = title_slot.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+          let _ = desktop_ui::Label(title_slot, text=fn() { "设置" }, style=.Title22, weight=desktop_tokens::w_semibold)
         })
-        settings_section(page, "Current Vault", "Give this vault a human-friendly name. The Vault ID stays the same for sync, setup, and agent access.", fn(card) {
-          <ui::Col in={card} gap={SPACE_2}>
-            <DesktopText text="Vault name" size={TYPE_BODY} weight={500} />
-            <ui::Col ref_view={fn(section : view::View) -> Unit {
-              preference_field(section, name, "Vault name", fn(value) {
-                if value.trim() != vault_name { let _ = worker.send(.RenameVault(value)) }
-              })
-            }} />
-            <ui::Col ref_view={fn(help : view::View) -> Unit { settings_id_help(help, "Vault ID: ", vault_id, "") }} />
-          </ui::Col>
-        })
-      }
-      settings_section(page, "Appearance", "Choose how droppass should look on this device.", fn(card) {
-        segmented(card, fn(row) {
-          for option in [("system", "System"), ("dark", "Dark"), ("light", "Light")] {
-            let (id, label) = option
-            settings_segment(row, label, fn() { settings.get().appearance == id }, fn() {
-              save(DesktopSettings::{ ..settings.untracked(), appearance: id })
-            }, stretch=true)
-          }
-        })
+        <ui::Show in={header} when=>{ !unlocked || compact() } children={fn(close_row : view::View) -> Unit {
+          let _ = desktop_ui::Button(close_row, label=fn() { "关闭" }, style=outline_button_style(), size=.S, on_press=close)
+        }} />
       })
-      settings_section(page, "Sync Server", "Used when you enable sync or import a vault. Existing synced vaults keep their current backend.", fn(card) {
-        <ui::Col in={card} gap={SPACE_2}>
-          <DesktopText text="Default sync server URL" size={TYPE_BODY} weight={500} />
-          <ui::Col ref_view={fn(section : view::View) -> Unit {
-            preference_field(section, server, "Default sync server URL", fn(value) {
-              if value.trim() != settings.untracked().sync_server {
-                save(DesktopSettings::{ ..settings.untracked(), sync_server: value })
+
+      // Single clean main card: Auto-lock, Appearance, Sync & Share, and conditional Software Update.
+      let _ = desktop_ui::Surface(page, kind=.Raised, radius=.Step(.Lg), children=fn(card : view::View) -> Unit {
+        let _ = card.padding(view::Live::Is((desktop_tokens::sp_16, desktop_tokens::sp_4, desktop_tokens::sp_16, desktop_tokens::sp_4)))
+        settings_row(card, "自动锁定", fn() { "" }, fn(slot) {
+          timeout_options(slot, fn() { settings.get().auto_lock_minutes }, fn(minutes) {
+            save(DesktopSettings::{ ..settings.untracked(), auto_lock_minutes: minutes })
+          }, last_label="永不")
+        }, first=true, icon=invar_icons::lock())
+        let appearance_ids = ["system", "dark", "light"]
+        settings_row(card, "外观", fn() { "" }, fn(slot) {
+          let _ = desktop_ui::Segmented(
+            slot,
+            labels=fn() { ["跟随系统", "深色", "浅色"] },
+            selected=fn() {
+              match settings.get().appearance {
+                "dark" => 1
+                "light" => 2
+                _ => 0
+              }
+            },
+            on_select=fn(idx : Int) {
+              if idx >= 0 && idx < appearance_ids.length() {
+                save(DesktopSettings::{ ..settings.untracked(), appearance: appearance_ids[idx] })
+              }
+            },
+            label=fn() { "外观" },
+            fill=false,
+          )
+        }, icon=invar_icons::sliders())
+        let sync_title = "同步与共享（" + display_vault_name(vault_name) + "）"
+        settings_row(card, sync_title,
+          fn() {
+            match sync_status().0 {
+              "SYNCED" => "已同步"
+              "SYNCING" => "同步中…"
+              "OFFLINE" => if sync_status().1 != "" { sync_status().1 } else { "未连接同步服务" }
+              _ => "仅本机"
+            }
+          },
+          fn(slot) {
+            if unlocked {
+              let label = fn() {
+                match sync_status().0 {
+                  "LOCAL ONLY" => "启用同步"
+                  "OFFLINE" => "重试"
+                  "SYNCING" => "同步中…"
+                  _ => "立即同步"
+                }
+              }
+              let _ = desktop_ui::Button(slot, label=label, style=outline_button_style(), size=.S,
+                disabled=fn() { sync_status().0 == "SYNCING" },
+                on_press=fn() {
+                  let _ = worker.send(if signals::untracked(sync_status).0 == "LOCAL ONLY" { .EnableSync } else { .SyncNow })
+                })
+            } else {
+              let _ = desktop_ui::Label(slot, text=fn() { "解锁后可管理" }, style=.Footnote, ink=.Tertiary)
+            }
+          }, icon=invar_icons::users())
+        if runtime.native_approval_window {
+          card.switch_by(fn() { update_needs_main_row(update_state.get()) }, fn(update_slot : view::View, show_update : Bool) -> Unit {
+            if !show_update { return }
+            settings_row(update_slot, "软件更新",
+              fn() { update_status_summary(update_state.get(), app_version()) },
+              fn(slot) { software_update_control(slot, worker, update_state) },
+              icon=invar_icons::download())
+          })
+        }
+      })
+
+      // Collapsed low-frequency Advanced Options drawer.
+      let _ = desktop_ui::Collapsible(
+        page,
+        title=fn() { "高级选项" },
+        open=fn() { advanced_open.get() },
+        on_toggle=fn(next : Bool) { advanced_open.set(next) },
+        children=fn(adv : view::View) -> Unit {
+          let _ = adv.gap(view::Live::Is(desktop_tokens::sp_12))
+            .padding(view::Live::Is((0.0, desktop_tokens::sp_8, 0.0, 0.0)))
+          if runtime.native_approval_window || unlocked {
+            let _ = desktop_ui::Surface(adv, kind=.Raised, radius=.Step(.Lg), children=fn(card : view::View) -> Unit {
+              let _ = card.padding(view::Live::Is((desktop_tokens::sp_16, desktop_tokens::sp_4, desktop_tokens::sp_16, desktop_tokens::sp_4)))
+              if runtime.native_approval_window {
+                settings_row(card, "自建同步服务地址",
+                  fn() { "仅对新建同步库生效，离开输入框自动保存。" },
+                  fn(slot) {
+                    let _ = slot.width(view::Live::By(fn() { Some(if compact() { 220.0 } else { 260.0 }) }))
+                    preference_field(slot, server, "https://sync.example.com", fn(value) {
+                      if value.trim() != settings.untracked().sync_server {
+                        save(DesktopSettings::{ ..settings.untracked(), sync_server: value })
+                      }
+                    })
+                  }, first=true)
+                card.switch_by(fn() { !update_needs_main_row(update_state.get()) }, fn(check_slot : view::View, show_check : Bool) -> Unit {
+                  if !show_check { return }
+                  settings_row(check_slot, "检查更新",
+                    fn() { update_status_summary(update_state.get(), app_version()) },
+                    fn(slot) { software_update_control(slot, worker, update_state) })
+                })
+              }
+              if unlocked {
+                settings_row(card, "导入密码与凭据",
+                  fn() { "支持 1Password (.1pux)、Apple 与 Chrome CSV 导出文件。" },
+                  fn(slot) {
+                    let _ = desktop_ui::Button(slot, label=fn() { "打开导入" }, style=outline_button_style(), size=.S,
+                      on_press=on_open_import)
+                  }, first=!runtime.native_approval_window)
+                settings_row(card, "连接已有同步库",
+                  fn() { "通过同步库标识和主密码接入其他设备上的密钥库。" },
+                  fn(slot) {
+                    let _ = desktop_ui::Button(slot, label=fn() { "连接" }, style=outline_button_style(), size=.S,
+                      on_press=manage)
+                  })
               }
             })
-          }} />
-          <DesktopText text="New vault sync setups and imports will use this server by default. Changes save when you leave the field."
-            size={TYPE_CAPTION} line_height={1.45} color=>{ tone_muted() } wrap />
-        </ui::Col>
-      })
-      settings_section(page, "Authorization Expiry", "Choose how long an approved request can be reused before asking again. This applies to both local and remote access.", fn(card) {
-        timeout_options(card, fn() { settings.get().approval_minutes }, fn(minutes) {
-          save(DesktopSettings::{ ..settings.untracked(), approval_minutes: minutes })
-        })
-        <DesktopText in={card} size={TYPE_CAPTION} line_height={1.45} color=>{ tone_muted() } wrap text=>{
-          let minutes = settings.get().approval_minutes
-          if minutes == 0 { "Approved requests stay valid until you revoke them by locking the app or changing this setting." }
-          else { "Approved requests can be reused for " + minutes.to_string() + " minutes before asking again." }
-        } />
-      })
-      settings_section(page, "Auto-Lock", "Choose how long the vault stays unlocked after local activity.", fn(card) {
-        timeout_options(card, fn() { settings.get().auto_lock_minutes }, fn(minutes) {
-          save(DesktopSettings::{ ..settings.untracked(), auto_lock_minutes: minutes })
-        })
-        <DesktopText in={card} size={TYPE_CAPTION} line_height={1.45} color=>{ tone_muted() } wrap text=>{
-          let minutes = settings.get().auto_lock_minutes
-          if minutes == 0 { "The app will stay unlocked until you lock it manually or quit." }
-          else { "The app will lock itself after " + minutes.to_string() + " minutes of inactivity." }
-        } />
-      })
-      <DesktopText in={page} text="Changes save automatically." size={TYPE_CAPTION} color=>{ tone_text_tertiary() } />
-      if unlocked {
-        settings_section(page, "Danger Zone", "", edge=tone_danger_line, title_ink=tone_danger, fn(card) {
-          <ui::Col in={card} ref_view={fn(help : view::View) -> Unit {
-            settings_id_help(help, "Type ", vault_id, " to unlock vault deletion.", badge=true)
-          }} />
-          <ui::Col in={card} gap={SPACE_2}>
-            <DesktopText text="Confirm by typing the current vault ID" size={TYPE_BODY} weight={500} wrap />
-            <ui::Col ref_view={fn(section : view::View) -> Unit {
-              settings_input(section, confirmation, vault_id, fn(_) {})
-            }} />
-          </ui::Col>
-          let disabled = fn() { confirmation.text().trim() != vault_id }
-          vault_deletion_row(card, "Remove from This Device",
-            "Deletes the local vault database on this device. Other devices and any synced backend stay untouched.", disabled, fn() {
-            let _ = worker.send(.RemoveVault(confirmation.text()))
-          })
-          <ui::Show in={card} when=>{ sync_status().0 != "LOCAL ONLY" } children={fn(remote : view::View) -> Unit {
-            vault_deletion_row(remote, "Delete Vault Everywhere",
-              "Deletes the synced vault from the backend and then removes it from this device. Other devices will lose access.", disabled, fn() {
-              let _ = worker.send(.DeleteRemoteVault(confirmation.text()))
+          }
+          if unlocked {
+            let _ = desktop_ui::Surface(adv, kind=.Raised, radius=.Step(.Lg), children=fn(danger : view::View) -> Unit {
+              let _ = danger.gap(view::Live::Is(desktop_tokens::sp_12))
+                .padding(view::Live::Is((desktop_tokens::sp_16, desktop_tokens::sp_16, desktop_tokens::sp_16, desktop_tokens::sp_16)))
+                .edge(view::Live::By(fn() {
+                  let th = desktop_tokens::theme(danger)
+                  (th.edge_w, desktop_tokens::with_alpha(th.danger_mark, if th.dark { 0.4 } else { 0.32 }))
+                }))
+              let _ = desktop_ui::Label(danger, text=fn() { "危险操作" }, style=.Body,
+                weight=desktop_tokens::w_semibold, ink=.Danger)
+              let _ = danger.box(fn(confirm_row : view::View) -> Unit {
+                let _ = confirm_row.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_8)).align_items(.Middle)
+                let _ = desktop_ui::Label(confirm_row, text=fn() { "请输入确认标识：" }, style=.Footnote, ink=.Secondary)
+                let _ = desktop_ui::Label(confirm_row, text=fn() { vault_id }, style=.Footnote, face=hostapi::face_code)
+                let _ = desktop_ui::CopyButton(confirm_row, text=fn() { vault_id }, words=fn() { desktop_ui::CopyWords::zh() }, labelled=false)
+              })
+              let _ = settings_input(danger, confirmation, "输入上方标识以解锁删除", fn(_) {})
+              let disabled = fn() { confirmation.text().trim() != vault_id }
+              vault_deletion_row(danger, "从本机移除",
+                "仅删除本机数据库文件，不影响其他设备或云端。", disabled,
+                fn() { let _ = worker.send(.RemoveVault(confirmation.text())) })
+              <ui::Show in={danger} when=>{ sync_status().0 != "LOCAL ONLY" } children={fn(remote : view::View) -> Unit {
+                vault_deletion_row(remote, "彻底删除同步库",
+                  "从服务端和本机同时删除该密钥库，所有设备都将失去访问。", disabled,
+                  fn() { let _ = worker.send(.DeleteRemoteVault(confirmation.text())) })
+              }} />
             })
-          }} />
-        })
-      }
-      }} />
-  }} />
+          }
+        },
+      )
+    })
+  })
 }
 
-// One destructive choice of the Danger Zone: what it does, and its button, under a hairline.
 #render_thread
 fn vault_deletion_row(
   parent : view::View, title : String, description : String, disabled : () -> Bool, confirm : () -> Unit,
 ) -> Unit {
-  <ui::Col in={parent} gap={SPACE_3} ref_view={fn(row : view::View) -> Unit {
-    <ui::Col in={row} height={1.0} bg_by={tone_hairline_subtle} />
-    <ui::Col in={row} gap={SPACE_3} ref_view={fn(line : view::View) -> Unit {
-      let _ = line.row(view::Live::By(fn() { !touch_layout(parent) })).align_items(.Middle)
-      <ui::Col in={line} grow={1.0} min_width={0.0} gap={SPACE_1}>
-        <DesktopText text={title} size={TYPE_BODY} weight={600} />
-        <DesktopText text={description} size={TYPE_CAPTION} line_height={1.45} color=>{ tone_muted() } wrap />
-      </ui::Col>
-      <ui::Col in={line} ref_view={fn(action : view::View) -> Unit {
-        let _ = desktop_button(action, title, confirm, disabled=disabled, tone=ControlTone::Danger)
-      }} />
-    }} />
-  }} />
-}
-
-// A segmented control: a well holding its segments, the chosen one lifted onto the surface.
-#render_thread
-fn segmented(parent : view::View, segments : (view::View) -> Unit) -> Unit {
-  <ui::Row in={parent}>
-    <ui::Row gap={SPACE_1} pad={SPACE_1} radius={RADIUS_CARD} bg_by={tone_well} ref_view={fn(row : view::View) -> Unit {
-      let _ = row.grow(view::Live::By(fn() { if touch_layout(parent) { 1.0 } else { 0.0 } }))
-      segments(row)
-    }} />
-  </ui::Row>
-}
-
-#render_thread
-fn settings_segment(parent : view::View, text : String, selected : () -> Bool, choose : () -> Unit, grow~ : Bool = false, stretch~ : Bool = false) -> Unit {
-  let _ = headless::button(parent, fn() { text }, fn(_) { choose() }, fn(button : view::View, state : headless::Button) -> Unit {
-    let _ = button.center()
-      .min_height(view::Live::By(fn() { Some(if touch_layout(button) { TOUCH_TARGET - 2.0 * SPACE_1 } else { CONTROL_HEIGHT_SMALL }) }))
-      .padding(view::Live::Is(if grow { (SPACE_2, 0.0, SPACE_2, 0.0) } else { (SPACE_3, 0.0, SPACE_3, 0.0) }))
-      .corners(view::Live::Is(Some((RADIUS_CONTROL, RADIUS_CONTROL, RADIUS_CONTROL, RADIUS_CONTROL))))
-      .ground(view::Live::By(fn() { if selected() { tone_elevated() } else if state.hovered() { tone_soft() } else { tone_clear() } }))
-      .shadow(view::Live::By(fn() { (2.0, 1.0, if selected() { tone_shadow() } else { tone_clear() }) }))
-      .edge(view::Live::By(fn() { (1.0, if state.focus_shown() { tone_focus_ring() } else { tone_clear() }) }))
-    // (equal segments where the control spans its row: always with `grow`, in the compact layout with `stretch`)
-    if grow || stretch {
-      let spans = fn() { grow || touch_layout(button) }
-      let _ = button.grow(view::Live::By(fn() { if spans() { 1.0 } else { 0.0 } }))
-        .basis(view::Live::By(fn() { if spans() { Some(0.0) } else { None } }))
-    }
-    control_feel(button, fn() { false })
-    <DesktopText in={button} text={text} size={TYPE_BODY} weight={500}
-      color=>{ if selected() { tone_ink() } else { tone_muted() } } />
+  let _ = parent.box(fn(row : view::View) -> Unit {
+    let _ = row.gap(view::Live::Is(desktop_tokens::sp_12))
+    let _ = desktop_ui::Separator(row, tone=.RuleHair)
+    let _ = row.box(fn(line : view::View) -> Unit {
+      let _ = line.gap(view::Live::Is(desktop_tokens::sp_12))
+        .row(view::Live::By(fn() { !touch_layout(parent) })).align_items(.Middle)
+      let _ = line.box(fn(copy : view::View) -> Unit {
+        let _ = copy.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(2.0))
+        let _ = desktop_ui::Label(copy, text=fn() { title }, style=.Body, weight=desktop_tokens::w_semibold)
+        let _ = desktop_ui::Label(copy, text=fn() { description }, style=.Footnote, ink=.Secondary, lines=.Wrap)
+      })
+      let _ = desktop_ui::Button(
+        line, label=fn() { title },
+        style=desktop_tokens::ButtonStyle::new(.Danger, .Outline),
+        disabled=disabled, on_press=confirm,
+      )
+    })
   })
 }
 
 #render_thread
-fn timeout_options(parent : view::View, selected : () -> Int, choose : (Int) -> Unit) -> Unit {
-  segmented(parent, fn(row) {
-    for option in [(DEFAULT_TIMEOUT_MINUTES, "5 min"), (15, "15 min"), (60, "1 hour"), (0, "Never")] {
-      let (value, label) = option
-      settings_segment(row, label, fn() { selected() == value }, fn() { choose(value) }, stretch=true)
-    }
-  })
+fn timeout_options(
+  parent : view::View, selected : () -> Int, choose : (Int) -> Unit,
+  last_label~ : String = "长期",
+) -> Unit {
+  let values = [DEFAULT_TIMEOUT_MINUTES, 15, 60, 0]
+  let _ = desktop_ui::Segmented(
+    parent,
+    labels=fn() { ["5 分钟", "15 分钟", "1 小时", last_label] },
+    selected=fn() {
+      let current = selected()
+      for i in 0..<values.length() {
+        if values[i] == current { return i }
+      }
+      0
+    },
+    on_select=fn(idx : Int) {
+      if idx >= 0 && idx < values.length() { choose(values[idx]) }
+    },
+    label=fn() { "时长" },
+    fill=false,
+  )
 }
 
 let COMPACT_AGENTS_WIDTH : Double = 980.0
 
+fn update_needs_main_row(state : UpdateCheckState) -> Bool {
+  match state {
+    .Idle | .UpToDate | .Unconfigured => false
+    _ => true
+  }
+}
+
+#render_thread
+fn software_update_control(
+  parent : view::View, worker : ui::Worker[AppCommand, AppEvent],
+  update_state : signals::Signal[UpdateCheckState],
+) -> Unit {
+  parent.switch_by(fn() { update_state.get() }, fn(act : view::View, current : UpdateCheckState) -> Unit {
+    let _ = act.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_8)).align_items(.Middle)
+    match current {
+      .Checking => {
+        let _ = desktop_ui::Spinner(act, size=desktop_tokens::g_14)
+        let _ = desktop_ui::Button(act, label=fn() { "检查中…" }, style=outline_button_style(), size=.S,
+          disabled=fn() { true }, on_press=fn() {})
+      }
+      .Downloading(_) => {
+        let _ = desktop_ui::Spinner(act, size=desktop_tokens::g_14)
+        let _ = desktop_ui::Button(act, label=fn() { "下载中…" }, style=outline_button_style(), size=.S,
+          disabled=fn() { true }, on_press=fn() {})
+      }
+      .Restarting(_) => {
+        let _ = desktop_ui::Spinner(act, size=desktop_tokens::g_14)
+        let _ = desktop_ui::Button(act, label=fn() { "重启中…" }, style=outline_button_style(), size=.S,
+          disabled=fn() { true }, on_press=fn() {})
+      }
+      .Available(update) => {
+        let _ = desktop_ui::Button(act, label=fn() { "下载并安装" }, kind=.Ink, size=.S,
+          on_press=fn() {
+            update_state.set(.Downloading(update.version))
+            let _ = worker.send(.DownloadUpdate(update))
+          })
+      }
+      .ReadyToRestart(ver) => {
+        let _ = desktop_ui::Button(act, label=fn() { "立即重启并更新" }, kind=.Ink, size=.S,
+          on_press=fn() {
+            update_state.set(.Restarting(ver))
+            let _ = worker.send(.ApplyUpdateNow)
+          })
+      }
+      _ => {
+        let _ = desktop_ui::Button(act, label=fn() { "检查更新" }, style=outline_button_style(), size=.S,
+          on_press=fn() {
+            update_state.set(.Checking)
+            let _ = worker.send(.CheckForUpdates)
+          })
+      }
+    }
+  })
+}
+
+// Unified「授权管理」main view: pinned pending queue + single merged「已授权」list.
 #render_thread
 fn agents_view(
   parent : view::View, worker : ui::Worker[AppCommand, AppEvent],
-  rows : signals::Signal[ImmArray[AgentSummary]], close : () -> Unit, open_item : (String) -> Unit,
+  rows : signals::Signal[ImmArray[AgentSummary]],
+  pending : signals::Signal[ImmArray[Prompt]],
+  answer : (Decision) -> Unit,
+  close : () -> Unit, open_item : (String) -> Unit, open_connect : () -> Unit,
+  default_minutes~ : Int = 15,
+  show_connect~ : () -> Bool = fn() { false },
   runtime~ : VaultViewRuntime = desktop_view_runtime(),
 ) -> Unit {
   let narrow = fn() -> Bool { parent.window_w() <= COMPACT_AGENTS_WIDTH }
-  let expanded_id : signals::Signal[Option[String]] = signals::signal(None)
-  <ui::Scroll in={parent} children={fn(scroll : view::View) -> Unit {
-    <ui::Col in={scroll} gap={SPACE_4} bg_by={tone_raised} ref_view={fn(page : view::View) -> Unit {
-      let _ = page.padding(view::Live::By(fn() {
-        if touch_layout(parent) { (SPACE_4, SPACE_2, SPACE_4, SPACE_6) }
-        else if narrow() { (SPACE_5, SPACE_8, SPACE_5, SPACE_6) } else { (SPACE_6, SPACE_8, SPACE_6, SPACE_6) }
-      })).min_height(view::Live::By(fn() { Some(parent.window_h()) }))
+  let all_grants = fn() -> Array[GrantSummary] {
+    let persistent : Array[GrantSummary] = []
+    let temporary : Array[GrantSummary] = []
+    for agent in rows.get() {
+      for grant in agent.grants {
+        if grant.expires_at.is_none() { persistent.push(grant) }
+        else { temporary.push(grant) }
+      }
+    }
+    for grant in temporary { persistent.push(grant) }
+    persistent
+  }
+  let has_persistent = fn() -> Bool {
+    for agent in rows.get() {
+      for grant in agent.grants {
+        if grant.expires_at.is_none() { return true }
+      }
+    }
+    false
+  }
+  let confirm_revoke_all = signals::signal(false)
+  let total_grants = fn() -> Int {
+    let mut total = 0
+    for agent in rows.get() { total += agent.grants.length() }
+    total
+  }
+  let has_any_grant = fn() -> Bool { total_grants() > 0 }
+  let _ = desktop_ui::ScrollArea(parent, children=fn(scroll : view::View) -> Unit {
+    let _ = scroll.box(fn(page : view::View) -> Unit {
+      let _ = page.gap(view::Live::Is(desktop_tokens::sp_24))
+        .ground(view::Live::By(fn() { desktop_tokens::theme(page).sheet }))
+        .padding(view::Live::By(fn() {
+          if touch_layout(parent) { (desktop_tokens::sp_16, desktop_tokens::sp_12, desktop_tokens::sp_16, desktop_tokens::sp_24) }
+          else { (desktop_tokens::sp_32, desktop_tokens::sp_24, desktop_tokens::sp_32, desktop_tokens::sp_32) }
+        }))
+        .min_height(view::Live::By(fn() { Some(parent.window_h()) }))
         .width(view::Live::By(fn() {
           let width = parent.window_w()
           Some(if width <= COMPACT_WIDTH { width } else { width - desktop_sidebar_width(width) })
         }))
-    }}>
-      <ui::Col gap={SPACE_4} ref_view={fn(header : view::View) -> Unit {
-        let _ = header.row(view::Live::By(fn() { !narrow() })).align_items(.Start)
-      }}>
-        <ui::Col gap={SPACE_2} grow={1.0} min_width={0.0}>
-          <DesktopText text="Authorized Agents" size={TYPE_DISPLAY} weight={600} line_height={1.2} wrap />
-          <DesktopText text="Manage who can reuse access, which items they can read, and when they need to ask again."
-            size={TYPE_BODY} line_height={1.5} color=>{ tone_muted() } wrap />
-        </ui::Col>
-        <ui::Row gap={SPACE_2} align={.Middle}>
-          <DesktopButton label="Refresh" on_press=>{ let _ = worker.send(.LoadAgents) } />
-          <ui::Show when=>{ touch_layout(parent) }>
-            <DesktopButton label="Close" on_press={close} />
-          </ui::Show>
-        </ui::Row>
-      </ui::Col>
-      <ui::Show when=>{ rows.get().is_empty() }>
-        <ui::Row gap={SPACE_4} pad={SPACE_5} radius={RADIUS_CARD} align={.Start} bg_by={tone_surface} ref_view={fn(empty : view::View) -> Unit {
-          settings_subtle_border(empty)
-          <ui::Col in={empty} width={40.0} height={40.0} center radius={RADIUS_CONTROL} bg_by={tone_well} ref_view={fn(tile : view::View) -> Unit {
-            let _ = tile.shrink(view::Live::Is(0.0))
-            desktop_icon(tile, "Key", 20.0, fn() { tone_muted() })
+      let _ = page.box(fn(header : view::View) -> Unit {
+        let _ = header.gap(view::Live::Is(desktop_tokens::sp_16))
+          .row(view::Live::By(fn() { !narrow() })).align_items(.Start)
+        let _ = header.box(fn(copy : view::View) -> Unit {
+          let _ = copy.gap(view::Live::Is(desktop_tokens::sp_4)).grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+          let _ = desktop_ui::Label(copy, text=fn() { "授权管理" }, style=.Title22, weight=desktop_tokens::w_semibold)
+        })
+        let _ = header.box(fn(actions : view::View) -> Unit {
+          let _ = actions.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_8)).align_items(.Middle)
+          <ui::Show in={actions} when={show_connect} children={fn(slot : view::View) -> Unit {
+            let _ = desktop_ui::Button(slot, label=fn() { "连接远程工具" }, icon=invar_icons::plus(),
+              style=outline_button_style(), size=.S, on_press=open_connect)
           }} />
-        }}>
-          <ui::Col gap={SPACE_1} grow={1.0} min_width={0.0}>
-            <DesktopText text="No agent authorizations" size={TYPE_HEADLINE} weight={600} />
-            <DesktopText text="Approved requests will show up here once an app has access to one or more items."
-              size={TYPE_BODY} line_height={1.5} color=>{ tone_muted() } wrap />
-          </ui::Col>
-        </ui::Row>
-      </ui::Show>
-      <ui::Col gap={SPACE_3} ref_view={fn(list : view::View) -> Unit {
-        list.each(fn() { rows.get().to_array() }, fn(item : AgentSummary) { item.fingerprint },
-          fn(card : view::View, item : signals::Signal[AgentSummary]) -> Unit {
-            let id = item.untracked().fingerprint
-            let expanded = fn() -> Bool {
-              match expanded_id.get() {
-                Some(active) => active == id
-                None => rows.get().length() == 1
-              }
-            }
-            <ui::Col in={card} radius={RADIUS_CARD} bg_by={tone_surface} ref_view={settings_subtle_border}>
-              <ui::Col gap={SPACE_3} pad={SPACE_4} ref_view={fn(header : view::View) -> Unit {
-                let _ = header.row(view::Live::By(fn() { !narrow() })).align_items(.Start)
-                let _ = headless::button(header, fn() { item.get().name }, fn(_) {
-                  expanded_id.set(Some(if signals::untracked(expanded) { "" } else { id }))
-                }, fn(toggle : view::View, _ : headless::Button) -> Unit {
-                  let _ = toggle.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-                  control_feel(toggle, fn() { false })
-                  <ui::Row in={toggle} gap={SPACE_3} align={.Start} ref_view={fn(row : view::View) -> Unit {
-                    <ui::Col in={row} grow={1.0} min_width={0.0} gap={SPACE_1}>
-                      <ui::Row gap={SPACE_2} align={.Middle}>
-                        <DesktopText text=>{ item.get().name } size={TYPE_CALLOUT} weight={600} wrap />
-                        <StatusBadge text="Local" wash_by={tone_success_wash} ink_by={tone_success} />
-                      </ui::Row>
-                      <DesktopText text=>{ item.get().description } size={TYPE_BODY} line_height={1.45} wrap />
-                      <ui::Row gap={SPACE_3} ref_view={fn(origin : view::View) -> Unit {
-                        let _ = origin.wraps(view::Live::Is(Some(SPACE_1)))
-                        let agent = item.untracked()
-                        if agent.device != "" { <DesktopText in={origin} text={agent.device} size={TYPE_CAPTION} color_by={tone_muted} /> }
-                        if agent.caller != "" { <DesktopText in={origin} text={agent.caller} mono size={TYPE_CAPTION} color_by={tone_muted} /> }
-                      }} />
-                      <ui::Row gap={SPACE_3} ref_view={fn(summary : view::View) -> Unit {
-                        let _ = summary.wraps(view::Live::Is(Some(SPACE_1)))
-                        <DesktopText in={summary} text=>{ item_count_label(item.get().grants.length()) + " authorized" } size={TYPE_CAPTION} tabular color_by={tone_muted} />
-                        <DesktopText in={summary} text=>{ agent_expiry_summary(item.get().grants, runtime) } size={TYPE_CAPTION} tabular color_by={tone_text_tertiary} />
-                      }} />
-                    </ui::Col>
-                    <ui::Col in={row} ref_view={fn(icon : view::View) -> Unit {
-                      icon.switch_by(expanded, fn(slot : view::View, open : Bool) -> Unit {
-                        desktop_icon(slot, if open { "ChevronUp" } else { "ChevronDown" }, 18.0, tone_text_tertiary)
-                      })
-                    }} />
-                  }} />
-                })
-                <ui::Col in={header} ref_view={fn(action : view::View) -> Unit {
-                  let _ = desktop_button(action, "Remove Agent Access", fn() { let _ = worker.send(.RevokeAgent(id)) }, tone=ControlTone::Danger)
-                }} />
-              }} />
-              <ui::Show when={expanded}>
-                <ui::Col ref_view={fn(group : view::View) -> Unit {
-                  <ui::Col in={group} height={1.0} bg_by={tone_hairline_subtle} />
-                  <ui::Col in={group} gap={SPACE_3} pad={SPACE_4} ref_view={fn(body : view::View) -> Unit {
-                    <ui::Row in={body} gap={SPACE_3} align={.Middle}>
-                      <SectionLabel text="General access" />
-                      <ui::Spacer />
-                      <DesktopText text=>{ item_count_label(item.get().grants.length()) } size={TYPE_CAPTION} tabular color=>{ tone_muted() } />
-                    </ui::Row>
-                    body.each(fn() { item.get().grants.to_array() }, fn(entry : GrantSummary) { entry.id },
-                      fn(row : view::View, entry : signals::Signal[GrantSummary]) -> Unit { grant_row(row, worker, entry, open_item, runtime) })
-                  }} />
-                }} />
-              </ui::Show>
-            </ui::Col>
+          <ui::Show in={actions} when={has_any_grant} children={fn(slot : view::View) -> Unit {
+            let _ = desktop_ui::Button(slot, label=fn() { "全部撤销" },
+              style=desktop_tokens::ButtonStyle::new(.Danger, .Outline), size=.S,
+              on_press=fn() { confirm_revoke_all.set(true) })
+          }} />
+          <ui::Show in={actions} when=>{ touch_layout(parent) } children={fn(slot : view::View) -> Unit {
+            let _ = desktop_ui::Button(slot, label=fn() { "关闭" }, style=outline_button_style(), size=.S, on_press=close)
+          }} />
+        })
+      })
+
+      <ui::Show in={page} when=>{ confirm_revoke_all.get() && has_any_grant() } children={fn(slot : view::View) -> Unit {
+        let _ = desktop_ui::Surface(slot, kind=.Well, radius=.Step(.Md), children=fn(bar : view::View) -> Unit {
+          let _ = bar.gap(view::Live::Is(desktop_tokens::sp_12))
+            .row(view::Live::By(fn() { !narrow() })).align_items(.Middle)
+            .padding(view::Live::Is((desktop_tokens::sp_16, desktop_tokens::sp_12, desktop_tokens::sp_16, desktop_tokens::sp_12)))
+          let _ = bar.box(fn(msg_slot : view::View) -> Unit {
+            let _ = msg_slot.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+            let _ = desktop_ui::Label(msg_slot,
+              text=fn() {
+                let n = total_grants()
+                if has_persistent() {
+                  "确认撤销全部 " + n.to_string() + " 条授权（含长期授权）？"
+                } else {
+                  "确认撤销全部 " + n.to_string() + " 条授权？"
+                }
+              },
+              style=.Body, weight=desktop_tokens::w_medium, lines=.Wrap)
           })
+          let _ = bar.box(fn(btns : view::View) -> Unit {
+            let _ = btns.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_8)).align_items(.Middle)
+            let _ = desktop_ui::Button(btns, label=fn() { "取消" }, style=outline_button_style(), size=.S,
+              on_press=fn() { confirm_revoke_all.set(false) })
+            let _ = desktop_ui::Button(btns, label=fn() { "确认撤销" },
+              style=desktop_tokens::ButtonStyle::new(.Danger, .Outline), size=.S,
+              on_press=fn() {
+                confirm_revoke_all.set(false)
+                let _ = worker.send(.RevokeAllGrants)
+              })
+          })
+        })
       }} />
-    </ui::Col>
-  }} />
+
+      // 1. Pinned pending approvals queue
+      <ui::Show in={page} when=>{ !pending.get().is_empty() } children={fn(slot : view::View) -> Unit {
+        let _ = slot.gap(view::Live::Is(desktop_tokens::sp_8))
+        let _ = SectionLabel(slot, text="待审批")
+        let _ = desktop_ui::Surface(slot, kind=.Raised, radius=.Step(.Lg), children=fn(box : view::View) -> Unit {
+          let _ = box.padding(view::Live::Is((desktop_tokens::sp_16, desktop_tokens::sp_4, desktop_tokens::sp_16, desktop_tokens::sp_4)))
+          box.each(fn() { pending.get().to_array() }, fn(p : Prompt) { p.request_id },
+            fn(item_slot : view::View, p_sig : signals::Signal[Prompt]) -> Unit {
+              let p = p_sig.untracked()
+              let dur_idx = signals::signal(approval_duration_index(default_minutes))
+              let show_details = signals::signal(false)
+              let multi = p.selection != .Fixed && p.options.length() > 1
+              let initial_picked : ImmArray[String] = if p.requested != "" { [p.requested] }
+                else if !p.options.is_empty() { [p.options[0].id] } else { [] }
+              let picked = signals::signal(initial_picked)
+              let toggle_pick = fn(opt_id : String, checked : Bool) -> Unit {
+                let next : Array[String] = []
+                for existing in picked.untracked() {
+                  if existing != opt_id { next.push(existing) }
+                }
+                if checked { next.push(opt_id) }
+                picked.set(next.to_imm())
+              }
+              let _ = item_slot.box(fn(row : view::View) -> Unit {
+                let _ = row.gap(view::Live::Is(desktop_tokens::sp_12))
+                  .padding(view::Live::Is((0.0, desktop_tokens::sp_12, 0.0, desktop_tokens::sp_12)))
+                let _ = row.box(fn(top : view::View) -> Unit {
+                  let _ = top.row(view::Live::By(fn() { !narrow() })).gap(view::Live::Is(desktop_tokens::sp_12)).align_items(.Start)
+                  let _ = top.box(fn(info : view::View) -> Unit {
+                    let _ = info.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(desktop_tokens::sp_4))
+                    let _ = info.box(fn(title_line : view::View) -> Unit {
+                      let _ = title_line.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_8)).align_items(.Middle)
+                      let _ = desktop_ui::Label(title_line, text=fn() { p.agent }, style=.Callout, weight=desktop_tokens::w_semibold, lines=.Wrap)
+                      if p.first_seen {
+                        let _ = desktop_ui::Tag(title_line, text=fn() { "首次请求" }, tone=fn() { .Warning }, size=.Regular20, fill=fn() { .Soft }, radius=.Pill)
+                      }
+                      if p.remote {
+                        let _ = desktop_ui::Tag(title_line, text=fn() { "远程" }, tone=fn() { .Warning }, size=.Regular20, fill=fn() { .Soft }, radius=.Pill)
+                      }
+                    })
+                    let _ = desktop_ui::Label(info, text=fn() { approval_source_text(p) }, style=.Footnote, ink=.Secondary, lines=.Wrap)
+                    let note = useful_approval_reason(p)
+                    if note != "" {
+                      let _ = desktop_ui::Label(info, text=fn() { note }, style=.Footnote, ink=.Secondary, lines=.Wrap)
+                    }
+                    let fields = approval_fields_label(p.field_names)
+                    if p.options.is_empty() {
+                      let _ = desktop_ui::Label(info, text=fn() { "浏览条目列表（不含明文）" }, style=.Body, weight=desktop_tokens::w_medium, ink=.Primary, lines=.Wrap)
+                    } else if p.selection is .Fixed {
+                      let _ = desktop_ui::Label(info, text=fn() { p.options[0].name }, style=.Body, weight=desktop_tokens::w_medium, ink=.Primary, lines=.Wrap)
+                      if fields != "" {
+                        let _ = desktop_ui::Label(info, text=fn() { fields }, style=.Footnote, ink=.Secondary, lines=.Wrap)
+                      }
+                    } else if fields != "" {
+                      let _ = desktop_ui::Label(info, text=fn() { fields }, style=.Footnote, ink=.Secondary, lines=.Wrap)
+                    }
+                  })
+                  let _ = top.box(fn(btns : view::View) -> Unit {
+                    let _ = btns.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_8)).align_items(.Middle)
+                    let _ = desktop_ui::Button(btns, label=fn() { "拒绝" }, style=outline_button_style(), size=.S,
+                      on_press=fn() { answer(.Deny(p.request_id)) })
+                    let _ = desktop_ui::Button(btns, label=fn() { "允许" }, kind=.Ink, size=.S,
+                      disabled=fn() {
+                        (multi && picked.get().is_empty()) ||
+                        (!multi && p.selection is .Fixed && !p.options.is_empty() && p.requested == "")
+                      },
+                      on_press=fn() {
+                        let idx = dur_idx.untracked()
+                        let chosen = if idx >= 0 && idx < APPROVAL_DURATION_VALUES.length() { APPROVAL_DURATION_VALUES[idx] } else { Some(15) }
+                        let selected : ImmArray[String] = if multi { picked.untracked() }
+                          else if p.requested != "" { [p.requested] } else { [] }
+                        answer(.AllowFor(p.request_id, selected, chosen))
+                      })
+                  })
+                })
+                if multi {
+                  let _ = row.box(fn(choices : view::View) -> Unit {
+                    let _ = choices.gap(view::Live::Is(desktop_tokens::sp_4))
+                    for opt in p.options {
+                      let opt_id = opt.id
+                      let opt_name = opt.name
+                      let opt_cap = opt.caption
+                      let _ = desktop_ui::Checkbox(
+                        choices,
+                        label=fn() { opt_name },
+                        detail=fn() { opt_cap },
+                        checked=fn() { picked.get().contains(opt_id) },
+                        on_change=fn(next : Bool) { toggle_pick(opt_id, next) },
+                      )
+                    }
+                  })
+                }
+                let _ = row.box(fn(dur_slot : view::View) -> Unit {
+                  dur_slot.switch_by(narrow, fn(dur_host : view::View, is_narrow : Bool) -> Unit {
+                    let _ = dur_host.box(fn(dur_row : view::View) -> Unit {
+                      if is_narrow {
+                        let _ = dur_row.gap(view::Live::Is(desktop_tokens::sp_8))
+                        let _ = desktop_ui::Segmented(dur_row,
+                          labels=fn() { APPROVAL_DURATION_LABELS.to_array() },
+                          selected=fn() { dur_idx.get() },
+                          on_select=fn(idx : Int) { dur_idx.set(idx) },
+                          label=fn() { "授权时长" },
+                          fill=true,
+                        )
+                        let _ = dur_row.box(fn(detail_line : view::View) -> Unit {
+                          let _ = detail_line.row(view::Live::Is(true)).align_items(.Middle)
+                          detail_line.switch_by(fn() { show_details.get() }, fn(det_slot : view::View, open : Bool) -> Unit {
+                            let _ = desktop_ui::Button(det_slot,
+                              label=fn() { if open { "收起详情" } else { "详情" } },
+                              trailing_icon=if open { invar_icons::chevron_up() } else { invar_icons::chevron_down() },
+                              style=outline_button_style(), size=.S,
+                              on_press=fn() { show_details.set(!show_details.untracked()) },
+                            )
+                          })
+                          <ui::Spacer in={detail_line} />
+                        })
+                      } else {
+                        let _ = dur_row.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_12)).align_items(.Middle)
+                        let _ = dur_row.box(fn(seg_wrap : view::View) -> Unit {
+                          let _ = seg_wrap.max_width(view::Live::Is(Some(360.0)))
+                          let _ = desktop_ui::Segmented(seg_wrap,
+                            labels=fn() { APPROVAL_DURATION_LABELS.to_array() },
+                            selected=fn() { dur_idx.get() },
+                            on_select=fn(idx : Int) { dur_idx.set(idx) },
+                            label=fn() { "授权时长" },
+                            fill=false,
+                          )
+                        })
+                        dur_row.switch_by(fn() { show_details.get() }, fn(det_slot : view::View, open : Bool) -> Unit {
+                          let _ = desktop_ui::Button(det_slot,
+                            label=fn() { if open { "收起详情" } else { "详情" } },
+                            trailing_icon=if open { invar_icons::chevron_up() } else { invar_icons::chevron_down() },
+                            style=outline_button_style(), size=.S,
+                            on_press=fn() { show_details.set(!show_details.untracked()) },
+                          )
+                        })
+                      }
+                    })
+                  })
+                })
+                <ui::Show in={row} when=>{ show_details.get() } children={fn(more : view::View) -> Unit {
+                  let _ = more.gap(view::Live::Is(desktop_tokens::sp_8))
+                    .padding(view::Live::Is((desktop_tokens::sp_12, desktop_tokens::sp_8, desktop_tokens::sp_12, desktop_tokens::sp_8)))
+                    .corners(view::Live::Is(Some((desktop_tokens::r_m, desktop_tokens::r_m, desktop_tokens::r_m, desktop_tokens::r_m))))
+                    .ground(view::Live::By(fn() { desktop_tokens::theme(more).well }))
+                  approval_details_rows(more, p)
+                }} />
+              })
+            })
+        })
+      }} />
+
+      // Empty state when both pending and active grants are empty
+      <ui::Show in={page} when=>{ pending.get().is_empty() && rows.get().is_empty() } children={fn(slot : view::View) -> Unit {
+        let _ = desktop_ui::Surface(slot, kind=.Raised, radius=.Step(.Lg), children=fn(empty : view::View) -> Unit {
+          let _ = empty.padding(view::Live::Is((desktop_tokens::sp_24, desktop_tokens::sp_32, desktop_tokens::sp_24, desktop_tokens::sp_32)))
+          let _ = desktop_ui::EmptyState(empty,
+            glyph=invar_icons::shield_check(),
+            title=fn() { "暂无生效中的授权" },
+            description=fn() { "工具或插件请求读取凭据时，批准后的授权都会统一列在这里。" },
+          )
+        })
+      }} />
+
+      // 2. Single merged active authorizations list (persistent first, then temporary)
+      <ui::Show in={page} when=>{ !all_grants().is_empty() } children={fn(slot : view::View) -> Unit {
+        let _ = slot.gap(view::Live::Is(desktop_tokens::sp_8))
+        let _ = SectionLabel(slot, text="已授权")
+        let _ = desktop_ui::Surface(slot, kind=.Raised, radius=.Step(.Lg), children=fn(box : view::View) -> Unit {
+          let _ = box.padding(view::Live::Is((desktop_tokens::sp_16, desktop_tokens::sp_4, desktop_tokens::sp_16, desktop_tokens::sp_4)))
+          box.each(all_grants, fn(g : GrantSummary) { g.id },
+            fn(row_slot : view::View, g_sig : signals::Signal[GrantSummary]) -> Unit {
+              grant_row(row_slot, worker, g_sig, open_item, runtime)
+            })
+        })
+      }} />
+    })
+  })
 }
 
 #render_thread
@@ -597,93 +909,68 @@ fn grant_row(
   parent : view::View, worker : ui::Worker[AppCommand, AppEvent], entry : signals::Signal[GrantSummary],
   open_item : (String) -> Unit, runtime : VaultViewRuntime,
 ) -> Unit {
-  let id = entry.untracked().id
-  let options = signals::signal(false)
-  <ui::Col in={parent} gap={SPACE_2}>
-    <ui::Col gap={SPACE_3} ref_view={fn(record : view::View) -> Unit {
-      let _ = record.row(view::Live::By(fn() { parent.window_w() > COMPACT_AGENTS_WIDTH })).align_items(.Middle)
+  let g = entry.untracked()
+  let id = g.id
+  let _ = parent.box(fn(block : view::View) -> Unit {
+    let _ = block.gap(view::Live::Is(desktop_tokens::sp_8))
+      .padding(view::Live::Is((0.0, desktop_tokens::sp_12, 0.0, desktop_tokens::sp_12)))
+    let _ = block.box(fn(record : view::View) -> Unit {
+      let _ = record.gap(view::Live::Is(desktop_tokens::sp_12))
+        .row(view::Live::By(fn() { parent.window_w() > COMPACT_AGENTS_WIDTH })).align_items(.Middle)
       let _ = headless::button(record, fn() { entry.get().item_name }, fn(_) {
         let key = entry.untracked().item_id
         if key != "" { open_item(key) }
       }, fn(summary : view::View, state : headless::Button) -> Unit {
         let _ = summary.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-          .padding(view::Live::Is((SPACE_3, SPACE_2, SPACE_3, SPACE_2)))
-        choice_surface(summary, state, fn() { false })
-        <ui::Row in={summary} gap={SPACE_3} align={.Start} ref_view={fn(row : view::View) -> Unit {
-          <ui::Col in={row} width={28.0} height={28.0} center radius={RADIUS_SMALL} bg_by={tone_well}
-            ref_view={fn(icon : view::View) -> Unit {
-              let _ = icon.shrink(view::Live::Is(0.0))
-              desktop_icon(icon, "Key", 16.0, fn() { tone_muted() })
-            }} />
-          <ui::Col in={row} grow={1.0} min_width={0.0} gap={2.0}>
-            <DesktopText text=>{ entry.get().item_name } size={TYPE_BODY} weight={600} wrap />
-            <DesktopText text=>{ entry.get().reason } size={TYPE_CAPTION} color=>{ tone_muted() } wrap />
-          </ui::Col>
-        }} />
-      })
-      <ui::Row in={record} gap={SPACE_2} align={.Middle} ref_view={fn(controls : view::View) -> Unit {
-        let _ = controls.wraps(view::Live::Is(Some(SPACE_2)))
-        <ui::Col in={controls} gap={2.0} pad_x={SPACE_3} pad_y={SPACE_1} radius={RADIUS_CONTROL} bg_by={tone_well}>
-          <DesktopText text="Re-ask" size={TYPE_CAPTION} weight={500} color=>{ tone_text_tertiary() } />
-          <DesktopText text=>{ grant_expiry_text(entry.get().expires_at, runtime) } size={TYPE_BODY} tabular wrap />
-        </ui::Col>
-        <ui::Col in={controls} ref_view={fn(choice : view::View) -> Unit {
-          let _ = headless::button(choice, fn() { "Change expiry" }, fn(_) { options.set(!options.untracked()) },
-            fn(button : view::View, state : headless::Button) -> Unit {
-              control_skin(button, state, .Secondary, fn() { false }, inset=SPACE_3)
-              <ui::Row in={button} align={.Middle} gap={SPACE_2} ref_view={fn(row : view::View) -> Unit {
-                <DesktopText in={row} text="Change expiry" size={TYPE_BODY} weight={500} />
-                desktop_icon(row, "ChevronDown", 14.0, fn() { tone_muted() })
-              }} />
-            })
-        }} />
-        <ui::Col in={controls} ref_view={fn(actions : view::View) -> Unit {
-          icon_action(actions, "Delete authorization", "Trash2", 14.0, fn() { let _ = worker.send(.RevokeGrant(id)) })
-        }} />
-      }} />
-    }} />
-    <ui::Show when=>{ options.get() }>
-      <ui::Row gap={SPACE_2} ref_view={fn(menu : view::View) -> Unit {
-        let _ = menu.wraps(view::Live::Is(Some(SPACE_2)))
-        for option in [("5 min", Some(DEFAULT_TIMEOUT_MINUTES)), ("15 min", Some(15)),
-          ("1 hour", Some(60)), ("Never", Some(0)), ("Expire now", None)] {
-          let _ = desktop_button(menu, option.0, fn() {
-            options.set(false)
-            let _ = worker.send(.ExpireGrant(id, option.1))
+          .padding(view::Live::Is((desktop_tokens::sp_4, desktop_tokens::sp_2, desktop_tokens::sp_4, desktop_tokens::sp_2)))
+          .corners(view::Live::Is(Some((desktop_tokens::r_s, desktop_tokens::r_s, desktop_tokens::r_s, desktop_tokens::r_s))))
+          .ground(view::Live::By(fn() {
+            let th = desktop_tokens::theme(summary)
+            if state.pressed() { th.press } else if state.hovered() { th.hover } else { 0L }
+          }))
+        let _ = summary.box(fn(row : view::View) -> Unit {
+          let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_12)).align_items(.Start)
+          let _ = desktop_ui::Surface(row, kind=.Well, radius=.Step(.Sm), children=fn(icon : view::View) -> Unit {
+            let _ = icon.fixed(28.0, 28.0).center().shrink(view::Live::Is(0.0))
+            let _ = desktop_ui::Glyph(icon, name=invar_icons::key(), size=desktop_tokens::g_14, ink=.Secondary)
           })
-        }
-      }} />
-    </ui::Show>
-  </ui::Col>
-}
-
-fn agent_expiry_summary(grants : ImmArray[GrantSummary], runtime : VaultViewRuntime) -> String {
-  let mut earliest : Option[Int64] = None
-  for grant in grants {
-    match grant.expires_at {
-      None => return "Never asks again",
-      Some(deadline) => match earliest {
-        Some(previous) if previous <= deadline => (),
-        _ => earliest = Some(deadline),
-      },
-    }
-  }
-  match earliest {
-    Some(_) => "Next ask " + grant_expiry_text(earliest, runtime)
-    None => ""
-  }
-}
-
-fn grant_expiry_text(deadline : Option[Int64], runtime : VaultViewRuntime) -> String {
-  match deadline {
-    None => "Never"
-    Some(time) => {
-      let remaining = time - runtime.now_seconds()
-      if remaining <= 0L { "Expired" }
-      else if remaining < SECONDS_PER_MINUTE { "<1 min" }
-      else { (remaining / SECONDS_PER_MINUTE).to_string() + " min" }
-    }
-  }
+          let _ = row.box(fn(copy : view::View) -> Unit {
+            let _ = copy.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(2.0))
+            let _ = desktop_ui::Label(copy,
+              text=fn() { entry.get().name },
+              style=.Body, weight=desktop_tokens::w_medium, lines=.One)
+            let _ = desktop_ui::Label(copy,
+              text=fn() { entry.get().item_name },
+              style=.Footnote, ink=.Secondary, lines=.One)
+            let _ = copy.box(fn(meta : view::View) -> Unit {
+              let _ = meta.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_8)).align_items(.Middle)
+                .wraps(view::Live::Is(Some(desktop_tokens::sp_4)))
+              let _ = desktop_ui::Label(meta,
+                text=fn() { display_grant_scope(entry.get()) },
+                style=.Footnote, ink=.Tertiary, lines=.One)
+              meta.switch_by(fn() { entry.get().remote }, fn(tag_slot : view::View, is_remote : Bool) -> Unit {
+                if is_remote {
+                  let _ = desktop_ui::Tag(tag_slot, text=fn() { "远程" }, tone=fn() { .Warning }, size=.Regular20, fill=fn() { .Soft }, radius=.Pill)
+                }
+              })
+            })
+          })
+        })
+      })
+      let _ = record.box(fn(controls : view::View) -> Unit {
+        let _ = controls.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_8)).align_items(.Middle)
+          .wraps(view::Live::Is(Some(desktop_tokens::sp_8)))
+        let _ = desktop_ui::Label(controls,
+          text=fn() { detail_grant_expiry(entry.get().expires_at, runtime) },
+          style=.Footnote, ink=.Secondary, tabular=true)
+        let _ = desktop_ui::Button(controls,
+          label=fn() { "撤销" },
+          style=desktop_tokens::ButtonStyle::new(.Danger, .Plain), size=.S,
+          on_press=fn() { let _ = worker.send(.RevokeGrant(id)) },
+        )
+      })
+    })
+  })
 }
 
 #derive(Eq)
@@ -696,19 +983,13 @@ pub enum AgentCodeState {
 
 fn agent_code_expiry_text(expires : Int64, runtime : VaultViewRuntime) -> String {
   let remaining = expires - runtime.now_seconds()
-  if remaining <= 0L { "Expired" }
-  else if remaining < SECONDS_PER_MINUTE { "Expires in <1 min" }
-  else { "Expires in " + (remaining / SECONDS_PER_MINUTE).to_string() + " min" }
+  if remaining <= 0L { "已过期" }
+  else if remaining < SECONDS_PER_MINUTE { "不足 1 分钟后过期" }
+  else { (remaining / SECONDS_PER_MINUTE).to_string() + " 分钟后过期" }
 }
 
-#render_thread
-fn setup_agent_button(parent : view::View, label : () -> String, height : Double, size : Double, press : () -> Unit, disabled~ : () -> Bool = fn() { false }) -> Unit {
-  let _ = headless::button(parent, label, fn(_) { press() }, fn(button : view::View, state : headless::Button) -> Unit {
-    control_skin(button, state, .Secondary, disabled, inset=SPACE_3, height=height, radius=RADIUS_CONTROL)
-    <DesktopText in={button} text_by={label} size={size} weight={500} />
-  }, disabled=disabled)
-}
-
+// On-demand「连接工具」modal with complete copyable CLI commands carrying real vault parameters
+// and one-time cloud agent registration codes when cloud sync is enabled.
 #render_thread
 fn setup_agent_view(
   parent : view::View, vault_id : String, close : () -> Unit,
@@ -718,132 +999,276 @@ fn setup_agent_view(
   on_issue_code~ : () -> Unit = fn() {},
   runtime~ : VaultViewRuntime = desktop_view_runtime(),
 ) -> Unit {
-  let copied = signals::signal(false)
-  let code_copied = signals::signal(false)
   let cloud_enabled = fn() -> Bool { sync_status().0 != "LOCAL ONLY" }
   let resolved_server = fn(issued_server : String) -> String {
     let server = if issued_server != "" { issued_server } else { sync_server() }
     if server != "" { server } else { "https://sync.example.com" }
   }
-  let build_prompt = fn(with_server : Bool) -> String {
-    let lines = [
-      "Install the droppass skill and connect to my vault.",
-      "My vault ID is: " + vault_id,
-    ]
+  let expiry_tick = signals::signal(0)
+  let code_copied = signals::signal(false)
+  let cmd_copied = signals::signal(false)
+  let live_code_now : () -> Option[(String, String)] = fn() {
+    match agent_code.untracked() {
+      .Ready(code, expires, issued_server) if code != "" && expires > runtime.now_seconds() => Some((code, issued_server))
+      _ => None
+    }
+  }
+  let active_code : () -> Option[(String, String)] = fn() {
+    let _ = expiry_tick.get()
     match agent_code.get() {
-      .Ready(code, _, issued_server) => {
-        if with_server { lines.push("Sync server: " + resolved_server(issued_server)) }
-        lines.push("One-time registration code: " + code)
+      .Ready(code, expires, issued_server) if code != "" && expires > runtime.now_seconds() => Some((code, issued_server))
+      _ => None
+    }
+  }
+  let bump_expiry_tick = fn() -> Unit {
+    expiry_tick.set(expiry_tick.untracked() + 1)
+  }
+  let skill_cmd = "npx skills add AFK-surf/droppass@droppass -g -y"
+  let connect_cmd_for = fn(issued_server : String, code : String) -> String {
+    if cloud_enabled() && vault_id != "" {
+      "droppass connect " + vault_id + " --backend " + resolved_server(issued_server) +
+        " --code " + code + " --agent-name \"My Agent\" --agent-description \"Coding assistant\""
+    } else {
+      "droppass connect local --agent-name \"My Agent\" --agent-description \"Coding assistant\""
+    }
+  }
+  let command_ready = fn() -> Bool { !cloud_enabled() || active_code().is_some() }
+  let connect_cmd_text = fn() -> String {
+    if cloud_enabled() {
+      match active_code() {
+        Some((code, issued_server)) => connect_cmd_for(issued_server, code)
+        None => ""
       }
-      _ => if with_server && cloud_enabled() && sync_server() != "" {
-        lines.push("Sync server: " + sync_server())
+    } else {
+      connect_cmd_for("", "")
+    }
+  }
+  let build_prompt = fn(with_server : Bool) -> String {
+    let lines : Array[String] = []
+    if cloud_enabled() && vault_id != "" {
+      lines.push("安装 droppass 技能并连接到我的密钥库。")
+      lines.push("密钥库 ID：" + vault_id)
+      match active_code() {
+        Some((code, issued_server)) => {
+          if with_server { lines.push("同步服务：" + resolved_server(issued_server)) }
+          lines.push("一次性连接码：" + code)
+        }
+        None => if with_server && sync_server() != "" {
+          lines.push("同步服务：" + sync_server())
+        }
       }
+    } else {
+      lines.push("安装 droppass 技能并连接本机密钥库。")
     }
     lines.push("")
-    lines.push("npx skills add AFK-surf/droppass@droppass -g -y")
+    lines.push(skill_cmd)
     lines.push("")
-    lines.push("Then follow the skill's first-time setup instructions to connect.")
+    lines.push("然后按技能引导完成首次连接。")
     lines.join("\n")
   }
-  let prompt_text = fn() -> String { build_prompt(false) }
-  let copy_prompt_text = fn() -> String { build_prompt(true) }
-  let code_command = fn(code : String, issued_server : String) -> String {
-    "droppass connect " + vault_id + " --backend " + resolved_server(issued_server) + " --code " + code + " --agent-name \"My Agent\" --agent-description \"Coding assistant\""
-  }
-  desktop_modal(parent, "agent setup", close, fn() { false }, fn(overlay : view::View) -> Unit {
-    <ui::Col in={overlay} pad={SPACE_6} gap={SPACE_4} radius={RADIUS_PANEL} bg_by={tone_elevated}
-      ref_view={fn(shell : view::View) -> Unit {
-        let _ = shell.width(view::Live::By(fn() { Some(min_d(480.0, parent.window_w() - SPACE_8)) }))
-          .says(view::Live::Is(Some(view::said(.Dialog, label="Connect an AI agent")))).on_press(fn() {})
-        floating_panel(shell)
-      }}>
-      <ui::Row align={.Middle} gap={SPACE_3}>
-        <ui::Col grow={1.0} min_width={0.0}>
-          <DesktopText text="Connect an AI agent" size={TYPE_TITLE} weight={600} wrap />
-        </ui::Col>
-        <ui::Col ref_view={fn(button : view::View) -> Unit { icon_action(button, "Close", "X", 16.0, close) }} />
-      </ui::Row>
-      <DesktopText text="Copy the prompt below and paste it into your agent's chat. The agent will install the droppass skill and follow its setup guide to connect to this vault."
-        size={TYPE_BODY} line_height={1.5} color=>{ tone_muted() } wrap />
-      <ui::Col radius={RADIUS_CARD} bg_by={tone_well} ref_view={fn(code : view::View) -> Unit {
-        let _ = code.padding(view::Live::Is((SPACE_4, SPACE_4, 76.0, SPACE_4)))
-        <DesktopText in={code} text_by={prompt_text} mono size={TYPE_CAPTION} line_height={1.6} wrap />
-        <ui::Col in={code} ref_view={fn(copy : view::View) -> Unit {
-          // (concentric with the 12 pt card: 4 pt in, an 8 pt corner)
-          let _ = copy.over_at(view::Live::Is((None, Some(SPACE_1), Some(SPACE_1), None)))
-          setup_agent_button(copy, fn() { if copied.get() { "Copied" } else { "Copy" } }, CONTROL_HEIGHT_SMALL, TYPE_CAPTION, fn() {
-            ui::clipboard_set_then(signals::untracked(copy_prompt_text), fn(ok) { copied.set(ok) })
-          })
-        }} />
-      }} />
-      <ui::Show when={cloud_enabled}>
-        <ui::Col gap={SPACE_3}>
-          <ui::Col height={1.0} bg_by={tone_hairline_subtle} />
-          <ui::Col ref_view={fn(header_slot : view::View) -> Unit {
-            let draw_heading = fn(p : view::View, grow : Double) -> Unit {
-              <ui::Col in={p} grow={grow} min_width={0.0} gap={2.0}>
-                <DesktopText text="Cloud registration code" size={TYPE_CAPTION} weight={600} />
-                <DesktopText text="Required once for each new remote agent." size={TYPE_CAPTION} color_by={tone_muted} wrap />
-              </ui::Col>
-            }
-            let draw_button = fn(p : view::View) -> Unit {
-              <ui::Col in={p} ref_view={fn(slot : view::View) -> Unit {
-                setup_agent_button(slot, fn() {
-                  match agent_code.get() {
-                    .Loading => "Generating…"
-                    .Ready(_, _, _) => "Generate new code"
-                    _ => "Generate registration code"
-                  }
-                }, CONTROL_HEIGHT_SMALL, TYPE_CAPTION, fn() {
-                  code_copied.set(false)
-                  copied.set(false)
-                  agent_code.set(.Loading)
-                  on_issue_code()
-                }, disabled=fn() { agent_code.get() is .Loading })
-              }} />
-            }
-            header_slot.switch_by(fn() { parent.window_w() > COMPACT_WIDTH }, fn(row : view::View, wide : Bool) -> Unit {
+  let prompt_display = fn() -> String { build_prompt(false) }
+  let prompt_copy = fn() -> String { build_prompt(true) }
+  desktop_modal(parent, "连接远程工具", close, fn() { false }, fn(overlay : view::View) -> Unit {
+    let _ = desktop_ui::Surface(overlay, kind=.Dialog, lift=.Overlay, radius=.Step(.Xl), children=fn(shell : view::View) -> Unit {
+      let _ = shell.gap(view::Live::Is(desktop_tokens::sp_16))
+        .padding(view::Live::Is((desktop_tokens::sp_24, desktop_tokens::sp_20, desktop_tokens::sp_24, desktop_tokens::sp_24)))
+        .width(view::Live::By(fn() { Some(min_d(520.0, parent.window_w() - desktop_tokens::sp_32)) }))
+        .says(view::Live::Is(Some(view::said(.Dialog, label="连接远程工具"))))
+        .on_press(fn() {})
+      shell.reacts(fn() { agent_code.get() }, at_start=false, fn(_) {
+        code_copied.set(false)
+        cmd_copied.set(false)
+      })
+      let _ = shell.box(fn(head : view::View) -> Unit {
+        let _ = head.row(view::Live::Is(true)).align_items(.Middle).gap(view::Live::Is(desktop_tokens::sp_12))
+        let _ = head.box(fn(title_slot : view::View) -> Unit {
+          let _ = title_slot.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+          let _ = desktop_ui::Label(title_slot, text=fn() { "连接远程工具" }, style=.Title3, weight=desktop_tokens::w_semibold)
+        })
+        let _ = desktop_ui::IconButton(head, icon=invar_icons::close(), label=fn() { "关闭" }, on_press=close, kind=.Ghost, size=.Compact)
+      })
+      let _ = desktop_ui::Label(shell,
+        text=fn() {
+          if cloud_enabled() { "在终端运行以下命令即可接入当前同步库；首次读取敏感凭据时会在桌面端弹出确认。" }
+          else { "在终端运行以下命令即可接入本机密钥库；所有读取均需经你确认。" }
+        },
+        style=.Body, ink=.Secondary, lines=.Wrap,
+      )
+      <ui::Show in={shell} when={cloud_enabled} children={fn(section : view::View) -> Unit {
+        let _ = section.gap(view::Live::Is(desktop_tokens::sp_12))
+        let _ = desktop_ui::Separator(section, tone=.RuleHair)
+        let _ = section.box(fn(header_slot : view::View) -> Unit {
+          let draw_heading = fn(p : view::View, grow : Double) -> Unit {
+            let _ = p.box(fn(col : view::View) -> Unit {
+              let _ = col.grow(view::Live::Is(grow)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(2.0))
+              let _ = desktop_ui::Label(col, text=fn() { "云端一次性连接码" }, style=.Footnote, weight=desktop_tokens::w_semibold)
+              let _ = desktop_ui::Label(col, text=fn() { "每个新远程工具注册时需使用一次。" }, style=.Footnote, ink=.Secondary, lines=.Wrap)
+            })
+          }
+          let draw_button = fn(p : view::View) -> Unit {
+            let _ = desktop_ui::Button(p, label=fn() {
+              match agent_code.get() {
+                .Loading => "正在生成…"
+                .Ready(_, _, _) => "重新生成连接码"
+                _ => "生成一次性连接码"
+              }
+            }, style=outline_button_style(), size=.S, disabled=fn() { agent_code.get() is .Loading }, on_press=fn() {
+              code_copied.set(false)
+              cmd_copied.set(false)
+              agent_code.set(.Loading)
+              on_issue_code()
+            })
+          }
+          header_slot.switch_by(fn() { parent.window_w() > COMPACT_WIDTH }, fn(row : view::View, wide : Bool) -> Unit {
+            let _ = row.box(fn(layout_box : view::View) -> Unit {
               if wide {
-                <ui::Row in={row} gap={SPACE_3} align={.Middle} ref_view={fn(r : view::View) -> Unit {
-                  draw_heading(r, 1.0)
-                  draw_button(r)
-                }} />
+                let _ = layout_box.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_12)).align_items(.Middle)
+                draw_heading(layout_box, 1.0)
+                draw_button(layout_box)
               } else {
-                <ui::Col in={row} gap={SPACE_2} align={.Start} ref_view={fn(c : view::View) -> Unit {
-                  draw_heading(c, 0.0)
-                  draw_button(c)
-                }} />
+                let _ = layout_box.gap(view::Live::Is(desktop_tokens::sp_8)).align_items(.Start)
+                draw_heading(layout_box, 0.0)
+                draw_button(layout_box)
               }
             })
-          }} />
-          <ui::Col ref_view={fn(box : view::View) -> Unit {
-            box.switch_by(fn() { agent_code.get() }, fn(slot : view::View, state : AgentCodeState) -> Unit {
+          })
+        })
+        let _ = section.box(fn(box : view::View) -> Unit {
+          box.switch_by(fn() -> (AgentCodeState, Bool) {
+            let _ = expiry_tick.get()
+            let st = agent_code.get()
+            let expired = match st {
+              .Ready(code, expires, _) => code == "" || expires <= runtime.now_seconds()
+              _ => false
+            }
+            (st, expired)
+          }, fn(slot : view::View, pair : (AgentCodeState, Bool)) -> Unit {
+            let (state, expired) = pair
+            if !expired {
+              if state is .Ready(code, expires, _) && code != "" {
+                let remaining_s = expires - signals::untracked(runtime.now_seconds)
+                if remaining_s > 0L {
+                  let delay_ms = (remaining_s * 1000L + 50L).to_double()
+                  let alive = signals::ref_new(true)
+                  let stop_timer = slot.at_moment(slot.cause_at() + delay_ms, fn() {
+                    if alive.v { bump_expiry_tick() }
+                  })
+                  let _ = slot.owns_while(fn() {
+                    alive.v = false
+                    stop_timer()
+                  })
+                }
+              }
+            }
+            let _ = desktop_ui::Surface(slot, kind=.Well, radius=.Step(.Md), children=fn(card : view::View) -> Unit {
+              let _ = card.gap(view::Live::Is(desktop_tokens::sp_8))
+                .min_height(view::Live::Is(Some(80.0)))
+                .padding(view::Live::Is((desktop_tokens::sp_12, desktop_tokens::sp_12, desktop_tokens::sp_12, desktop_tokens::sp_12)))
               match state {
-                .Ready(code, expires, server) => {
-                  <ui::Col in={slot} gap={SPACE_2} pad={SPACE_3} radius={RADIUS_CARD} bg_by={tone_well}>
-                    <ui::Row align={.Middle} gap={SPACE_2}>
-                      <ui::Col grow={1.0} min_width={0.0}>
-                        <DesktopText text={code} mono size={TYPE_CALLOUT} weight={600} />
-                      </ui::Col>
-                      <ui::Col ref_view={fn(btn : view::View) -> Unit {
-                        setup_agent_button(btn, fn() { if code_copied.get() { "Copied" } else { "Copy code" } }, CONTROL_HEIGHT_SMALL, TYPE_CAPTION, fn() {
-                          ui::clipboard_set_then(code, fn(ok) { code_copied.set(ok) })
-                        })
-                      }} />
-                    </ui::Row>
-                    <DesktopText text={agent_code_expiry_text(expires, runtime) + ". Single use."} size={TYPE_CAPTION} color_by={tone_muted} wrap />
-                    <DesktopText text={code_command(code, server)} mono size={TYPE_CAPTION} line_height={1.45} color_by={tone_muted} wrap />
-                  </ui::Col>
+                .Ready(code, expires, _) if !expired => {
+                  let _ = card.box(fn(top : view::View) -> Unit {
+                    let _ = top.row(view::Live::Is(true)).align_items(.Middle).gap(view::Live::Is(desktop_tokens::sp_8))
+                    let _ = top.box(fn(code_slot : view::View) -> Unit {
+                      let _ = code_slot.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                      let _ = desktop_ui::Label(code_slot, text=fn() { code }, style=.Callout, weight=desktop_tokens::w_semibold, face=hostapi::face_code, tabular=true)
+                    })
+                    let _ = desktop_ui::Button(top,
+                      label=fn() { if code_copied.get() { "已复制" } else { "复制" } },
+                      icon=invar_icons::copy(),
+                      style=outline_button_style(), size=.S,
+                      on_press=fn() {
+                        match live_code_now() {
+                          Some((fresh_code, _)) if fresh_code != "" => {
+                            ui::clipboard_set_then(fresh_code, fn(ok) { code_copied.set(ok) })
+                          }
+                          _ => {
+                            code_copied.set(false)
+                            bump_expiry_tick()
+                          }
+                        }
+                      })
+                  })
+                  let _ = desktop_ui::Label(card, text=fn() { agent_code_expiry_text(expires, runtime) + "，单次有效。" }, style=.Footnote, ink=.Secondary, lines=.Wrap)
+                }
+                .Ready(_, _, _) => {
+                  let _ = desktop_ui::Label(card, text=fn() { "连接码已过期" }, style=.Callout, weight=desktop_tokens::w_medium, ink=.Danger)
+                  let _ = desktop_ui::Label(card, text=fn() { "请重新生成一次性连接码后再复制连接命令。" }, style=.Footnote, ink=.Secondary, lines=.Wrap)
+                }
+                .Loading => {
+                  let _ = desktop_ui::Label(card, text=fn() { "正在生成连接码…" }, style=.Callout, weight=desktop_tokens::w_medium, ink=.Secondary)
+                  let _ = desktop_ui::Label(card, text=fn() { "请稍候，完成后将自动填入下方命令。" }, style=.Footnote, ink=.Secondary, lines=.Wrap)
                 }
                 .Failed(message) => {
-                  <DesktopText in={slot} text={message} size={TYPE_CAPTION} color_by={tone_danger} wrap />
+                  let _ = desktop_ui::Label(card, text=fn() { "生成失败" }, style=.Callout, weight=desktop_tokens::w_medium, ink=.Danger)
+                  let _ = desktop_ui::Label(card, text=fn() { message }, style=.Footnote, ink=.Danger, lines=.Wrap)
                 }
-                _ => ()
+                .Idle => {
+                  let _ = desktop_ui::Label(card, text=fn() { "尚未生成连接码" }, style=.Callout, weight=desktop_tokens::w_medium, ink=.Secondary)
+                  let _ = desktop_ui::Label(card, text=fn() { "点击「生成一次性连接码」，5 分钟内有效，单次使用。" }, style=.Footnote, ink=.Secondary, lines=.Wrap)
+                }
               }
             })
+          })
+        })
+      }} />
+      let _ = desktop_ui::Surface(shell, kind=.Well, radius=.Step(.Md), children=fn(box : view::View) -> Unit {
+        let _ = box.box(fn(bar : view::View) -> Unit {
+          let _ = bar.row(view::Live::Is(true)).align_items(.Middle).gap(view::Live::Is(desktop_tokens::sp_8))
+            .min_height(view::Live::Is(Some(44.0)))
+            .padding(view::Live::Is((desktop_tokens::sp_12, desktop_tokens::sp_8, desktop_tokens::sp_8, desktop_tokens::sp_8)))
+          let _ = desktop_ui::Label(bar, text=fn() { "连接命令" }, style=.Footnote, weight=desktop_tokens::w_medium, ink=.Secondary)
+          <ui::Spacer in={bar} />
+          <ui::Show in={bar} when={command_ready} children={fn(copy_slot : view::View) -> Unit {
+            let _ = desktop_ui::Button(copy_slot,
+              label=fn() { if cmd_copied.get() { "已复制" } else { "复制" } },
+              icon=invar_icons::copy(),
+              style=outline_button_style(), size=.S,
+              on_press=fn() {
+                if cloud_enabled() {
+                  match live_code_now() {
+                    Some((fresh_code, issued_server)) if fresh_code != "" => {
+                      ui::clipboard_set_then(connect_cmd_for(issued_server, fresh_code), fn(ok) { cmd_copied.set(ok) })
+                    }
+                    _ => {
+                      cmd_copied.set(false)
+                      bump_expiry_tick()
+                    }
+                  }
+                } else {
+                  ui::clipboard_set_then(connect_cmd_for("", ""), fn(ok) { cmd_copied.set(ok) })
+                }
+              })
           }} />
-        </ui::Col>
-      </ui::Show>
-    </ui::Col>
+        })
+        let _ = desktop_ui::Separator(box, tone=.RuleHair)
+        let _ = box.box(fn(body : view::View) -> Unit {
+          let _ = body.padding(view::Live::Is((desktop_tokens::sp_12, desktop_tokens::sp_12, desktop_tokens::sp_12, desktop_tokens::sp_12)))
+            .min_height(view::Live::By(fn() { if cloud_enabled() { Some(76.0) } else { None } }))
+          body.switch_by(command_ready, fn(slot : view::View, ready : Bool) -> Unit {
+            if ready {
+              let _ = desktop_ui::Label(slot, text=connect_cmd_text, style=.Footnote, face=hostapi::face_code, ink=.Primary, lines=.Wrap)
+            } else {
+              let _ = desktop_ui::Label(slot, text=fn() { "请先生成有效的一次性连接码，生成后将在此显示完整连接命令。" }, style=.Footnote, ink=.Secondary, lines=.Wrap)
+            }
+          })
+        })
+      })
+      let _ = desktop_ui::Surface(shell, kind=.Well, radius=.Step(.Md), children=fn(box : view::View) -> Unit {
+        let _ = box.box(fn(bar : view::View) -> Unit {
+          let _ = bar.row(view::Live::Is(true)).align_items(.Middle).gap(view::Live::Is(desktop_tokens::sp_8))
+            .min_height(view::Live::Is(Some(44.0)))
+            .padding(view::Live::Is((desktop_tokens::sp_12, desktop_tokens::sp_8, desktop_tokens::sp_8, desktop_tokens::sp_8)))
+          let _ = desktop_ui::Label(bar, text=fn() { "安装技能与引导词" }, style=.Footnote, weight=desktop_tokens::w_medium, ink=.Secondary)
+          <ui::Spacer in={bar} />
+          let _ = desktop_ui::CopyButton(bar, text=prompt_copy, words=fn() { desktop_ui::CopyWords::zh() }, labelled=true)
+        })
+        let _ = desktop_ui::Separator(box, tone=.RuleHair)
+        let _ = box.box(fn(body : view::View) -> Unit {
+          let _ = body.padding(view::Live::Is((desktop_tokens::sp_12, desktop_tokens::sp_12, desktop_tokens::sp_12, desktop_tokens::sp_12)))
+            .min_height(view::Live::By(fn() { if cloud_enabled() { Some(148.0) } else { None } }))
+          let _ = desktop_ui::Label(body, text=prompt_display, style=.Footnote, face=hostapi::face_code, ink=.Primary, lines=.Wrap)
+        })
+      })
+    })
   })
 }

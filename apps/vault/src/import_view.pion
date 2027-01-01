@@ -1,5 +1,7 @@
+import "desktop_tokens"
+import "desktop_ui"
 import "droppass_vault_service" as vault_service
-import "headless"
+import "invar_icons"
 import "signals"
 import "ui"
 import "view"
@@ -9,10 +11,10 @@ fn format_skipped_invalid_summary(rows : ImmArray[vault_service::ImportSkippedRo
   let parts : Array[String] = []
   for i in 0..<limit {
     let row = rows[i]
-    parts.push(row.file_name + " line " + row.line.to_string() + " (" + row.reason + ")")
+    parts.push(row.file_name + " 第 " + row.line.to_string() + " 行（" + row.reason + "）")
   }
-  let suffix = if rows.length() > limit { ", …" } else { "" }
-  "Skipped " + rows.length().to_string() + " invalid row(s): " + parts.join(", ") + suffix
+  let suffix = if rows.length() > limit { " 等" } else { "" }
+  "已跳过 " + rows.length().to_string() + " 条无效记录：" + parts.join("、") + suffix
 }
 
 #render_thread
@@ -36,34 +38,41 @@ fn import_one_password_view(
     })
   }
   parent.switch_by(fn() { status.get() }, fn(section : view::View, current : ImportStatus) -> Unit {
-    let _ = section.gap(view::Live::Is(SPACE_3))
+    let _ = section.gap(view::Live::Is(desktop_tokens::sp_12))
     match current {
       .Choose | .Failed(_) => {
-        <DesktopText in={section} text="Choose one or more 1Password (.1pux), Apple Passwords (.csv), or Chrome (.csv) files to preview and reconcile before importing." size={TYPE_BODY} wrap />
+        let _ = desktop_ui::Label(section,
+          text=fn() { "选择一个或多个 1Password（.1pux）、Apple 密码（.csv）或 Chrome（.csv）文件，导入前可预览和去重。" },
+          style=.Body, ink=.Secondary, lines=.Wrap,
+        )
         if current is .Failed(message) {
-          <DesktopText in={section} text={message} size={TYPE_BODY} color=>{ tone_danger() } wrap />
+          let _ = desktop_ui::Alert(section, tone=.Danger, title=fn() { "导入失败" }, description=fn() { message })
         }
-        <ui::Row in={section} gap={SPACE_2} ref_view={fn(actions : view::View) -> Unit {
-          detail_toolbar_action(actions, "Cancel", close)
-          detail_toolbar_action(actions, "Choose files", choose, primary=true)
-        }} />
+        let _ = section.box(fn(actions : view::View) -> Unit {
+          let _ = actions.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_8)).lies_along(view::Live::Is(.End))
+          let _ = desktop_ui::Button(actions, label=fn() { "取消" }, style=outline_button_style(), on_press=close)
+          let _ = desktop_ui::Button(actions, label=fn() { "选择文件" }, kind=.Ink, on_press=choose)
+        })
       }
       .Review(name, accounts, vaults, items, archived, attachments) => {
-        <DesktopText in={section} text={name} size={TYPE_CALLOUT} weight={600} wrap />
-        <ui::Col in={section} gap={SPACE_1} pad={SPACE_3} radius={RADIUS_CONTROL} bg_by={tone_well} ref_view={fn(facts : view::View) -> Unit {
-          import_fact(facts, "Accounts", accounts)
-          import_fact(facts, "Vaults", vaults)
-          import_fact(facts, "Items", items)
-          import_fact(facts, "Archived items skipped", archived)
-          import_fact(facts, "Items with attachments", attachments)
-        }} />
-        <ui::Row in={section} gap={SPACE_2} ref_view={fn(actions : view::View) -> Unit {
-          detail_toolbar_action(actions, "Cancel", close)
-          detail_toolbar_action(actions, "Import", fn() {
+        let _ = desktop_ui::Label(section, text=fn() { name }, style=.Callout, weight=desktop_tokens::w_semibold, lines=.Wrap)
+        let _ = desktop_ui::Surface(section, kind=.Well, radius=.Step(.Md), children=fn(facts : view::View) -> Unit {
+          let _ = facts.gap(view::Live::Is(desktop_tokens::sp_4))
+            .padding(view::Live::Is((desktop_tokens::sp_12, desktop_tokens::sp_12, desktop_tokens::sp_12, desktop_tokens::sp_12)))
+          import_fact(facts, "账号数", accounts)
+          import_fact(facts, "密钥库", vaults)
+          import_fact(facts, "条目数", items)
+          import_fact(facts, "已跳过的归档条目", archived)
+          import_fact(facts, "包含附件的条目", attachments)
+        })
+        let _ = section.box(fn(actions : view::View) -> Unit {
+          let _ = actions.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_8)).lies_along(view::Live::Is(.End))
+          let _ = desktop_ui::Button(actions, label=fn() { "取消" }, style=outline_button_style(), on_press=close)
+          let _ = desktop_ui::Button(actions, label=fn() { "开始导入" }, kind=.Ink, on_press=fn() {
             status.set(.Progress(0, items))
             let _ = worker.send(.ApplyImport)
-          }, primary=true)
-        }} />
+          })
+        })
       }
       .ReviewPlan(review) => {
         let mut selected_differs = 0
@@ -80,110 +89,113 @@ fn import_one_password_view(
         }
         let will_import = review.new_count + selected_differs - merged_away
         let scroll = ui::scroll_box(section, fn(content : view::View) -> Unit {
-          let _ = content.gap(view::Live::Is(SPACE_3))
-          <DesktopText in={content} text={review.name} size={TYPE_CALLOUT} weight={600} wrap />
-          <ui::Col in={content} gap={SPACE_1} pad={SPACE_3} radius={RADIUS_CONTROL} bg_by={tone_well} ref_view={fn(facts : view::View) -> Unit {
-            if review.onepassword_count > 0 {
-              import_fact(facts, "1Password (.1pux)", review.onepassword_count)
-            }
-            if review.apple_csv_count > 0 {
-              import_fact(facts, "Apple Passwords (.csv)", review.apple_csv_count)
-            }
-            if review.chrome_csv_count > 0 {
-              import_fact(facts, "Chrome (.csv)", review.chrome_csv_count)
-            }
-            if review.accounts > 0 {
-              import_fact(facts, "Accounts", review.accounts)
-            }
-            if review.vaults > 0 {
-              import_fact(facts, "Vaults", review.vaults)
-            }
-            import_fact(facts, "New items", review.new_count)
-            if !review.merge_groups.is_empty() {
-              import_fact(facts, "Complementary pairs", review.merge_groups.length())
-            }
-            if review.exact_match_count > 0 {
-              import_fact(facts, "Already up to date (skipped)", review.exact_match_count)
-            }
-            if review.in_trash_count > 0 {
-              import_fact(facts, "In Trash (skipped)", review.in_trash_count)
-            }
-            if !review.differs.is_empty() {
-              import_fact(facts, "Items with differences", review.differs.length())
-            }
-            if review.archived > 0 {
-              import_fact(facts, "Archived items skipped", review.archived)
-            }
-            if review.attachments > 0 {
-              import_fact(facts, "Items with attachments", review.attachments)
-            }
-            if !review.skipped_invalid.is_empty() {
-              import_fact(facts, "Invalid rows skipped", review.skipped_invalid.length())
-            }
-          }} />
+          let _ = content.gap(view::Live::Is(desktop_tokens::sp_12))
+          let _ = desktop_ui::Label(content, text=fn() { review.name }, style=.Callout, weight=desktop_tokens::w_semibold, lines=.Wrap)
+          let _ = desktop_ui::Surface(content, kind=.Well, radius=.Step(.Md), children=fn(facts : view::View) -> Unit {
+            let _ = facts.gap(view::Live::Is(desktop_tokens::sp_4))
+              .padding(view::Live::Is((desktop_tokens::sp_12, desktop_tokens::sp_12, desktop_tokens::sp_12, desktop_tokens::sp_12)))
+            if review.onepassword_count > 0 { import_fact(facts, "1Password（.1pux）", review.onepassword_count) }
+            if review.apple_csv_count > 0 { import_fact(facts, "Apple 密码（.csv）", review.apple_csv_count) }
+            if review.chrome_csv_count > 0 { import_fact(facts, "Chrome（.csv）", review.chrome_csv_count) }
+            if review.accounts > 0 { import_fact(facts, "账号数", review.accounts) }
+            if review.vaults > 0 { import_fact(facts, "密钥库", review.vaults) }
+            import_fact(facts, "新增条目", review.new_count)
+            if !review.merge_groups.is_empty() { import_fact(facts, "可合并的互补条目", review.merge_groups.length()) }
+            if review.exact_match_count > 0 { import_fact(facts, "已是最新（跳过）", review.exact_match_count) }
+            if review.in_trash_count > 0 { import_fact(facts, "在回收站中（跳过）", review.in_trash_count) }
+            if !review.differs.is_empty() { import_fact(facts, "存在差异的条目", review.differs.length()) }
+            if review.archived > 0 { import_fact(facts, "已跳过的归档条目", review.archived) }
+            if review.attachments > 0 { import_fact(facts, "包含附件的条目", review.attachments) }
+            if !review.skipped_invalid.is_empty() { import_fact(facts, "已跳过的无效行", review.skipped_invalid.length()) }
+          })
           if !review.skipped_invalid.is_empty() {
-            <ui::Col in={content} gap={SPACE_1} pad={SPACE_3} radius={RADIUS_CONTROL} bg_by={tone_warning_wash} ref_view={fn(note : view::View) -> Unit {
-              <DesktopText in={note} text={format_skipped_invalid_summary(review.skipped_invalid)} size={TYPE_CAPTION} color_by={tone_warning} wrap />
-            }} />
+            let _ = desktop_ui::Alert(content, tone=.Warning,
+              title=fn() { "部分记录已跳过" },
+              description=fn() { format_skipped_invalid_summary(review.skipped_invalid) },
+            )
           }
           if review.in_trash_count > 0 {
-            <ui::Col in={content} gap={SPACE_1} pad={SPACE_3} radius={RADIUS_CONTROL} bg_by={tone_warning_wash} ref_view={fn(note : view::View) -> Unit {
-              <DesktopText in={note} text="Items already in Trash are skipped and never auto-restored. Restore them from Trash manually if needed." size={TYPE_CAPTION} color_by={tone_warning} wrap />
-            }} />
+            let _ = desktop_ui::Alert(content, tone=.Warning,
+              title=fn() { "回收站中的条目已跳过" },
+              description=fn() { "导入不会自动恢复回收站条目，如需使用请手动恢复。" },
+            )
           }
           if !review.merge_groups.is_empty() {
             let all_selected = selected_merges == review.merge_groups.length()
-            let bulk_label = if all_selected { "Clear" } else { "Merge all (" + review.merge_groups.length().to_string() + ")" }
-            <ui::Col in={content} gap={SPACE_2} ref_view={fn(block : view::View) -> Unit {
-              <ui::Row in={block} gap={SPACE_2} align={.Middle} ref_view={fn(header : view::View) -> Unit {
-                let _ = SectionLabel(header, text="Optional complementary merges")
+            let bulk_label = if all_selected { "取消全选" } else { "全部合并（" + review.merge_groups.length().to_string() + "）" }
+            let _ = content.box(fn(block : view::View) -> Unit {
+              let _ = block.gap(view::Live::Is(desktop_tokens::sp_8))
+              let _ = block.box(fn(header : view::View) -> Unit {
+                let _ = header.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_8)).align_items(.Middle)
+                let _ = SectionLabel(header, text="可选互补合并")
                 <ui::Spacer in={header} />
-                let _ = headless::button(header, fn() { bulk_label }, fn(_) {
+                let _ = desktop_ui::Button(header, label=fn() { bulk_label }, style=outline_button_style(), size=.S, on_press=fn() {
                   let _ = worker.send(.SetAllImportMerges(!all_selected))
-                }, fn(button : view::View, state : headless::Button) -> Unit {
-                  control_skin(button, state, .Secondary, fn() { false }, height=CONTROL_HEIGHT_SMALL)
-                  <DesktopText in={button} text={bulk_label} size={TYPE_CAPTION} weight={500} color=>{ control_ink(.Secondary) } />
                 })
-              }} />
-              <DesktopText in={block} text="Combine matching new logins from different files without overwriting conflicting values. Unchecked rows import separately." size={TYPE_CAPTION} color_by={tone_muted} wrap />
-              <ui::Col in={block} gap={SPACE_2} ref_view={fn(list : view::View) -> Unit {
-                for group in review.merge_groups {
+              })
+              let _ = desktop_ui::Label(block,
+                text=fn() { "合并不同文件中的同名登录项而不覆盖冲突字段；未勾选的将分开导入。" },
+                style=.Footnote, ink=.Secondary, lines=.Wrap,
+              )
+              // Stacked transparent check rows with hairlines between them (zero nested boxes).
+              let _ = block.box(fn(list : view::View) -> Unit {
+                for i in 0..<review.merge_groups.length() {
+                  if i > 0 { let _ = desktop_ui::Separator(list, tone=.RuleHair) }
+                  let group = review.merge_groups[i]
                   import_merge_row(list, group, fn() {
                     let _ = worker.send(.SetImportMerge(group.merge_id, !group.selected))
                   })
                 }
-              }} />
-            }} />
+              })
+            })
           }
           if !review.differs.is_empty() {
-            <ui::Col in={content} gap={SPACE_2} ref_view={fn(block : view::View) -> Unit {
-              let _ = SectionLabel(block, text="Optional recovery copies")
-              <DesktopText in={block} text="Select differing items to save as new copies. Existing items and authorizations are never overwritten." size={TYPE_CAPTION} color_by={tone_muted} wrap />
-              <ui::Col in={block} gap={SPACE_2} ref_view={fn(list : view::View) -> Unit {
-                for diff in review.differs {
+            let _ = content.box(fn(block : view::View) -> Unit {
+              let _ = block.gap(view::Live::Is(desktop_tokens::sp_8))
+              let _ = SectionLabel(block, text="可选差异副本")
+              let _ = desktop_ui::Label(block,
+                text=fn() { "勾选后另存为新副本，现有条目与授权不会被覆盖。" },
+                style=.Footnote, ink=.Secondary, lines=.Wrap,
+              )
+              let _ = block.box(fn(list : view::View) -> Unit {
+                for i in 0..<review.differs.length() {
+                  if i > 0 { let _ = desktop_ui::Separator(list, tone=.RuleHair) }
+                  let diff = review.differs[i]
                   import_diff_row(list, diff, fn() {
                     let _ = worker.send(.SetImportRecovery(diff.row_id, !diff.selected))
                   })
                 }
-              }} />
-            }} />
+              })
+            })
           }
         }, fill=false)
         let _ = scroll.max_height(view::Live::By(fn() {
           let h = section.window_h() - 220.0
           Some(if h > 160.0 { h } else { 160.0 })
         }))
-        let action_label = if will_import > 0 { "Import (" + will_import.to_string() + ")" } else { "Import" }
-        <ui::Row in={section} gap={SPACE_2} ref_view={fn(actions : view::View) -> Unit {
-          detail_toolbar_action(actions, "Cancel", close)
-          detail_toolbar_action(actions, action_label, fn() {
+        let action_label = if will_import > 0 { "导入（" + will_import.to_string() + "）" } else { "导入" }
+        let _ = desktop_ui::Separator(section, tone=.RuleHair)
+        let _ = section.box(fn(actions : view::View) -> Unit {
+          let _ = actions.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_8)).lies_along(view::Live::Is(.End))
+          let _ = desktop_ui::Button(actions, label=fn() { "取消" }, style=outline_button_style(), on_press=close)
+          let _ = desktop_ui::Button(actions, label=fn() { action_label }, kind=.Ink, on_press=fn() {
             status.set(.Progress(0, review.total_items))
             let _ = worker.send(.ApplyImport)
-          }, primary=true)
-        }} />
+          })
+        })
       }
       .Progress(done, total) => {
-        <DesktopText in={section} text={"Importing " + done.to_string() + " of " + total.to_string() + " items…"} size={TYPE_BODY} />
+        let _ = section.box(fn(row : view::View) -> Unit {
+          let _ = row.gap(view::Live::Is(desktop_tokens::sp_8))
+          let _ = desktop_ui::Label(row,
+            text=fn() { "正在导入 " + done.to_string() + " / " + total.to_string() + "…" },
+            style=.Body, tabular=true,
+          )
+          let _ = desktop_ui::ProgressBar(row,
+            value=fn() { if total > 0 { done.to_double() / total.to_double() } else { 0.0 } },
+            label=fn() { "导入进度" },
+          )
+        })
       }
       .Complete(created, skipped, failed, first) => {
         import_complete_view(section, created, skipped, failed, first, "", close, on_done)
@@ -197,94 +209,41 @@ fn import_one_password_view(
 
 #render_thread
 fn import_merge_row(parent : view::View, group : vault_service::ImportMergeGroup, on_toggle : () -> Unit) -> Unit {
-  let label = (if group.selected { "Deselect complementary merge: " } else { "Select complementary merge: " }) + group.name
-  let _ = headless::button(parent, fn() { label }, fn(_) { on_toggle() }, fn(button : view::View, state : headless::Button) -> Unit {
-    let _ = button
-      .min_height(view::Live::By(fn() { Some(if touch_layout(button) { TOUCH_TARGET } else { CONTROL_HEIGHT }) }))
-      .padding(view::Live::Is((SPACE_3, SPACE_2, SPACE_3, SPACE_2)))
-      .corners(view::Live::Is(Some((RADIUS_CONTROL, RADIUS_CONTROL, RADIUS_CONTROL, RADIUS_CONTROL))))
-      .ground(view::Live::By(fn() {
-        if state.pressed() { tone_pressed() }
-        else if group.selected { tone_selected() }
-        else if state.hovered() { tone_soft() }
-        else { tone_well() }
-      }))
-      .edge(view::Live::By(fn() {
-        (1.0, if state.focus_shown() { tone_focus_ring() } else { tone_hairline() })
-      }))
-    control_feel(button, fn() { false })
-    <ui::Row in={button} gap={SPACE_3} align={.Start} ref_view={fn(row : view::View) -> Unit {
-      <ui::Row in={row} width={16.0} height={16.0} radius={RADIUS_SMALL} shrink={0.0} align={.Middle}
-        bg_by={fn() { if group.selected { tone_primary_fill() } else { tone_surface() } }}
-        ref_view={fn(box : view::View) -> Unit {
-          let _ = box.center().edge(view::Live::By(fn() {
-            (1.0, if group.selected { tone_primary_fill() } else { tone_text_tertiary() })
-          }))
-          if group.selected { desktop_icon(box, "Check", 11.0, tone_on_ink) }
-        }} />
-      <ui::Col in={row} grow={1.0} min_width={0.0} gap={SPACE_1} ref_view={fn(meta : view::View) -> Unit {
-        <ui::Row in={meta} gap={SPACE_2} align={.Start} ref_view={fn(title_row : view::View) -> Unit {
-          let _ = title_row.wraps(view::Live::Is(Some(SPACE_1)))
-          <DesktopText in={title_row} text={group.name} size={TYPE_BODY} weight={500} wrap />
-          if group.safe_site != "" {
-            <DesktopText in={title_row} text={group.safe_site} size={TYPE_CAPTION} color_by={tone_muted} wrap />
-          }
-          if group.source_summary != "" {
-            <DesktopText in={title_row} text={group.source_summary} size={TYPE_CAPTION} color_by={tone_muted} wrap />
-          }
-        }} />
-        let base_text = "Combines " + group.row_count.to_string() + " rows"
-        let detail_text = if group.added_fields.is_empty() {
-          base_text
-        } else {
-          base_text + " · Adds: " + group.added_fields.to_array().join(", ")
-        }
-        <DesktopText in={meta} text={detail_text} size={TYPE_CAPTION} color_by={tone_muted} wrap />
-      }} />
-    }} />
+  let title_parts : Array[String] = [group.name]
+  if group.safe_site != "" { title_parts.push(group.safe_site) }
+  if group.source_summary != "" { title_parts.push(group.source_summary) }
+  let base_text = "合并 " + group.row_count.to_string() + " 条记录"
+  let detail_text = if group.added_fields.is_empty() {
+    base_text
+  } else {
+    base_text + "  新增：" + group.added_fields.to_array().join("、")
+  }
+  let _ = parent.box(fn(slot : view::View) -> Unit {
+    let _ = slot.padding(view::Live::Is((desktop_tokens::sp_4, desktop_tokens::sp_8, desktop_tokens::sp_4, desktop_tokens::sp_8)))
+    let _ = desktop_ui::Checkbox(
+      slot,
+      label=fn() { title_parts.join("  ") },
+      detail=fn() { detail_text },
+      checked=fn() { group.selected },
+      on_change=fn(_) { on_toggle() },
+    )
   })
 }
 
 #render_thread
 fn import_diff_row(parent : view::View, diff : vault_service::ImportDiffItem, on_toggle : () -> Unit) -> Unit {
-  let label = (if diff.selected { "Deselect recovery copy: " } else { "Select recovery copy: " }) + diff.name
-  let _ = headless::button(parent, fn() { label }, fn(_) { on_toggle() }, fn(button : view::View, state : headless::Button) -> Unit {
-    let _ = button
-      .min_height(view::Live::By(fn() { Some(if touch_layout(button) { TOUCH_TARGET } else { CONTROL_HEIGHT }) }))
-      .padding(view::Live::Is((SPACE_3, SPACE_2, SPACE_3, SPACE_2)))
-      .corners(view::Live::Is(Some((RADIUS_CONTROL, RADIUS_CONTROL, RADIUS_CONTROL, RADIUS_CONTROL))))
-      .ground(view::Live::By(fn() {
-        if state.pressed() { tone_pressed() }
-        else if diff.selected { tone_selected() }
-        else if state.hovered() { tone_soft() }
-        else { tone_well() }
-      }))
-      .edge(view::Live::By(fn() {
-        (1.0, if state.focus_shown() { tone_focus_ring() } else { tone_hairline() })
-      }))
-    control_feel(button, fn() { false })
-    <ui::Row in={button} gap={SPACE_3} align={.Start} ref_view={fn(row : view::View) -> Unit {
-      // Align checkbox with first line of text (16px box centered in 16px line-height).
-      <ui::Row in={row} width={16.0} height={16.0} radius={RADIUS_SMALL} shrink={0.0} align={.Middle}
-        bg_by={fn() { if diff.selected { tone_primary_fill() } else { tone_surface() } }}
-        ref_view={fn(box : view::View) -> Unit {
-          let _ = box.center().edge(view::Live::By(fn() {
-            (1.0, if diff.selected { tone_primary_fill() } else { tone_text_tertiary() })
-          }))
-          if diff.selected { desktop_icon(box, "Check", 11.0, tone_on_ink) }
-        }} />
-      <ui::Col in={row} grow={1.0} min_width={0.0} gap={SPACE_1} ref_view={fn(meta : view::View) -> Unit {
-        <ui::Row in={meta} gap={SPACE_2} align={.Start} ref_view={fn(title_row : view::View) -> Unit {
-          let _ = title_row.wraps(view::Live::Is(Some(SPACE_1)))
-          <DesktopText in={title_row} text={diff.name} size={TYPE_BODY} weight={500} wrap />
-          if diff.safe_site != "" {
-            <DesktopText in={title_row} text={diff.safe_site} size={TYPE_CAPTION} color_by={tone_muted} wrap />
-          }
-        }} />
-        let fields_text = "Differs: " + diff.diff_fields.to_array().join(", ")
-        <DesktopText in={meta} text={fields_text} size={TYPE_CAPTION} color_by={tone_muted} wrap />
-      }} />
-    }} />
+  let title_parts : Array[String] = [diff.name]
+  if diff.safe_site != "" { title_parts.push(diff.safe_site) }
+  let fields_text = "差异字段：" + diff.diff_fields.to_array().join("、")
+  let _ = parent.box(fn(slot : view::View) -> Unit {
+    let _ = slot.padding(view::Live::Is((desktop_tokens::sp_4, desktop_tokens::sp_8, desktop_tokens::sp_4, desktop_tokens::sp_8)))
+    let _ = desktop_ui::Checkbox(
+      slot,
+      label=fn() { title_parts.join("  ") },
+      detail=fn() { fields_text },
+      checked=fn() { diff.selected },
+      on_change=fn(_) { on_toggle() },
+    )
   })
 }
 
@@ -293,29 +252,32 @@ fn import_complete_view(
   section : view::View, created : Int, skipped : Int, failed : Int, first : String, warning : String,
   close : () -> Unit, on_done : (String) -> Unit,
 ) -> Unit {
-  <DesktopText in={section} text="Import complete" size={TYPE_CALLOUT} weight={600} />
+  let _ = desktop_ui::Label(section, text=fn() { "导入完成" }, style=.Callout, weight=desktop_tokens::w_semibold)
   if warning != "" {
-    <ui::Col in={section} gap={SPACE_1} pad={SPACE_3} radius={RADIUS_CONTROL} bg_by={tone_warning_wash} ref_view={fn(note : view::View) -> Unit {
-      <DesktopText in={note} text={warning} size={TYPE_CAPTION} color_by={tone_warning} wrap />
-    }} />
+    let _ = desktop_ui::Alert(section, tone=.Warning, title=fn() { "已完成但有提醒" }, description=fn() { warning })
   }
-  <ui::Col in={section} gap={SPACE_1} pad={SPACE_3} radius={RADIUS_CONTROL} bg_by={tone_well} ref_view={fn(facts : view::View) -> Unit {
-    import_fact(facts, "Imported", created)
-    import_fact(facts, "Duplicates skipped", skipped)
-    import_fact(facts, "Failed", failed)
-  }} />
-  let _ = desktop_button(section, "Done", fn() {
-    close()
-    on_done(first)
+  let _ = desktop_ui::Surface(section, kind=.Well, radius=.Step(.Md), children=fn(facts : view::View) -> Unit {
+    let _ = facts.gap(view::Live::Is(desktop_tokens::sp_4))
+      .padding(view::Live::Is((desktop_tokens::sp_12, desktop_tokens::sp_12, desktop_tokens::sp_12, desktop_tokens::sp_12)))
+    import_fact(facts, "已导入", created)
+    import_fact(facts, "已跳过重复项", skipped)
+    import_fact(facts, "失败", failed)
+  })
+  let _ = section.box(fn(actions : view::View) -> Unit {
+    let _ = actions.row(view::Live::Is(true)).lies_along(view::Live::Is(.End))
+    let _ = desktop_ui::Button(actions, label=fn() { "完成" }, kind=.Ink, on_press=fn() {
+      close()
+      on_done(first)
+    })
   })
 }
 
-// One count of the import's preview or result: its label, and the number at the end of the line.
 #render_thread
 fn import_fact(parent : view::View, label : String, count : Int) -> Unit {
-  <ui::Row in={parent} gap={SPACE_3} align={.Middle}>
-    <DesktopText text={label} size={TYPE_BODY} color=>{ tone_muted() } />
-    <ui::Spacer />
-    <DesktopText text={count.to_string()} size={TYPE_BODY} weight={500} tabular />
-  </ui::Row>
+  let _ = parent.box(fn(row : view::View) -> Unit {
+    let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_12)).align_items(.Middle)
+    let _ = desktop_ui::Label(row, text=fn() { label }, style=.Body, ink=.Secondary)
+    <ui::Spacer in={row} />
+    let _ = desktop_ui::Label(row, text=fn() { count.to_string() }, style=.Body, weight=desktop_tokens::w_medium, tabular=true)
+  })
 }

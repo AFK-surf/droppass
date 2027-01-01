@@ -1,62 +1,221 @@
+import "desktop_tokens"
+import "desktop_ui"
+import "invar_icons"
 import "signals"
 import "ui"
 import "view"
 
 #derive(Eq)
-enum DesktopUpdateNotice {
-  Offer(DesktopUpdate)
-  Downloading
-  Finished(Result[String, String])
+pub enum UpdateCheckState {
+  Idle
+  Checking
+  UpToDate
+  Unconfigured
+  Available(DesktopUpdate)
+  Downloading(String)
+  ReadyToRestart(String)
+  Restarting(String)
+  CheckFailed(String)
+  Failed(String)
 }
 
+// Keep update state monotonic: never downgrade a downloaded/restarting/downloading update on late background checks or check failures.
+fn next_update_state(current : UpdateCheckState, incoming : UpdateCheckState) -> UpdateCheckState {
+  match (current, incoming) {
+    (.ReadyToRestart(_), .Idle) | (.ReadyToRestart(_), .Checking) | (.ReadyToRestart(_), .UpToDate)
+      | (.ReadyToRestart(_), .Unconfigured) | (.ReadyToRestart(_), .Available(_))
+      | (.ReadyToRestart(_), .CheckFailed(_)) => current
+    (.Restarting(_), .Idle) | (.Restarting(_), .Checking) | (.Restarting(_), .UpToDate)
+      | (.Restarting(_), .Unconfigured) | (.Restarting(_), .Available(_))
+      | (.Restarting(_), .Downloading(_)) | (.Restarting(_), .CheckFailed(_)) => current
+    (.Downloading(_), .Idle) | (.Downloading(_), .Checking) | (.Downloading(_), .UpToDate)
+      | (.Downloading(_), .Unconfigured) | (.Downloading(_), .Available(_))
+      | (.Downloading(_), .CheckFailed(_)) => current
+    _ => incoming
+  }
+}
+
+fn update_banner_visible(state : UpdateCheckState, dismissed : Bool) -> Bool {
+  if dismissed { return false }
+  match state {
+    .Available(_) | .Downloading(_) | .ReadyToRestart(_) | .Restarting(_) | .CheckFailed(_) | .Failed(_) => true
+    _ => false
+  }
+}
+
+fn update_status_summary(state : UpdateCheckState, current_version : String) -> String {
+  match state {
+    .Idle => "当前版本 " + current_version
+    .Checking => "正在检查更新…"
+    .UpToDate => "已是最新（" + current_version + "）"
+    .Unconfigured => "当前为开发构建（" + current_version + "）"
+    .Available(update) => "发现新版本 " + update.version + " 可立即下载安装"
+    .Downloading(version) => "正在下载并校验 " + version + "…"
+    .ReadyToRestart(version) => "新版本 " + version + " 已校验就绪"
+    .Restarting(version) => "正在重启并安装 " + version + "…"
+    .CheckFailed(err) | .Failed(err) => err
+  }
+}
+
+// Non-intrusive inline update banner mounted at the top of the main workspace (never blocks workflow with a scrim).
 #render_thread
-fn desktop_update_notice(
-  parent : view::View, worker : ui::Worker[AppCommand, AppEvent],
-  notice : signals::Signal[Option[DesktopUpdateNotice]],
+fn desktop_update_banner(
+  parent : view::View,
+  worker : ui::Worker[AppCommand, AppEvent],
+  state : signals::Signal[UpdateCheckState],
+  dismissed : signals::Signal[Bool],
+  on_details : () -> Unit,
 ) -> Unit {
-  let close = fn() { if notice.untracked() is Some(.Downloading) { return }; notice.set(None) }
-  desktop_modal(parent, "software update", close, fn() { false }, fn(overlay : view::View) {
-    <ui::Col in={overlay} width_by={fn() { Some(min_d(420.0, overlay.window_w() - 24.0)) }}
-      pad={SPACE_5} gap={SPACE_4} radius={RADIUS_CONTROL} bg_by={tone_elevated} ref_view={fn(card : view::View) {
-        settings_card_border(card)
-        let _ = card.says(view::Live::Is(Some(view::said(.Dialog, label="Software Update")))).on_press(fn() {})
-        <DesktopText in={card} text="Software Update" size={TYPE_TITLE} weight={600} />
-        card.switch_by(fn() {
-          match notice.get() {
-            None => ""
-            Some(.Offer(update)) => update.version
-            Some(.Downloading) => "downloading"
-            Some(.Finished(_)) => "finished"
-          }
-        }, fn(section : view::View, _ : String) {
-          let _ = section.gap(view::Live::Is(12.0))
-          match notice.untracked() {
-            Some(.Offer(update)) => {
-              <DesktopText in={section} text={"Droppass " + update.version + " is available."} wrap />
-              <ui::Row in={section} gap={SPACE_2} ref_view={fn(buttons : view::View) {
-                let _ = desktop_button(buttons, "Later", close)
-                let _ = desktop_button(buttons, "Download", fn() {
-                  if notice.untracked() is Some(.Offer(current)) && current == update {
-                    notice.set(Some(.Downloading))
-                    let _ = worker.send(.DownloadUpdate(update))
-                  }
-                }, primary=true)
-              }} />
-            }
-            Some(.Downloading) => {
-              <DesktopText in={section} text="Downloading and verifying the update…" wrap />
-            }
-            Some(.Finished(result)) => {
-              let message = match result {
-                Ok(version) => "Droppass " + version + " is verified and ready. Quit and reopen Droppass to finish installing."
-                Err(error) => error
+  <ui::Show in={parent} when=>{ update_banner_visible(state.get(), dismissed.get()) }
+    children={fn(slot : view::View) -> Unit {
+      slot.switch_by(fn() { state.get() }, fn(bar : view::View, current : UpdateCheckState) -> Unit {
+        let _ = bar.ground(view::Live::By(fn() { desktop_tokens::theme(bar).well }))
+          .padding(view::Live::Is((desktop_tokens::sp_16, desktop_tokens::sp_8, desktop_tokens::sp_12, desktop_tokens::sp_8)))
+        let _ = bar.box(fn(rule : view::View) -> Unit {
+          let _ = rule.over_at(view::Live::Is((Some(0.0), None, Some(0.0), Some(0.0))))
+            .height(view::Live::By(fn() { Some(desktop_tokens::hair_w) }))
+            .ground(view::Live::By(fn() { desktop_tokens::theme(rule).rule }))
+        })
+        let _ = bar.box(fn(line : view::View) -> Unit {
+          let _ = line.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_12)).align_items(.Middle)
+            .min_height(view::Live::Is(Some(CONTROL_HEIGHT_SMALL)))
+          let _ = line.box(fn(lead : view::View) -> Unit {
+            let _ = lead.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_8)).align_items(.Middle)
+              .grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+            match current {
+              .Downloading(_) | .Restarting(_) => {
+                let _ = desktop_ui::Spinner(lead, size=desktop_tokens::g_14)
               }
-              <DesktopText in={section} text={message} wrap />
-              let _ = desktop_button(section, "Done", close, primary=true)
+              .ReadyToRestart(_) => {
+                let _ = desktop_ui::Glyph(lead, name=invar_icons::shield_check(), size=desktop_tokens::g_16, ink=.Positive)
+              }
+              .CheckFailed(_) | .Failed(_) => {
+                let _ = desktop_ui::Glyph(lead, name=invar_icons::alert_circle(), size=desktop_tokens::g_16, ink=.Danger)
+              }
+              _ => {
+                let _ = desktop_ui::Glyph(lead, name=invar_icons::download(), size=desktop_tokens::g_16, ink=.Primary)
+              }
             }
-            None => ()
+            let message = match current {
+              .Available(update) => "发现新版本 " + update.version + " 可立即下载安装"
+              .Downloading(version) => "正在下载并校验 " + version + "…"
+              .ReadyToRestart(version) => "DropPass " + version + " 已校验就绪"
+              .Restarting(version) => "正在重启并安装 " + version + "…"
+              .CheckFailed(error) | .Failed(error) => error
+              _ => ""
+            }
+            let _ = desktop_ui::Label(lead, text=fn() { message }, style=.Body,
+              weight=desktop_tokens::w_medium, lines=.One, tabular=true)
+          })
+          let _ = line.box(fn(actions : view::View) -> Unit {
+            let _ = actions.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_8)).align_items(.Middle)
+            match current {
+              .Available(update) => {
+                let _ = desktop_ui::Button(actions, label=fn() { "详情" }, style=outline_button_style(), size=.S, on_press=on_details)
+                let _ = desktop_ui::Button(actions, label=fn() { "立即更新" }, style=outline_button_style(), size=.S, on_press=fn() {
+                  dismissed.set(false)
+                  state.set(.Downloading(update.version))
+                  let _ = worker.send(.DownloadUpdate(update))
+                })
+                let _ = desktop_ui::IconButton(actions, icon=invar_icons::close(), label=fn() { "稍后提醒" },
+                  kind=.Ghost, size=.Small, compact_layout=false, on_press=fn() { dismissed.set(true) })
+              }
+              .ReadyToRestart(version) => {
+                let _ = desktop_ui::Button(actions, label=fn() { "详情" }, style=outline_button_style(), size=.S, on_press=on_details)
+                let _ = desktop_ui::Button(actions, label=fn() { "立即重启并更新" }, style=outline_button_style(), size=.S, on_press=fn() {
+                  state.set(.Restarting(version))
+                  let _ = worker.send(.ApplyUpdateNow)
+                })
+                let _ = desktop_ui::IconButton(actions, icon=invar_icons::close(), label=fn() { "稍后提醒" },
+                  kind=.Ghost, size=.Small, compact_layout=false, on_press=fn() { dismissed.set(true) })
+              }
+              .CheckFailed(_) | .Failed(_) => {
+                let _ = desktop_ui::Button(actions, label=fn() { "重试" }, style=outline_button_style(), size=.S, on_press=fn() {
+                  dismissed.set(false)
+                  state.set(.Checking)
+                  let _ = worker.send(.CheckForUpdates)
+                })
+                let _ = desktop_ui::IconButton(actions, icon=invar_icons::close(), label=fn() { "关闭提示" },
+                  kind=.Ghost, size=.Small, compact_layout=false, on_press=fn() { dismissed.set(true) })
+              }
+              _ => ()
+            }
+          })
+        })
+      })
+    }} />
+}
+
+// Optional detail modal opened only when the user explicitly clicks「详情」.
+#render_thread
+fn desktop_update_detail_modal(
+  parent : view::View,
+  worker : ui::Worker[AppCommand, AppEvent],
+  state : signals::Signal[UpdateCheckState],
+  current_version : () -> String,
+  close : () -> Unit,
+) -> Unit {
+  desktop_modal(parent, "软件更新详情", close, fn() { false }, fn(overlay : view::View) {
+    let _ = desktop_ui::Surface(overlay, kind=.Dialog, lift=.Overlay, radius=.Step(.Xl), children=fn(card : view::View) -> Unit {
+      let _ = card.width(view::Live::By(fn() { Some(min_d(420.0, overlay.window_w() - desktop_tokens::sp_24)) }))
+        .padding(view::Live::Is((desktop_tokens::sp_20, desktop_tokens::sp_20, desktop_tokens::sp_20, desktop_tokens::sp_20)))
+        .gap(view::Live::Is(desktop_tokens::sp_16))
+        .says(view::Live::Is(Some(view::said(.Dialog, label="软件更新"))))
+        .on_press(fn() {})
+      let _ = card.box(fn(head : view::View) -> Unit {
+        let _ = head.row(view::Live::Is(true)).align_items(.Middle).gap(view::Live::Is(desktop_tokens::sp_12))
+        let _ = desktop_ui::Label(head, text=fn() { "软件更新" }, style=.Title3, weight=desktop_tokens::w_semibold)
+        <ui::Spacer in={head} />
+        let _ = desktop_ui::IconButton(head, icon=invar_icons::close(), label=fn() { "关闭" },
+          kind=.Ghost, size=.Compact, on_press=close)
+      })
+      card.switch_by(fn() { state.get() }, fn(section : view::View, current : UpdateCheckState) {
+        let _ = section.gap(view::Live::Is(desktop_tokens::sp_12))
+        let _ = desktop_ui::Surface(section, kind=.Well, radius=.Step(.Md), children=fn(box : view::View) -> Unit {
+          let _ = box.gap(view::Live::Is(desktop_tokens::sp_8))
+            .padding(view::Live::Is((desktop_tokens::sp_12, desktop_tokens::sp_12, desktop_tokens::sp_12, desktop_tokens::sp_12)))
+          let _ = desktop_ui::Label(box, text=fn() { update_status_summary(current, current_version()) },
+            style=.Body, weight=desktop_tokens::w_medium, lines=.Wrap, tabular=true)
+          match current {
+            .Available(update) => {
+              let mb = (update.bytes.to_double() / 1048576.0 * 10.0).round() / 10.0
+              let _ = desktop_ui::Label(box,
+                text=fn() { "安装包 " + update.file + "，大小约 " + mb.to_string() + " MB，安装前将验证官方签名与摘要。" },
+                style=.Footnote, ink=.Secondary, lines=.Wrap, tabular=true)
+            }
+            .ReadyToRestart(_) => {
+              let _ = desktop_ui::Label(box,
+                text=fn() { "更新包已通过签名与完整性校验。点击「立即重启并更新」会原子替换应用并保留全部本地密钥库，失败将自动回滚。" },
+                style=.Footnote, ink=.Secondary, lines=.Wrap)
+            }
+            _ => ()
           }
         })
-    }} />
+        let _ = section.box(fn(buttons : view::View) -> Unit {
+          let _ = buttons.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_8)).lies_along(view::Live::Is(.End))
+          match current {
+            .Available(update) => {
+              let _ = desktop_ui::Button(buttons, label=fn() { "稍后" }, style=outline_button_style(), on_press=close)
+              let _ = desktop_ui::Button(buttons, label=fn() { "立即更新" }, kind=.Ink, on_press=fn() {
+                state.set(.Downloading(update.version))
+                let _ = worker.send(.DownloadUpdate(update))
+                close()
+              })
+            }
+            .ReadyToRestart(version) => {
+              let _ = desktop_ui::Button(buttons, label=fn() { "稍后" }, style=outline_button_style(), on_press=close)
+              let _ = desktop_ui::Button(buttons, label=fn() { "立即重启并更新" }, kind=.Ink, on_press=fn() {
+                state.set(.Restarting(version))
+                let _ = worker.send(.ApplyUpdateNow)
+                close()
+              })
+            }
+            _ => {
+              let _ = desktop_ui::Button(buttons, label=fn() { "完成" }, kind=.Ink, on_press=close)
+            }
+          }
+        })
+      })
+    })
   })
 }

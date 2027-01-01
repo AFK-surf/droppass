@@ -217,13 +217,25 @@ fn browser_commands() -> ui::Worker[vault::AppCommand, vault::AppEvent] {
     } else if push is Some(emit) { apply_reply(reply, emit) }
   })
   ui::Worker::inline(fn(command : vault::AppCommand, emit : (vault::AppEvent) -> Unit) -> Unit {
-    if command is .Load { push = Some(emit) }
+    if command is .Load {
+      push = Some(emit)
+      emit(.AppVersion("0.1.0"))
+      emit(.UpdateState(.Unconfigured))
+    }
+    if command is .CheckForUpdates {
+      emit(.UpdateState(.Unconfigured))
+      return
+    }
+    if command is .ApplyUpdateNow {
+      emit(.UpdateState(.Failed("网页版随站点自动更新，无需手动重启安装。")))
+      return
+    }
     let args = match item_command(command) {
       Some(args) => args
       None => {
         let (kind, password, id) = match command {
           .Load => ("load", "", "")
-          .CreateSynced(password) => ("create-cloud", password, "")
+          .CreateSynced(_, password) => ("create-cloud", password, "")
           .ConnectVault(id, password) => ("connect", password, id)
           .EnableSync => ("enable-sync", "", "")
           .SyncNow => ("sync", "", "")
@@ -235,11 +247,15 @@ fn browser_commands() -> ui::Worker[vault::AppCommand, vault::AppEvent] {
           .LoadAgents => ("grant-list", "", "")
           .RevokeAgent(id) => ("grant-revoke-agent", "", id)
           .RevokeGrant(id) => ("grant-revoke", "", id)
+          .RevokeAllGrants => ("grant-revoke-all", "", "")
           .ExpireGrant(id, _) => ("grant-expire", "", id)
           _ => { emit(.Error("This vault command is not implemented in the browser yet")); return }
         }
         [json::field("kind", .JStr(kind)), json::field("id", .JStr(id)), json::field("password", .JStr(password))]
       }
+    }
+    if command is .CreateSynced(name, _) {
+      args.push(json::field("name", .JStr(name)))
     }
     if command is .ExpireGrant(_, choice) {
       args.push(json::field("minutes", match choice { Some(minutes) => .JInt(minutes.to_int64()); None => .JNull }))

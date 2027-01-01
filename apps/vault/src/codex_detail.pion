@@ -1,3 +1,5 @@
+import "desktop_tokens"
+import "desktop_ui"
 import "json"
 import "ui"
 import "view"
@@ -47,49 +49,59 @@ fn codex_detail_window(item : ItemSummary, key : String, fallback : String, runt
 
 #render_thread
 fn codex_usage_cell(parent : view::View, row : (String, String, String)) -> Unit {
-  <ui::Col in={parent} grow={1.0} min_width={0.0} gap={2.0} radius={RADIUS_CONTROL} bg_by={tone_well} ref_view={fn(cell : view::View) -> Unit {
-    let _ = cell.basis(view::Live::Is(Some(0.0))).padding(view::Live::Is((SPACE_3, SPACE_2, SPACE_3, SPACE_2)))
-  }}>
-    <DesktopText text={row.0} size={TYPE_CAPTION} weight={500} color=>{ tone_muted() } />
-    if row.1 != "" { <DesktopText text={row.1} size={TYPE_CALLOUT} weight={600} tabular line_height={1.45} /> }
-    if row.2 != "" { <DesktopText text={row.2} size={TYPE_CAPTION} tabular line_height={1.45} color=>{ tone_muted() } wrap /> }
-  </ui::Col>
+  let _ = desktop_ui::Surface(parent, kind=.Well, radius=.Step(.Md), children=fn(cell : view::View) -> Unit {
+    let _ = cell.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      .basis(view::Live::Is(Some(0.0)))
+      .gap(view::Live::Is(desktop_tokens::sp_2))
+      .padding(view::Live::Is((desktop_tokens::sp_12, desktop_tokens::sp_8, desktop_tokens::sp_12, desktop_tokens::sp_8)))
+    let _ = desktop_ui::Label(cell, text=fn() { row.0 }, style=.Footnote, weight=desktop_tokens::w_medium, ink=.Secondary)
+    if row.1 != "" {
+      let _ = desktop_ui::Label(cell, text=fn() { row.1 }, style=.Callout, weight=desktop_tokens::w_semibold, tabular=true)
+    }
+    if row.2 != "" {
+      let _ = desktop_ui::Label(cell, text=fn() { row.2 }, style=.Footnote, ink=.Secondary, tabular=true, lines=.Wrap)
+    }
+  })
 }
 
 #render_thread
 fn codex_detail_usage(parent : view::View, item : ItemSummary, runtime : VaultViewRuntime) -> Unit {
   let balance = item_inline_field(item, "credits_balance")
   let last = field_seconds(item, "last_usage_sync_at")
-  let primary = codex_detail_window(item, "primary", "5h", runtime)
-  let secondary = codex_detail_window(item, "secondary", "Weekly", runtime)
+  let primary = codex_detail_window(item, "primary", "5 小时", runtime)
+  let secondary = codex_detail_window(item, "secondary", "每周", runtime)
   if balance == "" && last <= 0L && primary.1 == "" && primary.2 == "" && secondary.1 == "" && secondary.2 == "" { return }
   let cells : Array[(String, String, String)] = []
-  for row in [("Credits", balance, ""), primary, secondary] {
+  for row in [("额度", balance, ""), (primary.0, if primary.1 != "" { "剩余：" + primary.1 } else { "" }, primary.2),
+    (secondary.0, if secondary.1 != "" { "剩余：" + secondary.1 } else { "" }, secondary.2)] {
     if row.1 != "" || row.2 != "" { cells.push(row) }
   }
-  <ui::Col in={parent} gap={SPACE_2}>
-    <ui::Row align={.Middle} gap={SPACE_2}>
-      <SectionLabel text="Usage" />
-      <ui::Spacer />
+  let _ = parent.box(fn(block : view::View) -> Unit {
+    let _ = block.gap(view::Live::Is(desktop_tokens::sp_8))
+    let _ = block.box(fn(head : view::View) -> Unit {
+      let _ = head.row(view::Live::Is(true)).align_items(.Middle).gap(view::Live::Is(desktop_tokens::sp_8))
+      let _ = SectionLabel(head, text="用量")
+      <ui::Spacer in={head} />
       if last > 0L {
-        <DesktopText text={"Synced " + codex_combined_date(last, runtime)} size={TYPE_CAPTION} tabular color=>{ tone_text_tertiary() } />
+        let _ = desktop_ui::Label(head, text=fn() { "更新于 " + codex_combined_date(last, runtime) }, style=.Footnote, ink=.Tertiary, tabular=true)
       }
-    </ui::Row>
-    <ui::Col ref_view={fn(grid : view::View) -> Unit {
+    })
+    let _ = block.box(fn(grid : view::View) -> Unit {
       grid.switch_by(fn() { grid.window_w() <= 720.0 }, fn(list : view::View, narrow : Bool) -> Unit {
-        let _ = list.gap(view::Live::Is(SPACE_2))
+        let _ = list.gap(view::Live::Is(desktop_tokens::sp_8))
         if narrow {
           for cell in cells { codex_usage_cell(list, cell) }
         } else {
           for i in 0..<(cells.length() + 1) / 2 {
-            <ui::Row in={list} gap={SPACE_2} ref_view={fn(row : view::View) -> Unit {
+            let _ = list.box(fn(row : view::View) -> Unit {
+              let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_8))
               codex_usage_cell(row, cells[i * 2])
               if i * 2 + 1 < cells.length() { codex_usage_cell(row, cells[i * 2 + 1]) }
               else { <ui::Spacer in={row} /> }
-            }} />
+            })
           }
         }
       })
-    }} />
-  </ui::Col>
+    })
+  })
 }

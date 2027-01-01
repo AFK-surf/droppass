@@ -124,9 +124,10 @@ pub fn apply_staged_grants(
   merged
 }
 
-pub fn renew_approval(record : core::AuthorizationRecord, now : Int64, minutes : Int) -> core::AuthorizationRecord {
+// Refresh last-used time on reuse without overwriting or extending the grant's original expiry.
+pub fn renew_approval(record : core::AuthorizationRecord, now : Int64, _minutes : Int) -> core::AuthorizationRecord {
   core::AuthorizationRecord::{ ..record,
-    grant: core::Grant::{ ..record.grant, expires_at: grant_expiry(now, minutes), last_used_at: now },
+    grant: core::Grant::{ ..record.grant, last_used_at: now },
   }
 }
 
@@ -245,4 +246,24 @@ test "hardening approval boundaries" {
   debug_assert(!remote_approval_live(255UL, 100L) && !remote_approval_live(100UL, 100L), "expiry")
   guard requested_item(.Blob("item", ["b", "a", "b"])) is Some(item) else { panic("item") }
   debug_assert(item.fields.join(",") == "a,b", "unique canonical scope")
+}
+
+test "renew_approval preserves original grant expiry instead of extending with global default" {
+  let now = 1000L
+  let original_deadline = now + 900L
+  let record = core::AuthorizationRecord::{
+    wire_tail: None, id: "g1", item_name: "Token", reason: "Read", caller: "",
+    grant: core::Grant::{ wire_tail: None, agent: "fp", grant_scope: .Blob("i1", ["token"]), expires_at: Some(original_deadline), last_used_at: now },
+    name: "Agent", description: "", device: "Mac", remote: false, lease_id: None,
+  }
+  let renewed = renew_approval(record, now + 120L, 0)
+  debug_assert(renewed.grant.expires_at == Some(original_deadline), "global permanent default must not extend a 15-min grant")
+  debug_assert(renewed.grant.last_used_at == now + 120L, "last_used_at updates on reuse")
+
+  let browse_record = core::AuthorizationRecord::{
+    ..record, id: "g2", grant: core::Grant::{ ..record.grant, grant_scope: .MetadataList },
+  }
+  let browse_renewed = renew_browse_grants([browse_record], "fp", .All, now + 120L, 0)
+  debug_assert(browse_renewed[0].grant.expires_at == Some(original_deadline), "browse renewal preserves original expiry")
+  debug_assert(browse_renewed[0].grant.last_used_at == now + 120L, "browse renewal updates last_used_at")
 }

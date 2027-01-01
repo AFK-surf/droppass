@@ -29,8 +29,8 @@ env:
         || inputs.release_public_key }}
   DROPPASS_ED25519_PUBLIC_KEY_B64: ${{ vars.DROPPASS_ED25519_PUBLIC_KEY_B64 }}
   PION_NATIVE_REV: 2e27f904886ad2a6556d3ee5471c7ad0294cc1b9
-  PION_REV: abc8f487b9f48c2c586b84617dd50d26076ce5fc
-  INVAR_REV: 9f3b5ba8ca6c909c17f4631d00cdef1cecd34fdd
+  PION_REV: 052cf6d59dfa2d7e75afd29a7776168c477fe9b7
+  INVAR_REV: d3cf3d58aeeaa6aaa89ac52a5d191d7c630dfb7f
   FARVIEW_REV: b402644993246fa723f344e247218daa34a1da4b
 
 jobs:
@@ -345,6 +345,16 @@ jobs:
           python -m pip install --disable-pip-version-check Pillow==11.3.0
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           choco install tesseract --version=5.5.3.20260724 --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $ocr = Join-Path $env:ProgramFiles 'Tesseract-OCR/tesseract.exe'
+          if (!(Test-Path $ocr)) { $ocr = (Get-Command tesseract.exe -ErrorAction Stop).Source }
+          $tessdata = Join-Path (Split-Path $ocr -Parent) 'tessdata'
+          New-Item -ItemType Directory -Force -Path $tessdata | Out-Null
+          $chi = Join-Path $tessdata 'chi_sim.traineddata'
+          if (!(Test-Path $chi) -or (Get-Item $chi).Length -eq 0) {
+            Invoke-WebRequest -Uri 'https://github.com/tesseract-ocr/tessdata_fast/raw/main/chi_sim.traineddata' -OutFile $chi -UseBasicParsing
+          }
+          if (!(Test-Path $chi) -or (Get-Item $chi).Length -eq 0) { throw 'chi_sim.traineddata download failed' }
       - name: Verify and run packaged Windows desktop and CLI
         shell: pwsh
         run: |

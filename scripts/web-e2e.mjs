@@ -201,9 +201,9 @@ try {
   transport = await browserTransport();
   const first = await createPage(await browser.newContext(), transport.origin)
   await first.bringToFront();
-  await activate(first, "Enable sync", true)
-  await enter(first, "Master password", password)
-  await activate(first, "Create Vault", true)
+  await activate(first, "开启多设备同步", true)
+  await enter(first, "输入主密码", password)
+  await activate(first, "创建密钥库", true)
   const createdReply = await first.waitForFunction(() => {
     const command = window.fixtureCommands.find(entry => entry.kind === "create-cloud");
     return command && window.fixtureReplies.find(entry => entry.request === command.request);
@@ -216,15 +216,16 @@ try {
   const created = createdReply.result;
   assert.equal(created.cloud, true);
   assert.equal(created.unlocked, true);
-  await control(first, "New Item").waitFor({ state: "attached", timeout: 30000 });
+  await control(first, "新建或导入").waitFor({ state: "attached", timeout: 30000 });
   const authentication = verifySocketAuthentication(first, created.id);
   authentication.catch(() => {});
-  await activate(first, "New Item")
+  await activate(first, "新建或导入")
+  await activate(first, "新建条目")
   await activate(first, "GitHub")
-  await activate(first, "Account Login")
-  await enter(first, "Item name", "Browser fixture item", true)
-  await enter(first, "Enter password", "browser-fixture-only")
-  await activate(first, "Save")
+  await activate(first, "账号密码登录")
+  await enter(first, "条目名称", "Browser fixture item", true)
+  await enter(first, "输入密码", "browser-fixture-only")
+  await activate(first, "保存")
   const added = await (await first.waitForFunction(() =>
     window.fixtureReplies.find(({ result }) => result?.items?.some(item => item.name === "Browser fixture item"))?.result
   )).jsonValue().catch(async error => {
@@ -245,7 +246,7 @@ try {
   assert.equal(await sibling.evaluate(() => window.fixtureReplies.filter(reply => reply.result?.field).length), revealsBefore);
   await rpc(first, "lock");
   await sibling.waitForFunction(() => window.fixtureEvents.some(event => event.event === "state" && event.result?.unlocked === false));
-  await control(sibling, "Master password").waitFor({ state: "attached", timeout: 15000 });
+  await control(sibling, "输入主密码").waitFor({ state: "attached", timeout: 15000 });
   await rpc(first, "unlock", { password });
   await control(sibling, "Browser fixture item").waitFor({ state: "attached", timeout: 15000 });
   await sibling.close();
@@ -265,10 +266,10 @@ try {
   const compactedPage = await compacted.json();
   assert.ok(compactedPage.snapshot, "second browser must begin from a compacted snapshot");
   const second = await createPage(await browser.newContext())
-  await activate(second, "Connect")
-  await enter(second, "Vault ID", created.id)
-  await enter(second, "Master password", password)
-  await activate(second, "Connect Vault")
+  await activate(second, "同步已有密钥库")
+  await enter(second, "输入同步库标识", created.id)
+  await enter(second, "输入主密码", password)
+  await activate(second, "连接")
   await control(second, "Browser fixture item").waitFor({ state: "attached", timeout: 30000 })
   const revealed = await rpc(second, "read", { id: item.id, field: "password" })
   assert.equal(revealed.field, "browser-fixture-only")
@@ -288,7 +289,7 @@ try {
   assert.equal(prompt.agent, "Browser Fixture CLI")
   assert.equal(prompt.requested, item.id)
   await first.bringToFront()
-  const approvalButton = control(first, "Allow")
+  const approvalButton = control(first, "允许")
   try {
     await approvalButton.waitFor({ state: "attached", timeout: 10000 })
   } catch (error) {
@@ -297,7 +298,7 @@ try {
     throw error
   }
   if (process.env.DROPPASS_APPROVAL_SCREENSHOT) await first.screenshot({ path: process.env.DROPPASS_APPROVAL_SCREENSHOT })
-  await activate(first, "Allow")
+  await activate(first, "允许")
   const decision = await (await first.waitForFunction(id =>
     window.fixtureCommands.find(command => command.kind === "decide" && command.id === id),
     prompt.id, { timeout: 10000 })).jsonValue()
@@ -346,7 +347,7 @@ try {
   browse.catch(() => {});
   await first.waitForFunction(() => window.fixtureEvents.filter(event => event.event === "prompt").length > 1);
   await first.bringToFront();
-  await activate(first, "Allow");
+  await activate(first, "允许")
   const listing = JSON.parse((await browse).stdout);
   assert.equal(brokenReceives, 3, "CLI reconnected beyond the first receive disconnect");
   assert.equal(listing.type, "list_secrets_result");
@@ -410,9 +411,10 @@ try {
   console.log("Browser enabled sync for a local vault without publishing a retired encrypted blob");
 
   await first.bringToFront();
-  await activate(first, "Settings");
-  await enter(first, created.id, created.id);
-  await activate(first, "Delete Vault Everywhere");
+  await activate(first, "设置");
+  await activate(first, "高级选项");
+  await enter(first, "输入上方标识以解锁删除", created.id);
+  await activate(first, "彻底删除同步库");
   const removal = await (await first.waitForFunction(() => {
     const command = window.fixtureCommands.find(entry => entry.kind === "delete-remote");
     return command && window.fixtureReplies.find(entry => entry.request === command.request);

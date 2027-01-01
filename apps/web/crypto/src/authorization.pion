@@ -148,6 +148,13 @@ fn authorization_command(
     if ops.is_empty() { return Ok(authorization_effect(kept, None)) }
     return Ok(authorization_effect(kept, Some(write_authorizations(id, keys, request, kept)?), leases=ops))
   }
+  if operation == "grant-revoke-all" {
+    let now = json::as_int(property(request, "now")).unwrap_or(-1L)
+    if now < 0L { return Err("Could not read the system clock") }
+    let empty : Array[core::AuthorizationRecord] = []
+    let (kept, leases) = vault_service::reconcile_leases(records, empty, now)
+    return Ok(authorization_effect(kept, Some(write_authorizations(id, keys, request, kept)?), leases=leases))
+  }
   let target = text(request, "target")
   let change : Option[vault_service::GrantChange] = match operation {
     "grant-revoke-agent" => Some(.RevokeAgent(target))
@@ -175,7 +182,14 @@ fn authorization_command(
   let now = json::as_int(property(request, "now")).unwrap_or(-1L)
   if now < 0L { return Err("Invalid authorization timestamp") }
   let reusable = vault_service::reusable_grant(records, agent, item, fields, now)
-  let minutes = browser_approval_minutes()
+  let minutes = match json::obj_get(request, "minutes") {
+    Some(.JInt(value)) => {
+      let chosen = value.to_int()
+      if !vault_service::supported_timeout(chosen) { return Err("Invalid authorization expiry") }
+      chosen
+    }
+    _ => browser_approval_minutes()
+  }
   // Every grant change also yields the lease deletions and deadline changes
   // it causes, for the host to commit with the grants.
   let original : Array[core::AuthorizationRecord] = []

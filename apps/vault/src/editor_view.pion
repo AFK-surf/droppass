@@ -1,5 +1,9 @@
+import "desktop_tokens"
+import "desktop_ui"
 import "headless"
+import "hostapi"
 import "http"
+import "invar_icons"
 import "signals"
 import "ui"
 import "view"
@@ -60,12 +64,13 @@ fn editor(
   parent : view::View, worker : ui::Worker[AppCommand, AppEvent], editing : signals::Signal[Bool],
   draft_inspection : DraftInspectionView, connections : ProviderConnectionView, item : Option[ItemSummary], inline_draft : signals::Signal[Bool], reveal : signals::Signal[Option[(FieldReadDestination, String, String, String)]],
   initial_method~ : String = "",
+  start_import~ : Bool = false,
   requested~ : Option[(String, String, String)] = None,
   on_import_done~ : (String) -> Unit = fn(_) {},
   runtime~ : VaultViewRuntime = desktop_view_runtime(),
 ) -> Unit {
-  let service = signals::signal(if item.is_some() { "Edit Item" } else { "" })
-  let template = signals::signal(if item.is_some() { "edit" } else { "" })
+  let service = signals::signal(if item.is_some() { "编辑条目" } else if start_import { "导入密码" } else { "" })
+  let template = signals::signal(if item.is_some() { "edit" } else if start_import { "1pux" } else { "" })
   let selected_method = signals::signal(match item { Some(current) => current.auth_method.unwrap_or(""); None => "" })
   let selecting_method = signals::signal(false)
   let editing_credentials = signals::signal("")
@@ -256,15 +261,16 @@ fn editor(
       })
       let _ = card.padding(view::Live::By(fn() {
         if inline() {
-          if compact() { (SPACE_4, SPACE_2, SPACE_4, SPACE_6) } else { (SPACE_6, SPACE_3, SPACE_6, SPACE_6) }
+          if compact() { (desktop_tokens::sp_16, desktop_tokens::sp_8, desktop_tokens::sp_16, desktop_tokens::sp_24) }
+          else { (desktop_tokens::sp_24, desktop_tokens::sp_12, desktop_tokens::sp_24, desktop_tokens::sp_24) }
         } else {
-          let pad = if compact() { SPACE_4 } else { SPACE_6 }
-          (pad, if compact() { SPACE_2 } else { SPACE_5 }, pad, pad)
+          let pad = if compact() { desktop_tokens::sp_16 } else { desktop_tokens::sp_24 }
+          (pad, if compact() { desktop_tokens::sp_8 } else { desktop_tokens::sp_20 }, pad, pad)
         }
       })).clips(view::Live::Is(true)).corners(view::Live::By(fn() {
         if inline() { None }
-        else if compact() { Some((RADIUS_SHEET, RADIUS_SHEET, RADIUS_CARD, RADIUS_CARD)) }
-        else { Some((RADIUS_PANEL, RADIUS_PANEL, RADIUS_PANEL, RADIUS_PANEL)) }
+        else if compact() { Some((desktop_tokens::r_xl, desktop_tokens::r_xl, desktop_tokens::r_l, desktop_tokens::r_l)) }
+        else { Some((desktop_tokens::r_xl, desktop_tokens::r_xl, desktop_tokens::r_xl, desktop_tokens::r_xl)) }
       }))
       if creating {
         let _ = card.over_at(view::Live::By(fn() {
@@ -285,11 +291,17 @@ fn editor(
         })).max_height(view::Live::By(fn() {
           if inline() { None } else { Some(add_modal_max_height(parent.window_h(), compact())) }
         })).edge(view::Live::By(fn() {
-          if inline() { (0.0, tone_clear()) } else { (1.0, tone_rim()) }
+          if inline() { (0.0, 0L) } else {
+            let th = desktop_tokens::theme(card)
+            (th.edge_w, th.rim)
+          }
         })).shadow(view::Live::By(fn() {
-          if inline() { (0.0, 0.0, tone_clear()) } else { (24.0, 12.0, tone_shadow()) }
+          if inline() { (0.0, 0.0, 0L) } else {
+            let s = desktop_tokens::theme(card).shadow_float
+            (s.blur, s.dy, s.ink)
+          }
         })).says(view::Live::By(fn() {
-          Some(if inline() { view::said(.Group, label="Secret editor") } else { view::said(.Dialog, label="New Secret") })
+          Some(if inline() { view::said(.Group, label="条目编辑") } else { view::said(.Dialog, label="新建条目") })
         })).on_press(fn() {})
       } else { let _ = card.fill() }
     }}>
@@ -309,11 +321,11 @@ fn editor(
           <DesktopText text=>{
             if provider_flow() {
               match desktop_auth_method(Some(selected_method.get())) { Some(method) => method.name; None => service.get() }
-            } else if service.get() == "" { "New Secret" } else { service.get() }
+            } else if service.get() == "" { "新建条目" } else if service.get() == "Custom" { "自定义条目" } else { service.get() }
           } size={TYPE_TITLE} weight={600} wrap />
         </ui::Show>
         <ui::Show when={inline}>
-          <DesktopText text="Editing" size={TYPE_CAPTION} weight={500} color=>{ tone_muted() } />
+          <DesktopText text="编辑中" size={TYPE_CAPTION} weight={500} color=>{ tone_muted() } />
         </ui::Show>
       </ui::Col>
       <ui::Show in={header} when=>{ creating && template.get() == "" }
@@ -321,26 +333,22 @@ fn editor(
           <ui::Row in={actions} gap={SPACE_2} align={.Middle} ref_view={fn(group : view::View) -> Unit {
             <ui::Show in={group} when=>{ service.get() == "" && requested.is_none() }>
               <ui::Col ref_view={fn(action : view::View) -> Unit {
-                let _ = headless::button(action, fn() { "Import" }, fn(_) {
+                let _ = desktop_ui::Button(action, label=fn() { "导入" }, style=outline_button_style(), size=.S, on_press=fn() {
                   connections.importing.set(.Choose)
-                  service.set("Import passwords")
+                  service.set("导入密码")
                   template.set("1pux")
-                },
-                  fn(button : view::View, state : headless::Button) -> Unit {
-                    control_skin(button, state, .Secondary, fn() { false }, height=CONTROL_HEIGHT_SMALL)
-                    <DesktopText in={button} text="Import" size={TYPE_CAPTION} weight={500} />
-                  })
+                })
               }} />
             </ui::Show>
-            icon_action(group, "Close", "X", 16.0, close)
+            icon_action(group, "关闭", "X", 16.0, close)
           }} />
         }} />
       <ui::Show in={header} when=>{ provider_flow() }
-        children={fn(actions : view::View) -> Unit { icon_action(actions, "Close", "X", 16.0, close) }} />
+        children={fn(actions : view::View) -> Unit { icon_action(actions, "关闭", "X", 16.0, close) }} />
       <ui::Show in={header} when=>{ editing_credentials.get() == "" && (!creating || (template.get() != "" && template.get() != "1pux" && !provider_flow())) }>
         <ui::Row gap={SPACE_2} ref_view={fn(actions : view::View) -> Unit {
-          detail_toolbar_action(actions, "Cancel", close)
-          detail_toolbar_action(actions, "Save", fn() { save("") }, primary=true, disabled=fn() { entry.text().trim() == "" })
+          detail_toolbar_action(actions, "取消", close)
+          detail_toolbar_action(actions, "保存", fn() { save("") }, primary=true, disabled=fn() { entry.text().trim() == "" })
         }} />
       </ui::Show>
     }} />
@@ -374,7 +382,7 @@ fn editor(
           import_one_password_view(section, worker, connections.importing, close, on_import_done,
             by_path=runtime.confirm_delete.is_none())
         } else if stage.0 == "" {
-          <DesktopText in={section} text="Start from a service or open a manual secret template." size={TYPE_BODY} line_height={1.5}
+          <DesktopText in={section} text="从常用服务开始，或创建自定义凭据。" size={TYPE_BODY} line_height={1.5}
             color=>{ tone_muted() } wrap />
           <ui::Scroll in={section} children={fn(list : view::View) -> Unit {
             for group in DESKTOP_SERVICE_GROUPS {
@@ -383,7 +391,9 @@ fn editor(
                 if catalog_entry.category == group.0 { services.push(catalog_entry) }
               }
               <ui::Col in={list} gap={SPACE_2} ref_view={fn(group_box : view::View) -> Unit {
-                let _ = group_box.padding(view::Live::Is((0.0, 0.0, 0.0, SPACE_4)))
+                let _ = group_box.padding(view::Live::By(fn() {
+                  (0.0, 0.0, 0.0, if compact() { SPACE_2 } else { SPACE_4 })
+                }))
                 <SectionLabel in={group_box} text={group.1} />
               for index in 0 ..< (services.length() + 1) / 2 {
                 <ui::Row in={group_box} gap={SPACE_2} ref_view={fn(row : view::View) -> Unit {
@@ -418,7 +428,7 @@ fn editor(
           }} />
         } else if stage.1 == "" {
           let provider = desktop_service_named(stage.0)
-          <DesktopText in={section} text="Choose the setup flow or create a plain login secret for this service."
+          <DesktopText in={section} text="选择接入方式，或直接保存普通账号密码。"
             size={TYPE_BODY} color=>{ tone_muted() } wrap />
           <ui::Col in={section} gap={SPACE_2} ref_view={fn(methods : view::View) -> Unit {
             let _ = methods.row(view::Live::By(fn() { !compact() }))
@@ -438,22 +448,22 @@ fn editor(
             }
             <ui::Col in={methods} shrink={0.0} ref_view={fn(cell : view::View) -> Unit {
               let _ = cell.width(view::Live::By(fn() { Some(method_width()) }))
-              service_picker_card(cell, DesktopService::{ ..provider, name: "Account Login", icon: "Key" }, fn() {
+              service_picker_card(cell, DesktopService::{ ..provider, name: "账号密码登录", icon: "Key" }, fn() {
                 clear_values()
-                add("", "string", "Username", "")
-                add("", "password", "Password", "")
+                add("", "string", "用户名", "")
+                add("", "password", "密码", "")
                 entry.set(match requested {
                   Some((_, _, name)) if name != "" => name
-                  _ => stage.0 + " Login",
+                  _ => stage.0 + " 登录",
                 })
                 template.set("account")
                 inline_draft.set(true)
-              }, description="Create a username and password secret without an auth method.")
+              }, description="创建不含接入向导的普通用户名和密码条目。")
             }} />
           }} />
           <ui::Col in={section} ref_view={fn(foot : view::View) -> Unit {
             let _ = foot.row(view::Live::By(fn() { !compact() })).lies_along(view::Live::Is(.End))
-            let _ = desktop_button(foot, "Back", fn() { service.set("") })
+            let _ = desktop_button(foot, "返回", fn() { service.set("") })
           }} />
         } else if stage.1 == "provider-setup" {
           if desktop_auth_method(Some(selected_method.untracked())) is Some(method) && provider_setup(method.id) is Some(config) {
@@ -487,23 +497,23 @@ fn editor(
                 let inset = if compact() { 2.0 * SPACE_4 } else { 2.0 * SPACE_6 }
                 Some(if compact() { w - inset - 40.0 - SPACE_3 } else { w - desktop_sidebar_width(w) - desktop_list_width(w) - inset - 40.0 - SPACE_3 })
               }))
-              settings_input(input, entry, "Item name", fn(_) {})
+              settings_input(input, entry, "条目名称", fn(_) {})
             }} />
           }} />
           <ui::Col in={section} gap={SPACE_2}>
-            <SectionLabel text="Auth method" />
+            <SectionLabel text="认证方式" />
             if stage.1 == "edit" {
               let current_label = fn() -> String {
                 match desktop_auth_method(Some(selected_method.get())) {
                   Some(known) => known.name
-                  None => "No auth method"
+                  None => "无特定方式"
                 }
               }
               let current_service = fn() -> String {
                 match desktop_auth_method(Some(selected_method.get())) { Some(known) => known.service; None => "" }
               }
               <ui::Col ref_view={fn(choice : view::View) -> Unit {
-                let _ = headless::button(choice, fn() { "Change auth method" }, fn(_) {
+                let _ = headless::button(choice, fn() { "更改认证方式" }, fn(_) {
                   selecting_method.set(!selecting_method.untracked())
                 }, fn(button : view::View, state : headless::Button) -> Unit {
                   let _ = button.min_height(view::Live::By(fn() { Some(if compact() { TOUCH_TARGET } else { 36.0 }) }))
@@ -528,7 +538,7 @@ fn editor(
               <ui::Show when=>{ selecting_method.get() } children={fn(options : view::View) -> Unit {
                 let scroll = ui::scroll_box(options, fn(choices : view::View) -> Unit {
                   let _ = choices.gap(view::Live::Is(2.0))
-                  detail_toolbar_action(choices, "No auth method", fn() {
+                  detail_toolbar_action(choices, "无特定方式", fn() {
                     selected_method.set("")
                     selecting_method.set(false)
                   })
@@ -544,7 +554,7 @@ fn editor(
                   None => false
                 }
               } children={fn(credentials : view::View) -> Unit {
-                detail_toolbar_action(credentials, "Edit credentials", fn() {
+                detail_toolbar_action(credentials, "更新凭据", fn() {
                   if desktop_auth_method(Some(selected_method.untracked())) is Some(method) { open_credentials(method) }
                 })
               }} />
@@ -563,7 +573,7 @@ fn editor(
               }
               let (label, origin) = match chosen {
                 Some(known) => (known.name, known.service)
-                None => if item is Some(current) && current.url == "" { ("Custom Secret", "Custom") } else { ("No auth method", "") }
+                None => if item is Some(current) && current.url == "" { ("自定义条目", "自定义") } else { ("无特定方式", "") }
               }
               desktop_icon(method, provider.icon, 16.0, fn() { desktop_service_color(provider, 255) })
               <DesktopText in={method} text={label} size={TYPE_BODY} weight={500} lines={1} />
@@ -572,9 +582,9 @@ fn editor(
             }
           </ui::Col>
           <ui::Show in={section} when=>{ staged_credentials.get() }>
-            <DesktopText text="Credentials updated. Save to apply." size={TYPE_CAPTION} color=>{ tone_muted() } />
+            <DesktopText text="凭据已更新，点击保存生效。" size={TYPE_CAPTION} color=>{ tone_muted() } />
           </ui::Show>
-          <SectionLabel in={section} text="Fields" />
+          <SectionLabel in={section} text="字段" />
           <ui::Col in={section} radius={RADIUS_CARD} bg_by={tone_raised} ref_view={fn(list : view::View) -> Unit {
             settings_subtle_border(list)
             list.each(fn() { field_ids.get().to_array() }, fn(id : Int) { id },
@@ -597,8 +607,24 @@ fn editor(
                   <ui::Row gap={SPACE_2} align={.Middle} ref_view={fn(header : view::View) -> Unit {
                     <DesktopText in={header} text={label} size={TYPE_CAPTION} weight={500} color=>{ tone_muted() } />
                     <ui::Spacer in={header} />
-                    <StatusBadge in={header} text={if kind == "string" { "Text" } else if kind == "password" { "Password" } else { kind }} />
-                    icon_action(header, "Remove " + label, "CircleMinus", 16.0, fn() {
+                    <StatusBadge in={header} text={
+                      match kind {
+                        "string" => "文本"
+                        "password" => "密码"
+                        "api_key" => "API 密钥"
+                        "env" => "环境变量"
+                        "totp" => "动态口令"
+                        "token" => "令牌"
+                        "url" => "网址"
+                        "email" => "邮箱"
+                        "file" => "文件"
+                        "note" => "备注"
+                        "date" => "日期"
+                        "ssh_key" => "SSH 密钥"
+                        _ => kind
+                      }
+                    } />
+                    icon_action(header, "移除 " + label, "CircleMinus", 16.0, fn() {
                       field.set("")
                       picked.set(None)
                       let mut next : Array[Int] = []
@@ -608,7 +634,7 @@ fn editor(
                   }} />
                   <ui::Col ref_view={fn(input : view::View) -> Unit {
                     if kind == "file" {
-                      let _ = desktop_button(input, "Choose File", fn() {
+                      let _ = desktop_button(input, "选择文件", fn() {
                         let _ = ui::pick(.Files, by_path=true, on_got=fn(files) {
                           if files.length() > 0 {
                             let file = files[0]
@@ -624,70 +650,66 @@ fn editor(
                         }
                       } size={TYPE_CAPTION} wrap />
                     } else {
-                      let hint = if kind == "password" { "Enter password" } else { "Enter value" }
+                      let hint = if kind == "password" { "输入密码" } else { "输入内容" }
                       let sensitive = sensitive_field(kind)
-                      let placeholder = if key != "" && sensitive { "••••••••••••" } else { hint }
-                      <ui::Row in={input} align={.Middle} gap={SPACE_1} radius={RADIUS_CONTROL} bg_by={tone_surface} ref_view={fn(value_row : view::View) -> Unit {
-                        settings_subtle_border(value_row)
-                        <ui::Col in={value_row} grow={1.0} min_width={0.0} ref_view={fn(wrapper : view::View) -> Unit {
-                          wrapper.switch_by(fn() { visible.get() }, fn(slot : view::View, shown : Bool) -> Unit {
-                            let _ = ui::field(slot, field, placeholder=placeholder, label=if kind == "password" { hint } else { "Enter " + label },
-                                font_size=TYPE_BODY, line= -1.45, min_lines=1, max_lines=1, mono=true,
-                                secret=sensitive && !shown, colors_by=desktop_field_colors)
-                              .padding(view::Live::Is((SPACE_3, SPACE_2, SPACE_3, SPACE_2)))
-                          })
-                        }} />
-                        if sensitive {
-                          let _ = headless::button(value_row, fn() { if visible.get() { "Hide " + label } else { "Reveal " + label } },
-                            fn(_) {
-                              let showing = !visible.untracked()
-                              visible.set(showing)
-                              if showing && key != "" && item_id != "" && field.text() == "" {
-                                let _ = worker.send(.ReadItemField(item_id, key, .Editor))
-                              } else if !showing { reveal.set(None) }
-                            }, fn(button : view::View, state : headless::Button) -> Unit {
-                              control_skin(button, state, .Quiet, fn() { false }, inset=0.0, height=CONTROL_HEIGHT_SMALL, radius=RADIUS_SMALL)
-                              let _ = button.min_width(view::Live::By(fn() { Some(if touch_layout(button) { TOUCH_TARGET } else { CONTROL_HEIGHT_SMALL }) }))
-                              button.switch_by(fn() { visible.get() }, fn(slot : view::View, shown : Bool) -> Unit {
-                                desktop_icon(slot, if shown { "EyeOff" } else { "Eye" }, 14.0, tone_text_tertiary)
-                              })
-                            })
-                        }
-                      }} />
+                      let placeholder = if key != "" && sensitive { "留空保持原值" } else { hint }
+                      if sensitive {
+                        let _ = desktop_ui::PasswordField(
+                          input, field=field,
+                          placeholder=fn() { placeholder },
+                          label=fn() { if kind == "password" { hint } else { "输入 " + label } },
+                          show_label=fn() { "显示 " + label },
+                          hide_label=fn() { "隐藏 " + label },
+                          size=.M,
+                          on_reveal=fn(showing : Bool) {
+                            visible.set(showing)
+                            if showing && key != "" && item_id != "" && field.text() == "" {
+                              let _ = worker.send(.ReadItemField(item_id, key, .Editor))
+                            } else if !showing {
+                              reveal.set(None)
+                            }
+                          },
+                        )
+                      } else {
+                        touch_tall(desktop_ui::Input(
+                          input, field=field,
+                          placeholder=fn() { placeholder },
+                          label=fn() { "输入 " + label },
+                          size=.M,
+                        ))
+                      }
                     }
                   }} />
                 </ui::Col>
               })
           }} />
           <ui::Row in={section} ref_view={fn(action : view::View) -> Unit {
-            let _ = headless::button(action, fn() { "add another field" }, fn(_) {
-              let (x, y, _, height) = action.rect()
-              let (left, top, _, _) = section.rect()
-              menu_offset.set((x - left, y - top + height + 4.0))
-              menu.set(!menu.untracked())
-            }, fn(button : view::View, state : headless::Button) -> Unit {
-              control_skin(button, state, .Quiet, fn() { false }, inset=SPACE_2)
-              <ui::Row in={button} gap={SPACE_2} align={.Middle} ref_view={fn(label : view::View) -> Unit {
-                desktop_icon(label, "Plus", 14.0, tone_ink)
-                <DesktopText in={label} text="Add another field" size={TYPE_BODY} weight={500} color_by={tone_ink} />
-              }} />
-            })
+            let _ = desktop_ui::Button(
+              action, label=fn() { "添加字段" }, said_by=fn() { "添加字段" },
+              icon=invar_icons::plus(), style=outline_button_style(), size=.S,
+              on_press=fn() {
+                let (x, y, _, height) = action.rect()
+                let (left, top, _, _) = section.rect()
+                menu_offset.set((x - left, y - top + height + desktop_tokens::sp_4))
+                menu.set(!menu.untracked())
+              },
+            )
           }} />
           <ui::Col in={section} gap={SPACE_2}>
-            <SectionLabel text="Primary URL" />
+            <SectionLabel text="主网址" />
             <ui::Col ref_view={fn(input : view::View) -> Unit {
               settings_input(input, url, "https://...", fn(_) {})
             }} />
           </ui::Col>
           <ui::Col in={section} gap={SPACE_2} ref_view={fn(tag_section : view::View) -> Unit {
-            <SectionLabel in={tag_section} text="Tags" />
-            settings_input(tag_section, tags, "tag1, tag2, tag3", fn(_) {})
+            <SectionLabel in={tag_section} text="标签" />
+            settings_input(tag_section, tags, "标签一, 标签二", fn(_) {})
           }} />
           if item is Some(current) {
             <ui::Col in={section} gap={SPACE_3} ref_view={fn(danger : view::View) -> Unit {
               <ui::Col in={danger} height={1.0} bg_by={tone_hairline_subtle} />
               <ui::Row in={danger} ref_view={fn(actions : view::View) -> Unit {
-                detail_toolbar_action(actions, "Move to Trash", fn() {
+                detail_toolbar_action(actions, "移至回收站", fn() {
                   let _ = worker.send(.ModifyItem(current.id, .Trash(true)))
                   clear_values()
                   editing.set(false)
@@ -707,9 +729,9 @@ fn editor(
             floating_panel(overlay)
             <ui::Scroll in={overlay} children={fn(list : view::View) -> Unit {
               for option in [
-                ("string", "Text"), ("url", "URL"), ("email", "Email"), ("file", "File"), ("password", "Password"),
-                ("api_key", "API Key"), ("token", "Token"), ("totp", "One-Time Password"),
-                ("ssh_key", "SSH Key"), ("json", "JSON"), ("note", "Note"), ("date", "Date"),
+                ("string", "文本"), ("url", "网址"), ("email", "邮箱"), ("file", "文件"), ("password", "密码"),
+                ("api_key", "API 密钥"), ("env", "环境变量"), ("token", "令牌"), ("totp", "动态口令"),
+                ("ssh_key", "SSH 密钥"), ("json", "JSON"), ("note", "备注"), ("date", "日期"),
               ] {
                 let _ = headless::button(list, fn() { option.1 }, fn(_) { add("", option.0, if option.0 == "totp" { "TOTP" } else { option.1 }, "") },
                   fn(button : view::View, state : headless::Button) -> Unit {
@@ -731,11 +753,15 @@ fn editor(
 #render_thread
 fn service_picker_card(
   parent : view::View, service : DesktopService, choose : () -> Unit,
-  description~ : String = "Choose a flow or create an account login", unavailable~ : Bool = false,
+  description~ : String = "选择接入方式或保存普通账号密码", unavailable~ : Bool = false,
 ) -> Unit {
   let name = service.name
   let _ = headless::button(parent, fn() { name }, fn(_) { choose() }, fn(card : view::View, state : headless::Button) -> Unit {
-    let _ = card.min_height(view::Live::Is(Some(68.0))).padding(view::Live::Is((SPACE_3, SPACE_3, SPACE_3, SPACE_3)))
+    let _ = card.min_height(view::Live::By(fn() { Some(if touch_layout(card) { 56.0 } else { 68.0 }) }))
+      .padding(view::Live::By(fn() {
+        let py = if touch_layout(card) { SPACE_2 } else { SPACE_3 }
+        (SPACE_3, py, SPACE_3, py)
+      }))
       .lies_along(view::Live::Is(.Middle))
     choice_surface(card, state, fn() { false }, radius=RADIUS_CARD)
     <ui::Row in={card} gap={SPACE_3} align={.Middle} ref_view={fn(row : view::View) -> Unit {
