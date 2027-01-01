@@ -97,11 +97,22 @@ fn sync_delete_remote(world : World, client : SyncClient) -> Result[Unit, String
   }
 }
 
-fn sync_fetch_bootstrap(world : World, server : String, vault : String) -> Result[Bytes, String] {
+fn sync_fetch_bootstrap(world : World, server : String, vault : String, bearer~ : String = "") -> Result[Bytes, String] {
   if !valid_local_id(vault) { return Err("Enter a valid Vault ID") }
-  let client = SyncClient::{ base: sync_server_origin(server)?, vault, bearer: "" }
+  let client = SyncClient::{ base: sync_server_origin(server)?, vault, bearer }
   match sync_request(world, client, "GET", "/bootstrap", None) {
     Ok(response) => vault_service::sync_binary(vault_service::sync_key(response, "bootstrap"))
+    Err(error) => Err(error.message),
+  }
+}
+
+fn sync_issue_agent_code(world : World, client : SyncClient) -> Result[(String, Int64), String] {
+  match sync_request(world, client, "POST", "/agents/codes", None) {
+    Ok(response) => {
+      let code = vault_service::sync_string(vault_service::sync_key(response, "code"))?
+      let expires = vault_service::sync_int(vault_service::sync_key(response, "expires"))?
+      Ok((code, expires))
+    }
     Err(error) => Err(error.message),
   }
 }

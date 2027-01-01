@@ -48,15 +48,33 @@ pub fn handle(
       })
     Get, ["v1", "vaults", vault, "bootstrap"] ->
       with_vault_id(vault, fn() {
-        case sync_store.read_head(storage, vault) {
-          Ok(#(head, _)) ->
-            reply(
-              200,
-              json.object([
-                #("bootstrap", sync_codec.encode_bytes(head.bootstrap)),
-              ]),
-            )
-          Error(error) -> sync_error(error)
+        case request.get_header(req, "authorization") {
+          Ok(_) ->
+            case authorize_head(req, storage, vault) {
+              Ok(head) ->
+                reply(
+                  200,
+                  json.object([
+                    #("bootstrap", sync_codec.encode_bytes(head.bootstrap)),
+                  ]),
+                )
+              Error(resp) -> resp
+            }
+          Error(_) ->
+            case sync_store.read_head(storage, vault) {
+              Ok(#(head, _)) ->
+                case bootstrap.public(vault, head.bootstrap) {
+                  Ok(public_bytes) ->
+                    reply(
+                      200,
+                      json.object([
+                        #("bootstrap", sync_codec.encode_bytes(public_bytes)),
+                      ]),
+                    )
+                  Error(_) -> error(503, "storage_unavailable")
+                }
+              Error(error) -> sync_error(error)
+            }
         }
       })
     _, ["v1", "vaults", vault, action] ->

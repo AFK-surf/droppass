@@ -1,5 +1,7 @@
+import droppass/bootstrap
 import droppass/json_http
 import droppass/lease_http
+import droppass/remote_relay
 import droppass/sync_codec
 import droppass/sync_events.{Created, Duplicate, Local, RateLimited}
 import droppass/sync_http
@@ -35,6 +37,77 @@ pub fn main() {
   reserved_revival()
   legacy_blob()
   lease_halves()
+  bootstrap_public_split()
+  agent_submit_signature()
+  let assert True = remote_relay.mldsa87_supported()
+  io.println("mldsa87_supported OK")
+}
+
+@external(erlang, "crypto", "generate_key")
+fn mldsa87_generate_key(
+  alg: MldsaAlg,
+  params: List(Nil),
+) -> #(BitArray, BitArray)
+
+@external(erlang, "crypto", "sign")
+fn mldsa87_sign(
+  alg: MldsaAlg,
+  digest: option.Option(Nil),
+  message: BitArray,
+  secret_key: BitArray,
+) -> BitArray
+
+type MldsaAlg {
+  Mldsa87
+}
+
+fn agent_submit_signature() {
+  let #(pk, sk) = mldsa87_generate_key(Mldsa87, [])
+  let #(other_pk, _) = mldsa87_generate_key(Mldsa87, [])
+  let framed =
+    remote_relay.relay_submit_message("vault1", "req1", 1234, "rcpt", "opaque")
+  let sig = mldsa87_sign(Mldsa87, None, framed, sk)
+  let assert True =
+    remote_relay.verify_agent_submit(
+      "vault1",
+      "req1",
+      1234,
+      "rcpt",
+      "opaque",
+      sig,
+      pk,
+    )
+  let assert False =
+    remote_relay.verify_agent_submit(
+      "vault1",
+      "req1",
+      1234,
+      "rcpt",
+      "tampered",
+      sig,
+      pk,
+    )
+  let assert False =
+    remote_relay.verify_agent_submit(
+      "vault1",
+      "req1",
+      1234,
+      "rcpt",
+      "opaque",
+      sig,
+      other_pk,
+    )
+  let assert False =
+    remote_relay.verify_agent_submit(
+      "vault1",
+      "req1",
+      1234,
+      "rcpt",
+      "opaque",
+      <<>>,
+      pk,
+    )
+  io.println("agent_submit_signature OK")
 }
 
 fn control_limits() {
@@ -449,4 +522,32 @@ fn lease_halves() {
     <> "/objects/g/lease/"
     <> string.repeat("b", 32)
   io.println("lease_halves OK")
+}
+
+fn bootstrap_public_split() {
+  let pk = crypto.strong_random_bytes(2592)
+  let vault =
+    crypto.hash(crypto.Sha256, pk)
+    |> bit_array.base16_encode
+    |> string.lowercase
+    |> string.slice(0, 32)
+  let id_bytes = bit_array.from_string(vault)
+  let salt = <<0:128>>
+  let kdf = <<0x84, 0x1a, 0x00, 0x01, 0x00, 0x00, 0x03, 0x04, 0x18, 0x20>>
+  let check = <<0x82, 0x4c, 0:96, 0x58, 0x30, 0:384>>
+  let descriptor =
+    <<0x59, 0x20, 0xfd, 0x83, 0x59, 0x0a, 0x20, pk:bits, 0x59, 0x04, 0xc0, 0:9728,
+      0x59, 0x12, 0x13, 0:37016>>
+  let full =
+    <<0x86, 0x03, 0x78, 0x20, id_bytes:bits, 0x50, salt:bits, kdf:bits,
+      check:bits, descriptor:bits>>
+  let assert Ok(pub_bytes) = bootstrap.public(vault, full)
+  let expected =
+    <<0x85, 0x03, 0x78, 0x20, id_bytes:bits, 0x50, salt:bits, kdf:bits,
+      descriptor:bits>>
+  let assert True = pub_bytes == expected
+  let assert False = bit_array.byte_size(pub_bytes) == bit_array.byte_size(full)
+  let assert Error(Nil) = bootstrap.public(string.repeat("0", 32), full)
+  let assert Error(Nil) = bootstrap.public(vault, pub_bytes)
+  io.println("bootstrap_public_split OK")
 }

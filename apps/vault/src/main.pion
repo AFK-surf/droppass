@@ -204,6 +204,25 @@ fn with_local_app_with_listener(
             })
           }
           .SyncNow => { emit(.SyncStatus("SYNCING", "")); signal_sync_change(world, sync_changed, sync_stream) }
+          .IssueAgentCode => {
+            let target = state.with_lock(fn(session : Session) -> Result[(Int64, SyncClient), String] {
+              guard session.runtime.current is Some(vault) else { return Err("Unlock the vault first") }
+              let folder = active_directory(dir, session)?
+              guard sync_server_for(world, folder)? is Some(server) else { return Err("Enable cloud sync before generating a registration code") }
+              Ok((session.runtime.generation, sync_client(server, vault)?))
+            })
+            match target {
+              Err(error) => emit(.AgentCodeIssued(Err(error))),
+              Ok((epoch, client)) => spawn(tasks, fn() -> Unit {
+                let issued = match sync_issue_agent_code(world, client) {
+                  Ok((code, expires)) => Ok((code, expires, client.base))
+                  Err(error) => Err(error)
+                }
+                let still_current = state.with_lock(fn(session : Session) { session.runtime.generation == epoch })
+                if still_current { ctx.emit(.AgentCodeIssued(issued)) }
+              }),
+            }
+          }
           .Decide(decision) => {
             if !send_decision(world, answers, decision) { emit(.Error("Could not send the approval answer")) }
           }

@@ -57,6 +57,7 @@ pub enum AppCommand {
   CreateSynced(String)
   EnableSync
   SyncNow
+  IssueAgentCode
   DownloadUpdate(DesktopUpdate)
   SwitchVault(String)
   RenameVault(String)
@@ -97,6 +98,7 @@ pub struct Prompt {
   request_id : String
   agent : String
   agent_fingerprint : String
+  first_seen : Bool
   device_name : String
   remote : Bool
   caller_pid : Int
@@ -186,6 +188,7 @@ pub enum AppEvent {
   VaultReady(Bool, Bool)
   VaultOpened(String, ImmArray[(String, String, Bool)], ImmArray[ItemSummary], ImmArray[AgentSummary], String)
   SyncStatus(String, String)
+  AgentCodeIssued(Result[(String, Int64, String), String])
   UpdateAvailable(DesktopUpdate)
   UpdateDownloaded(Result[String, String])
   Vaults(String, ImmArray[(String, String, Bool)])
@@ -269,6 +272,17 @@ struct DecisionMailbox {
 enum RequestStage {
   Result(ImmBytes)
   Pending(Approval)
+  Staged(StagedApproval)
+}
+
+struct StagedApproval {
+  payload : ImmBytes
+  has_grants : Bool
+  // The grants staging read, to tell later revocations and edits apart.
+  base : ImmArray[core::AuthorizationRecord]
+  grants : ImmArray[core::AuthorizationRecord]
+  activity : Option[(String, ActivityEvent)]
+  lease : Option[LeaseCandidate]
 }
 
 struct Approval {
@@ -619,7 +633,7 @@ fn apply_command(
       Ok(_) => (),
       Err(error) => emit(.ImportChanged(.Failed(error))),
     }
-    .InspectDraft(_, _, _) | .InspectProvider(_) | .ConnectCodex(_, _) | .CaptureBrowser(_, _) | .ConnectVault(_, _) | .CreateSynced(_) | .DeleteRemoteVault(_) | .EnableSync | .SyncNow => return Err("This command requires the sync worker"),
+    .InspectDraft(_, _, _) | .InspectProvider(_) | .ConnectCodex(_, _) | .CaptureBrowser(_, _) | .ConnectVault(_, _) | .CreateSynced(_) | .DeleteRemoteVault(_) | .EnableSync | .SyncNow | .IssueAgentCode => return Err("This command requires the sync worker"),
     .DownloadUpdate(_) => return Err("This command requires the update worker"),
     .OpenProviderSetup(id, classic) => {
       if desktop_auth_method(Some(id)) is Some(method) && method.default_url.starts_with("https://") {
@@ -894,7 +908,7 @@ test "hardening signed device" {
 
 fn begin_request(
   world : World, root : String, session : Session, agent : String, request : core::LocalRequest, peer : Int,
-  events : AppEvents, remote~ : Option[(String, String)] = None,
+  events : AppEvents, remote~ : Option[(String, String)] = None, defer_commit~ : Bool = false,
 ) -> Result[RequestStage, String] {
   if request.operation is .Status {
     let status = if session.runtime.current is Some(_) { "Vault unlocked" }
@@ -911,15 +925,26 @@ fn begin_request(
   session.runtime.touch(clock_monotonic_us())
   let now = unsafe { unix_seconds() }
   if now < 0L { return Err("Could not read the system clock") }
+  let mut first_seen = true
+  for record in session.access {
+    if record.grant.agent == agent {
+      first_seen = false
+      break
+    }
+  }
   let browse : Option[core::MetadataQuery] = match request.operation { .MetadataList(query) => Some(query); _ => None }
   if browse is Some(query) {
     let access = vault_service::browse_access(session.access, agent, now)
     if !(access is .Ask) {
-      let renewed = commit_grants(world, dir, vault, session,
-        vault_service::renew_browse_grants(session.access, agent, access, now, session.settings.approval_minutes), now)?
-      events.emit(.Agents(summarize_agents(renewed)))
+      let updated = vault_service::renew_browse_grants(session.access, agent, access, now, session.settings.approval_minutes)
       let id = match remote { Some((id, _)) => id; None => random_id(world)? }
-      return Ok(.Result(native_browse_page(id, entries, query, access)?))
+      let payload = native_browse_page(id, entries, query, access)?
+      if defer_commit {
+        return Ok(.Staged(StagedApproval::{ payload, has_grants: true, base: session.access.to_imm(), grants: updated.to_imm(), activity: None, lease: None }))
+      }
+      let renewed = commit_grants(world, dir, vault, session, updated, now)?
+      events.emit(.Agents(summarize_agents(renewed)))
+      return Ok(.Result(payload))
     }
   }
   let (request_id, device_name) = match remote {
@@ -929,7 +954,7 @@ fn begin_request(
   let caller_executable = if peer <= 0 { "" }
     else { match proc::pid_exe(world, peer) { Ok(path) => path; Err(_) => "" } }
   let browse_or_item = Prompt::{
-    request_id, agent: request.agent_name, agent_fingerprint: agent, device_name, remote: remote.is_some(),
+    request_id, agent: request.agent_name, agent_fingerprint: agent, first_seen, device_name, remote: remote.is_some(),
     caller_pid: peer, caller_executable, description: request.agent_description, reason: request.reason,
     requested: "", field_names: "", selection: .Fixed, options: [],
   }
@@ -962,8 +987,16 @@ fn begin_request(
           vault_service::renew_approval(current, now, session.settings.approval_minutes)
         } else { current })
       }
-      let grants = commit_grants(world, dir, vault, session, grants, now,
-        activity=Some((item.id, read_activity(request.agent_name, fields, now))))?
+      let activity = Some((item.id, read_activity(request.agent_name, fields, now)))
+      let payload = encode(result)?.to_imm()
+      if defer_commit {
+        let lease = if remote.is_some() && vault_service::approval_grant_index(grants, agent,
+          vault_service::approval_grant_scope(item.id, fields)) is Some(renewed) {
+          lease_candidate(world, dir, grants[renewed], item, request.operation, now)?
+        } else { None }
+        return Ok(.Staged(StagedApproval::{ payload, has_grants: true, base: session.access.to_imm(), grants: grants.to_imm(), activity, lease }))
+      }
+      let grants = commit_grants(world, dir, vault, session, grants, now, activity=activity)?
       events.emit(.ActivityChanged(item.id))
       if remote is Some((id, _)) && vault_service::approval_grant_index(grants, agent,
         vault_service::approval_grant_scope(item.id, fields)) is Some(renewed) &&
@@ -971,7 +1004,7 @@ fn begin_request(
         session.leases.set(id, candidate)
       }
       events.emit(.Agents(summarize_agents(grants)))
-      return Ok(.Result(encode(result)?.to_imm()))
+      return Ok(.Result(payload))
     }
     .Prompt(options) => {
       for candidate in options { candidates.push(prompt_item(candidate)) }
@@ -998,6 +1031,13 @@ fn complete_request(
   world : World, root : String, session : Session, approval : Approval, selected : ImmArray[String],
   events : AppEvents,
 ) -> Result[ImmBytes, String] {
+  Ok(complete_request_mode(world, root, session, approval, selected, events, false)?.payload)
+}
+
+fn complete_request_mode(
+  world : World, root : String, session : Session, approval : Approval, selected : ImmArray[String],
+  events : AppEvents, defer_commit : Bool,
+) -> Result[StagedApproval, String] {
   if session.runtime.generation != approval.epoch { return Err("Vault changed while approval was pending") }
   let vault = match session.runtime.current { Some(vault) => vault; None => return Err("Vault locked") }
   let dir = active_directory(root, session)?
@@ -1005,7 +1045,10 @@ fn complete_request(
   if approval.create_hint.is_some() {
     if selected.length() != 1 { return Err("No item was created") }
     guard get_item(world, dir, vault, selected[0])? is Some(entry) else { return Err("Item not found") }
-    return Ok(encode(.Array([.Text(approval.pending.request_id), .Text(entry.id)]))?.to_imm())
+    return Ok(StagedApproval::{
+      payload: encode(.Array([.Text(approval.pending.request_id), .Text(entry.id)]))?.to_imm(),
+      has_grants: false, base: [], grants: [], activity: None, lease: None,
+    })
   }
   if approval.browse is Some(query) {
     let entries = list_items(world, dir, vault)?
@@ -1018,9 +1061,13 @@ fn complete_request(
       fingerprint: pending.agent_fingerprint, name: pending.agent, description: pending.description,
       device: pending.device_name, caller: pending.caller_executable, reason: pending.reason, remote: pending.remote,
     }, random_id(world)?, now, session.settings.approval_minutes)
+    let payload = native_browse_page(pending.request_id, entries, query, .All)?
+    if defer_commit {
+      return Ok(StagedApproval::{ payload, has_grants: true, base: session.access.to_imm(), grants: grants.to_imm(), activity: None, lease: None })
+    }
     let grants = commit_grants(world, dir, vault, session, grants, now)?
     events.emit(.Agents(summarize_agents(grants)))
-    return native_browse_page(pending.request_id, entries, query, .All)
+    return Ok(StagedApproval::{ payload, has_grants: false, base: [], grants: [], activity: None, lease: None })
   }
   let fields = approval.fields.to_array()
   let allowed_ids : Array[String] = []
@@ -1049,8 +1096,16 @@ fn complete_request(
     vault_service::set_approval_grant(grants, principal, item.id, item.name, fields, new_id, now, session.settings.approval_minutes)
   }
   let used_item = granted[0].id
-  let grants = commit_grants(world, dir, vault, session, grants, now,
-    activity=Some((used_item, read_activity(approval.pending.agent, fields, now))))?
+  let activity = Some((used_item, read_activity(approval.pending.agent, fields, now)))
+  let payload = encode(result)?.to_imm()
+  if defer_commit {
+    let lease = if pending.remote && vault_service::approval_grant_index(grants, principal.fingerprint,
+      vault_service::approval_grant_scope(used_item, fields)) is Some(index) {
+      lease_candidate(world, dir, grants[index], granted[0], approved_operation(approval), now)?
+    } else { None }
+    return Ok(StagedApproval::{ payload, has_grants: true, base: session.access.to_imm(), grants: grants.to_imm(), activity, lease })
+  }
+  let grants = commit_grants(world, dir, vault, session, grants, now, activity=activity)?
   events.emit(.ActivityChanged(used_item))
   if pending.remote && vault_service::approval_grant_index(grants, principal.fingerprint,
     vault_service::approval_grant_scope(used_item, fields)) is Some(index) &&
@@ -1058,7 +1113,7 @@ fn complete_request(
     session.leases.set(pending.request_id, candidate)
   }
   events.emit(.Agents(summarize_agents(grants)))
-  Ok(encode(result)?.to_imm())
+  Ok(StagedApproval::{ payload, has_grants: false, base: [], grants: [], activity: None, lease: None })
 }
 
 fn receive_request(world : World, fd : Int, stop : Int) -> Result[(String, core::LocalRequest), String] {
@@ -1162,6 +1217,7 @@ fn serve_peer(
   let reply = match initial {
     Err(error) => Err(error)
     Ok(.Result(value)) => Ok(value)
+    Ok(.Staged(stage)) => Ok(stage.payload)
     Ok(.Pending(approval)) => {
       ipc::send_message(world, fd, pending, [], stop=stop)?
       request_approval(world, dir, fd, stop, state, answers, approval, events)

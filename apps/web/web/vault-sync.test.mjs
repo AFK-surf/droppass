@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { approvalReplyFits, changedItems, fieldReadReply, sealLeaseReply, decodeBase64, encodeBase64, flushLeaseOutbox, leaseChangeSettled, monitorPorts, obsoleteBlobs, openApproval, pullVault, queueItem, watchVault } from "./vault-sync.mjs";
+import { approvalReplyFits, changedItems, fieldReadReply, sealLeaseReply, submitApprovalResponse, decodeBase64, encodeBase64, flushLeaseOutbox, leaseChangeSettled, monitorPorts, obsoleteBlobs, openApproval, pullVault, queueItem, watchVault } from "./vault-sync.mjs";
 
 test("large uneven byte arrays round trip across chunk boundaries", () => {
   const bytes = Uint8Array.from({ length: 1048579 }, (_, i) => i);
@@ -324,4 +324,51 @@ test("fieldReadReply echoes request_id, vault_id, item and key for clipboard rea
     vault_id: "vault-a",
   });
   assert.equal("request_id" in detail, false);
+});
+
+test("pullVault rejects snapshot and cursor rollback before committing", async () => {
+  const vault = "d".repeat(32);
+  const store = memoryStore([[[vault, "sync", "cursor"], bytes("5")]]);
+  let replayCalls = 0;
+  await assert.rejects(
+    pullVault(null, { id: vault, bearer: "" }, async () => { replayCalls++; return { through: 4, complete: true, edits: [] }; }, {
+      store,
+      request: async () => ({ head: 5, through: 4, changes: [], snapshot: { through: 4, records: [], tombstones: {} } }),
+    }),
+    /rolls back/,
+  );
+  assert.equal(replayCalls, 0);
+  assert.equal(store.commits.length, 0);
+
+  await assert.rejects(
+    pullVault(null, { id: vault, bearer: "" }, async () => ({ through: 4, complete: true, edits: [] }), {
+      store,
+      request: async () => ({ head: 6, through: 6, changes: [], snapshot: null }),
+    }),
+    /moved backward/,
+  );
+  assert.equal(store.commits.length, 0);
+});
+
+test("submitApprovalResponse wins CAS before committing and drops on 409", async () => {
+  const lossOrder = [];
+  const loss = await submitApprovalResponse({
+    submit: async () => {
+      lossOrder.push("submit");
+      throw Object.assign(new Error("conflict"), { status: 409 });
+    },
+    onWin: async () => { lossOrder.push("onWin"); },
+    readTerminal: async () => { lossOrder.push("readTerminal"); },
+  });
+  assert.deepEqual(loss, { won: false });
+  assert.deepEqual(lossOrder, ["submit", "readTerminal"]);
+
+  const winOrder = [];
+  const win = await submitApprovalResponse({
+    submit: async () => { winOrder.push("submit"); },
+    onWin: async () => { winOrder.push("onWin"); },
+    readTerminal: async () => { winOrder.push("readTerminal"); },
+  });
+  assert.deepEqual(win, { won: true });
+  assert.deepEqual(winOrder, ["submit", "onWin"]);
 });

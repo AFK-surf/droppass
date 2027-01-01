@@ -31,7 +31,9 @@
   }
   const cliCall = promisify(execFile);
   const env = { ...process.env, DROPPASS_DATA_DIR: cliRoot };
-  await cliCall(cli, ["connect", created.id, "--backend", origin, "--agent-name", "Grant Fixture CLI"], {env});
+  const { agent_code: issuedCode } = await rpc(first, "agent-code");
+  assert.ok(issuedCode?.code, "expected registration code from web worker");
+  await cliCall(cli, ["connect", created.id, "--backend", origin, "--code", issuedCode.code, "--agent-name", "Grant Fixture CLI"], {env});
   const status = JSON.parse((await cliCall(cli, ["status", "--json"], {env})).stdout);
   assert.deepEqual(status, {connected:true, mode:"remote", backend_url:origin, vault_id:created.id});
   console.log("F079: packaged Linux CLI returned the exact configured remote status");

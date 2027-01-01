@@ -45,12 +45,12 @@ fn indexed_outbox(row : IndexedRecord) -> Result[Option[service::SyncOperation],
   Ok(Some(service::SyncOperation::{ after: 0L, id, mutations: mutations.to_imm() }))
 }
 
-fn IndexedReplay::remove_item(self : IndexedReplay, item : String) -> Result[Unit, String] {
+fn IndexedReplay::remove_item(self : IndexedReplay, item : String, prune_outbox~ : Bool = true) -> Result[Unit, String] {
   for name in self.seen.keys() {
     guard self.seen.get(name) is Some(row) else { continue }
     let collection = json::as_str(row.key[1]).unwrap_or("")
     if collection == "outbox" {
-      if indexed_outbox(row)? is Some(operation) && service::outbox_item(operation) == Some(item) {
+      if prune_outbox && indexed_outbox(row)? is Some(operation) && service::outbox_item(operation) == Some(item) {
         self.change(row.key, None)
       }
     } else if row.key.length() > 2 && json::as_str(row.key[2]) == Some(item) &&
@@ -64,9 +64,10 @@ fn IndexedReplay::remove_item(self : IndexedReplay, item : String) -> Result[Uni
 
 fn IndexedReplay::apply(
   self : IndexedReplay, keys : core::VaultKeys, operation : String, mutation : service::SyncMutation,
+  prune_outbox~ : Bool = true,
 ) -> Result[Unit, String] {
   let (item, field, timestamp) = match mutation {
-    .Delete(item) => return self.remove_item(item)
+    .Delete(item) => return self.remove_item(item, prune_outbox=prune_outbox)
     .Put(item, timestamp, _) => (item, None, timestamp)
     .Link(item, field, timestamp, _) => (item, Some(field), timestamp)
   }
@@ -116,8 +117,23 @@ fn indexed_replay(vault : String, keys : core::VaultKeys, request : json::JsonVa
     seen.set(json::stringify(.JArr(key)), IndexedRecord::{ key, bytes: payload })
   }
   let clock = match json::as_int(property(request, "clock")) { Some(value) => value; None => 0L }
+  let steps = service::sync_replay_steps_checked(after, page, [])?
+  let unsynced_puts : Array[String] = []
+  if page.snapshot.is_some() {
+    for name in seen.keys() {
+      if seen.get(name) is Some(row) && json::as_str(row.key[1]) == Some("outbox") {
+        if indexed_outbox(row)? is Some(operation) {
+          for mutation in operation.mutations {
+            if mutation is .Put(item, _, _) && !unsynced_puts.contains(item) {
+              unsynced_puts.push(item)
+            }
+          }
+        }
+      }
+    }
+  }
   let replay = IndexedReplay::{ vault, seen, edits: Map::new(), clock }
-  for step in service::sync_replay_steps(page, []) {
+  for step in steps {
     match step {
       .ResetSnapshot => {
         for name in replay.seen.keys() {
@@ -133,12 +149,21 @@ fn indexed_replay(vault : String, keys : core::VaultKeys, request : json::JsonVa
         for name in replay.seen.keys() {
           if replay.seen.get(name) is Some(row) && json::as_str(row.key[1]) == Some("outbox") {
             if indexed_outbox(row)? is Some(operation) {
-              for mutation in operation.mutations { replay.apply(keys, operation.id, mutation)? }
+              for mutation in operation.mutations { replay.apply(keys, operation.id, mutation, prune_outbox=false)? }
             }
           }
         }
       }
     }
+  }
+  if page.snapshot.is_some() && !unsynced_puts.is_empty() {
+    let surviving : Array[String] = []
+    for name in replay.seen.keys() {
+      if replay.seen.get(name) is Some(row) && json::as_str(row.key[1]) == Some("items") && row.bytes.is_some() {
+        surviving.push(service::sync_string(row.key[2])?)
+      }
+    }
+    service::verify_unsynced_after_snapshot(page, unsynced_puts, surviving)?
   }
   replay.collect_blobs(keys, page.snapshot.is_some())?
   replay.change(indexed_key(vault, "sync", "cursor", None), Some(page.through.to_string().to_bytes()))
@@ -238,4 +263,85 @@ test "snapshot replay retains cached matching ciphertext and pending uploads" {
   for edit in list(result, "edits") {
     debug_assert(!(property(edit, "value") is .JNull), "keep both cached blobs and their digests")
   }
+}
+
+test "snapshot replay rejects cursor rollback and silent unsynced item wipe" {
+  guard core::import_vault_keys(Bytes::new(core::VAULT_KEY_BUNDLE_BYTES)) is Ok(keys) else { panic("keys") }
+  let vault = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let item = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  guard json::parse("{\"after\":5,\"page\":{\"head\":5,\"through\":4,\"changes\":[],\"snapshot\":{\"through\":4,\"records\":[],\"tombstones\":{}}},\"records\":[]}") is Ok(rollback) else { panic("rollback json") }
+  debug_assert(indexed_replay(vault, keys, rollback) is Err(_), "reject snapshot rollback")
+  guard json::parse("{\"after\":5,\"page\":{\"head\":6,\"through\":6,\"changes\":[],\"snapshot\":{\"through\":4,\"records\":[],\"tombstones\":{}}},\"records\":[]}") is Ok(stale_snap) else { panic("stale snap json") }
+  debug_assert(indexed_replay(vault, keys, stale_snap) is Err(_), "reject stale snapshot behind local cursor")
+  let entry = core::SecretEntry::{ id: item, name: "fixture", wire_tail: None, auth_method: None,
+    url: "", tags: [], favorite: false, trashed: false, created_at: 1L, updated_at: 1L, fields: [] }
+  guard core::local_wire_encode(core::entry_value(entry)) is Ok(plain) else { panic("entry") }
+  guard seal_bytes(vault, keys, .Metadata, item, "", Bytes::new(core::RECORD_NONCE_BYTES), plain) is Ok(encoded) &&
+    binary(encoded) is Ok(raw) else { panic("metadata") }
+  let op = service::SyncOperation::{ after: 0L, id: item, mutations: [.Put(item, 1L, raw.to_imm())] }
+  let rows : Array[json::JsonValue] = [
+    indexed_write([.JStr(vault), .JStr("outbox"), .JInt(1L)], Some(json::stringify(service::sync_operation_json(op)).to_bytes())),
+    indexed_write(indexed_key(vault, "deleted", item, None), Some("1".to_bytes())),
+  ]
+  guard json::parse("{\"head\":6,\"through\":6,\"changes\":[],\"snapshot\":{\"through\":6,\"records\":[],\"tombstones\":{}}}") is Ok(page) else { panic("page") }
+  // Put a remote tombstone? No: replay resets deleted, so replay a valid Put with a trailing Delete vs missing tombstone.
+  // Inject a tombstone-less snapshot where the unsynced Put loses to a newer remote Put is surviving; to drop an unsynced Put
+  // without an explicit delete, pass a trailing remote Remove? Wait: verify_unsynced_after_snapshot checks missing surviving item.
+  let wipe_req = json::JsonValue::JObj([json::field("after", .JInt(5L)), json::field("page", page), json::field("records", .JArr(rows))])
+  let wiped = indexed_replay(vault, keys, wipe_req)
+  debug_assert(wiped is Ok(_), "valid unsynced put survives empty snapshot")
+  guard service::verify_unsynced_after_snapshot(
+    service::SyncPull::{ head: 6L, through: 6L, snapshot: Some(service::SyncSnapshot::{ through: 6L, tombstones: [], changes: [] }), changes: [] },
+    [item], [],
+  ) is Err(guard_err) else { panic("expected unsynced wipe guard error") }
+  debug_assert(guard_err == "Remote snapshot removed an unsynced local item without an explicit delete event", "exact guard error: " + guard_err)
+}
+
+test "offline delete in outbox survives compacted snapshot replay" {
+  guard core::import_vault_keys(Bytes::new(core::VAULT_KEY_BUNDLE_BYTES)) is Ok(keys) else { panic("keys") }
+  let vault = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let item = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  let entry = core::SecretEntry::{ id: item, name: "fixture", wire_tail: None, auth_method: None,
+    url: "", tags: [], favorite: false, trashed: true, created_at: 1L, updated_at: 1L, fields: [] }
+  guard core::local_wire_encode(core::entry_value(entry)) is Ok(plain) else { panic("entry") }
+  guard seal_bytes(vault, keys, .Metadata, item, "", Bytes::new(core::RECORD_NONCE_BYTES), plain) is Ok(encoded) &&
+    binary(encoded) is Ok(raw) else { panic("metadata") }
+  let delete_op = service::SyncOperation::{ after: 0L, id: "dddddddddddddddddddddddddddddddd", mutations: [.Delete(item)] }
+  let rows : Array[json::JsonValue] = [
+    indexed_write(indexed_key(vault, "items", item, None), Some(raw)),
+    indexed_write([.JStr(vault), .JStr("outbox"), .JInt(2L)], Some(json::stringify(service::sync_operation_json(delete_op)).to_bytes())),
+  ]
+  let page = json::JsonValue::JObj([
+    json::field("head", .JInt(2L)),
+    json::field("through", .JInt(2L)),
+    json::field("changes", .JArr([])),
+    json::field("snapshot", .JObj([
+      json::field("through", .JInt(2L)),
+      json::field("tombstones", .JObj([])),
+      json::field("records", .JArr([
+        .JObj([
+          json::field("sequence", .JInt(1L)),
+          json::field("operation", .JStr("11111111111111111111111111111111")),
+          json::field("mutation", .JObj([
+            json::field("record", .JObj([json::field("item", .JStr(item)), json::field("field", .JNull)])),
+            json::field("timestamp", .JInt(1L)),
+            json::field("ciphertext", .JStr(encoded)),
+          ])),
+        ]),
+      ])),
+    ])),
+  ])
+  let req = json::JsonValue::JObj([json::field("after", .JInt(0L)), json::field("page", page), json::field("records", .JArr(rows))])
+  guard indexed_replay(vault, keys, req) is Ok(bytes) && indexed_json(bytes) is Ok(result) else { panic("replay") }
+  let mut deleted_outbox = false
+  let mut marked_deleted = false
+  for edit in list(result, "edits") {
+    let key = list(edit, "key")
+    if json::as_str(key[1]) == Some("outbox") && property(edit, "value") is .JNull { deleted_outbox = true }
+    if json::as_str(key[1]) == Some("deleted") && json::as_str(key[2]) == Some(item) && property(edit, "value") is .JStr(_) {
+      marked_deleted = true
+    }
+  }
+  debug_assert(marked_deleted, "item remains tombstoned locally after snapshot replay")
+  debug_assert(!deleted_outbox, "pending local Delete must stay in outbox until acknowledged or remotely deleted")
 }

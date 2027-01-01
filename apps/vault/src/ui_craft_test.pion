@@ -126,6 +126,8 @@ test "main pages pass the UI craft audit in both layouts and themes and rest wit
       audit_page(world, "items", compact, dark, none)
       audit_page(world, "item-detail", compact, dark, fn(t) { t.click(.Button, label="Example workspace") })
       audit_page(world, "settings", compact, dark, none)
+      audit_page(world, "setup-agent", compact, dark, fn(t) { if compact { t.click(.Button, label="Collections"); t.click(.Button, label="Setup Agent") } })
+      audit_page(world, "setup-agent-code", compact, dark, fn(t) { if compact { t.click(.Button, label="Collections"); t.click(.Button, label="Setup Agent") } })
       audit_page(world, "vault-manager", compact, dark, none)
       audit_page(world, "authorization-choice", compact, dark, none)
       audit_page(world, "locked-vault", compact, dark, none)
@@ -266,7 +268,10 @@ test "a field value arriving after its item moved to the Trash is not shown" {
 test "approval options show which items are chosen and Allow sends exactly those" {
   let decided : Array[Decision] = []
   let prompt = Prompt::{
-    request_id: "example-request", agent: "Droppass CLI", agent_fingerprint: "example-agent", device_name: "Example Mac",
+    request_id: "example-request", agent: "Droppass CLI",
+    agent_fingerprint: "9f4b2c71a8e3d5046b1c9e2a7f0d3b8562d91f0a3c8b4e7d2a1f6c5b8e3d9041",
+    first_seen: true,
+    device_name: "Example Mac",
     remote: false, caller_pid: 12345, caller_executable: "/usr/local/bin/go", description: "Needs vault items.",
     reason: "Choose which items to share", field_names: "", requested: "example-item", selection: .Multiple,
     options: [
@@ -277,6 +282,8 @@ test "approval options show which items are chosen and Allow sends exactly those
   let t = ui::Tester::tree(fn(root : view::View) -> Unit { approval_dialog(root, prompt, fn(d) { decided.push(d) }) },
     w=440.0, h=760.0, theme=fn() { legacy_theme(false) })
   settle(t)
+  debug_assert(t.find("First-time agent").is_some(), "first-time badge shown")
+  debug_assert(t.find("9f4b2c71…8e3d9041").is_some(), "fingerprint summary always visible")
   debug_assert(t.get(.Checkbox, label="lin@example.com").check == Some(view::Check::On), "the requested item starts chosen")
   debug_assert(t.get(.Checkbox, label="alt@example.com").check == Some(view::Check::Off), "the other starts unchosen")
   t.click(.Checkbox, label="alt@example.com")
@@ -291,6 +298,15 @@ test "approval options show which items are chosen and Allow sends exactly those
     _ => panic("Allow was expected")
   }
   t.dispose()
+
+  let known_prompt = Prompt::{ ..prompt, first_seen: false }
+  let tk = ui::Tester::tree(fn(root : view::View) -> Unit { approval_dialog(root, known_prompt, fn(_) {}) },
+    w=440.0, h=760.0, theme=fn() { legacy_theme(false) })
+  settle(tk)
+  debug_assert(tk.find("Previously approved").is_some(), "previously approved badge shown")
+  debug_assert(tk.find("First-time agent").is_none(), "no first-time warning for known agent")
+  debug_assert(tk.find("9f4b2c71…8e3d9041").is_some(), "fingerprint summary visible for known agent")
+  tk.dispose()
 }
 
 test "an item trashed or deleted while Settings is open is reconciled before the list returns" {
@@ -369,4 +385,39 @@ test "the tag field reads back the tags it shows, quotes and edge spaces include
   let typed = parse_tag_text(" Ops , Prod,Ops,, \"Team, West\" , \"Team, West\", \"open")
   debug_assert(typed.length() == 4 && typed[0] == "Ops" && typed[1] == "Prod" && typed[2] == "Team, West" && typed[3] == "open",
     "typed tags are trimmed, deduplicated, and a quote left open keeps its text")
+}
+
+test "setup agent dialog shows registration code button only when cloud sync is enabled" {
+  let local_t = ui::Tester::tree(fn(root : view::View) -> Unit {
+    setup_agent_view(root, "8c44b96a8c44b96a8c44b96a8c44b96a", fn() {})
+  }, w=640.0, h=700.0, theme=fn() { legacy_theme(false) })
+  settle(local_t)
+  debug_assert(local_t.query(.Button, label="Generate registration code").is_none(), "hidden for local-only vault")
+  local_t.dispose()
+
+  let issued = signals::signal(0)
+  let code_state : signals::Signal[AgentCodeState] = signals::signal(.Idle)
+  let cloud_t = ui::Tester::tree(fn(root : view::View) -> Unit {
+    setup_agent_view(
+      root, "8c44b96a8c44b96a8c44b96a8c44b96a", fn() {},
+      sync_status=fn() { ("SYNCED", "") },
+      sync_server=fn() { "https://default.example.com" },
+      agent_code=code_state,
+      on_issue_code=fn() { issued.set(issued.untracked() + 1) },
+      runtime=VaultViewRuntime::{ ..desktop_view_runtime(), now_seconds: fn() { 1000L } },
+    )
+  }, w=640.0, h=700.0, theme=fn() { legacy_theme(false) })
+  settle(cloud_t)
+  debug_assert(cloud_t.query(.Button, label="Generate registration code").is_some(), "button visible for cloud vault")
+  cloud_t.click(.Button, label="Generate registration code")
+  settle(cloud_t)
+  debug_assert(issued.untracked() == 1, "clicking emits issue callback")
+  debug_assert(cloud_t.query(.Button, label="Generating…").is_some(), "loading state shown while issuing")
+  code_state.set(.Ready("K7M9P2QX4R8W", 1300L, "https://bound.example.com"))
+  settle(cloud_t)
+  debug_assert(cloud_t.find("K7M9P2QX4R8W").is_some(), "12-char registration code displayed")
+  debug_assert(cloud_t.find("Expires in 5 min. Single use.").is_some(), "expiry displayed")
+  debug_assert(cloud_t.find("droppass connect 8c44b96a8c44b96a8c44b96a8c44b96a --backend https://bound.example.com --code K7M9P2QX4R8W --agent-name \"My Agent\" --agent-description \"Coding assistant\"").is_some(), "connect command displayed")
+  cloud_t.assert_ui_craft(label="setup-agent-cloud-code")
+  cloud_t.dispose()
 }

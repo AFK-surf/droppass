@@ -55,7 +55,7 @@ fn select_local_target(world : World, dir : String, socket : String) -> Result[U
   }
 }
 
-fn connect_remote_target(world : World, dir : String, vault : String, backend : String) -> Result[Unit, CliError] {
+fn connect_remote_target(world : World, dir : String, vault : String, backend : String, seed : Bytes, code : String) -> Result[Unit, CliError] {
   if vault.length() != 32 { return Err(cli_error("Invalid vault identifier")) }
   let hex = "0123456789abcdef"
   for i in 0 ..< vault.length() {
@@ -68,7 +68,33 @@ fn connect_remote_target(world : World, dir : String, vault : String, backend : 
   }
   let origin = fetch::url_to_string(url)
   let origin = if origin.ends_with("/") { origin.slice(0, origin.length() - 1) } else { origin }
-  let _ = remote_vault_share(world, RemoteTarget::{ vault, backend: origin })?
+  let target = RemoteTarget::{ vault, backend: origin }
+  let _ = remote_vault_share(world, target)?
+  if code != "" {
+    let (public_key, private_key) = match core::generate_agent_identity(seed) {
+      Ok(pair) => pair
+      Err(_) => return Err(cli_error("Invalid CLI agent key"))
+    }
+    core::zero_bytes(private_key)
+    let body = json::stringify(.JObj([
+      json::field("code", .JStr(code)),
+      json::field("agent_pk", .JStr(base64::encode(public_key))),
+    ]))
+    let (status, _) = relay_http(world, "POST", origin + "/v1/vaults/" + vault + "/agents/register", body)?
+    if status != 200 && status != 201 {
+      let msg = if status == 403 {
+        "Registration code is invalid or expired. Generate a new code in Setup Agent in the unlocked Droppass app."
+      } else {
+        "Agent registration failed with HTTP " + status.to_string()
+      }
+      return Err(cli_error(msg, code=1))
+    }
+  } else {
+    let _ = os::stderr_write_str(
+      world,
+      "Note: No --code provided. Already-registered agents can continue connecting; new agents need a registration code from Setup Agent in the unlocked Droppass app.\n",
+    )
+  }
   let bytes = match core::local_wire_encode(.Array([.Text(vault), .Text(origin)])) {
     Ok(value) => value
     Err(_) => return Err(cli_error("Could not encode remote connection configuration")),
@@ -122,18 +148,13 @@ fn remote_vault_share(world : World, target : RemoteTarget) -> Result[Bytes, Cli
     Ok(bytes) => bytes
     Err(_) => return Err(cli_error("Invalid remote vault bootstrap")),
   }
-  match core::local_wire_decode(bootstrap) {
-    Ok(.Array(parts)) if parts.length() == 6 => match (parts[0], parts[1], parts[5]) {
-      (.Unsigned(version), .Text(id), .Bytes(descriptor)) if version == 3UL => {
-        if id != target.vault { return Err(cli_error("Remote vault ID does not match")) }
-        match core::verify_vault_request_descriptor(target.vault, descriptor) {
-          Ok(share) => Ok(share)
-          Err(_) => Err(cli_error("Remote vault encryption key did not authenticate")),
-        }
-      }
-      _ => Err(cli_error("Invalid remote vault bootstrap")),
-    }
-    _ => Err(cli_error("Invalid remote vault bootstrap")),
+  let public = match core::decode_public_bootstrap(bootstrap, target.vault) {
+    Ok(public) => public
+    Err(_) => return Err(cli_error("Invalid remote vault bootstrap")),
+  }
+  match core::verify_vault_request_descriptor(target.vault, public.descriptor) {
+    Ok(share) => Ok(share)
+    Err(_) => Err(cli_error("Remote vault encryption key did not authenticate")),
   }
 }
 
@@ -218,9 +239,16 @@ fn exchange_remote_once(
   let receipt = base64::encode(remote_random(world, 32)?)
   let endpoint = target.backend + "/v1/vaults/" + target.vault + "/approvals/" + id
   let leasable = request.operation is .Metadata(_, _) || request.operation is .Blob(_, _)
+  let packet_b64 = base64::encode(encrypted)
+  let agent_sig = match core::sign_remote_relay_submit(target.vault, id, expiry, receipt, packet_b64, private_key) {
+    Ok(value) => value
+    Err(_) => return Err(cli_error("Could not sign remote relay submission")),
+  }
   let body = json::stringify(.JObj([
     json::field("expires", .JInt(expiry)), json::field("receipt", .JStr(receipt)),
-    json::field("packet", .JStr(base64::encode(encrypted))), json::field("lease", .JBool(leasable)),
+    json::field("packet", .JStr(packet_b64)), json::field("lease", .JBool(leasable)),
+    json::field("agent_pk", .JStr(base64::encode(public_key))),
+    json::field("agent_sig", .JStr(base64::encode(agent_sig))),
   ]))
   submit_remote_request(expiry, fn() { remote_unix_time() },
     fn(ms) { sleep_ms(world, ms) },
@@ -264,6 +292,18 @@ fn exchange_remote_once(
   }
 }
 
+fn relay_error_code(raw : String) -> String {
+  match json::parse(raw) {
+    Ok(.JObj(fields)) => {
+      for field in fields {
+        if field.key == "error" && field.value is .JStr(value) { return value }
+      }
+      ""
+    }
+    _ => ""
+  }
+}
+
 fn submit_remote_request(
   expiry : Int64, now : () -> Int64, pause : (Int) -> Unit, send : (Int) -> Result[(Int, String), CliError],
 ) -> Result[Unit, CliError] {
@@ -271,8 +311,21 @@ fn submit_remote_request(
     let start = now()
     if start < 0L { return Err(cli_error("Could not read the system clock")) }
     if start >= expiry { break }
-    let (status, _) = send(((expiry - start) * 1000L).to_int())?
+    let (status, body) = send(((expiry - start) * 1000L).to_int())?
     if status == 201 { return Ok(()) }
+    if status == 403 {
+      match relay_error_code(body) {
+        "agent_not_registered" => return Err(cli_error(
+          "This agent is not registered for this vault. Generate a registration code in Setup Agent in the unlocked Droppass app, then run: droppass connect <VAULT-ID> --backend <URL> --code <CODE>",
+          code=4,
+        ))
+        "invalid_agent_signature" => return Err(cli_error(
+          "The remote relay rejected this agent's signature. Verify your agent identity and server configuration.",
+          code=4,
+        ))
+        _ => (),
+      }
+    }
     if status != 429 { return Err(cli_error("Remote approval request was rejected")) }
     if attempt == REMOTE_QUEUE_RETRIES { break }
     let current = now()
@@ -301,6 +354,14 @@ test "remote queue retries only 429 within the signed deadline" {
     guard submit_remote_request(121L, now, wait, fn(_) { Ok((status, "")) }) is Err(rejected) else { panic("rejection") }
     debug_assert(rejected.exit_code == 4 && delays.length() == 4, "permanent error")
   }
+  guard submit_remote_request(121L, now, wait, fn(_) { Ok((403, "{\"error\":\"agent_not_registered\"}")) }) is Err(unreg) else {
+    panic("unregistered")
+  }
+  debug_assert(unreg.exit_code == 4 && unreg.message.contains("--code"), "actionable unregistered hint")
+  guard submit_remote_request(121L, now, wait, fn(_) { Ok((403, "{\"error\":\"invalid_agent_signature\"}")) }) is Err(badsig) else {
+    panic("bad signature")
+  }
+  debug_assert(badsig.exit_code == 4 && badsig.message.contains("signature"), "actionable bad-signature hint")
 }
 
 fn collect_remote_reply(world : World, endpoint : String, body : String, expiry : Int64) -> Result[(Int, String), CliError] {

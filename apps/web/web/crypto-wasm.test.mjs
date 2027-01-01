@@ -105,6 +105,53 @@ test("Web Crypto plugin opens encrypted records, plans replay and resets shared 
   });
   assert.equal(text.decode(read()), value);
 
+  await t.test("public 5-element bootstrap derives sync bearer without unlocking check block", () => {
+    // Convert canonical 6-element CBOR array (0x86) to 5-element (0x85) by removing element 4 (check envelope).
+    const full = Buffer.from(bootstrap);
+    assert.equal(full[0], 0x86);
+    // Walk CBOR items from offset 1: [3, id, salt, kdf, check, descriptor]
+    const skip = buf => {
+      let pos = 1;
+      const item = () => {
+        const start = pos;
+        const head = buf[pos++];
+        const major = head >> 5;
+        const ai = head & 0x1f;
+        let val = ai;
+        if (ai === 24) val = buf[pos++];
+        else if (ai === 25) { val = buf.readUInt16BE(pos); pos += 2; }
+        else if (ai === 26) { val = buf.readUInt32BE(pos); pos += 4; }
+        if (major === 2 || major === 3) pos += val;
+        else if (major === 4) { for (let i = 0; i < val; i++) item(); }
+        else if (major === 5) { for (let i = 0; i < val * 2; i++) item(); }
+        return [start, pos];
+      };
+      const ranges = [];
+      for (let i = 0; i < 6; i++) ranges.push(item());
+      return ranges;
+    };
+    const ranges = skip(full);
+    const pub = Buffer.concat([Buffer.from([0x85]), full.subarray(ranges[0][0], ranges[3][1]), full.subarray(ranges[5][0], ranges[5][1])]);
+    const pubLen = Buffer.alloc(4);
+    pubLen.writeUInt32LE(pub.length);
+    const derived = invokeWasm(wasm, "derive_public_bootstrap_bearer", Buffer.concat([pubLen, Buffer.from(vault), pub, password]));
+    assert.deepEqual(derived, created.subarray(0, 64));
+    assert.throws(() => invokeWasm(wasm, "unlock_vault", Buffer.concat([pubLen, Buffer.from(vault), pub, password])), /Invalid vault bootstrap/);
+    assert.throws(() => invokeWasm(wasm, "connect_vault", Buffer.concat([pubLen, Buffer.from(vault), pub, password])), /Invalid vault bootstrap/);
+    // Full bootstrap opens directly via open_staged_bootstrap without re-deriving Argon2.
+    const opened = invokeWasm(wasm, "open_staged_bootstrap", Buffer.concat([length, Buffer.from(vault), full]));
+    assert.deepEqual(opened, created.subarray(0, 64));
+    // Re-stage from a 6-element bootstrap (rolling-upgrade compatibility) and verify tampered full bootstrap is rejected.
+    const derived6 = invokeWasm(wasm, "derive_public_bootstrap_bearer", Buffer.concat([length, Buffer.from(vault), full, password]));
+    assert.deepEqual(derived6, created.subarray(0, 64));
+    const tampered = Buffer.from(full);
+    tampered[ranges[2][0] + 1] ^= 0x01; // flip one salt payload byte (keep CBOR header valid)
+    assert.throws(() => invokeWasm(wasm, "open_staged_bootstrap", Buffer.concat([length, Buffer.from(vault), tampered])), /mismatched vault parameters/);
+    // Restore active unlocked session after staging tests.
+    invokeWasm(wasm, "unlock_vault", Buffer.concat([length, Buffer.from(vault), full, password]));
+    json("vault_browser_session", { kind: "commit", cloud: false });
+  });
+
   await t.test("incremental replay installs the item and snapshot reset removes it", () => {
     const mutation = { record: { item: id, field: null }, timestamp: 1, ciphertext };
     const changes = [{ predecessor: 0, operation: identifier(), mutations: [mutation] }];

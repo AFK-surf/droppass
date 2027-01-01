@@ -208,9 +208,13 @@ test "remote CLI approval returns a vault-authenticated secret and reuses the lo
     let _ = worker.send(.CreateSynced("isolated remote fixture"))
     wait_for_sync_event(notify, worker, "Remote fixture subscribed", fn(event) { event is .SyncStatus("SYNCED", _) })
     let vault = match load_catalog(world, desktop) { Ok(catalog) => catalog.active; Err(error) => panic(error) }
+    guard reopen_fixture_vault(world, desktop, "isolated remote fixture") is Ok((_, opened)) && sync_client(server, opened) is Ok(client) else {
+      panic("Could not open fixture vault sync client")
+    }
+    let (reg_code, _) = match sync_issue_agent_code(world, client) { Ok(pair) => pair; Err(error) => panic(error) }
     let _ = worker.send(.Save(sync_fixture_item("Remote fixture item", "remote-fixture-only")))
     let item = wait_for_published_item(notify, worker, "Remote fixture item")
-    let connect = cli_start(world, binary, cli, ["connect", vault, "--backend", server,
+    let connect = cli_start(world, binary, cli, ["connect", vault, "--backend", server, "--code", reg_code,
       "--agent-name", "Remote Fixture CLI", "--agent-description", "Exercises remote approval"])
     let (connected, _, connect_error) = cli_result(world, connect, "remote connect")
     debug_assert(connected == 0, connect_error)
@@ -247,7 +251,7 @@ fn register_with_custom_kdf(world : World, server : String) -> Result[Unit, Stri
   let salt = random_bytes(world, core::VAULT_SALT_BYTES)?
   let nonce = random_bytes(world, core::RECORD_NONCE_BYTES)?
   let id = core::vault_id_for_seed(seed)?
-  let kdf = core::VaultKdf::{ ..core::new_vault_kdf(), memory_kib: 8192, passes: 2, lanes: 1 }
+  let kdf = core::VaultKdf::{ ..core::new_vault_kdf(), passes: 4, lanes: 2 }
   let keys = match core::derive_vault_keys(password.to_bytes(), salt, kdf) {
     Ok(keys) => keys
     Err(_) => return Err("Could not derive fixture keys")
@@ -266,7 +270,20 @@ fn register_with_custom_kdf(world : World, server : String) -> Result[Unit, Stri
   ]))?
   let client = sync_client(server, UnlockedVault::{ id, keys })?
   sync_register(world, client, bootstrap)?
-  let fetched = sync_fetch_bootstrap(world, server, id)?
+  let pub_fetched = sync_fetch_bootstrap(world, server, id)?
+  let (public, derived_keys) = core::derive_public_bootstrap_keys(pub_fetched, password, id)?
+  if core::unlock_bootstrap(pub_fetched, password, Some(id)) is Ok(_) {
+    return Err("Unauthenticated bootstrap must not carry check block")
+  }
+  if sync_fetch_bootstrap(world, server, id, bearer=base64::encode(Bytes::new(32))) is Ok(_) {
+    return Err("Wrong bearer must be rejected on bootstrap")
+  }
+  let bearer = match core::vault_sync_bearer(derived_keys, id) {
+    Ok(bytes) => base64::encode(bytes)
+    Err(_) => return Err("Could not derive sync bearer")
+  }
+  let fetched = sync_fetch_bootstrap(world, server, id, bearer=bearer)?
+  let _ = core::open_bootstrap_with_keys(fetched, public, derived_keys)?
   let (_, unlocked) = core::unlock_bootstrap(fetched, password, Some(id))?
   let connected = sync_client(server, UnlockedVault::{ id, keys: unlocked })?
   if connected.bearer != client.bearer { return Err("Unlock derived a different sync bearer") }
@@ -337,6 +354,17 @@ fn lease_claim_status(world : World, server : String, lease : core::CliLease, se
   let (status, share) = claim_lease(world, server, lease, seed)
   if share is Some(bytes) { core::zero_bytes(bytes) }
   status
+}
+
+// The server half is published after the reply, so the CLI can finish first.
+fn wait_for_lease_halves(world : World, server : String, leases : Array[core::CliLease], seed : Bytes) -> Unit {
+  for lease in leases {
+    for _ in 0 ..< 100 {
+      if lease_claim_status(world, server, lease, seed) == 200 { break }
+      pause_ms(100L)
+    }
+    debug_assert(lease_claim_status(world, server, lease, seed) == 200, "the server half was published")
+  }
 }
 
 fn lease_file(cli : String, lease : core::CliLease) -> String { cli + "/leases/" + lease.lease_id + ".cbor" }
@@ -443,8 +471,9 @@ test "remote leases answer a cold CLI while the vault is locked and end with the
     }
     let _ = worker.send(.Save(sync_fixture_item(name, "lease-fixture-secret")))
     let item = wait_for_published_item(notify, worker, name)
+    let (reg_code, _) = match sync_issue_agent_code(world, client) { Ok(pair) => pair; Err(error) => panic(error) }
     let (connected, _, connect_error) = cli_result(world, cli_start(world, binary, cli, ["connect", catalog.active, "--backend", server,
-      "--agent-name", "Lease Fixture CLI", "--agent-description", "Exercises two-of-two leases"]), "remote connect")
+      "--code", reg_code, "--agent-name", "Lease Fixture CLI", "--agent-description", "Exercises two-of-two leases"]), "remote connect")
     debug_assert(connected == 0, connect_error)
     let get = ["get", name, "--fields", "password", "--json"]
 
@@ -467,6 +496,7 @@ test "remote leases answer a cold CLI while the vault is locked and end with the
     }
 
     // With the vault locked nothing can approve. A new CLI process still reads from its leases.
+    wait_for_lease_halves(world, server, [field, metadata], seed)
     let _ = worker.send(.Lock)
     wait_for_sync_event(notify, worker, "Lock the approving vault", fn(event) { event is .VaultReady(true, false) })
     let (cold, offline, cold_error) = cli_result(world, cli_start(world, binary, cli, get), "cold CLI read from leases")
@@ -529,6 +559,7 @@ test "remote leases answer a cold CLI while the vault is locked and end with the
     debug_assert(again_code == 0 && again_out.contains("lease-fixture-rotated"), again_error)
     let remote = cli_leases(world, cli)
     debug_assert(remote.length() == 2, "leases before the remote edit")
+    wait_for_lease_halves(world, server, remote, seed)
     let _ = worker.send(.Lock)
     wait_for_sync_event(notify, worker, "Lock before the remote edit", fn(event) { event is .VaultReady(true, false) })
     let edited = with_test_app(world, peer, fn(other : ui::Worker[AppCommand, AppEvent], wake : Channel[Unit]) -> Unit {

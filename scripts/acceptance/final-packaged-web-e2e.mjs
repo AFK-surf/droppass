@@ -275,7 +275,9 @@ try {
   await rpc(second, "lock")
   console.log("Independent browser context restored metadata from the compacted snapshot and verified the encrypted blob digest")
   const env = { ...process.env, DROPPASS_DATA_DIR: cliRoot }
-  await promisify(execFile)(cli, ["connect", created.id, "--backend", origin, "--agent-name", "Browser Fixture CLI", "--agent-description", "Verifies browser remote approval"], { env })
+  const { agent_code: issuedCode } = await rpc(first, "agent-code")
+  assert.ok(issuedCode?.code, "expected registration code from web worker")
+  await promisify(execFile)(cli, ["connect", created.id, "--backend", origin, "--code", issuedCode.code, "--agent-name", "Browser Fixture CLI", "--agent-description", "Verifies browser remote approval"], { env })
   native = spawn(cli, ["get", "--id", item.id, "--fields", "password", "--json"], { env })
   let stdout = "", stderr = ""
   native.stdout.on("data", bytes => { stdout += bytes })

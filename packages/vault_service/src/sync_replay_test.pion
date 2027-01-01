@@ -15,3 +15,33 @@ test "a sync snapshot replays pending local changes before its trailing log" {
   debug_assert(steps[3] is .ReplayLocalOutbox, "restore unacknowledged local operations")
   debug_assert(steps[4] is .ApplyRemote("tail", _), "apply the newer server log last")
 }
+
+test "sync replay rejects cursor rollback and snapshots below the local cursor" {
+  let rollback_snapshot = SyncSnapshot::{ through: 3L, tombstones: [], changes: [] }
+  let rolled_back = SyncPull::{ head: 5L, through: 5L, snapshot: Some(rollback_snapshot), changes: [] }
+  debug_assert(sync_replay_steps_checked(4L, rolled_back, []) is Err(_), "snapshot.through < local_cursor rejected")
+
+  let backward_page = SyncPull::{ head: 3L, through: 3L, snapshot: None, changes: [] }
+  debug_assert(sync_replay_steps_checked(4L, backward_page, []) is Err(_), "page.through < local_cursor rejected")
+
+  let forward_snapshot = SyncSnapshot::{ through: 5L, tombstones: [], changes: [] }
+  let forward_page = SyncPull::{ head: 5L, through: 5L, snapshot: Some(forward_snapshot), changes: [] }
+  debug_assert(sync_replay_steps_checked(4L, forward_page, []) is Ok(_), "snapshot.through >= local_cursor accepted")
+  debug_assert(sync_replay_steps_checked(5L, forward_page, []) is Ok(_), "snapshot.through == local_cursor accepted")
+}
+
+test "snapshot guard rejects silent removal of unsynced local items without an explicit delete event" {
+  let empty_snapshot = SyncSnapshot::{ through: 5L, tombstones: [], changes: [] }
+  let silent_wipe = SyncPull::{ head: 5L, through: 5L, snapshot: Some(empty_snapshot), changes: [] }
+  debug_assert(verify_unsynced_after_snapshot(silent_wipe, ["local-item"], []) is Err(_), "silent wipe rejected")
+  debug_assert(verify_unsynced_after_snapshot(silent_wipe, ["local-item"], ["local-item"]) is Ok(_), "replayed local item accepted")
+
+  let tombstoned = SyncSnapshot::{ through: 5L, tombstones: [("local-item", 4L)], changes: [] }
+  let with_tombstone = SyncPull::{ head: 5L, through: 5L, snapshot: Some(tombstoned), changes: [] }
+  debug_assert(verify_unsynced_after_snapshot(with_tombstone, ["local-item"], []) is Ok(_), "explicit tombstone delete allowed")
+
+  let with_delete = SyncPull::{ head: 6L, through: 6L, snapshot: Some(empty_snapshot), changes: [
+    SyncChange::{ sequence: 6L, operation: "del", mutation: .Delete("local-item") },
+  ] }
+  debug_assert(verify_unsynced_after_snapshot(with_delete, ["local-item"], []) is Ok(_), "explicit tail delete allowed")
+}

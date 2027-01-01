@@ -95,7 +95,7 @@ fn sync_mark_deleted(db : Database, item : String) -> Result[Unit, String] {
   replace_record(db, "sync_tombstones", item, "1".to_bytes())
 }
 
-fn sync_remove_item(db : Database, vault : UnlockedVault, item : String) -> Result[Unit, String] {
+fn sync_remove_item(db : Database, vault : UnlockedVault, item : String, prune_outbox~ : Bool = true) -> Result[Unit, String] {
   if read_record(db, "entries", item)? is Some(raw) {
     let value = decode(open_envelope(vault, .Metadata, item, "", raw)?)?
     match core::entry_from_value(value) {
@@ -115,7 +115,7 @@ fn sync_remove_item(db : Database, vault : UnlockedVault, item : String) -> Resu
   for event in all_records(db, "activity:" + item)? { remove_record(db, "activity:" + item, event.0)? }
   remove_record(db, "entries", item)?
   remove_record(db, "sync_versions", item)?
-  sync_prune_outbox(db, item)?
+  if prune_outbox { sync_prune_outbox(db, item)? }
   sync_mark_deleted(db, item)
 }
 
@@ -270,9 +270,10 @@ fn sync_accept_version(db : Database, key : String, timestamp : Int64, operation
 
 fn sync_apply_mutation(
   db : Database, vault : UnlockedVault, operation : String, mutation : vault_service::SyncMutation, staged : Array[StagedBlob],
+  prune_outbox~ : Bool = true,
 ) -> Result[Unit, String] {
   match mutation {
-    .Delete(item) => sync_remove_item(db, vault, item)
+    .Delete(item) => sync_remove_item(db, vault, item, prune_outbox=prune_outbox)
     .Put(item, timestamp, ciphertext) => {
       if !sync_wins(db, item, item, timestamp, operation)? { return Ok(()) }
       let raw = ciphertext.to_bytes()
@@ -312,10 +313,23 @@ fn sync_apply_page(
 ) -> Result[Bool, String] {
   with_db(world, dir, fn(db : Database) -> Result[Bool, String] {
     transaction(db, fn() -> Result[Bool, String] {
-      if sync_number(db, "cursor")? != after { return Err("The local vault sync cursor changed") }
+      let local_cursor = sync_number(db, "cursor")?
+      if local_cursor != after { return Err("The local vault sync cursor changed") }
+      let steps = vault_service::sync_replay_steps_checked(local_cursor, page, blobs.deleted)?
+      let unsynced_puts : Array[String] = []
+      if page.snapshot.is_some() {
+        for row in all_records(db, "sync_outbox")? {
+          let pending = sync_decode_outbox(row.1)?
+          for mutation in pending.mutations {
+            if mutation is .Put(item, _, _) && !unsynced_puts.contains(item) {
+              unsynced_puts.push(item)
+            }
+          }
+        }
+      }
       let before = all_records(db, "entries")?
       let mut collect = page.snapshot.is_some()
-      for step in vault_service::sync_replay_steps(page, blobs.deleted) {
+      for step in steps {
         match step {
           .ResetSnapshot => {
             for collection in ["entries", "sync_versions", "sync_tombstones"] {
@@ -330,10 +344,15 @@ fn sync_apply_page(
           .ReplayLocalOutbox => {
             for row in all_records(db, "sync_outbox")? {
               let pending = sync_decode_outbox(row.1)?
-              for mutation in pending.mutations { sync_apply_mutation(db, vault, pending.id, mutation, [])? }
+              for mutation in pending.mutations { sync_apply_mutation(db, vault, pending.id, mutation, [], prune_outbox=false)? }
             }
           }
         }
+      }
+      if page.snapshot.is_some() && !unsynced_puts.is_empty() {
+        let surviving : Array[String] = []
+        for row in all_records(db, "entries")? { surviving.push(row.0) }
+        vault_service::verify_unsynced_after_snapshot(page, unsynced_puts, surviving, tombstoned=blobs.deleted)?
       }
       if collect { gc_unreferenced_local_blobs(db, vault)? }
       let changed : Array[String] = []
@@ -400,10 +419,13 @@ fn stage_cloud_vault(
 ) -> Result[(LocalVault, UnlockedVault), String] {
   let plan = vault_service::plan_vault_setup(.Connect(id))?
   guard plan.source is .Download(remote_id) else { return Err("Invalid bootstrap source for a cloud vault") }
-  let bootstrap = sync_fetch_bootstrap(world, server, remote_id)?
-  let (opened, keys) = vault_service::open_known_bootstrap(bootstrap, password, id, plan.cloud)?
-  let vault = UnlockedVault::{ id: opened, keys }
+  let public_bootstrap = sync_fetch_bootstrap(world, server, remote_id)?
+  let (public, keys) = core::derive_public_bootstrap_keys(public_bootstrap, password, remote_id)?
+  let vault = UnlockedVault::{ id: public.id, keys }
   let client = sync_client(server, vault)?
+  let bootstrap = sync_fetch_bootstrap(world, server, remote_id, bearer=client.bearer)?
+  let opened = core::open_bootstrap_with_keys(bootstrap, public, keys)?
+  let vault = UnlockedVault::{ id: opened, keys }
   let descriptor = LocalVault::{ id, name: "My Vault", legacy_dir: false }
   let dir = ipc::ensure_private_dir(world, local_vault_dir(root, descriptor))?
   with_db(world, dir, fn(db : Database) -> Result[Unit, String] {

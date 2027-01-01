@@ -43,6 +43,46 @@ pub fn sync_replay_steps(page : SyncPull, missing_blobs : Array[String]) -> Arra
   steps
 }
 
+pub fn sync_replay_steps_checked(
+  local_cursor : Int64, page : SyncPull, missing_blobs : Array[String],
+) -> Result[Array[SyncReplay], String] {
+  if local_cursor < 0L || page.through < local_cursor {
+    return Err("Remote sync cursor moved backward")
+  }
+  if page.snapshot is Some(snapshot) {
+    if snapshot.through < local_cursor {
+      return Err("Remote snapshot rolls back the local vault cursor")
+    }
+    if snapshot.through > page.through {
+      return Err("Remote snapshot exceeds the page cursor")
+    }
+  }
+  Ok(sync_replay_steps(page, missing_blobs))
+}
+
+pub fn verify_unsynced_after_snapshot(
+  page : SyncPull, unsynced_puts : Array[String], surviving_items : Array[String],
+  tombstoned~ : Array[String] = [],
+) -> Result[Unit, String] {
+  guard page.snapshot is Some(snapshot) else { return Ok(()) }
+  if unsynced_puts.is_empty() { return Ok(()) }
+  let explicit_deletes : Array[String] = []
+  for item in tombstoned { explicit_deletes.push(item) }
+  for tombstone in snapshot.tombstones { explicit_deletes.push(tombstone.0) }
+  for change in snapshot.changes {
+    if change.mutation is .Delete(item) { explicit_deletes.push(item) }
+  }
+  for change in page.changes {
+    if change.mutation is .Delete(item) { explicit_deletes.push(item) }
+  }
+  for item in unsynced_puts {
+    if !explicit_deletes.contains(item) && !surviving_items.contains(item) {
+      return Err("Remote snapshot removed an unsynced local item without an explicit delete event")
+    }
+  }
+  Ok(())
+}
+
 pub fn outbox_item(operation : SyncOperation) -> Option[String] {
   if operation.mutations.is_empty() { return None }
   match operation.mutations[0] {
