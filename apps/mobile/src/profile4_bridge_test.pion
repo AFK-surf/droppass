@@ -1,0 +1,1897 @@
+///| Comprehensive unit and UI audit tests for `profile4_bridge`:
+///| - AFK ID session exchange, sub-mismatch rejection, and encrypted watermark CBOR persistence
+///| - 24-word recovery device enrollment + root key zeroization
+///| - Anti-rollback sync, rollback hard-block, and concurrent `CommitOutcome.records` merge
+///| - `PinnedKeyMismatch` hard-block (never overwrites pins) + emergency succession amber gate
+///| - Dual-device mutual approval CAS (24h TTL, >32 KiB blob overflow, `AlreadyDecided` instant dismiss)
+///| - Standalone long-term plugin grants (Q2) list/revoke + iOS 44pt / Android 48dp / 0-frame idle audits
+
+import "crypto"
+import "droppass_core" as core
+import "droppass_profile4" as p4
+import "droppass_profile4_client" as p4c
+import "json"
+import "mlkem768"
+import "mobile_audit"
+import "mobile_tokens"
+import "signals"
+import "ui"
+import "view"
+
+struct BridgeDetRng {
+  mut counter : Int
+}
+
+fn bridge_rng(seed : Int) -> p4c::RandomSource {
+  let state = BridgeDetRng::{ counter: seed * 1000 }
+  p4c::RandomSource::{
+    fill: fn(len : Int) -> Result[Bytes, p4c::ClientError] {
+      let out = Bytes::new(len)
+      let mut off = 0
+      while off < len {
+        state.counter = state.counter + 1
+        let block = crypto::sha256(("dp-mobile-p4-" + state.counter.to_string()).to_bytes())
+        let mut j = 0
+        while j < block.length() && off < len {
+          out[off] = block[j]
+          off = off + 1
+          j = j + 1
+        }
+      }
+      Ok(out)
+    },
+  }
+}
+
+fn bridge_pattern(len : Int, seed : Int) -> Bytes {
+  let out = Bytes::new(len)
+  for i in 0 ..< len {
+    out[i] = ((seed * 41 + i * 23 + 7) & 255) as Byte
+  }
+  out
+}
+
+fn bridge_hybrid(seed : Int) -> mlkem768::X25519MlKem768ClientKey {
+  match mlkem768::x25519_mlkem768_client_keygen(bridge_pattern(64, seed), bridge_pattern(32, seed + 1)) {
+    Ok(k) => k
+    Err(_) => panic("hybrid keygen failed")
+  }
+}
+
+fn bridge_mldsa(seed : Int) -> (Bytes, Bytes) {
+  match p4::p4_mldsa87_keygen(bridge_pattern(32, seed)) {
+    Ok(pair) => pair
+    Err(_) => panic("mldsa keygen failed")
+  }
+}
+
+fn bridge_path(url : String) -> String {
+  let rest = if url.starts_with("https://") {
+    url.slice(8, url.length())
+  } else if url.starts_with("http://") {
+    url.slice(7, url.length())
+  } else {
+    url
+  }
+  let b = rest.to_bytes()
+  for i in 0 ..< b.length() {
+    if b[i].to_int() == 47 {
+      return rest.slice(i, rest.length())
+    }
+  }
+  "/"
+}
+
+fn bridge_json_resp(status : Int, headers : Array[p4c::HttpHeader], value : json::JsonValue) -> p4c::HttpResponse {
+  p4c::HttpResponse::{ status, headers, body: json::stringify(value).to_bytes() }
+}
+
+fn bridge_head_json(h : p4c::VaultHeadDto) -> json::JsonValue {
+  let members : Array[json::JsonValue] = []
+  for m in h.members {
+    members.push(.JObj([
+      json::field("sub", .JStr(m.sub)),
+      json::field("role", .JStr(m.role)),
+      json::field("key_version", .JInt(m.key_version as Int64)),
+      json::field("user_enc_pk_hash", .JStr(m.user_enc_pk_hash)),
+      json::field("user_sign_pk_hash", .JStr(m.user_sign_pk_hash)),
+      json::field("recovery_sign_pk_hash", .JStr(m.recovery_sign_pk_hash)),
+      json::field("user_sign_pk", .JStr(p4c::b64url_encode(m.user_sign_pk))),
+    ]))
+  }
+  let pins_fields : Array[json::JsonField] = []
+  for p in h.pinned_keys {
+    pins_fields.push(json::field(p.sub, .JObj([
+      json::field("enc_pk_hash", .JStr(p.enc_pk_hash)),
+      json::field("sign_pk_hash", .JStr(p.sign_pk_hash)),
+      json::field("recovery_sign_pk_hash", .JStr(p.recovery_sign_pk_hash)),
+      json::field("key_version", .JInt(p.key_version as Int64)),
+    ])))
+  }
+  let rem : Array[json::JsonValue] = []
+  for s in h.removed_members { rem.push(.JStr(s)) }
+  let pend : Array[json::JsonValue] = []
+  for s in h.pending_removals { pend.push(.JStr(s)) }
+  let org_val : json::JsonValue = match h.org_id { Some(o) => .JStr(o); None => .JNull }
+  .JObj([
+    json::field("v", .JInt(4L)),
+    json::field("vault_id", .JStr(h.vault_id)),
+    json::field("vault_nonce", .JStr(h.vault_nonce)),
+    json::field("creator_sub", .JStr(h.creator_sub)),
+    json::field("seq", .JInt(h.seq as Int64)),
+    json::field("epoch", .JInt(h.epoch as Int64)),
+    json::field("min_retained_epoch", .JInt(h.min_retained_epoch as Int64)),
+    json::field("manifest_rev", .JInt(h.manifest_rev as Int64)),
+    json::field("manifest_hash", .JStr(h.manifest_hash)),
+    json::field("generation", .JStr(h.generation)),
+    json::field("org_id", org_val),
+    json::field("rekey_pending", .JBool(h.rekey_pending)),
+    json::field("members", .JArr(members)),
+    json::field("removed_members", .JArr(rem)),
+    json::field("pending_removals", .JArr(pend)),
+    json::field("pinned_keys", .JObj(pins_fields)),
+  ])
+}
+
+fn bridge_head_from_manifest(
+  vault_id : String,
+  seq : UInt64,
+  m : p4::VaultManifest,
+  generation : String,
+  pending_removals : Array[String],
+) -> p4c::VaultHeadDto {
+  let members : Array[p4c::MemberSummaryDto] = []
+  let pins : Array[p4c::MemberPinDto] = []
+  for mem in m.members {
+    members.push(p4c::MemberSummaryDto::{
+      sub: mem.sub,
+      role: p4::role_text(mem.role),
+      key_version: mem.key_version,
+      user_enc_pk_hash: mem.pinned_enc_hash,
+      user_sign_pk_hash: mem.pinned_sign_hash,
+      recovery_sign_pk_hash: mem.pinned_recovery_hash,
+      user_sign_pk: mem.user_sign_pk,
+    })
+    pins.push(p4c::MemberPinDto::{
+      sub: mem.sub,
+      enc_pk_hash: mem.pinned_enc_hash,
+      sign_pk_hash: mem.pinned_sign_hash,
+      recovery_sign_pk_hash: mem.pinned_recovery_hash,
+      key_version: mem.key_version,
+    })
+  }
+  let mhash = match p4::p4_manifest_hash(m) { Ok(h) => h; Err(_) => panic("mhash") }
+  p4c::VaultHeadDto::{
+    version: 4UL,
+    vault_id,
+    vault_nonce: m.vault_nonce,
+    creator_sub: m.creator_sub,
+    seq,
+    epoch: m.key_epoch,
+    min_retained_epoch: p4::p4_min_retained_epoch(m),
+    manifest_rev: m.manifest_rev,
+    manifest_hash: mhash,
+    generation,
+    org_id: m.org_id,
+    rekey_pending: pending_removals.length() > 0,
+    members,
+    removed_members: [],
+    pending_removals,
+    pinned_keys: pins,
+    member_key_versions: Map::new(),
+    member_event_seqs: Map::new(),
+    epoch_live_counts: Map::new(),
+  }
+}
+
+fn bridge_approval_json(r : p4c::ApprovalRecordDto) -> json::JsonValue {
+  let fields : Array[json::JsonField] = [
+    json::field("req_id", .JStr(r.req_id)),
+    json::field("vault_id", .JStr(r.vault_id)),
+    json::field("caller_id", .JStr(r.caller_id)),
+    json::field("source", .JStr(r.source)),
+    json::field("grant_kind", .JStr(r.grant_kind)),
+    json::field("request_envelope", .JStr(p4c::b64url_encode(r.request_envelope))),
+    json::field("created_at", .JInt(r.created_at as Int64)),
+    json::field("ttl_secs", .JInt(r.ttl_secs as Int64)),
+    json::field("req_eph_pk_hash", .JStr(r.req_eph_pk_hash)),
+    json::field("req_eph_pk", .JStr(p4c::b64url_encode(r.req_eph_pk))),
+    json::field("eph_is_memory_only", .JBool(r.eph_is_memory_only)),
+    json::field("caller_signature", .JStr(p4c::b64url_encode(r.caller_signature))),
+    json::field("caller_sign_pk", .JStr(p4c::b64url_encode(r.caller_sign_pk))),
+    json::field("registered_by", .JStr(r.registered_by)),
+    json::field("registration_sig", .JStr(p4c::b64url_encode(r.registration_sig))),
+    json::field("status", .JStr(r.status)),
+  ]
+  if r.status == "resolved" {
+    fields.push(json::field("decision", .JStr(r.decision.unwrap_or(""))))
+    fields.push(json::field("decided_by", .JStr(r.decided_by.unwrap_or(""))))
+    fields.push(json::field("decided_at", .JInt(r.decided_at.unwrap_or(0UL) as Int64)))
+    fields.push(json::field("response_envelope", .JStr(p4c::b64url_encode(r.response_envelope.unwrap_or(Bytes::new(0))))))
+    fields.push(json::field("approver_signature", .JStr(p4c::b64url_encode(r.approver_signature.unwrap_or(Bytes::new(0))))))
+    match r.blob_ref {
+      Some(b) => fields.push(json::field("blob_ref", .JStr(b)))
+      None => fields.push(json::field("blob_ref", .JNull))
+    }
+  }
+  .JObj(fields)
+}
+
+fn bridge_plugin_grant_json(g : p4c::PluginGrantDto) -> json::JsonValue {
+  .JObj([
+    json::field("grant_id", .JStr(g.grant_id)),
+    json::field("vault_id", .JStr(g.vault_id)),
+    json::field("plugin_id", .JStr(g.plugin_id)),
+    json::field("scope", .JStr(g.grant_scope)),
+    json::field("granted_by", .JStr(g.granted_by)),
+    json::field("author_signature", .JStr(p4c::b64url_encode(g.author_signature))),
+    json::field("revoked", .JBool(g.revoked)),
+    json::field("created_at", .JInt(g.created_at as Int64)),
+  ])
+}
+
+fn bridge_keyset_json(ks : p4::AccountKeyset) -> json::JsonValue {
+  let body_cbor = match p4::p4_keyset_body_bytes(ks) { Ok(b) => b; Err(_) => panic("keyset body") }
+  .JObj([
+    json::field("sub", .JStr(ks.sub)),
+    json::field("key_version", .JInt(ks.key_version as Int64)),
+    json::field("recovery_pub", .JStr(ks.recovery_envelope.recovery_pub)),
+    json::field("body_cbor", .JStr(p4c::b64url_encode(body_cbor))),
+    json::field("signature", .JStr(p4c::b64url_encode(ks.signature))),
+  ])
+}
+
+struct BridgeMockServer {
+  mut sub : String
+  mut vault_id : String
+  mut head : Option[p4c::VaultHeadDto]
+  manifests : Map[UInt64, (Bytes, String, Bytes, Bool, Option[p4c::RotationProofDto])]
+  logs : Map[UInt64, Bytes]
+  blobs : Map[String, Bytes]
+  keysets : Array[(UInt64, p4::AccountKeyset, String)]
+  mut keyset_etag_seq : Int
+  approvals : Array[p4c::ApprovalRecordDto]
+  approval_blobs : Map[String, Bytes]
+  mut inject_already_decided : Bool
+  mut inject_rollback_head : Bool
+  mut inject_commit_conflict_fn : Option[() -> Unit]
+  plugin_grants : Array[p4c::PluginGrantDto]
+  mut revoke_plugin_calls : Int
+  mut post_commit_calls : Int
+  mut total_http_calls : Int
+}
+
+fn new_bridge_mock(sub : String) -> BridgeMockServer {
+  BridgeMockServer::{
+    sub,
+    vault_id: "",
+    head: None,
+    manifests: Map::new(),
+    logs: Map::new(),
+    blobs: Map::new(),
+    keysets: [],
+    keyset_etag_seq: 0,
+    approvals: [],
+    approval_blobs: Map::new(),
+    inject_already_decided: false,
+    inject_rollback_head: false,
+    inject_commit_conflict_fn: None,
+    plugin_grants: [],
+    revoke_plugin_calls: 0,
+    post_commit_calls: 0,
+    total_http_calls: 0,
+  }
+}
+
+fn bridge_mock_transport(srv : BridgeMockServer) -> p4c::HttpTransport {
+  p4c::HttpTransport::{
+    send: fn(req : p4c::HttpRequest) -> Result[p4c::HttpResponse, p4c::ClientError] {
+      srv.total_http_calls = srv.total_http_calls + 1
+      let path = bridge_path(req.url)
+      if req.method == "POST" && path == "/v4/auth/afk-id" {
+        let parsed = match json::parse(req.body.to_string()) { Ok(v) => v; Err(_) => return Ok(bridge_json_resp(400, [], .JObj([json::field("error", .JStr("bad_json"))]))) }
+        let dev = match json::obj_get(parsed, "device_id") {
+          Some(v) => json::as_str(v).unwrap_or("")
+          None => ""
+        }
+        return Ok(bridge_json_resp(201, [], .JObj([
+          json::field("session_token", .JStr("sess-mobile-test")),
+          json::field("sub", .JStr(srv.sub)),
+          json::field("device_id", .JStr(dev)),
+          json::field("expires_at", .JInt(1900000000L)),
+        ])))
+      }
+      if path.starts_with("/v4/accounts/") && path.ends_with("/keyset") {
+        if req.method == "GET" {
+          if srv.keysets.length() == 0 {
+            return Ok(bridge_json_resp(404, [], .JObj([json::field("error", .JStr("not_found"))])))
+          }
+          let (_, ks, etag) = srv.keysets[srv.keysets.length() - 1]
+          return Ok(bridge_json_resp(200, [p4c::HttpHeader::{ name: "etag", value: etag }], bridge_keyset_json(ks)))
+        }
+        if req.method == "PUT" {
+          let sub_path = path.slice("/v4/accounts/".length(), path.length() - "/keyset".length())
+          let parsed = match json::parse(req.body.to_string()) { Ok(v) => v; Err(_) => return Ok(bridge_json_resp(400, [], .JObj([]))) }
+          let fields : Array[json::JsonField] = [json::field("sub", .JStr(sub_path))]
+          match parsed {
+            .JObj(orig) => {
+              for f in orig {
+                if f.key != "sub" { fields.push(f) }
+              }
+            }
+            _ => ()
+          }
+          let summary = p4c::decode_keyset_summary_dto(.JObj(fields))?
+          let ks = p4c::decode_account_keyset_from_summary(summary)?
+          srv.keyset_etag_seq = srv.keyset_etag_seq + 1
+          let etag = "\"ks-" + srv.keyset_etag_seq.to_string() + "\""
+          srv.keysets.push((ks.key_version, ks, etag))
+          return Ok(bridge_json_resp(200, [p4c::HttpHeader::{ name: "etag", value: etag }], bridge_keyset_json(ks)))
+        }
+      }
+      if req.method == "GET" && path == "/v4/vaults/" + srv.vault_id + "/head" {
+        guard srv.head is Some(h) else {
+          return Ok(bridge_json_resp(404, [], .JObj([json::field("error", .JStr("not_found"))])))
+        }
+        let served = if srv.inject_rollback_head && h.seq > 0UL {
+          p4c::VaultHeadDto::{ ..h, seq: h.seq - 1UL }
+        } else {
+          h
+        }
+        return Ok(bridge_json_resp(200, [p4c::HttpHeader::{ name: "etag", value: "\"h-" + served.seq.to_string() + "\"" }], bridge_head_json(served)))
+      }
+      if req.method == "GET" && path.starts_with("/v4/vaults/" + srv.vault_id + "/manifests/") {
+        let rev_str = path.slice(("/v4/vaults/" + srv.vault_id + "/manifests/").length(), path.length())
+        let rev = match json::parse(rev_str) { Ok(v) => json::as_int(v).unwrap_or(0L) as UInt64; Err(_) => 0UL }
+        match srv.manifests.get(rev) {
+          Some((cbor_bytes, author, sig, is_succ, _rot)) => {
+            let hdrs = [
+              p4c::HttpHeader::{ name: "x-manifest-hash", value: p4::p4_sha256_hex(cbor_bytes) },
+              p4c::HttpHeader::{ name: "x-manifest-author", value: author },
+              p4c::HttpHeader::{ name: "x-manifest-signature", value: p4c::b64url_encode(sig) },
+              p4c::HttpHeader::{ name: "x-manifest-succession", value: if is_succ { "true" } else { "false" } },
+            ]
+            return Ok(p4c::HttpResponse::{ status: 200, headers: hdrs, body: cbor_bytes })
+          }
+          None => return Ok(bridge_json_resp(404, [], .JObj([]))),
+        }
+      }
+      if req.method == "GET" && path.starts_with("/v4/vaults/" + srv.vault_id + "/log/") {
+        let seq_str = path.slice(("/v4/vaults/" + srv.vault_id + "/log/").length(), path.length())
+        let seq = match json::parse(seq_str) { Ok(v) => json::as_int(v).unwrap_or(0L) as UInt64; Err(_) => 0UL }
+        match srv.logs.get(seq) {
+          Some(raw) => return Ok(p4c::HttpResponse::{ status: 200, headers: [], body: raw }),
+          None => return Ok(bridge_json_resp(404, [], .JObj([]))),
+        }
+      }
+      if path.starts_with("/v4/vaults/" + srv.vault_id + "/blobs/") {
+        let digest = path.slice(("/v4/vaults/" + srv.vault_id + "/blobs/").length(), path.length())
+        if req.method == "PUT" {
+          srv.blobs.set(digest, req.body)
+          return Ok(p4c::HttpResponse::{ status: 201, headers: [], body: Bytes::new(0) })
+        }
+        if req.method == "GET" {
+          match srv.blobs.get(digest) {
+            Some(b) => return Ok(p4c::HttpResponse::{ status: 200, headers: [], body: b }),
+            None => return Ok(bridge_json_resp(404, [], .JObj([]))),
+          }
+        }
+      }
+      if req.method == "POST" && path == "/v4/vaults/" + srv.vault_id + "/commits" {
+        srv.post_commit_calls = srv.post_commit_calls + 1
+        if srv.inject_commit_conflict_fn is Some(hook) {
+          srv.inject_commit_conflict_fn = None
+          hook()
+          return Ok(bridge_json_resp(409, [], .JObj([json::field("error", .JStr("seq_conflict"))])))
+        }
+        guard srv.head is Some(h) else {
+          return Ok(bridge_json_resp(404, [], .JObj([])))
+        }
+        let next_seq = h.seq + 1UL
+        let parsed = match json::parse(req.body.to_string()) { Ok(v) => v; Err(_) => return Ok(bridge_json_resp(400, [], .JObj([]))) }
+        let mut fields : Array[json::JsonField] = []
+        fields.push(json::field("vault_id", .JStr(srv.vault_id)))
+        match parsed {
+          .JObj(orig) => {
+            for f in orig {
+              if f.key == "seq" {
+                fields.push(json::field("seq", .JInt(next_seq as Int64)))
+              } else {
+                fields.push(f)
+              }
+            }
+          }
+          _ => ()
+        }
+        let stored = json::stringify(.JObj(fields)).to_bytes()
+        srv.logs.set(next_seq, stored)
+        let next_head = p4c::VaultHeadDto::{ ..h, seq: next_seq }
+        srv.head = Some(next_head)
+        return Ok(bridge_json_resp(201, [p4c::HttpHeader::{ name: "etag", value: "\"h-" + next_seq.to_string() + "\"" }], bridge_head_json(next_head)))
+      }
+      if req.method == "GET" && path == "/v4/vaults/" + srv.vault_id + "/approvals" {
+        let items : Array[json::JsonValue] = []
+        for a in srv.approvals {
+          if a.status == "pending" {
+            items.push(bridge_approval_json(a))
+          }
+        }
+        return Ok(bridge_json_resp(200, [], .JObj([json::field("approvals", .JArr(items))])))
+      }
+      if req.method == "PUT" && path.starts_with("/v4/approvals/") && path.contains("/blob/") {
+        srv.approval_blobs.set(path, req.body)
+        return Ok(bridge_json_resp(201, [], .JObj([json::field("ok", .JBool(true))])))
+      }
+      if req.method == "PUT" && path.starts_with("/v4/approvals/") && path.ends_with("/decision") {
+        let req_id = path.slice("/v4/approvals/".length(), path.length() - "/decision".length())
+        for i in 0 ..< srv.approvals.length() {
+          let cur = srv.approvals[i]
+          if cur.req_id != req_id { continue }
+          if srv.inject_already_decided {
+            let term = p4c::ApprovalRecordDto::{
+              ..cur,
+              status: "resolved",
+              decision: Some("denied"),
+              decided_by: Some("other-device"),
+              decided_at: Some(1798825200UL),
+            }
+            srv.approvals[i] = term
+            return Ok(bridge_json_resp(409, [], .JObj([
+              json::field("error", .JStr("already_decided")),
+              json::field("terminal", bridge_approval_json(term)),
+            ])))
+          }
+          let parsed = match json::parse(req.body.to_string()) { Ok(v) => v; Err(_) => return Ok(bridge_json_resp(400, [], .JObj([]))) }
+          let dec_str = match json::obj_get(parsed, "decision") { Some(v) => json::as_str(v).unwrap_or("approved"); None => "approved" }
+          let resp_env = match json::obj_get(parsed, "response_envelope") {
+            Some(v) => p4c::b64url_decode(json::as_str(v).unwrap_or(""))?
+            None => Bytes::new(0)
+          }
+          let app_sig = match json::obj_get(parsed, "approver_signature") {
+            Some(v) => p4c::b64url_decode(json::as_str(v).unwrap_or(""))?
+            None => Bytes::new(0)
+          }
+          let blob_ref = match json::obj_get(parsed, "blob_ref") {
+            Some(v) => json::as_str(v)
+            None => None
+          }
+          let resolved = p4c::ApprovalRecordDto::{
+            ..cur,
+            status: "resolved",
+            decision: Some(dec_str),
+            decided_by: Some(srv.sub),
+            decided_at: Some(1798825207UL),
+            response_envelope: Some(resp_env),
+            approver_signature: Some(app_sig),
+            blob_ref,
+          }
+          srv.approvals[i] = resolved
+          return Ok(bridge_json_resp(200, [], bridge_approval_json(resolved)))
+        }
+        return Ok(bridge_json_resp(404, [], .JObj([])))
+      }
+      if req.method == "GET" && path == "/v4/vaults/" + srv.vault_id + "/plugin-grants" {
+        let items : Array[json::JsonValue] = []
+        for g in srv.plugin_grants {
+          items.push(bridge_plugin_grant_json(g))
+        }
+        return Ok(bridge_json_resp(200, [], .JObj([json::field("grants", .JArr(items))])))
+      }
+      if req.method == "DELETE" && path.starts_with("/v4/vaults/" + srv.vault_id + "/plugin-grants/") {
+        let gid = path.slice(("/v4/vaults/" + srv.vault_id + "/plugin-grants/").length(), path.length())
+        srv.revoke_plugin_calls = srv.revoke_plugin_calls + 1
+        for i in 0 ..< srv.plugin_grants.length() {
+          if srv.plugin_grants[i].grant_id == gid {
+            srv.plugin_grants[i] = p4c::PluginGrantDto::{ ..srv.plugin_grants[i], revoked: true }
+            return Ok(p4c::HttpResponse::{ status: 204, headers: [], body: Bytes::new(0) })
+          }
+        }
+        return Ok(bridge_json_resp(404, [], .JObj([])))
+      }
+      Ok(bridge_json_resp(404, [], .JObj([json::field("error", .JStr("unhandled: " + req.method + " " + path))])))
+    },
+  }
+}
+
+struct TestVaultSetup {
+  srv : BridgeMockServer
+  deps : MobileP4Deps
+  vault_id : String
+  generation : String
+  sub : String
+  enc_key : mlkem768::X25519MlKem768ClientKey
+  sign_pk : Bytes
+  sign_sk : Bytes
+  rec_pk : Bytes
+  rec_sk : Bytes
+  manifest : p4::VaultManifest
+  epoch_key : Bytes
+  head : p4c::VaultHeadDto
+}
+
+fn setup_test_vault(sub : String, seed : Int, org_id? : String) -> TestVaultSetup {
+  let srv = new_bridge_mock(sub)
+  let deps = MobileP4Deps::{ transport: bridge_mock_transport(srv), rng: bridge_rng(seed) }
+  let enc_key = bridge_hybrid(seed + 10)
+  let (sign_pk, sign_sk) = bridge_mldsa(seed + 20)
+  let (rec_pk, rec_sk) = bridge_mldsa(seed + 30)
+  let generation = "11223344556677889900aabbccddeeff"
+  let epoch_key = bridge_pattern(32, seed + 40)
+  let (manifest, head_summary) = match p4::p4_create_vault(
+    org_id, sub, enc_key.share, sign_pk, rec_pk, generation, epoch_key,
+    bridge_pattern(32, seed + 41), bridge_pattern(32, seed + 42), bridge_pattern(12, seed + 43),
+  ) {
+    Ok(v) => v
+    Err(_) => panic("create vault")
+  }
+  let mcbor = match p4::encode_manifest(manifest) { Ok(b) => b; Err(_) => panic("encode manifest") }
+  let msig = match p4::p4_sign_manifest(manifest, sign_sk) { Ok(b) => b; Err(_) => panic("sign manifest") }
+  srv.vault_id = head_summary.vault_id
+  let head = bridge_head_from_manifest(head_summary.vault_id, 0UL, manifest, generation, [])
+  srv.head = Some(head)
+  srv.manifests.set(1UL, (mcbor, sub, msig, false, None))
+  TestVaultSetup::{ srv, deps, vault_id: head_summary.vault_id, generation, sub, enc_key, sign_pk, sign_sk, rec_pk, rec_sk, manifest, epoch_key, head }
+}
+
+fn make_ready_mobile_state(
+  saved : signals::Ref[Option[ImmBytes]],
+  count : signals::Ref[Int],
+  platform~ : mobile_tokens::MobilePlatform = .Ios,
+) -> MobileState {
+  let worker = inline_memory_worker(MOBILE_VAULT_ID, saved, count)
+  let key_bundle = demo_key_bundle()
+  let st = MobileState::new(
+    worker,
+    platform=platform,
+    clock_sec=fn() { MOBILE_DEFAULT_NOW_SEC },
+    auth_check=fn() { true },
+    unlock_key_provider=fn() { Ok(key_bundle) },
+  )
+  let _ = st.worker.send(.Load(key_bundle))
+  flush_worker(st)
+  st
+}
+
+fn append_remote_commit(
+  setup : TestVaultSetup,
+  author_sub : String,
+  author_sk : Bytes,
+  item_id : String,
+  field_key : String,
+  base_ver : UInt64,
+  kind : p4::RecordKindP4,
+  payload : Bytes,
+  nonce_seed : Int,
+) -> p4c::VaultHeadDto {
+  let cur_head = match setup.srv.head { Some(h) => h; None => panic("missing head") }
+  let env = match p4::p4_seal_record(
+    setup.epoch_key, setup.vault_id, cur_head.epoch, item_id, field_key, base_ver, kind, payload, bridge_pattern(12, nonce_seed),
+  ) {
+    Ok(e) => e
+    Err(_) => panic("seal record")
+  }
+  let summary = p4c::vault_head_summary(cur_head, "")
+  let commit = match p4::p4_sign_commit(summary, author_sub, author_sk, [env]) {
+    Ok(c) => c
+    Err(_) => panic("sign commit")
+  }
+  let next_seq = cur_head.seq + 1UL
+  let fields : Array[json::JsonField] = [json::field("vault_id", .JStr(setup.vault_id))]
+  match p4c::encode_commit_request_json(commit) {
+    .JObj(orig) => {
+      for f in orig {
+        if f.key == "seq" {
+          fields.push(json::field("seq", .JInt(next_seq as Int64)))
+        } else {
+          fields.push(f)
+        }
+      }
+    }
+    _ => ()
+  }
+  setup.srv.logs.set(next_seq, json::stringify(.JObj(fields)).to_bytes())
+  let next_head = p4c::VaultHeadDto::{ ..cur_head, seq: next_seq }
+  setup.srv.head = Some(next_head)
+  next_head
+}
+
+// --- Tests ---
+
+test "p4 bridge: AFK ID session exchange, watermark encryption in snapshot, and rollback hard-block" {
+  let setup = setup_test_vault("alice", 1)
+  // Wrong expected sub rejected fail-closed
+  let bad = p4_connect_with_afk_token(
+    setup.deps, "https://api.droppass.example", "tok-1", "ios-1", setup.vault_id,
+    "bob", setup.enc_key, setup.sign_pk, setup.sign_sk, None,
+  )
+  debug_assert(bad is Err(.Unauthorized(_)), "sub mismatch rejected")
+
+  // Valid exchange + initial sync persists watermark CBOR strictly inside encrypted snapshot
+  let saved : signals::Ref[Option[ImmBytes]] = signals::ref_new(None)
+  let count : signals::Ref[Int] = signals::ref_new(0)
+  let st = make_ready_mobile_state(saved, count)
+  let session = match p4_connect_with_afk_token(
+    setup.deps, "https://api.droppass.example", "tok-1", "ios-1", setup.vault_id,
+    "alice", setup.enc_key, setup.sign_pk, setup.sign_sk, None,
+  ) {
+    Ok(s) => s
+    Err(e) => panic("connect: " + p4c::client_error_message(e))
+  }
+  st.attach_p4_session(session)
+  debug_assert(st.p4_sync_status_label() == "已连接", "connected status label")
+  let outcome = match st.p4_sync_now() { Ok(o) => o; Err(e) => panic("sync: " + p4c::client_error_message(e)) }
+  debug_assert(outcome.head.manifest_rev == 1UL, "genesis manifest synced")
+  flush_worker(st)
+  // Ensure sealed bytes on disk contain ZERO plaintext vault_id or watermark tag
+  guard saved.v is Some(sealed) else { panic("missing encrypted snapshot") }
+  let sealed_text = sealed.to_bytes().to_string()
+  debug_assert(!sealed_text.contains(setup.vault_id), "no plaintext vault_id on disk")
+  debug_assert(!sealed_text.contains("p4-watermark-state"), "no plaintext watermark tag on disk")
+
+  // Write a field and confirm watermark advances and persists across lock/unlock
+  let _ = match st.p4_write_field_now("stripe", "api_key", "sk_live_p4_sync_1".to_bytes()) {
+    Ok(o) => o
+    Err(e) => panic("write_field: " + p4c::client_error_message(e))
+  }
+  flush_worker(st)
+  st.lock_vault()
+  debug_assert(!st.p4_connected.untracked(), "lock clears connected flag")
+  debug_assert(st.unlock_vault(), "unlock")
+  flush_worker(st)
+  guard st.p4_watermark_cbor.v is Some(wm_bytes) else { panic("watermark restored from encrypted snapshot") }
+  let restored_wm = match p4_decode_session_watermark(wm_bytes, setup.vault_id) {
+    Ok(w) => w
+    Err(e) => panic("decode wm: " + p4c::client_error_message(e))
+  }
+  debug_assert(restored_wm.watermark.max_seq == 1UL, "max_seq persisted across lock/unlock")
+
+  // Reconnect with restored watermark; server rollback triggers red SyncBlocked hard alert
+  let s2 = match p4_connect_with_afk_token(
+    setup.deps, "https://api.droppass.example", "tok-2", "ios-1", setup.vault_id,
+    "alice", setup.enc_key, setup.sign_pk, setup.sign_sk, Some(wm_bytes),
+  ) {
+    Ok(s) => s
+    Err(e) => panic("reconnect: " + p4c::client_error_message(e))
+  }
+  st.attach_p4_session(s2)
+  setup.srv.inject_rollback_head = true
+  debug_assert(st.p4_sync_now() is Err(.RollbackDetected), "rollback rejected")
+  debug_assert(st.p4_is_sync_blocked(), "sync hard-blocked on rollback")
+  debug_assert(st.p4_security_alert.untracked() is Some(.SyncBlocked(_)), "SyncBlocked alert surfaced")
+}
+
+test "p4 bridge: 24-word recovery enrolls device and derives matching user keys" {
+  let setup = setup_test_vault("alice", 5)
+  let root_key = bridge_pattern(32, 91)
+  let (rec_pub, rec_priv) = match p4::p4_derive_monoid_recovery_hybrid(bridge_pattern(32, 92)) {
+    Ok(v) => v
+    Err(_) => panic("derive recovery")
+  }
+  let (rec_sign_pk, rec_sign_sk) = bridge_mldsa(93)
+  let dev1_enc = bridge_hybrid(94)
+  let dev2_enc = bridge_hybrid(95)
+  let dev1 = p4::DeviceTarget::{ device_id: "mac-1", device_enc_pk: dev1_enc.share }
+  let dev2 = p4::DeviceTarget::{ device_id: "iphone-1", device_enc_pk: dev2_enc.share }
+  let derived = match p4::p4_derive_user_keys_from_root(root_key) { Ok(k) => k; Err(_) => panic("derive user keys") }
+  let endorse = match p4::p4_sign_recovery_endorsement(
+    "alice", 1UL, derived.user_sign_pk, derived.user_enc_key.share, rec_pub, rec_sign_pk, rec_sign_sk,
+  ) { Ok(s) => s; Err(_) => panic("endorse") }
+  let ks1 = match p4::create_account_keyset(
+    "alice", 1UL, root_key, derived.user_enc_key.share, derived.user_sign_pk, derived.user_sign_sk,
+    rec_pub, rec_sign_pk, endorse, [dev1], "mac-1",
+    [bridge_pattern(32, 96)], [bridge_pattern(32, 97)], [bridge_pattern(12, 98)],
+    bridge_pattern(32, 99), bridge_pattern(32, 100),
+  ) { Ok(k) => k; Err(_) => panic("create keyset") }
+  setup.srv.keysets.push((1UL, ks1, "\"ks-1\""))
+
+  let (session, saved_ks, _) = match p4_recover_with_24_words(
+    setup.deps, "https://api.droppass.example", "tok-rec", "iphone-1", setup.vault_id,
+    "alice", rec_priv, rec_sign_pk, Some(rec_sign_sk), dev2, [dev1], None,
+  ) {
+    Ok(v) => v
+    Err(e) => panic("recover: " + p4c::client_error_message(e))
+  }
+  debug_assert(saved_ks.key_version == 2UL, "keyset bumped to v2 with new device")
+  debug_assert(p4::p4_ct_eq(session.user_sign_pk, derived.user_sign_pk), "recovered signing key matches root")
+  zeroize_p4_session(session)
+  p4::p4_zeroize_derived_keys(derived)
+}
+
+test "p4 bridge: concurrent CommitOutcome.records merge and delete_field_tombstone" {
+  let setup = setup_test_vault("alice", 11)
+  let saved : signals::Ref[Option[ImmBytes]] = signals::ref_new(None)
+  let count : signals::Ref[Int] = signals::ref_new(0)
+  let st = make_ready_mobile_state(saved, count)
+  let session = match p4_connect_with_afk_token(
+    setup.deps, "https://api.droppass.example", "tok", "ios-1", setup.vault_id,
+    "alice", setup.enc_key, setup.sign_pk, setup.sign_sk, None,
+  ) { Ok(s) => s; Err(e) => panic(p4c::client_error_message(e)) }
+  st.attach_p4_session(session)
+  let _ = match st.p4_sync_now() { Ok(o) => o; Err(e) => panic(p4c::client_error_message(e)) }
+
+  // Seed item name first
+  let _ = match st.p4_write_field_now("github", "name", "GitHub".to_bytes()) { Ok(o) => o; Err(e) => panic(p4c::client_error_message(e)) }
+
+  // Simulate concurrent remote write to `email` triggered on first POST /commits -> 409 retry!
+  setup.srv.inject_commit_conflict_fn = Some(fn() -> Unit {
+    let _ = append_remote_commit(setup, "alice", setup.sign_sk, "github", "email", 0UL, .Live, "lin@example.com".to_bytes(), 201)
+  })
+  let out = match st.p4_write_field_now("github", "password", "pass-after-merge".to_bytes()) {
+    Ok(o) => o
+    Err(e) => panic("concurrent write: " + p4c::client_error_message(e))
+  }
+  debug_assert(out.records.length() >= 2, "CommitOutcome.records includes concurrent remote write + own write")
+  match st.find_entry("github") {
+    Some(e) => {
+      debug_assert(e.name == "GitHub", "name preserved")
+      debug_assert(entry_field_value(e, "email") == "lin@example.com", "concurrent email merged")
+      debug_assert(entry_field_value(e, "password") == "pass-after-merge", "own password merged")
+    }
+    None => panic("missing merged github entry")
+  }
+
+  // Delete field via signed tombstone
+  let _ = match st.p4_delete_field_tombstone_now("github", "password") {
+    Ok(o) => o
+    Err(e) => panic("tombstone: " + p4c::client_error_message(e))
+  }
+  match st.find_entry("github") {
+    Some(e) => {
+      debug_assert(entry_field_value(e, "password") == "", "tombstoned password cleared")
+      debug_assert(entry_field_value(e, "email") == "lin@example.com", "sibling field preserved after field tombstone")
+    }
+    None => panic("entry kept after single field tombstone")
+  }
+}
+
+fn append_manifest_marker(
+  setup : TestVaultSetup,
+  m : p4::VaultManifest,
+  m_cbor : Bytes,
+  author_sub : String,
+  m_sig : Bytes,
+  succession : Bool,
+  pending_removals : Array[String],
+) -> p4c::VaultHeadDto {
+  let prev_seq = match setup.srv.head { Some(h) => h.seq; None => 0UL }
+  let next_seq = prev_seq + 1UL
+  let mhash = match p4::p4_manifest_hash(m) { Ok(h) => h; Err(_) => panic("mhash") }
+  setup.srv.manifests.set(m.manifest_rev, (m_cbor, author_sub, m_sig, succession, None))
+  let marker = json::stringify(.JObj([
+    json::field("kind", .JStr("manifest")),
+    json::field("vault_id", .JStr(setup.vault_id)),
+    json::field("seq", .JInt(next_seq as Int64)),
+    json::field("epoch", .JInt(m.key_epoch as Int64)),
+    json::field("manifest_rev", .JInt(m.manifest_rev as Int64)),
+    json::field("manifest_hash", .JStr(mhash)),
+    json::field("author_sub", .JStr(author_sub)),
+    json::field("succession", .JBool(succession)),
+  ])).to_bytes()
+  setup.srv.logs.set(next_seq, marker)
+  let next_head = bridge_head_from_manifest(setup.vault_id, next_seq, m, setup.generation, pending_removals)
+  setup.srv.head = Some(next_head)
+  next_head
+}
+
+test "p4 bridge: PinnedKeyMismatch hard-blocks without overwriting pin and audits alert card" {
+  let setup = setup_test_vault("alice", 21, org_id="org-demo")
+  let bob_enc = bridge_hybrid(300)
+  let (bob_pk, _bob_sk) = bridge_mldsa(310)
+  let (bob_rec_pk, _) = bridge_mldsa(320)
+  let alice_pin = p4::PinnedMemberKey::{
+    sub: "alice",
+    enc_pk_hash: p4::p4_pk_hash(setup.enc_key.share),
+    sign_pk_hash: p4::p4_pk_hash(setup.sign_pk),
+    recovery_sign_pk_hash: p4::p4_pk_hash(setup.rec_pk),
+    key_version: 1UL,
+  }
+  let m1_head = p4c::vault_head_summary(setup.head, "")
+  let (m2, _h2, _pins2) = match p4::p4_auto_join_org_member(
+    setup.manifest, m1_head, [alice_pin], "alice", setup.epoch_key, [],
+    "bob", .Member, bob_enc.share, bob_pk, bob_rec_pk,
+    [bridge_pattern(32, 330)], [bridge_pattern(32, 331)], [bridge_pattern(12, 332)],
+  ) {
+    Ok(v) => v
+    Err(_) => panic("auto join bob")
+  }
+  let m2_cbor = match p4::encode_manifest(m2) { Ok(b) => b; Err(_) => panic("m2 cbor") }
+  let m2_sig = match p4::p4_sign_manifest(m2, setup.sign_sk) { Ok(b) => b; Err(_) => panic("m2 sig") }
+  let _ = append_manifest_marker(setup, m2, m2_cbor, "alice", m2_sig, false, [])
+
+  let saved : signals::Ref[Option[ImmBytes]] = signals::ref_new(None)
+  let count : signals::Ref[Int] = signals::ref_new(0)
+  let st = make_ready_mobile_state(saved, count)
+  let session = match p4_connect_with_afk_token(
+    setup.deps, "https://api.droppass.example", "tok", "ios-1", setup.vault_id,
+    "alice", setup.enc_key, setup.sign_pk, setup.sign_sk, None,
+  ) { Ok(s) => s; Err(e) => panic(p4c::client_error_message(e)) }
+  st.attach_p4_session(session)
+  let _ = match st.p4_sync_now() { Ok(o) => o; Err(e) => panic(p4c::client_error_message(e)) }
+  let mut bob_original_pin = ""
+  match st.p4_session.v {
+    Some(s) => {
+      for p in s.sync_state.pins {
+        if p.sub == "bob" { bob_original_pin = p.sign_pk_hash }
+      }
+    }
+    None => panic("missing session")
+  }
+  debug_assert(bob_original_pin != "", "bob pin recorded after rev 2 sync")
+
+  // Alice signs rev 3 substituting Bob's pinned keys with NO rotation proof -> PinnedKeyMismatch("bob")
+  let evil_enc = bridge_hybrid(340)
+  let (evil_pk, _) = bridge_mldsa(350)
+  let (evil_rec_pk, _) = bridge_mldsa(360)
+  let tampered_members : Array[p4::VaultMember] = []
+  for mem in m2.members {
+    if mem.sub == "bob" {
+      tampered_members.push(p4::VaultMember::{
+        sub: "bob",
+        role: .Member,
+        user_enc_pk: evil_enc.share,
+        user_sign_pk: evil_pk,
+        pinned_enc_hash: p4::p4_pk_hash(evil_enc.share),
+        pinned_sign_hash: p4::p4_pk_hash(evil_pk),
+        pinned_recovery_hash: p4::p4_pk_hash(evil_rec_pk),
+        key_version: 1UL,
+      })
+    } else {
+      tampered_members.push(mem)
+    }
+  }
+  let bad_manifest = p4::VaultManifest::{
+    ..m2,
+    manifest_rev: 3UL,
+    members: tampered_members,
+  }
+  let bad_cbor = match p4::encode_manifest(bad_manifest) { Ok(b) => b; Err(_) => panic("bad cbor") }
+  let bad_sig = match p4::p4_sign_manifest(bad_manifest, setup.sign_sk) { Ok(b) => b; Err(_) => panic("bad sig") }
+  let _ = append_manifest_marker(setup, bad_manifest, bad_cbor, "alice", bad_sig, false, [])
+
+  let res = st.p4_sync_now()
+  debug_assert(res is Err(.PinnedKeyMismatch("bob")), "PinnedKeyMismatch detected for bob")
+  debug_assert(st.p4_is_sync_blocked(), "sync hard-blocked")
+  debug_assert(st.p4_security_alert.untracked() == Some(.PinnedKeyMismatch("bob")), "red alert card state set")
+  let mut bob_after_pin = ""
+  match st.p4_session.v {
+    Some(s) => {
+      for p in s.sync_state.pins {
+        if p.sub == "bob" { bob_after_pin = p.sign_pk_hash }
+      }
+    }
+    None => panic("missing session")
+  }
+  debug_assert(bob_after_pin == bob_original_pin, "pinned key NEVER silently overwritten")
+  debug_assert(st.p4_write_field_now("k", "v", "x".to_bytes()) is Err(.InvalidTransition), "writes blocked while PinnedKeyMismatch active")
+
+  // Verify alert card UI passes iOS 44pt + idle 0 frames
+  let t = ui::Tester::tree(fn(root : view::View) { mobile_app_view(root, st) }, w=dp_phone_w, h=dp_phone_h, dark=false, platform=1)
+  mobile_audit::walk_on(t, 20)
+  debug_assert(t.find("成员密钥异常变更").is_some(), "red alert title rendered")
+  mobile_audit::assert_mobile_native(t, label="ios-pinned-key-mismatch", allow_glass=false, android=false, sheet_buttons=true)
+  mobile_audit::assert_idle_quiet(t, ms=2000.0, most=0, label="ios-pinned-key-mismatch")
+  t.dispose()
+
+  // Android 48dp check (fresh state configured with MobilePlatform::Android)
+  let sa_saved : signals::Ref[Option[ImmBytes]] = signals::ref_new(None)
+  let sa_count : signals::Ref[Int] = signals::ref_new(0)
+  let sta = make_ready_mobile_state(sa_saved, sa_count, platform=.Android)
+  sta.p4_security_alert.set(Some(.PinnedKeyMismatch("bob")))
+  sta.p4_sync_blocked.set(true)
+  let ta = ui::Tester::tree(fn(root : view::View) { mobile_app_view(root, sta) }, w=dp_phone_w, h=dp_phone_h, dark=true, platform=2)
+  mobile_audit::walk_on(ta, 20)
+  mobile_audit::assert_mobile_native(ta, label="android-pinned-key-mismatch-dark", allow_glass=false, android=true, sheet_buttons=true)
+  mobile_audit::assert_idle_quiet(ta, ms=2000.0, most=0, label="android-pinned-key-mismatch-dark")
+  ta.dispose()
+}
+
+test "p4 bridge: EmergencySuccession amber alert pauses sync, preserves pins until ack, and passes audit" {
+  let setup = setup_test_vault("alice", 25, org_id="org-demo")
+  let bob_enc = bridge_hybrid(370)
+  let (bob_pk, bob_sk) = bridge_mldsa(380)
+  let (bob_rec_pk, _) = bridge_mldsa(390)
+  let alice_pin = p4::PinnedMemberKey::{
+    sub: "alice",
+    enc_pk_hash: p4::p4_pk_hash(setup.enc_key.share),
+    sign_pk_hash: p4::p4_pk_hash(setup.sign_pk),
+    recovery_sign_pk_hash: p4::p4_pk_hash(setup.rec_pk),
+    key_version: 1UL,
+  }
+  let m1_head = p4c::vault_head_summary(setup.head, "")
+  let (m2, h2, pins2) = match p4::p4_auto_join_org_member(
+    setup.manifest, m1_head, [alice_pin], "alice", setup.epoch_key, [],
+    "bob", .Member, bob_enc.share, bob_pk, bob_rec_pk,
+    [bridge_pattern(32, 391)], [bridge_pattern(32, 392)], [bridge_pattern(12, 393)],
+  ) {
+    Ok(v) => v
+    Err(_) => panic("auto join bob")
+  }
+  let m2_cbor = match p4::encode_manifest(m2) { Ok(b) => b; Err(_) => panic("m2 cbor") }
+  let m2_sig = match p4::p4_sign_manifest(m2, setup.sign_sk) { Ok(b) => b; Err(_) => panic("m2 sig") }
+  let _ = append_manifest_marker(setup, m2, m2_cbor, "alice", m2_sig, false, [])
+
+  let saved : signals::Ref[Option[ImmBytes]] = signals::ref_new(None)
+  let count : signals::Ref[Int] = signals::ref_new(0)
+  let st = make_ready_mobile_state(saved, count)
+  setup.srv.sub = "bob"
+  let session = match p4_connect_with_afk_token(
+    setup.deps, "https://api.droppass.example", "tok", "ios-1", setup.vault_id,
+    "bob", bob_enc, bob_pk, bob_sk, None,
+  ) { Ok(s) => s; Err(e) => panic(p4c::client_error_message(e)) }
+  st.attach_p4_session(session)
+  let _ = match st.p4_sync_now() { Ok(o) => o; Err(e) => panic(p4c::client_error_message(e)) }
+  let pre_pin_count = match st.p4_session.v { Some(s) => s.sync_state.pins.length(); None => 0 }
+  debug_assert(pre_pin_count == 2, "two pins before emergency succession")
+
+  // Depart sole owner alice; surviving member bob executes emergency succession to rev 3 / epoch 2
+  let h2_synced = p4::VaultHeadP4::{ ..h2, seq: 1UL }
+  let (m3, _h3, is_succ) = match p4::p4_remove_member_and_rekey(
+    m2, h2_synced, pins2, "bob", ["alice"], Some("bob"), bridge_pattern(32, 394),
+    [bridge_pattern(32, 395)], [bridge_pattern(32, 396)], [bridge_pattern(12, 397)],
+    departed_subs=["alice"],
+  ) {
+    Ok(v) => v
+    Err(_) => panic("emergency succession manifest")
+  }
+  debug_assert(is_succ, "succession flag true")
+  let m3_cbor = match p4::encode_manifest(m3) { Ok(b) => b; Err(_) => panic("m3 cbor") }
+  let m3_sig = match p4::p4_sign_manifest(m3, bob_sk) { Ok(b) => b; Err(_) => panic("m3 sig") }
+  let _ = append_manifest_marker(setup, m3, m3_cbor, "bob", m3_sig, true, ["alice"])
+
+  let out = match st.p4_sync_now() { Ok(o) => o; Err(e) => panic("sync succession: " + p4c::client_error_message(e)) }
+  debug_assert(out.succession_seen, "succession_seen surfaced")
+  debug_assert(st.p4_security_alert.untracked() == Some(.EmergencySuccession(3UL)), "amber alert set")
+  debug_assert(st.p4_is_sync_blocked(), "sync paused pending explicit ack")
+  debug_assert(match st.p4_session.v { Some(s) => s.sync_state.pins.length(); None => 0 } == 2, "pre-succession pins preserved untouched")
+  debug_assert(st.p4_write_field_now("k", "v", "x".to_bytes()) is Err(.InvalidTransition), "writes blocked until ack")
+
+  let t = ui::Tester::tree(fn(root : view::View) { mobile_app_view(root, st) }, w=dp_phone_w, h=dp_phone_h, dark=false, platform=1)
+  mobile_audit::walk_on(t, 20)
+  debug_assert(t.find("检测到紧急继任").is_some(), "amber alert title rendered")
+  mobile_audit::assert_mobile_native(t, label="ios-emergency-succession", allow_glass=false, android=false, sheet_buttons=true)
+  mobile_audit::assert_idle_quiet(t, ms=2000.0, most=0, label="ios-emergency-succession")
+  t.dispose()
+
+  let sa_saved : signals::Ref[Option[ImmBytes]] = signals::ref_new(None)
+  let sa_count : signals::Ref[Int] = signals::ref_new(0)
+  let sta = make_ready_mobile_state(sa_saved, sa_count, platform=.Android)
+  sta.p4_security_alert.set(Some(.EmergencySuccession(3UL)))
+  sta.p4_sync_blocked.set(true)
+  let ta = ui::Tester::tree(fn(root : view::View) { mobile_app_view(root, sta) }, w=dp_phone_w, h=dp_phone_h, dark=true, platform=2)
+  mobile_audit::walk_on(ta, 20)
+  mobile_audit::assert_mobile_native(ta, label="android-emergency-succession-dark", allow_glass=false, android=true, sheet_buttons=true)
+  mobile_audit::assert_idle_quiet(ta, ms=2000.0, most=0, label="android-emergency-succession-dark")
+  ta.dispose()
+
+  match st.p4_acknowledge_succession() { Ok(()) => (); Err(e) => panic(p4c::client_error_message(e)) }
+  debug_assert(!st.p4_is_sync_blocked(), "sync resumed after explicit ack")
+  debug_assert(st.p4_security_alert.untracked().is_none(), "amber alert cleared after ack")
+}
+
+test "p4 bridge: dual-device mutual approval CAS (24h TTL, >32 KiB blob, AlreadyDecided) and plugin grants" {
+  let setup = setup_test_vault("alice", 31)
+  let saved : signals::Ref[Option[ImmBytes]] = signals::ref_new(None)
+  let count : signals::Ref[Int] = signals::ref_new(0)
+  let st = make_ready_mobile_state(saved, count)
+  let session = match p4_connect_with_afk_token(
+    setup.deps, "https://api.droppass.example", "tok", "ios-1", setup.vault_id,
+    "alice", setup.enc_key, setup.sign_pk, setup.sign_sk, None,
+  ) { Ok(s) => s; Err(e) => panic(p4c::client_error_message(e)) }
+  st.attach_p4_session(session)
+  let _ = match st.p4_sync_now() { Ok(o) => o; Err(e) => panic(p4c::client_error_message(e)) }
+
+  // Build valid caller credential + signed approval request with 24h TTL (`86400UL`)
+  let (caller_pk, caller_sk) = bridge_mldsa(401)
+  let caller_disk = bridge_hybrid(402)
+  let caller_cred = match p4::p4_sign_caller_registration(
+    setup.vault_id, "cli-mac-1", p4::p4_pk_hash(caller_disk.share), caller_pk, "alice", setup.sign_sk,
+  ) { Ok(c) => c; Err(_) => panic("caller reg") }
+  let caller_dto = p4c::CallerRecordDto::{
+    caller_id: caller_cred.caller_id,
+    vault_id: caller_cred.vault_id,
+    disk_pk_hash: caller_cred.disk_pk_hash,
+    caller_sign_pk: caller_cred.caller_sign_pk,
+    registered_by: caller_cred.registered_by,
+    registration_sig: caller_cred.registration_sig,
+    active: true,
+  }
+  let eph = bridge_hybrid(405)
+  let req_env = match p4::p4_seal_approval_request_envelope(
+    "req-24h-1", setup.vault_id, "cli-mac-1", setup.enc_key.share, "prompt".to_bytes(),
+    bridge_pattern(32, 410), bridge_pattern(32, 411), bridge_pattern(12, 412),
+  ) { Ok(b) => b; Err(_) => panic("req env") }
+  let req_unsigned = p4::ApprovalRequestP4::{
+    req_id: "req-24h-1",
+    vault_id: setup.vault_id,
+    caller_id: "cli-mac-1",
+    source: .DropPassCli,
+    grant_kind: .ShortLived(p4::P4_APPROVAL_MAX_TTL_SECS),
+    request_envelope: req_env,
+    created_at: 1798825000UL,
+    ttl_secs: p4::P4_APPROVAL_MAX_TTL_SECS,
+    req_eph_pk: eph.share,
+    eph_is_memory_only: true,
+    caller_signature: Bytes::new(0),
+  }
+  let signed_req = match p4::p4_sign_approval_request(req_unsigned, caller_sk) { Ok(r) => r; Err(_) => panic("sign req") }
+  let dto1 = p4c::ApprovalRecordDto::{
+    req_id: signed_req.req_id,
+    vault_id: signed_req.vault_id,
+    caller_id: signed_req.caller_id,
+    source: "droppass_cli",
+    grant_kind: p4c::format_grant_kind_text(signed_req.grant_kind),
+    request_envelope: signed_req.request_envelope,
+    created_at: signed_req.created_at,
+    ttl_secs: signed_req.ttl_secs,
+    req_eph_pk_hash: p4::p4_pk_hash(signed_req.req_eph_pk),
+    req_eph_pk: signed_req.req_eph_pk,
+    eph_is_memory_only: true,
+    caller_signature: signed_req.caller_signature,
+    caller_sign_pk: caller_pk,
+    registered_by: "alice",
+    registration_sig: caller_cred.registration_sig,
+    status: "pending",
+    decision: None,
+    decided_by: None,
+    decided_at: None,
+    response_envelope: None,
+    approver_signature: None,
+    blob_ref: None,
+  }
+  setup.srv.approvals.push(dto1)
+
+  // Standalone long-term plugin grant (Q2)
+  let pg_p4 = match p4::p4_sign_plugin_grant("pg-gh-1", setup.vault_id, "github-sync", "secrets:write", "alice", setup.sign_sk) {
+    Ok(g) => g
+    Err(_) => panic("sign plugin grant")
+  }
+  setup.srv.plugin_grants.push(p4c::PluginGrantDto::{
+    grant_id: pg_p4.grant_id,
+    vault_id: pg_p4.vault_id,
+    plugin_id: pg_p4.plugin_id,
+    grant_scope: pg_p4.grant_scope,
+    granted_by: pg_p4.granted_by,
+    author_signature: pg_p4.author_signature,
+    revoked: false,
+    created_at: 1798820000UL,
+  })
+
+  // Refresh pending approvals & plugin grants
+  let rows = match st.p4_refresh_pending_approvals() { Ok(r) => r; Err(e) => panic(p4c::client_error_message(e)) }
+  debug_assert(rows.length() == 1 && rows[0].when_label == "24 小时", "24h TTL approval listed")
+  let pgs = match st.p4_refresh_plugin_grants() { Ok(g) => g; Err(e) => panic(p4c::client_error_message(e)) }
+  debug_assert(pgs.length() == 1 && pgs[0].plugin_id == "github-sync", "plugin grant listed")
+
+  // Audit approvals tab with remote 24h approval + plugin standing grant
+  st.selected_tab.set(1)
+  let t = ui::Tester::tree(fn(root : view::View) { mobile_app_view(root, st) }, w=dp_phone_w, h=dp_phone_h, dark=false, platform=1)
+  mobile_audit::walk_on(t, 20)
+  debug_assert(t.find("github-sync").is_some(), "plugin grant rendered in 已授权")
+  mobile_audit::assert_mobile_native(t, label="ios-approvals-p4-plugins", allow_glass=false, android=false, sheet_buttons=true)
+  mobile_audit::assert_idle_quiet(t, ms=2000.0, most=0, label="ios-approvals-p4-plugins")
+
+  // Revoke plugin grant
+  match st.p4_revoke_plugin_grant_now("pg-gh-1") { Ok(()) => (); Err(e) => panic(p4c::client_error_message(e)) }
+  debug_assert(setup.srv.revoke_plugin_calls == 1, "DELETE /plugin-grants/:id sent")
+  debug_assert(st.p4_plugin_grants.untracked().length() == 0, "plugin grant removed locally")
+
+  // Test >32 KiB encrypted blob overflow on approval decision
+  let big_payload = bridge_pattern(40000, 500)
+  let big_ctx = P4ApprovalContext::{
+    caller_record: caller_dto,
+    plugin_grant: None,
+    revoked_callers: [],
+    revoked_grants: [],
+    payload_plain: big_payload,
+  }
+  let res1 = match st.p4_decide_approval_now("req-24h-1", .Approved, big_ctx, 1798825200UL) {
+    Ok(v) => v
+    Err(e) => panic("decide >32KiB: " + p4c::client_error_message(e))
+  }
+  debug_assert(res1 is .Resolved(_), "approval resolved with >32 KiB blob")
+  debug_assert(setup.srv.approval_blobs.length() == 1, "encrypted approval blob uploaded")
+  debug_assert(st.pending_count() == 0, "pending cleared after resolve")
+
+  // Test AlreadyDecided immediately dismisses sheet + shows "已在其他设备处理"
+  let eph2 = bridge_hybrid(406)
+  let req2_u = p4::ApprovalRequestP4::{ ..req_unsigned, req_id: "req-24h-2", req_eph_pk: eph2.share, caller_signature: Bytes::new(0) }
+  let signed_req2 = match p4::p4_sign_approval_request(req2_u, caller_sk) { Ok(r) => r; Err(_) => panic("sign req2") }
+  setup.srv.approvals.push(p4c::ApprovalRecordDto::{
+    ..dto1,
+    req_id: "req-24h-2",
+    req_eph_pk: signed_req2.req_eph_pk,
+    req_eph_pk_hash: p4::p4_pk_hash(signed_req2.req_eph_pk),
+    caller_signature: signed_req2.caller_signature,
+  })
+  let _ = match st.p4_refresh_pending_approvals() { Ok(r) => r; Err(e) => panic(p4c::client_error_message(e)) }
+  st.open_approval_sheet(st.pending.untracked()[0])
+  mobile_audit::walk_on(t, 12)
+  setup.srv.inject_already_decided = true
+  let small_ctx = P4ApprovalContext::{ ..big_ctx, payload_plain: "ok".to_bytes() }
+  let res2 = match st.p4_decide_approval_now("req-24h-2", .Approved, small_ctx, 1798825200UL) {
+    Ok(v) => v
+    Err(e) => panic("already decided: " + p4c::client_error_message(e))
+  }
+  debug_assert(res2 is .AlreadyDecided(_), "AlreadyDecided returned cleanly")
+  debug_assert(st.pending_count() == 0, "card immediately collapsed on AlreadyDecided")
+  debug_assert(st.last_notice.untracked() == "已在其他设备处理", "honest AlreadyDecided notice")
+  t.dispose()
+}
+
+test "R2 P0-2: write_field and delete_field_tombstone pre-sync and refuse ciphertext POST on unacked succession" {
+  let setup = setup_test_vault("alice", 41, org_id="org-demo")
+  let bob_enc = bridge_hybrid(450)
+  let (bob_pk, bob_sk) = bridge_mldsa(460)
+  let (bob_rec_pk, _) = bridge_mldsa(470)
+  let alice_pin = p4::PinnedMemberKey::{
+    sub: "alice",
+    enc_pk_hash: p4::p4_pk_hash(setup.enc_key.share),
+    sign_pk_hash: p4::p4_pk_hash(setup.sign_pk),
+    recovery_sign_pk_hash: p4::p4_pk_hash(setup.rec_pk),
+    key_version: 1UL,
+  }
+  let m1_head = p4c::vault_head_summary(setup.head, "")
+  let (m2, h2, pins2) = match p4::p4_auto_join_org_member(
+    setup.manifest, m1_head, [alice_pin], "alice", setup.epoch_key, [],
+    "bob", .Member, bob_enc.share, bob_pk, bob_rec_pk,
+    [bridge_pattern(32, 471)], [bridge_pattern(32, 472)], [bridge_pattern(12, 473)],
+  ) { Ok(v) => v; Err(_) => panic("auto join") }
+  let m2_cbor = match p4::encode_manifest(m2) { Ok(b) => b; Err(_) => panic("m2 cbor") }
+  let m2_sig = match p4::p4_sign_manifest(m2, setup.sign_sk) { Ok(b) => b; Err(_) => panic("m2 sig") }
+  let _ = append_manifest_marker(setup, m2, m2_cbor, "alice", m2_sig, false, [])
+
+  let saved : signals::Ref[Option[ImmBytes]] = signals::ref_new(None)
+  let count : signals::Ref[Int] = signals::ref_new(0)
+  let st = make_ready_mobile_state(saved, count)
+  setup.srv.sub = "bob"
+  let session = match p4_connect_with_afk_token(
+    setup.deps, "https://api.droppass.example", "tok", "ios-1", setup.vault_id,
+    "bob", bob_enc, bob_pk, bob_sk, None,
+  ) { Ok(s) => s; Err(e) => panic(p4c::client_error_message(e)) }
+  st.attach_p4_session(session)
+  let _ = match st.p4_sync_now() { Ok(o) => o; Err(e) => panic(p4c::client_error_message(e)) }
+
+  // Emergency succession happens remotely while client still has old manifest rev 2
+  let h2_synced = p4::VaultHeadP4::{ ..h2, seq: 1UL }
+  let (m3, _h3, is_succ) = match p4::p4_remove_member_and_rekey(
+    m2, h2_synced, pins2, "bob", ["alice"], Some("bob"), bridge_pattern(32, 474),
+    [bridge_pattern(32, 475)], [bridge_pattern(32, 476)], [bridge_pattern(12, 477)],
+    departed_subs=["alice"],
+  ) { Ok(v) => v; Err(_) => panic("succ manifest") }
+  debug_assert(is_succ, "is_succ")
+  let m3_cbor = match p4::encode_manifest(m3) { Ok(b) => b; Err(_) => panic("m3 cbor") }
+  let m3_sig = match p4::p4_sign_manifest(m3, bob_sk) { Ok(b) => b; Err(_) => panic("m3 sig") }
+  let _ = append_manifest_marker(setup, m3, m3_cbor, "bob", m3_sig, true, ["alice"])
+
+  // Client attempts write_field and delete_field_tombstone -> MUST pre-sync, pause, and send ZERO POST /commits!
+  let before_posts = setup.srv.post_commit_calls
+  debug_assert(st.p4_write_field_now("item-1", "password", "never-upload".to_bytes()) is Err(.InvalidTransition), "write blocked on unacked succession")
+  debug_assert(setup.srv.post_commit_calls == before_posts, "ZERO ciphertext POSTed before succession ack")
+  debug_assert(st.p4_security_alert.untracked() == Some(.EmergencySuccession(3UL)), "amber alert surfaced")
+  debug_assert(st.p4_delete_field_tombstone_now("item-1", "password") is Err(.InvalidTransition), "delete tombstone also blocked")
+  debug_assert(setup.srv.post_commit_calls == before_posts, "ZERO tombstone POSTed before succession ack")
+
+  // After explicit ack, manifest matches rev 3 and write succeeds cleanly
+  match st.p4_acknowledge_succession() { Ok(()) => (); Err(e) => panic(p4c::client_error_message(e)) }
+  let _ = match st.p4_write_field_now("item-1", "password", "ok-after-ack".to_bytes()) { Ok(o) => o; Err(e) => panic(p4c::client_error_message(e)) }
+  debug_assert(setup.srv.post_commit_calls == before_posts + 1, "write sent after explicit ack")
+  match st.p4_session.v {
+    Some(s) => match (s.head, s.manifest) {
+      (Some(hd), Some(mf)) => debug_assert(hd.manifest_rev == mf.manifest_rev && mf.manifest_rev == 3UL, "manifest stays synced with head rev 3")
+      _ => panic("missing head or manifest")
+    }
+    None => panic("missing session")
+  }
+}
+
+test "R2 P1-1: alert persists across lock/unlock & cold restart, zeroizes watermark/records, and ack recovers without deadlock" {
+  let setup = setup_test_vault("alice", 51, org_id="org-demo")
+  let bob_enc = bridge_hybrid(550)
+  let (bob_pk, bob_sk) = bridge_mldsa(560)
+  let (bob_rec_pk, _) = bridge_mldsa(570)
+  let alice_pin = p4::PinnedMemberKey::{
+    sub: "alice",
+    enc_pk_hash: p4::p4_pk_hash(setup.enc_key.share),
+    sign_pk_hash: p4::p4_pk_hash(setup.sign_pk),
+    recovery_sign_pk_hash: p4::p4_pk_hash(setup.rec_pk),
+    key_version: 1UL,
+  }
+  let m1_head = p4c::vault_head_summary(setup.head, "")
+  let (m2, h2, pins2) = match p4::p4_auto_join_org_member(
+    setup.manifest, m1_head, [alice_pin], "alice", setup.epoch_key, [],
+    "bob", .Member, bob_enc.share, bob_pk, bob_rec_pk,
+    [bridge_pattern(32, 571)], [bridge_pattern(32, 572)], [bridge_pattern(12, 573)],
+  ) { Ok(v) => v; Err(_) => panic("auto join") }
+  let m2_cbor = match p4::encode_manifest(m2) { Ok(b) => b; Err(_) => panic("m2 cbor") }
+  let m2_sig = match p4::p4_sign_manifest(m2, setup.sign_sk) { Ok(b) => b; Err(_) => panic("m2 sig") }
+  let _ = append_manifest_marker(setup, m2, m2_cbor, "alice", m2_sig, false, [])
+
+  let saved : signals::Ref[Option[ImmBytes]] = signals::ref_new(None)
+  let count : signals::Ref[Int] = signals::ref_new(0)
+  let st = make_ready_mobile_state(saved, count)
+  setup.srv.sub = "bob"
+  let s1 = match p4_connect_with_afk_token(
+    setup.deps, "https://api.droppass.example", "tok", "ios-1", setup.vault_id,
+    "bob", bob_enc, bob_pk, bob_sk, None,
+  ) { Ok(s) => s; Err(e) => panic(p4c::client_error_message(e)) }
+  st.attach_p4_session(s1)
+  let _ = match st.p4_sync_now() { Ok(o) => o; Err(e) => panic(p4c::client_error_message(e)) }
+  flush_worker(st)
+
+  let h2_synced = p4::VaultHeadP4::{ ..h2, seq: 1UL }
+  let (m3, _h3, _) = match p4::p4_remove_member_and_rekey(
+    m2, h2_synced, pins2, "bob", ["alice"], Some("bob"), bridge_pattern(32, 574),
+    [bridge_pattern(32, 575)], [bridge_pattern(32, 576)], [bridge_pattern(12, 577)],
+    departed_subs=["alice"],
+  ) { Ok(v) => v; Err(_) => panic("succ") }
+  let m3_cbor = match p4::encode_manifest(m3) { Ok(b) => b; Err(_) => panic("m3 cbor") }
+  let m3_sig = match p4::p4_sign_manifest(m3, bob_sk) { Ok(b) => b; Err(_) => panic("m3 sig") }
+  let _ = append_manifest_marker(setup, m3, m3_cbor, "bob", m3_sig, true, ["alice"])
+
+  let _ = match st.p4_sync_now() { Ok(o) => o; Err(e) => panic(p4c::client_error_message(e)) }
+  flush_worker(st)
+  debug_assert(st.p4_security_alert.untracked() == Some(.EmergencySuccession(3UL)), "alert active")
+
+  // Capture reference to watermark bytes to verify zeroization on lock
+  let wm_ref = match st.p4_watermark_cbor.v { Some(b) => b; None => panic("missing wm") }
+  st.lock_vault()
+  flush_worker(st)
+  let mut wm_nonzero = false
+  for i in 0 ..< wm_ref.length() {
+    if wm_ref[i].to_int() != 0 { wm_nonzero = true }
+  }
+  debug_assert(!wm_nonzero, "p4_watermark_cbor zeroized on lock")
+  debug_assert(st.p4_security_alert.untracked().is_none() && !st.p4_sync_blocked.untracked(), "RAM alert cleared on lock")
+
+  // Unlock restores persisted EmergencySuccession alert from encrypted v3 snapshot
+  debug_assert(st.unlock_vault(), "unlock")
+  flush_worker(st)
+  debug_assert(st.p4_security_alert.untracked() == Some(.EmergencySuccession(3UL)), "alert survived lock/unlock")
+  debug_assert(st.p4_is_sync_blocked(), "sync still paused after unlock")
+  // Ack with no session gives clear error toast (no silent swallow)
+  debug_assert(st.p4_acknowledge_succession() is Err(.Unauthorized(_)), "ack without session errors cleanly")
+  debug_assert(st.last_notice.untracked() == "请先重新连接远端同步后再确认继任", "honest error toast shown")
+
+  // Reconnect with restored watermark and fresh keys reloaded from secure storage
+  // (previous session's key buffers were zeroized on lock_vault()).
+  let bob_enc_reloaded = bridge_hybrid(550)
+  let (bob_pk_reloaded, bob_sk_reloaded) = bridge_mldsa(560)
+  let wm_restored = match st.p4_watermark_cbor.v { Some(b) => b; None => panic("wm restored") }
+  let s2 = match p4_connect_with_afk_token(
+    setup.deps, "https://api.droppass.example", "tok2", "ios-1", setup.vault_id,
+    "bob", bob_enc_reloaded, bob_pk_reloaded, bob_sk_reloaded, Some(wm_restored),
+  ) { Ok(s) => s; Err(e) => panic(p4c::client_error_message(e)) }
+  st.attach_p4_session(s2)
+  debug_assert(st.p4_pending_succession.v.is_none(), "pending_succession is None after unlock")
+  match st.p4_acknowledge_succession() { Ok(()) => (); Err(e) => panic("post-unlock ack: " + p4c::client_error_message(e)) }
+  debug_assert(!st.p4_is_sync_blocked() && st.p4_security_alert.untracked().is_none(), "recovered from post-lock succession without deadlock")
+}
+
+test "R2 P1-2: all P4 entry points fail closed when locked (zero network calls)" {
+  let setup = setup_test_vault("alice", 61)
+  let saved : signals::Ref[Option[ImmBytes]] = signals::ref_new(None)
+  let count : signals::Ref[Int] = signals::ref_new(0)
+  let st = make_ready_mobile_state(saved, count)
+  let session = match p4_connect_with_afk_token(
+    setup.deps, "https://api.droppass.example", "tok", "ios-1", setup.vault_id,
+    "alice", setup.enc_key, setup.sign_pk, setup.sign_sk, None,
+  ) { Ok(s) => s; Err(e) => panic(p4c::client_error_message(e)) }
+  st.attach_p4_session(session)
+  st.lock_vault()
+  flush_worker(st)
+  let calls_after_lock = setup.srv.total_http_calls
+  debug_assert(st.p4_sync_now() is Err(.Unauthorized("vault_locked")), "sync locked")
+  debug_assert(st.p4_acknowledge_succession() is Err(.Unauthorized("vault_locked")), "ack locked")
+  debug_assert(st.p4_write_field_now("a", "b", "c".to_bytes()) is Err(.Unauthorized("vault_locked")), "write locked")
+  debug_assert(st.p4_delete_field_tombstone_now("a", "b") is Err(.Unauthorized("vault_locked")), "delete locked")
+  debug_assert(st.p4_refresh_pending_approvals() is Err(.Unauthorized("vault_locked")), "approvals locked")
+  debug_assert(st.p4_refresh_plugin_grants() is Err(.Unauthorized("vault_locked")), "plugin grants locked")
+  debug_assert(st.p4_revoke_plugin_grant_now("pg-1") is Err(.Unauthorized("vault_locked")), "revoke locked")
+  let dummy_ctx = P4ApprovalContext::{
+    caller_record: p4c::CallerRecordDto::{
+      caller_id: "c1", vault_id: setup.vault_id, disk_pk_hash: "", caller_sign_pk: Bytes::new(0),
+      registered_by: "alice", registration_sig: Bytes::new(0), active: true,
+    },
+    plugin_grant: None, revoked_callers: [], revoked_grants: [], payload_plain: Bytes::new(0),
+  }
+  debug_assert(st.p4_decide_approval_now("r1", .Approved, dummy_ctx, 1798825200UL) is Err(.Unauthorized("vault_locked")), "decide locked")
+  // attach_p4_session while locked must refuse & zeroize without connecting
+  let s2 = match p4_connect_with_afk_token(
+    setup.deps, "https://api.droppass.example", "tok2", "ios-1", setup.vault_id,
+    "alice", bridge_hybrid(62), setup.sign_pk, bridge_mldsa(63).1, None,
+  ) { Ok(s) => s; Err(e) => panic(p4c::client_error_message(e)) }
+  let calls_before_attach = setup.srv.total_http_calls
+  st.attach_p4_session(s2)
+  debug_assert(!st.p4_connected.untracked() && st.p4_session.v.is_none(), "attach refused while locked")
+  debug_assert(calls_after_lock == calls_before_attach - 1, "zero extra HTTP calls from locked P4 methods")
+}
+
+test "R2 P1-3: forged plugin grant signature, wrong vault_id, and non-admin author are rejected" {
+  let setup = setup_test_vault("alice", 71, org_id="org-demo")
+  let bob_enc = bridge_hybrid(750)
+  let (bob_pk, bob_sk) = bridge_mldsa(760)
+  let (bob_rec_pk, _) = bridge_mldsa(770)
+  let alice_pin = p4::PinnedMemberKey::{
+    sub: "alice",
+    enc_pk_hash: p4::p4_pk_hash(setup.enc_key.share),
+    sign_pk_hash: p4::p4_pk_hash(setup.sign_pk),
+    recovery_sign_pk_hash: p4::p4_pk_hash(setup.rec_pk),
+    key_version: 1UL,
+  }
+  let m1_head = p4c::vault_head_summary(setup.head, "")
+  let (m2, _, _) = match p4::p4_auto_join_org_member(
+    setup.manifest, m1_head, [alice_pin], "alice", setup.epoch_key, [],
+    "bob", .Member, bob_enc.share, bob_pk, bob_rec_pk,
+    [bridge_pattern(32, 771)], [bridge_pattern(32, 772)], [bridge_pattern(12, 773)],
+  ) { Ok(v) => v; Err(_) => panic("auto join") }
+  let m2_cbor = match p4::encode_manifest(m2) { Ok(b) => b; Err(_) => panic("m2 cbor") }
+  let m2_sig = match p4::p4_sign_manifest(m2, setup.sign_sk) { Ok(b) => b; Err(_) => panic("m2 sig") }
+  let _ = append_manifest_marker(setup, m2, m2_cbor, "alice", m2_sig, false, [])
+
+  let saved : signals::Ref[Option[ImmBytes]] = signals::ref_new(None)
+  let count : signals::Ref[Int] = signals::ref_new(0)
+  let st = make_ready_mobile_state(saved, count)
+  let session = match p4_connect_with_afk_token(
+    setup.deps, "https://api.droppass.example", "tok", "ios-1", setup.vault_id,
+    "alice", setup.enc_key, setup.sign_pk, setup.sign_sk, None,
+  ) { Ok(s) => s; Err(e) => panic(p4c::client_error_message(e)) }
+  st.attach_p4_session(session)
+  let _ = match st.p4_sync_now() { Ok(o) => o; Err(e) => panic(p4c::client_error_message(e)) }
+
+  // 1. Forged signature (signed by Bob claiming Alice)
+  let forged = match p4::p4_sign_plugin_grant("pg-bad-sig", setup.vault_id, "evil", "all", "alice", bob_sk) {
+    Ok(g) => g; Err(_) => panic("sign forged")
+  }
+  setup.srv.plugin_grants.push(p4c::PluginGrantDto::{
+    grant_id: forged.grant_id, vault_id: forged.vault_id, plugin_id: forged.plugin_id,
+    grant_scope: forged.grant_scope, granted_by: "alice", author_signature: forged.author_signature,
+    revoked: false, created_at: 1798820000UL,
+  })
+  debug_assert(st.p4_refresh_plugin_grants() is Err(.InvalidSignature), "forged plugin grant signature rejected")
+  debug_assert(st.p4_plugin_grants.untracked().length() == 0, "forged grant never displayed")
+
+  // 2. Wrong vault_id
+  setup.srv.plugin_grants.clear()
+  st.p4_sync_blocked.set(false)
+  setup.srv.plugin_grants.push(p4c::PluginGrantDto::{
+    grant_id: "pg-wrong-vid", vault_id: "00000000000000000000000000000000", plugin_id: "evil",
+    grant_scope: "all", granted_by: "alice", author_signature: forged.author_signature,
+    revoked: false, created_at: 1798820000UL,
+  })
+  debug_assert(st.p4_refresh_plugin_grants() is Err(.InvalidSignature), "wrong vault_id rejected")
+
+  // 3. Non-admin member author
+  setup.srv.plugin_grants.clear()
+  st.p4_sync_blocked.set(false)
+  let member_grant = match p4::p4_sign_plugin_grant("pg-member", setup.vault_id, "p1", "read", "bob", bob_sk) {
+    Ok(g) => g; Err(_) => panic("sign member grant")
+  }
+  setup.srv.plugin_grants.push(p4c::PluginGrantDto::{
+    grant_id: member_grant.grant_id, vault_id: member_grant.vault_id, plugin_id: member_grant.plugin_id,
+    grant_scope: member_grant.grant_scope, granted_by: "bob", author_signature: member_grant.author_signature,
+    revoked: false, created_at: 1798820000UL,
+  })
+  debug_assert(st.p4_refresh_plugin_grants() is Err(.Unauthorized(_)), "non-admin plugin grant rejected")
+}
+
+test "R2 P1-4: UI dispatches remote actions to background ui::Worker::pair() without blocking render thread" {
+  let (p4_worker, ctx) : (ui::Worker[P4WorkerCmd, P4WorkerEvent], ui::WorkerCtx[P4WorkerCmd, P4WorkerEvent]) = ui::Worker::pair()
+  let received : signals::Ref[Array[P4WorkerCmd]] = signals::ref_new([])
+  let saved : signals::Ref[Option[ImmBytes]] = signals::ref_new(None)
+  let count : signals::Ref[Int] = signals::ref_new(0)
+  let kb = demo_key_bundle()
+  let worker = inline_memory_worker(MOBILE_VAULT_ID, saved, count)
+  let st = MobileState::new(
+    worker,
+    clock_sec=fn() { MOBILE_DEFAULT_NOW_SEC },
+    auth_check=fn() { true },
+    unlock_key_provider=fn() { Ok(kb) },
+    p4_worker=p4_worker,
+  )
+  let _ = st.worker.send(.Load(kb))
+  flush_worker(st)
+  st.p4_connected.set(true)
+
+  // Trigger foreground refresh and plugin revoke on render thread -> returns immediately!
+  st.on_app_foreground()
+  st.dispatch_p4_revoke_plugin_grant("pg-async-1")
+  match ctx.recv() {
+    Some(.RefreshRemote(_)) => received.v.push(.RefreshRemote(0UL))
+    _ => panic("expected non-blocking RefreshRemote command on worker pair")
+  }
+  match ctx.recv() {
+    Some(.RevokePluginGrant("pg-async-1")) => received.v.push(.RevokePluginGrant("pg-async-1"))
+    _ => panic("expected non-blocking RevokePluginGrant command on worker pair")
+  }
+  debug_assert(received.v.length() == 2, "both UI actions queued onto background worker")
+
+  // Late async event arriving after lock_vault() is safely dropped
+  st.lock_vault()
+  flush_worker(st)
+  st.apply_p4_event(.RevokePluginResult("pg-async-1", Ok(())))
+  debug_assert(st.logs.untracked().length() == 0, "late async event after lock ignored")
+  st.p4_worker.close()
+}
+
+test "R2 P2-1/P2-2/P2-3: __entry__ mismatch rejected, kind inferred, tombstones clear name/url, invalid url/empty vid rejected, 0-clock denied, DTO cap pruned" {
+  // P2-1: __entry__ with mismatched id must NOT advance applied_vers or overwrite another item
+  let orig = empty_synced_entry("target-1", "password", 100L)
+  let spoof = core::SecretEntry::{ ..orig, id: "victim-2", name: "SPOOFED" }
+  let spoof_payload = match core::local_wire_encode(core::entry_value(spoof)) { Ok(b) => b; Err(_) => panic("enc") }
+  let vers : Map[String, UInt64] = Map::new()
+  let rec_spoof = p4c::DecodedRecord::{
+    seq: 1UL, epoch: 1UL, item_id: "target-1", field_key: "__entry__", ver: 5UL, base_ver: 0UL,
+    kind: .Live, payload: spoof_payload, author_sub: "alice",
+  }
+  let (e1, _, n1) = p4_apply_decoded_records([empty_synced_entry("victim-2", "password", 100L)], [], [rec_spoof], vers, 100L)
+  debug_assert(n1 == 0 && vers.get(record_ver_map_key("target-1", "__entry__")).is_none(), "mismatched __entry__ rejected without advancing ver")
+  debug_assert(e1[0].name == "victim-2", "victim entry untouched")
+
+  // P2-1: inferred kind:login for password, and tombstone clears name & url
+  let r_pw = p4c::DecodedRecord::{
+    seq: 2UL, epoch: 1UL, item_id: "login-1", field_key: "password", ver: 1UL, base_ver: 0UL,
+    kind: .Live, payload: "s3cr3t".to_bytes(), author_sub: "alice",
+  }
+  let r_name = p4c::DecodedRecord::{
+    seq: 3UL, epoch: 1UL, item_id: "login-1", field_key: "name", ver: 1UL, base_ver: 0UL,
+    kind: .Live, payload: "Demo".to_bytes(), author_sub: "alice",
+  }
+  let r_url = p4c::DecodedRecord::{
+    seq: 4UL, epoch: 1UL, item_id: "login-1", field_key: "url", ver: 1UL, base_ver: 0UL,
+    kind: .Live, payload: "https://example.com".to_bytes(), author_sub: "alice",
+  }
+  let (e2, _, _) = p4_apply_decoded_records([], [], [r_pw, r_name, r_url], vers, 100L)
+  debug_assert(entry_kind(e2[0]) == .Login, "password entry inferred as Login")
+  debug_assert(e2[0].name == "Demo" && e2[0].url == "https://example.com", "name and url set")
+  let t_name = p4c::DecodedRecord::{ ..r_name, seq: 5UL, ver: 2UL, kind: .Tombstone, payload: Bytes::new(0) }
+  let t_url = p4c::DecodedRecord::{ ..r_url, seq: 6UL, ver: 2UL, kind: .Tombstone, payload: Bytes::new(0) }
+  let (e3, _, _) = p4_apply_decoded_records(e2, [], [t_name, t_url], vers, 101L)
+  debug_assert(e3[0].name == "" && e3[0].url == "", "tombstones clear name and url")
+
+  // P2-2: empty vault_id with watermark and invalid server_url rejected by snapshot decoder
+  let setup = setup_test_vault("alice", 81)
+  let wm = match p4c::encode_watermark_state(p4c::new_vault_sync_state(setup.vault_id)) { Ok(b) => b; Err(_) => panic("wm") }
+  debug_assert(p4_decode_session_watermark(wm, "") is Err(.InvalidInput("empty_vault_id")), "empty expected_vault_id rejected")
+  let bad_url_snap = MobileSnapshot::{
+    entries: [], grants: [], logs: [], prefs: default_preferences(),
+    p4_watermark_cbor: None, p4_vault_id: "", p4_sub: "", p4_server_url: "ftp://evil.example",
+    p4_alert_kind: "", p4_alert_detail: "",
+  }
+  let bad_url_bytes = match encode_snapshot_cbor(bad_url_snap) { Ok(b) => b; Err(e) => panic(e) }
+  debug_assert(decode_snapshot_cbor(bad_url_bytes) is Err(_), "invalid p4_server_url rejected")
+  let empty_vid_snap = MobileSnapshot::{ ..bad_url_snap, p4_watermark_cbor: Some(wm), p4_server_url: "" }
+  let empty_vid_bytes = match encode_snapshot_cbor(empty_vid_snap) { Ok(b) => b; Err(e) => panic(e) }
+  debug_assert(decode_snapshot_cbor(empty_vid_bytes) is Err(_), "watermark with empty p4_vault_id rejected")
+
+  // P2-3: expired & wrong-vault approval filtering + 32-item DTO map pruning + 0-clock denied
+  let base_dto = p4c::ApprovalRecordDto::{
+    req_id: "r0", vault_id: setup.vault_id, caller_id: "cli", source: "droppass_cli",
+    grant_kind: "short_lived:300", request_envelope: Bytes::new(0), created_at: 1000UL, ttl_secs: 300UL,
+    req_eph_pk_hash: "", req_eph_pk: Bytes::new(0), eph_is_memory_only: true,
+    caller_signature: Bytes::new(0), caller_sign_pk: Bytes::new(0),
+    registered_by: "alice", registration_sig: Bytes::new(0), status: "pending",
+    decision: None, decided_by: None, decided_at: None, response_envelope: None,
+    approver_signature: None, blob_ref: None,
+  }
+  let dtos : Array[p4c::ApprovalRecordDto] = [
+    p4c::ApprovalRecordDto::{ ..base_dto, req_id: "expired", created_at: 1000UL, ttl_secs: 300UL },
+    p4c::ApprovalRecordDto::{ ..base_dto, req_id: "wrong-vid", vault_id: "00000000000000000000000000000000", created_at: 1400UL },
+  ]
+  for i in 0 ..< 40 {
+    dtos.push(p4c::ApprovalRecordDto::{ ..base_dto, req_id: "req-" + i.to_string(), created_at: 1400UL, ttl_secs: 600UL })
+  }
+  let filtered = filter_pending_approval_dtos(dtos, setup.vault_id, 1500UL)
+  debug_assert(filtered.length() == 40, "expired and wrong-vault approvals filtered out")
+
+  let saved : signals::Ref[Option[ImmBytes]] = signals::ref_new(None)
+  let count : signals::Ref[Int] = signals::ref_new(0)
+  let st = make_ready_mobile_state(saved, count)
+  let kept = st.apply_pending_approval_dtos(filtered)
+  debug_assert(kept.length() == MOBILE_MAX_PENDING_APPROVALS, "pending capped at 32")
+  debug_assert(st.p4_pending_dtos.v.length() == MOBILE_MAX_PENDING_APPROVALS, "p4_pending_dtos pruned to match 32-item cap")
+
+  let zero_clock_ctx = P4ApprovalContext::{
+    caller_record: p4c::CallerRecordDto::{
+      caller_id: "cli", vault_id: setup.vault_id, disk_pk_hash: "", caller_sign_pk: Bytes::new(0),
+      registered_by: "alice", registration_sig: Bytes::new(0), active: true,
+    },
+    plugin_grant: None, revoked_callers: [], revoked_grants: [], payload_plain: Bytes::new(0),
+  }
+  debug_assert(st.p4_decide_approval_now("req-0", .Approved, zero_clock_ctx, 0UL) is Err(.InvalidInput("invalid_clock")), "0-clock rejected")
+}
+
+// --- R3 Adversarial Regression Tests (R2-P0-1, R2-P1-1, R2-P1-2, R2-P1-3, R2-P2-1) ---
+
+test "R3 R2-P0-1: real ui::Worker::pair() executes .Connect -> dispatch_p4_refresh_remote -> Sync/Approvals/PluginGrants end-to-end" {
+  let root_key = bridge_pattern(32, 91)
+  let derived = match p4::p4_derive_user_keys_from_root(root_key) { Ok(d) => d; Err(_) => panic("derive") }
+  let (rec_pk, _) = bridge_mldsa(92)
+  let srv = new_bridge_mock("alice")
+  let deps = MobileP4Deps::{ transport: bridge_mock_transport(srv), rng: bridge_rng(900) }
+  let generation = "11223344556677889900aabbccddeeff"
+  let (manifest, head_summary) = match p4::p4_create_vault(
+    Some("org-r3"), "alice", derived.user_enc_key.share, derived.user_sign_pk, rec_pk, generation,
+    bridge_pattern(32, 97), bridge_pattern(32, 93), bridge_pattern(32, 94), bridge_pattern(12, 96),
+  ) { Ok(v) => v; Err(_) => panic("create vault") }
+  let manifest_cbor = match p4::encode_manifest(manifest) { Ok(b) => b; Err(_) => panic("m cbor") }
+  let manifest_sig = match p4::p4_sign_manifest(manifest, derived.user_sign_sk) { Ok(b) => b; Err(_) => panic("m sig") }
+  srv.vault_id = head_summary.vault_id
+  let head = bridge_head_from_manifest(head_summary.vault_id, 0UL, manifest, generation, [])
+  srv.head = Some(head)
+  srv.manifests.set(1UL, (manifest_cbor, "alice", manifest_sig, false, None))
+  let pg = match p4::p4_sign_plugin_grant("pg-e2e", head_summary.vault_id, "r3-plugin", "read", "alice", derived.user_sign_sk) {
+    Ok(g) => g; Err(_) => panic("sign pg")
+  }
+  srv.plugin_grants.push(p4c::PluginGrantDto::{
+    grant_id: pg.grant_id, vault_id: pg.vault_id, plugin_id: pg.plugin_id,
+    grant_scope: pg.grant_scope, granted_by: pg.granted_by, author_signature: pg.author_signature,
+    revoked: false, created_at: 1798820000UL,
+  })
+
+  // Real isolated worker pair (separate session_ref / blocked_ref, exactly like `spawn_native_p4_worker`).
+  let (p4_worker, ctx) : (ui::Worker[P4WorkerCmd, P4WorkerEvent], ui::WorkerCtx[P4WorkerCmd, P4WorkerEvent]) = ui::Worker::pair()
+  let w_session : signals::Ref[Option[MobileP4Session]] = signals::ref_new(None)
+  let w_pending_succ : signals::Ref[Option[p4c::SyncOutcome]] = signals::ref_new(None)
+  let w_pending_dtos : signals::Ref[Map[String, p4c::ApprovalRecordDto]] = signals::ref_new(Map::new())
+  let w_blocked : signals::Ref[Bool] = signals::ref_new(false)
+  let events : signals::Ref[Array[P4WorkerEvent]] = signals::ref_new([])
+  let pump_one = fn() -> Unit {
+    match ctx.recv() {
+      Some(cmd) => handle_p4_worker_cmd(cmd, w_session, w_pending_succ, w_pending_dtos, w_blocked, Some(deps), fn(ev : P4WorkerEvent) {
+        events.v.push(ev)
+      })
+      None => panic("expected queued worker command")
+    }
+  }
+
+  let saved : signals::Ref[Option[ImmBytes]] = signals::ref_new(None)
+  let count : signals::Ref[Int] = signals::ref_new(0)
+  let kb = demo_key_bundle()
+  let st = MobileState::new(
+    inline_memory_worker(MOBILE_VAULT_ID, saved, count),
+    clock_sec=fn() { MOBILE_DEFAULT_NOW_SEC },
+    auth_check=fn() { true },
+    unlock_key_provider=fn() { Ok(kb) },
+    p4_worker=p4_worker,
+  )
+  let _ = st.worker.send(.Load(kb))
+  flush_worker(st)
+
+  // Step 1: Connect via immutable payload (RootKey derived inside worker using `deps`).
+  let connect_payload = P4WorkerConnectPayload::{
+    server_url: "https://api.droppass.example",
+    auth: .AfkToken("afk-tok-r3"),
+    device_id: "ios-r3",
+    vault_id: head_summary.vault_id,
+    expected_sub: "alice",
+    key_material: .RootKey(root_key.to_imm()),
+    watermark_cbor: None,
+    sync_blocked: false,
+    alert_kind: "",
+    alert_detail: "",
+  }
+  debug_assert(st.connect_p4_worker(connect_payload), "Connect command queued")
+  pump_one()
+  debug_assert(events.v.length() == 1, "Connected event emitted")
+  match events.v.remove(0) {
+    .Connected(Ok(info)) => {
+      st.apply_p4_event(.Connected(Ok(info)))
+      debug_assert(info.vault_id == head_summary.vault_id && info.sub == "alice", "worker connected with matching vault & sub")
+    }
+    _ => panic("expected Connected(Ok(...))")
+  }
+  debug_assert(st.p4_connected.untracked(), "UI marked connected")
+
+  // Step 2: dispatch_p4_refresh_remote executes real sync + approvals + plugin grants inside worker!
+  st.dispatch_p4_refresh_remote()
+  pump_one()
+  debug_assert(events.v.length() >= 3, "Sync + Approvals + PluginGrants events emitted")
+  for ev in events.v {
+    match ev {
+      .SyncResult(Err(e)) => panic("unexpected SyncResult err: " + e.message)
+      .ApprovalsResult(Err(e)) => panic("unexpected ApprovalsResult err: " + e.message)
+      .PluginGrantsResult(Err(e)) => panic("unexpected PluginGrantsResult err: " + e.message)
+      _ => st.apply_p4_event(ev)
+    }
+  }
+  events.v = []
+  debug_assert(st.p4_plugin_grants.untracked().length() == 1 && st.p4_plugin_grants.untracked()[0].plugin_id == "r3-plugin", "plugin grant delivered end-to-end")
+
+  // Step 3: Disconnect zeroizes worker session and emits Disconnected.
+  // First pump the SetBlocked(false, "", "") emitted by apply_p4_event(.SyncResult(Ok(...))).
+  st.disconnect_p4_worker()
+  pump_one()
+  pump_one()
+  debug_assert(w_session.v.is_none(), "worker session cleared on Disconnect")
+  match events.v.remove(0) {
+    .Disconnected => st.apply_p4_event(.Disconnected)
+    _ => panic("expected Disconnected")
+  }
+  debug_assert(!st.p4_connected.untracked(), "UI disconnected")
+  st.p4_worker.close()
+}
+
+test "R3 R2-P1-1: blocked state mirrors into worker and blocks dispatch_p4_decide_approval + approve_request + zeroizes payload" {
+  let (p4_worker, ctx) : (ui::Worker[P4WorkerCmd, P4WorkerEvent], ui::WorkerCtx[P4WorkerCmd, P4WorkerEvent]) = ui::Worker::pair()
+  let w_blocked : signals::Ref[Bool] = signals::ref_new(false)
+  let w_session : signals::Ref[Option[MobileP4Session]] = signals::ref_new(None)
+  let w_succ : signals::Ref[Option[p4c::SyncOutcome]] = signals::ref_new(None)
+  let w_dtos : signals::Ref[Map[String, p4c::ApprovalRecordDto]] = signals::ref_new(Map::new())
+  let saved : signals::Ref[Option[ImmBytes]] = signals::ref_new(None)
+  let count : signals::Ref[Int] = signals::ref_new(0)
+  let kb = demo_key_bundle()
+  let st = MobileState::new(
+    inline_memory_worker(MOBILE_VAULT_ID, saved, count),
+    clock_sec=fn() { MOBILE_DEFAULT_NOW_SEC },
+    auth_check=fn() { true },
+    unlock_key_provider=fn() { Ok(kb) },
+    p4_worker=p4_worker,
+  )
+  let _ = st.worker.send(.Load(kb))
+  flush_worker(st)
+
+  // Put alert into state, persist, lock, and unlock -> `.Loaded` must send `.SetBlocked(true, ...)`!
+  st.p4_security_alert.set(Some(.EmergencySuccession(3UL)))
+  st.p4_sync_blocked.set(true)
+  st.persist_silent()
+  flush_worker(st)
+  st.lock_vault()
+  flush_worker(st)
+  // Drain Lock cmd
+  match ctx.recv() {
+    Some(cmd) => handle_p4_worker_cmd(cmd, w_session, w_succ, w_dtos, w_blocked, None, fn(_) { () })
+    None => panic("expected Lock")
+  }
+  debug_assert(st.unlock_vault(), "unlock")
+  flush_worker(st)
+  match ctx.recv() {
+    Some(cmd) => {
+      match cmd {
+        .SetBlocked(true, "emergency_succession", "3") => ()
+        _ => panic("expected SetBlocked(true, emergency_succession, 3) on Loaded")
+      }
+      handle_p4_worker_cmd(cmd, w_session, w_succ, w_dtos, w_blocked, None, fn(_) { () })
+    }
+    None => panic("expected SetBlocked on Loaded")
+  }
+  debug_assert(w_blocked.v, "worker sync_blocked mirrored from restored snapshot")
+
+  // `dispatch_p4_decide_approval` refuses when blocked AND zeroizes `payload_plain`!
+  let secret_plain = "super-secret-payload".to_bytes()
+  let dummy_ctx = P4ApprovalContext::{
+    caller_record: p4c::CallerRecordDto::{
+      caller_id: "c1", vault_id: "v1", disk_pk_hash: "", caller_sign_pk: Bytes::new(0),
+      registered_by: "alice", registration_sig: Bytes::new(0), active: true,
+    },
+    plugin_grant: None, revoked_callers: [], revoked_grants: [], payload_plain: secret_plain,
+  }
+  debug_assert(!st.dispatch_p4_decide_approval("req-blocked", .Approved, dummy_ctx, 1798825200UL), "dispatch refused while blocked")
+  let mut nonzero = false
+  for i in 0 ..< secret_plain.length() {
+    if secret_plain[i].to_int() != 0 { nonzero = true }
+  }
+  debug_assert(!nonzero, "payload_plain zeroized on blocked early return")
+  debug_assert(st.last_notice.untracked() == "同步已阻断，暂不可提交审批", "blocked failure toast shown")
+
+  // `approve_request` must fail before invoking `p4_approval_ctx_provider`.
+  let provider_called : signals::Ref[Bool] = signals::ref_new(false)
+  let dummy_dto = p4c::ApprovalRecordDto::{
+    req_id: "req-blocked", vault_id: "v1", caller_id: "c1", source: "droppass_cli",
+    grant_kind: "short_lived:300", request_envelope: Bytes::new(0), created_at: 1798825000UL, ttl_secs: 300UL,
+    req_eph_pk_hash: "", req_eph_pk: Bytes::new(0), eph_is_memory_only: true,
+    caller_signature: Bytes::new(0), caller_sign_pk: Bytes::new(0),
+    registered_by: "alice", registration_sig: Bytes::new(0), status: "pending",
+    decision: None, decided_by: None, decided_at: None, response_envelope: None,
+    approver_signature: None, blob_ref: None,
+  }
+  st.p4_pending_dtos.v.set("req-blocked", dummy_dto)
+  st.p4_approval_ctx_provider.v = Some(fn(_d, _dec, _idx) {
+    provider_called.v = true
+    Err("should not run")
+  })
+  debug_assert(!st.approve_request("req-blocked", 0), "approve_request refused while blocked")
+  debug_assert(!provider_called.v, "ctx provider never invoked while blocked")
+  st.p4_worker.close()
+}
+
+test "R3 R2-P1-2: post-lock ack binds expected_rev and rejects silent jump from v3 to v4 succession" {
+  let setup = setup_test_vault("alice", 101, org_id="org-demo")
+  let bob_enc = bridge_hybrid(1050)
+  let (bob_pk, bob_sk) = bridge_mldsa(1060)
+  let (bob_rec_pk, _) = bridge_mldsa(1070)
+  let alice_pin = p4::PinnedMemberKey::{
+    sub: "alice",
+    enc_pk_hash: p4::p4_pk_hash(setup.enc_key.share),
+    sign_pk_hash: p4::p4_pk_hash(setup.sign_pk),
+    recovery_sign_pk_hash: p4::p4_pk_hash(setup.rec_pk),
+    key_version: 1UL,
+  }
+  let m1_head = p4c::vault_head_summary(setup.head, "")
+  let (m2, h2, pins2) = match p4::p4_auto_join_org_member(
+    setup.manifest, m1_head, [alice_pin], "alice", setup.epoch_key, [],
+    "bob", .Member, bob_enc.share, bob_pk, bob_rec_pk,
+    [bridge_pattern(32, 1071)], [bridge_pattern(32, 1072)], [bridge_pattern(12, 1073)],
+  ) { Ok(v) => v; Err(_) => panic("auto join") }
+  let m2_cbor = match p4::encode_manifest(m2) { Ok(b) => b; Err(_) => panic("m2 cbor") }
+  let m2_sig = match p4::p4_sign_manifest(m2, setup.sign_sk) { Ok(b) => b; Err(_) => panic("m2 sig") }
+  let _ = append_manifest_marker(setup, m2, m2_cbor, "alice", m2_sig, false, [])
+
+  let saved : signals::Ref[Option[ImmBytes]] = signals::ref_new(None)
+  let count : signals::Ref[Int] = signals::ref_new(0)
+  let st = make_ready_mobile_state(saved, count)
+  setup.srv.sub = "bob"
+  let s1 = match p4_connect_with_afk_token(
+    setup.deps, "https://api.droppass.example", "tok", "ios-1", setup.vault_id,
+    "bob", bob_enc, bob_pk, bob_sk, None,
+  ) { Ok(s) => s; Err(e) => panic(p4c::client_error_message(e)) }
+  st.attach_p4_session(s1)
+  let _ = match st.p4_sync_now() { Ok(o) => o; Err(e) => panic(p4c::client_error_message(e)) }
+  flush_worker(st)
+
+  // Succession #1 -> rev 3
+  let h2_synced = p4::VaultHeadP4::{ ..h2, seq: 1UL }
+  let (m3, h3, _succ3) = match p4::p4_remove_member_and_rekey(
+    m2, h2_synced, pins2, "bob", ["alice"], Some("bob"), bridge_pattern(32, 1074),
+    [bridge_pattern(32, 1075)], [bridge_pattern(32, 1076)], [bridge_pattern(12, 1077)],
+    departed_subs=["alice"],
+  ) { Ok(v) => v; Err(_) => panic("succ v3") }
+  let m3_cbor = match p4::encode_manifest(m3) { Ok(b) => b; Err(_) => panic("m3 cbor") }
+  let m3_sig = match p4::p4_sign_manifest(m3, bob_sk) { Ok(b) => b; Err(_) => panic("m3 sig") }
+  let _ = append_manifest_marker(setup, m3, m3_cbor, "bob", m3_sig, true, ["alice"])
+
+  let _ = match st.p4_sync_now() { Ok(o) => o; Err(e) => panic(p4c::client_error_message(e)) }
+  debug_assert(st.p4_security_alert.untracked() == Some(.EmergencySuccession(3UL)), "alert pinned to v3")
+  st.lock_vault()
+  flush_worker(st)
+  debug_assert(st.unlock_vault(), "unlock")
+  flush_worker(st)
+  debug_assert(st.p4_security_alert.untracked() == Some(.EmergencySuccession(3UL)), "v3 alert restored")
+
+  // Meanwhile server advances to rev 4 (org member carol joins -> manifest_rev jumps from 3 to 4)!
+  let carol_enc = bridge_hybrid(1082)
+  let (carol_pk, _) = bridge_mldsa(1083)
+  let (carol_rec_pk, _) = bridge_mldsa(1084)
+  let pins3 = [
+    p4::PinnedMemberKey::{
+      sub: "bob",
+      enc_pk_hash: p4::p4_pk_hash(bob_enc.share),
+      sign_pk_hash: p4::p4_pk_hash(bob_pk),
+      recovery_sign_pk_hash: p4::p4_pk_hash(bob_rec_pk),
+      key_version: 1UL,
+    },
+  ]
+  let h3_synced = p4::VaultHeadP4::{ ..h3, seq: 2UL }
+  let (m4, _h4, _) = match p4::p4_auto_join_org_member(
+    m3, h3_synced, pins3, "bob", bridge_pattern(32, 1074), [],
+    "carol", .Member, carol_enc.share, carol_pk, carol_rec_pk,
+    [bridge_pattern(32, 1079)],
+    [bridge_pattern(32, 1080)],
+    [bridge_pattern(12, 1081)],
+  ) { Ok(v) => v; Err(_) => panic("advance v4") }
+  let m4_cbor = match p4::encode_manifest(m4) { Ok(b) => b; Err(_) => panic("m4 cbor") }
+  let (bob_pk2, bob_sk2) = bridge_mldsa(1060)
+  let m4_sig = match p4::p4_sign_manifest(m4, bob_sk2) { Ok(b) => b; Err(_) => panic("m4 sig") }
+  let _ = append_manifest_marker(setup, m4, m4_cbor, "bob", m4_sig, false, ["alice"])
+
+  let wm_restored = match st.p4_watermark_cbor.v { Some(b) => b; None => panic("wm restored") }
+  let s2 = match p4_connect_with_afk_token(
+    setup.deps, "https://api.droppass.example", "tok2", "ios-1", setup.vault_id,
+    "bob", bridge_hybrid(1050), bob_pk2, bob_sk2, Some(wm_restored),
+  ) { Ok(s) => s; Err(e) => panic(p4c::client_error_message(e)) }
+  st.attach_p4_session(s2)
+
+  // First ack bound to expected_rev=3 MUST reject jump to rev 4 and refresh alert to v4!
+  match st.p4_acknowledge_succession() {
+    Err(.InvalidTransition) => ()
+    Err(e) => panic("expected InvalidTransition for v3->v4 jump, got: " + p4c::client_error_message(e))
+    Ok(()) => panic("BUG: v3 ack silently accepted v4!")
+  }
+  debug_assert(st.p4_security_alert.untracked() == Some(.EmergencySuccession(4UL)), "alert bumped to v4 for re-verification")
+  debug_assert(st.p4_is_sync_blocked(), "sync remains blocked until v4 is explicitly confirmed")
+
+  // Second explicit ack bound to expected_rev=4 succeeds cleanly!
+  match st.p4_acknowledge_succession() { Ok(()) => (); Err(e) => panic("ack v4: " + p4c::client_error_message(e)) }
+  debug_assert(!st.p4_is_sync_blocked() && st.p4_security_alert.untracked().is_none(), "v4 confirmed and sync resumed")
+}
+
+test "R3 R2-P1-3 & R2-P2-1: revoked grant from departed admin skipped; wrong-vault revoked rejected; concurrent succession clears pending_succession" {
+  let setup = setup_test_vault("alice", 111, org_id="org-demo")
+  let bob_enc = bridge_hybrid(1150)
+  let (bob_pk, bob_sk) = bridge_mldsa(1160)
+  let (bob_rec_pk, _) = bridge_mldsa(1170)
+  let alice_pin = p4::PinnedMemberKey::{
+    sub: "alice",
+    enc_pk_hash: p4::p4_pk_hash(setup.enc_key.share),
+    sign_pk_hash: p4::p4_pk_hash(setup.sign_pk),
+    recovery_sign_pk_hash: p4::p4_pk_hash(setup.rec_pk),
+    key_version: 1UL,
+  }
+  let m1_head = p4c::vault_head_summary(setup.head, "")
+  let (m2, h2, pins2) = match p4::p4_auto_join_org_member(
+    setup.manifest, m1_head, [alice_pin], "alice", setup.epoch_key, [],
+    "bob", .Member, bob_enc.share, bob_pk, bob_rec_pk,
+    [bridge_pattern(32, 1171)], [bridge_pattern(32, 1172)], [bridge_pattern(12, 1173)],
+  ) { Ok(v) => v; Err(_) => panic("auto join") }
+  let m2_cbor = match p4::encode_manifest(m2) { Ok(b) => b; Err(_) => panic("m2 cbor") }
+  let m2_sig = match p4::p4_sign_manifest(m2, setup.sign_sk) { Ok(b) => b; Err(_) => panic("m2 sig") }
+  let _ = append_manifest_marker(setup, m2, m2_cbor, "alice", m2_sig, false, [])
+
+  // Depart alice; bob becomes owner
+  let h2_synced = p4::VaultHeadP4::{ ..h2, seq: 1UL }
+  let (m3, _h3, _) = match p4::p4_remove_member_and_rekey(
+    m2, h2_synced, pins2, "bob", ["alice"], Some("bob"), bridge_pattern(32, 1174),
+    [bridge_pattern(32, 1175)], [bridge_pattern(32, 1176)], [bridge_pattern(12, 1177)],
+    departed_subs=["alice"],
+  ) { Ok(v) => v; Err(_) => panic("depart alice") }
+  let m3_cbor = match p4::encode_manifest(m3) { Ok(b) => b; Err(_) => panic("m3 cbor") }
+  let m3_sig = match p4::p4_sign_manifest(m3, bob_sk) { Ok(b) => b; Err(_) => panic("m3 sig") }
+  let _ = append_manifest_marker(setup, m3, m3_cbor, "bob", m3_sig, true, ["alice"])
+
+  let saved : signals::Ref[Option[ImmBytes]] = signals::ref_new(None)
+  let count : signals::Ref[Int] = signals::ref_new(0)
+  let st = make_ready_mobile_state(saved, count)
+  setup.srv.sub = "bob"
+  let session = match p4_connect_with_afk_token(
+    setup.deps, "https://api.droppass.example", "tok", "ios-1", setup.vault_id,
+    "bob", bob_enc, bob_pk, bob_sk, None,
+  ) { Ok(s) => s; Err(e) => panic(p4c::client_error_message(e)) }
+  st.attach_p4_session(session)
+  let _ = match st.p4_sync_now() { Ok(o) => o; Err(e) => panic(p4c::client_error_message(e)) }
+  match st.p4_acknowledge_succession() { Ok(()) => (); Err(e) => panic(p4c::client_error_message(e)) }
+
+  // R2-P1-3: revoked grant issued by departed `alice` must NOT break active grant list!
+  let old_revoked = match p4::p4_sign_plugin_grant("pg-old-alice", setup.vault_id, "legacy", "read", "alice", setup.sign_sk) {
+    Ok(g) => g; Err(_) => panic("old grant")
+  }
+  let bob_active = match p4::p4_sign_plugin_grant("pg-bob-active", setup.vault_id, "active-sync", "write", "bob", bob_sk) {
+    Ok(g) => g; Err(_) => panic("bob grant")
+  }
+  setup.srv.plugin_grants.push(p4c::PluginGrantDto::{
+    grant_id: old_revoked.grant_id, vault_id: old_revoked.vault_id, plugin_id: old_revoked.plugin_id,
+    grant_scope: old_revoked.grant_scope, granted_by: "alice", author_signature: old_revoked.author_signature,
+    revoked: true, created_at: 1798810000UL,
+  })
+  setup.srv.plugin_grants.push(p4c::PluginGrantDto::{
+    grant_id: bob_active.grant_id, vault_id: bob_active.vault_id, plugin_id: bob_active.plugin_id,
+    grant_scope: bob_active.grant_scope, granted_by: "bob", author_signature: bob_active.author_signature,
+    revoked: false, created_at: 1798820000UL,
+  })
+  let active = match st.p4_refresh_plugin_grants() { Ok(a) => a; Err(e) => panic("expected revoked departed-admin grant skipped: " + p4c::client_error_message(e)) }
+  debug_assert(active.length() == 1 && active[0].grant_id == "pg-bob-active", "only bob active grant returned")
+
+  // Wrong-vault revoked grant must STILL be rejected!
+  setup.srv.plugin_grants.push(p4c::PluginGrantDto::{
+    grant_id: "pg-bad-vid", vault_id: "00000000000000000000000000000000", plugin_id: "bad",
+    grant_scope: "read", granted_by: "alice", author_signature: old_revoked.author_signature,
+    revoked: true, created_at: 1798810000UL,
+  })
+  debug_assert(st.p4_refresh_plugin_grants() is Err(.InvalidSignature), "wrong-vault revoked grant rejected")
+
+  // R2-P2-1: concurrent succession inside `p4_apply_commit_outcome` clears `p4_pending_succession`
+  // (never stashing stale `session.manifest`) and zeroizes outcome record payloads.
+  let cur_session = match st.p4_session.v { Some(s) => s; None => panic("missing session") }
+  let cur_head = match cur_session.head { Some(h) => h; None => panic("missing head") }
+  let rec_payload = "stale-commit-secret".to_bytes()
+  let fake_outcome = p4c::CommitOutcome::{
+    head: p4c::VaultHeadDto::{ ..cur_head, manifest_rev: 9UL },
+    etag: "etag-9",
+    state: cur_session.sync_state,
+    records: [p4c::DecodedRecord::{
+      seq: 99UL, epoch: 9UL, item_id: "it", field_key: "password", ver: 1UL, base_ver: 0UL,
+      kind: .Live, payload: rec_payload, author_sub: "bob",
+    }],
+    succession_seen: true,
+  }
+  match st.p4_apply_commit_outcome(cur_session, fake_outcome) {
+    Ok(()) => ()
+    Err(e) => panic(p4c::client_error_message(e))
+  }
+  debug_assert(st.p4_pending_succession.v.is_none(), "no stale manifest stashed in p4_pending_succession")
+  debug_assert(st.p4_security_alert.untracked() == Some(.EmergencySuccession(9UL)), "alert set to rev 9")
+  debug_assert(st.p4_is_sync_blocked(), "sync blocked on concurrent succession")
+  let mut payload_nonzero = false
+  for i in 0 ..< rec_payload.length() {
+    if rec_payload[i].to_int() != 0 { payload_nonzero = true }
+  }
+  debug_assert(!payload_nonzero, "concurrent succession record payload zeroized")
+}

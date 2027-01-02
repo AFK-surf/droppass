@@ -223,6 +223,7 @@ pub fn run_mobile(
   }
   scope(world, fn(tasks : Scope) -> Unit {
     let worker = spawn_file_worker(world, tasks, storage_path, MOBILE_VAULT_ID)
+    let p4_worker = spawn_native_p4_worker(world, tasks)
     let platform = mobile_tokens::detect_platform()
     let dark = ui::system_dark_now()
     let state = MobileState::new(
@@ -233,6 +234,7 @@ pub fn run_mobile(
       clock_sec=real_unix_seconds,
       auth_check~,
       unlock_key_provider~,
+      p4_worker~,
     )
     let _ = state.worker.send(.Load(key_bundle))
     ui::run(
@@ -241,6 +243,7 @@ pub fn run_mobile(
       theme=fn() { if ui::system_dark_now() { ui::Theme::ios_dark() } else { ui::Theme::ios_light() } },
     )
     state.lock_vault()
+    state.p4_worker.close()
     state.worker.close()
   })
   0

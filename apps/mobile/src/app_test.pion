@@ -261,6 +261,8 @@ test "P0-2: changing preferences before Loaded never overwrites existing vault o
   )
   match write_sealed_via_disk(w, path, MOBILE_VAULT_ID, MobileSnapshot::{
     entries: [seed_note], grants: [], logs: [], prefs: default_preferences(),
+    p4_watermark_cbor: None, p4_vault_id: "", p4_sub: "", p4_server_url: "",
+    p4_alert_kind: "", p4_alert_detail: "",
   }) {
     Ok(_) => ()
     Err(e) => panic(e)
@@ -858,9 +860,9 @@ test "R4 P2: later full snapshot Ok clears superseded failure while final failur
   st.set_appearance(.Dark)
   debug_assert(create_note(st, "B", "beta"), "Note B accepted while dirty")
   st.lock_vault()
-  step_with(st, true)  // write #1 (dark only) fails
+  step_with(st, true) // write #1 (dark only) fails
   step_with(st, false) // final write #2 (dark + A + B) succeeds and supersedes #1
-  drain_ok(st)         // .Lock
+  drain_ok(st) // .Lock
   debug_assert(!st.has_unsaved_changes.untracked(), "superseded failure cleared by newer full snapshot Ok")
   debug_assert(st.last_save_error.untracked() == "", "last_save_error cleared")
   debug_assert(st.unlock_vault(), "reopen after supersede")
@@ -874,13 +876,206 @@ test "R4 P2: later full snapshot Ok clears superseded failure while final failur
   debug_assert(create_note(st, "C", "gamma"), "Note C accepted while dirty")
   st.lock_vault()
   step_with(st, false) // write #1 succeeds
-  step_with(st, true)  // final write #2 fails
-  drain_ok(st)         // .Lock
+  step_with(st, true) // final write #2 fails
+  drain_ok(st) // .Lock
   debug_assert(st.has_unsaved_changes.untracked(), "final failure keeps unsaved flag")
   debug_assert(st.unlock_vault(), "reopen after final failure")
   drain_ok(st)
   debug_assert(st.has_unsaved_changes.untracked(), "unsaved flag kept on unlock")
   debug_assert(st.last_notice.untracked().contains("transient write error"), "final failure surfaced on unlock")
+}
+
+test "PR #77 P2 UI: first write fail + last snapshot ok dismisses stale error toast overlay after 0.5s" {
+  let saved : signals::Ref[Option[ImmBytes]] = signals::ref_new(None)
+  let active_keys : signals::Ref[Option[core::VaultKeys]] = signals::ref_new(None)
+  let nonces = CounterNonce::new()
+  let clock = signals::ref_new(MOBILE_DEFAULT_NOW_SEC)
+  let key_bundle = demo_key_bundle()
+  let queued : signals::Ref[Array[(MobileCommand, (MobileEvent) -> Unit)]] = signals::ref_new([])
+  let worker = ui::Worker::inline(fn(cmd : MobileCommand, emit : (MobileEvent) -> Unit) -> Unit {
+    let q = queued.v
+    q.push((cmd, emit))
+    queued.v = q
+  })
+  let step_with = fn(st : MobileState, fail_write : Bool) -> Unit {
+    let q = queued.v
+    if q.length() == 0 { return }
+    let (cmd, emit) = q[0]
+    let rest : Array[(MobileCommand, (MobileEvent) -> Unit)] = []
+    for i in 1 ..< q.length() { rest.push(q[i]) }
+    queued.v = rest
+    handle_worker_command(
+      cmd, MOBILE_VAULT_ID, active_keys,
+      fn() { Ok(saved.v) },
+      fn(s : ImmBytes) { if fail_write { Err("transient disk err") } else { saved.v = Some(s); Ok(()) } },
+      fn() { Ok(nonces.next()) },
+      fn() { "p2-toast" },
+      emit,
+    )
+    flush_worker(st)
+  }
+  let drain_ok = fn(st : MobileState) -> Unit {
+    while queued.v.length() > 0 { step_with(st, false) }
+  }
+
+  let st = MobileState::new(worker, clock_sec=fn() { clock.v }, auth_check=fn() { true }, unlock_key_provider=fn() { Ok(key_bundle) })
+  let t = ui::Tester::tree(fn(root : view::View) { mobile_app_view(root, st) }, w=dp_phone_w, h=dp_phone_h, dark=false, platform=1)
+  let _ = st.worker.send(.Load(key_bundle))
+  drain_ok(st)
+  mobile_audit::walk_on(t, 10)
+
+  // Case 1: first write fails (raises toast_host error overlay), final full snapshot succeeds -> toast hidden within 0.5s!
+  st.set_appearance(.Dark)
+  debug_assert(create_note(st, "B", "beta"), "Note B queued")
+  st.lock_vault()
+  step_with(st, true) // write #1 fails -> toast_host.show(.Failure, ...)
+  debug_assert(st.toast_host.is_up(), "error toast raised on first failure")
+  step_with(st, false) // final write #2 succeeds -> must hide stale toast_host overlay!
+  debug_assert(!st.toast_host.is_up(), "stale failure toast immediately hidden on newer full snapshot Ok")
+  drain_ok(st) // .Lock
+  debug_assert(st.unlock_vault(), "unlock after supersede")
+  drain_ok(st)
+  t.frame(ms=500.0)
+  mobile_audit::walk_on(t, 6)
+  debug_assert(!st.toast_host.is_up(), "toast_host stays down 0.5s after unlock")
+  debug_assert(t.find("transient disk err").is_none(), "stale error toast text absent 0.5s after unlock")
+  debug_assert(t.find("保存失败").is_none(), "stale failure prefix absent 0.5s after unlock")
+
+  // Case 2: true final failure keeps toast_host visible with the error on unlock!
+  st.set_appearance(.Light)
+  debug_assert(create_note(st, "C", "gamma"), "Note C queued")
+  st.lock_vault()
+  step_with(st, false) // write #1 succeeds
+  step_with(st, true) // final write #2 fails -> must remain visible!
+  drain_ok(st) // .Lock
+  debug_assert(st.toast_host.is_up(), "final failure toast stays up")
+  debug_assert(st.unlock_vault(), "unlock after final failure")
+  drain_ok(st)
+  t.frame(ms=500.0)
+  mobile_audit::walk_on(t, 6)
+  debug_assert(st.toast_host.is_up(), "final failure toast remains up 0.5s after unlock")
+  debug_assert(t.find("transient disk err").is_some(), "final failure error visibly shown 0.5s after unlock")
+  t.dispose()
+}
+
+test "R2 P0-1: legacy v2 (5-element) encrypted snapshot loads cleanly and upgrades to v3 on save" {
+  let seed_note = build_entry_from_draft(
+    ItemFormDraft::{
+      id: None, name: "Legacy V2 Note", kind: .Note, owner_scope: .Personal,
+      subtitle: "", url: "", secret_value: "", username: "", totp_secret: "",
+      note: "keep my old vault",
+    },
+    "note-v2-1",
+    MOBILE_DEFAULT_NOW_SEC,
+    None,
+  )
+  let prefs_val : cbor::CborValue = .Array([.Text("dark"), .Bool(true), .Unsigned(15UL)])
+  let v2_root : cbor::CborValue = .Array([
+    .Unsigned(2UL),
+    .Array([core::entry_value(seed_note)]),
+    core::authorization_records_value([]),
+    .Array([]),
+    prefs_val,
+  ])
+  let v2_cbor = match core::local_wire_encode(v2_root) { Ok(b) => b; Err(_) => panic("encode v2") }
+  let keys = match core::import_vault_keys(demo_key_bundle().to_bytes()) { Ok(k) => k; Err(_) => panic("keys") }
+  let nonces = CounterNonce::new()
+  let sealed = match seal_snapshot_bytes(keys, MOBILE_VAULT_ID, nonces.next(), v2_cbor) {
+    Ok(s) => s
+    Err(e) => panic("seal v2: " + e)
+  }
+  let saved : signals::Ref[Option[ImmBytes]] = signals::ref_new(Some(sealed))
+  let count : signals::Ref[Int] = signals::ref_new(0)
+  let worker = inline_memory_worker(MOBILE_VAULT_ID, saved, count)
+  let key_bundle = demo_key_bundle()
+  let st = MobileState::new(
+    worker,
+    clock_sec=fn() { MOBILE_DEFAULT_NOW_SEC },
+    auth_check=fn() { true },
+    unlock_key_provider=fn() { Ok(key_bundle) },
+  )
+  let _ = st.worker.send(.Load(key_bundle))
+  flush_worker(st)
+  debug_assert(st.load_state.untracked() == LoadState::Ready, "v2 snapshot reached Ready")
+  debug_assert(st.entries.untracked().length() == 1 && st.entries.untracked()[0].name == "Legacy V2 Note", "v2 entry restored")
+  debug_assert(st.prefs.untracked().appearance == .Dark && st.prefs.untracked().auto_lock_minutes == 15, "v2 prefs restored")
+  debug_assert(st.p4_watermark_cbor.v.is_none() && st.p4_vault_id.v == "" && st.p4_security_alert.untracked().is_none(), "p4 defaults empty")
+
+  st.lock_vault()
+  flush_worker(st)
+  debug_assert(st.unlock_vault(), "v2 snapshot unlocks cleanly after lock")
+  flush_worker(st)
+  debug_assert(st.entries.untracked().length() == 1, "entry intact after unlock")
+
+  // Subsequent save naturally upgrades persisted snapshot to v3 (6-element root)
+  st.set_appearance(.Light)
+  flush_worker(st)
+  guard saved.v is Some(upgraded_sealed) else { panic("missing upgraded snapshot") }
+  let upgraded_plain = match open_snapshot_bytes(keys, MOBILE_VAULT_ID, upgraded_sealed) { Ok(b) => b; Err(e) => panic(e) }
+  match core::local_wire_decode(upgraded_plain) {
+    Ok(.Array(parts)) => {
+      debug_assert(parts.length() == 6, "upgraded snapshot is 6-element v3")
+      match parts[0] {
+        .Unsigned(3UL) => ()
+        _ => panic("upgraded snapshot version != 3")
+      }
+    }
+    _ => panic("unexpected upgraded cbor")
+  }
+}
+
+test "R2 P3: newer normal toast after failure is not dismissed by late Ok ack; active failure clears last_notice" {
+  let saved : signals::Ref[Option[ImmBytes]] = signals::ref_new(None)
+  let count : signals::Ref[Int] = signals::ref_new(0)
+  let fail_flag : signals::Ref[Bool] = signals::ref_new(false)
+  let q : signals::Ref[Array[(MobileCommand, (MobileEvent) -> Unit)]] = signals::ref_new([])
+  let worker = ui::Worker::inline(fn(cmd : MobileCommand, emit : (MobileEvent) -> Unit) -> Unit {
+    q.v.push((cmd, emit))
+  })
+  let nonces = CounterNonce::new()
+  let active_keys : signals::Ref[Option[core::VaultKeys]] = signals::ref_new(None)
+  let step_with = fn(st : MobileState, fail_now : Bool) -> Unit {
+    let prev = fail_flag.v
+    fail_flag.v = fail_now
+    let item = q.v.remove(0)
+    handle_worker_command(
+      item.0, MOBILE_VAULT_ID, active_keys,
+      fn() { Ok(saved.v) },
+      fn(sealed : ImmBytes) {
+        if fail_flag.v { return Err("disk err") }
+        saved.v = Some(sealed)
+        count.v = count.v + 1
+        Ok(())
+      },
+      fn() { Ok(nonces.next()) },
+      fn() { "p3" },
+      item.1,
+    )
+    fail_flag.v = prev
+    flush_worker(st)
+  }
+  let kb = demo_key_bundle()
+  let st = MobileState::new(worker, clock_sec=fn() { MOBILE_DEFAULT_NOW_SEC }, auth_check=fn() { true }, unlock_key_provider=fn() { Ok(kb) })
+  let _ = st.worker.send(.Load(kb))
+  step_with(st, false)
+
+  // Case A: failure toast still active when late Ok arrives -> both toast_host and last_notice clear
+  debug_assert(create_note(st, "P3-A", "a"), "P3-A queued")
+  step_with(st, true) // seq 1 fails -> err toast active
+  debug_assert(st.toast_host.is_up(), "err toast shown")
+  st.set_appearance(.Dark) // dispatches seq 2 full snapshot while err toast is active
+  step_with(st, false) // seq 2 Ok -> clears err toast AND last_notice
+  debug_assert(!st.toast_host.is_up(), "err toast hidden on Ok")
+  debug_assert(st.last_notice.untracked() == "", "last_notice cleared when active error toast hidden")
+
+  // Case B: failure followed by newer normal toast -> late Ok must NOT dismiss newer normal toast
+  debug_assert(create_note(st, "P3-B", "b"), "P3-B queued")
+  step_with(st, true) // seq 3 fails
+  st.notify(.Note, "新提示消息") // newer normal toast increments generation
+  st.set_appearance(.Light) // dispatches seq 4 full snapshot
+  step_with(st, false) // seq 4 Ok arrives late
+  debug_assert(st.toast_host.is_up(), "newer normal toast stays up")
+  debug_assert(st.last_notice.untracked() == "新提示消息", "newer normal toast text preserved")
 }
 
 // --- Native mobile audits (iOS 44pt + Android 48dp + assert_idle_quiet 2000ms) ---

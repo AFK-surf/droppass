@@ -15,12 +15,18 @@ pub fn approvals_tab_content(tab_root : view::View, state : MobileState) -> Unit
   let foot = fn(col : view::View) -> Double { mobile_tokens::page_foot_of(col) + mobile_tokens::sp_24 }
 
   let _ = mobile_ui::ScrollColumn(tab_root, scroll=sc, top~, foot~, children=fn(col : view::View) -> Unit {
+    security_alert_card(col, state)
+
     let key_fn = fn() -> String {
       let now = state.now_sec.get()
       let mut s = now.to_string() + "|p:"
       for p in state.pending.get() { s = s + p.id + "," }
       s = s + "|g:"
       for g in state.grants.get() { s = s + g.id + "," }
+      s = s + "|pg:"
+      for pg in state.p4_plugin_grants.get() {
+        if !pg.revoked { s = s + pg.grant_id + "," }
+      }
       s
     }
 
@@ -29,6 +35,7 @@ pub fn approvals_tab_content(tab_root : view::View, state : MobileState) -> Unit
         let now = state.now_sec.untracked()
         let pending_list = state.pending.untracked()
         let grants = state.grants.untracked()
+        let plugin_grants = state.p4_plugin_grants.untracked()
 
         // 1. Pending requests section (hidden when empty so `已授权` rises cleanly)
         if pending_list.length() > 0 {
@@ -66,7 +73,12 @@ pub fn approvals_tab_content(tab_root : view::View, state : MobileState) -> Unit
                       let _ = mobile_ui::gives_way(meta).gap(view::Live::Is(mobile_tokens::sp_2))
                       let _ = mobile_ui::Label(meta, text=fn() { req.item_name }, style=mobile_tokens::TextStyle::Headline, lines=mobile_ui::Lines::One)
                       let _ = mobile_ui::Label(meta, text=fn() { req.requester_name + " " + req.requester_detail }, style=mobile_tokens::TextStyle::Subheadline, ink=mobile_ui::Ink::Secondary, lines=mobile_ui::Lines::One)
-                      let _ = mobile_ui::Label(meta, text=fn() { req.device_name + "（" + req.default_minutes.to_string() + " 分钟代签）" }, style=mobile_tokens::TextStyle::Footnote, ink=mobile_ui::Ink::Secondary, lines=mobile_ui::Lines::One)
+                      let subtitle_detail = if req.remote {
+                        "远端请求"
+                      } else {
+                        req.device_name + "（" + req.default_minutes.to_string() + " 分钟代签）"
+                      }
+                      let _ = mobile_ui::Label(meta, text=fn() { subtitle_detail }, style=mobile_tokens::TextStyle::Footnote, ink=mobile_ui::Ink::Secondary, lines=mobile_ui::Lines::One)
                     })
                     let _ = mobile_ui::Label(hr, text=fn() { req.when_label }, style=mobile_tokens::TextStyle::Footnote, ink=mobile_ui::Ink::Secondary, tabular=true, lines=mobile_ui::Lines::Clip)
                   })
@@ -118,7 +130,14 @@ pub fn approvals_tab_content(tab_root : view::View, state : MobileState) -> Unit
           }
           out
         }
-        if active_grants.length() == 0 {
+        let active_plugins = {
+          let out = []
+          for pg in plugin_grants {
+            if !pg.revoked { out.push(pg) }
+          }
+          out
+        }
+        if active_grants.length() == 0 && active_plugins.length() == 0 {
           let _ = mobile_ui::PageInset(wrap, side=mobile_ui::InsetSide::WellInset, children=fn(i : view::View) -> Unit {
             let _ = mobile_ui::InlineEmpty(i, text=fn() { "当前没有生效中的授权" })
           })
@@ -162,6 +181,53 @@ pub fn approvals_tab_content(tab_root : view::View, state : MobileState) -> Unit
                 }
               }
             }
+            for pg in active_plugins {
+              let pg_id = pg.grant_id
+              let pg_name = pg.plugin_id
+              let pg_scope = p4_plugin_grant_scope_label(pg)
+              match p4_plugin_grant_logo(pg) {
+                Some(pl) => {
+                  let _ = mobile_ui::ListRow(
+                    g,
+                    title=fn() { pg_name },
+                    subtitle=fn() { pg_scope },
+                    density=mobile_ui::RowDensity::Well,
+                    leading=fn(l : view::View) -> Unit {
+                      let _ = well_logo_lead(l, pl, size=22.0)
+                    },
+                    trailing=fn(e : view::View) -> Unit {
+                      let _ = e.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(mobile_tokens::sp_8))
+                      let _ = mobile_ui::Label(e, text=fn() { "长期授权" }, style=mobile_tokens::TextStyle::Footnote, ink=mobile_ui::Ink::Secondary, lines=mobile_ui::Lines::Clip)
+                      let _ = text_danger_button(
+                        e,
+                        label="撤销",
+                        on_press=fn() { state.dispatch_p4_revoke_plugin_grant(pg_id) },
+                        said_by=fn() { "撤销插件授权 " + pg_name + " " + pg_scope },
+                      )
+                    },
+                  )
+                }
+                None => {
+                  let _ = mobile_ui::ListRow(
+                    g,
+                    title=fn() { pg_name },
+                    subtitle=fn() { pg_scope },
+                    icon=invar_icons::plug(),
+                    density=mobile_ui::RowDensity::Well,
+                    trailing=fn(e : view::View) -> Unit {
+                      let _ = e.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(mobile_tokens::sp_8))
+                      let _ = mobile_ui::Label(e, text=fn() { "长期授权" }, style=mobile_tokens::TextStyle::Footnote, ink=mobile_ui::Ink::Secondary, lines=mobile_ui::Lines::Clip)
+                      let _ = text_danger_button(
+                        e,
+                        label="撤销",
+                        on_press=fn() { state.dispatch_p4_revoke_plugin_grant(pg_id) },
+                        said_by=fn() { "撤销插件授权 " + pg_name + " " + pg_scope },
+                      )
+                    },
+                  )
+                }
+              }
+            }
           })
         }
       })
@@ -174,5 +240,16 @@ pub fn approvals_tab_content(tab_root : view::View, state : MobileState) -> Unit
     mode=mobile_ui::TitleMode::Large,
     scrolled=fn() { sc.drawn_now() },
     scroll=fn() { Some(sc) },
+    trailing=fn(t : view::View) -> Unit {
+      t.show(fn() { state.p4_connected.get() }, fn(slot : view::View) -> Unit {
+        let _ = mobile_ui::IconButton(
+          slot,
+          icon=invar_icons::refresh(),
+          label=fn() { "刷新远端授权" },
+          on_press=fn() { state.dispatch_p4_refresh_remote() },
+          kind=mobile_ui::IconButtonKind::Floating,
+        )
+      })
+    },
   )
 }

@@ -9,6 +9,8 @@
 ///| - Ack-gated save feedback + coalesced snapshot queue so errors are never reported as success.
 
 import "droppass_core" as core
+import "droppass_profile4" as p4
+import "droppass_profile4_client" as p4c
 import "droppass_vault_service" as vault_service
 import "hostapi"
 import "mobile_tokens"
@@ -145,11 +147,28 @@ pub struct MobileState {
   pub editor_note : ui::Field
   pub editor_error : signals::Signal[String]
 
+  // Profile 4 `/v4/` client sync, security alert, mutual approval CAS & plugin grants
+  pub p4_worker : ui::Worker[P4WorkerCmd, P4WorkerEvent]
+  pub p4_session : signals::Ref[Option[MobileP4Session]]
+  pub p4_connected : signals::Signal[Bool]
+  pub p4_watermark_cbor : signals::Ref[Option[Bytes]]
+  pub p4_vault_id : signals::Ref[String]
+  pub p4_sub : signals::Ref[String]
+  pub p4_server_url : signals::Ref[String]
+  pub p4_applied_vers : signals::Ref[Map[String, UInt64]]
+  pub p4_security_alert : signals::Signal[Option[SecurityAlert]]
+  pub p4_sync_blocked : signals::Signal[Bool]
+  pub p4_pending_succession : signals::Ref[Option[p4c::SyncOutcome]]
+  pub p4_pending_dtos : signals::Ref[Map[String, p4c::ApprovalRecordDto]]
+  pub p4_plugin_grants : RevBox[Array[p4c::PluginGrantDto]]
+  pub p4_approval_ctx_provider : signals::Ref[Option[(p4c::ApprovalRecordDto, p4::ApprovalDecisionP4, Int) -> Result[P4ApprovalContext, String]]]
+
   // Shared overlay hosts
   pub sheet_presence : mobile_ui::SheetPresence
   pub alert_host : mobile_ui::AlertHost
   pub toast_host : mobile_ui::ToastHost
   pub last_notice : signals::Signal[String]
+  pub save_error_toast_gen : signals::Ref[Int]
 }
 
 ///| Create a clean production `MobileState`: empty vault, `Loading`, locked, zero demo fixtures.
@@ -163,10 +182,19 @@ pub fn MobileState::new(
   clock_sec~ : () -> Int64 = real_unix_seconds,
   auth_check~ : () -> Bool = fn() { false },
   unlock_key_provider~ : () -> Result[ImmBytes, String] = fn() { Err("原生密钥库认证桥接尚未接入") },
+  p4_worker? : ui::Worker[P4WorkerCmd, P4WorkerEvent],
 ) -> MobileState {
   let start_now = clock_sec()
   let boot_seq = mobile_global_id_seq.v
   mobile_global_id_seq.v = boot_seq + 1
+  let p4_session_ref : signals::Ref[Option[MobileP4Session]] = signals::ref_new(None)
+  let p4_pending_succ_ref : signals::Ref[Option[p4c::SyncOutcome]] = signals::ref_new(None)
+  let p4_pending_dtos_ref : signals::Ref[Map[String, p4c::ApprovalRecordDto]] = signals::ref_new(Map::new())
+  let p4_worker_blocked_ref : signals::Ref[Bool] = signals::ref_new(false)
+  let net_worker = match p4_worker {
+    Some(w) => w
+    None => inline_state_p4_worker(p4_session_ref, p4_pending_succ_ref, p4_pending_dtos_ref, p4_worker_blocked_ref)
+  }
   let state = MobileState::{
     platform,
     show_system_bars,
@@ -224,12 +252,28 @@ pub fn MobileState::new(
     editor_totp: ui::Field::new(),
     editor_note: ui::Field::new(),
     editor_error: signals::signal(""),
+    p4_worker: net_worker,
+    p4_session: p4_session_ref,
+    p4_connected: signals::signal(false),
+    p4_watermark_cbor: signals::ref_new(None),
+    p4_vault_id: signals::ref_new(""),
+    p4_sub: signals::ref_new(""),
+    p4_server_url: signals::ref_new(""),
+    p4_applied_vers: signals::ref_new(Map::new()),
+    p4_security_alert: signals::signal(None),
+    p4_sync_blocked: signals::signal(false),
+    p4_pending_succession: p4_pending_succ_ref,
+    p4_pending_dtos: p4_pending_dtos_ref,
+    p4_plugin_grants: RevBox::new([]),
+    p4_approval_ctx_provider: signals::ref_new(None),
     sheet_presence: mobile_ui::SheetPresence::new(),
     alert_host: mobile_ui::AlertHost::new(),
     toast_host: mobile_ui::ToastHost::new(),
     last_notice: signals::signal(""),
+    save_error_toast_gen: signals::ref_new(0),
   }
   state.worker.bind(fn(ev : MobileEvent) -> Unit { state.apply_event(ev) })
+  state.p4_worker.bind(fn(ev : P4WorkerEvent) -> Unit { state.apply_p4_event(ev) })
   state
 }
 
@@ -372,8 +416,12 @@ pub fn MobileState::touch_activity(self : MobileState) -> Unit {
 }
 
 ///| Foreground resume hook for native hosts (`sceneDidBecomeActive` / `onResume`).
+///| Dispatches non-blocking one-shot Profile 4 refresh onto `p4_worker` (zero polling, zero blocking HTTP).
 pub fn MobileState::on_app_foreground(self : MobileState) -> Unit {
   self.refresh_clock()
+  if self.can_mutate_vault() && self.p4_connected.untracked() && !self.p4_sync_blocked.untracked() {
+    self.dispatch_p4_refresh_remote()
+  }
 }
 
 ///| Background hook: clears revealed secrets and clipboard hint immediately.
@@ -471,6 +519,11 @@ pub fn MobileState::notify(self : MobileState, kind : mobile_ui::ToastKind, msg 
   self.toast_host.show(kind, fn() { msg })
 }
 
+fn MobileState::notify_save_failure(self : MobileState, msg : String) -> Unit {
+  self.notify(.Failure, msg)
+  self.save_error_toast_gen.v = self.toast_host.generation()
+}
+
 pub fn MobileState::find_entry(self : MobileState, id : String) -> Option[core::SecretEntry] {
   for entry in self.entries.get() {
     if entry.id == id { return Some(entry) }
@@ -479,11 +532,18 @@ pub fn MobileState::find_entry(self : MobileState, id : String) -> Option[core::
 }
 
 pub fn MobileState::snapshot(self : MobileState) -> MobileSnapshot {
+  let (alert_kind, alert_detail) = security_alert_to_fields(self.p4_security_alert.untracked())
   MobileSnapshot::{
     entries: self.entries.untracked(),
     grants: self.grants.untracked(),
     logs: cap_access_logs(self.logs.untracked()),
     prefs: self.prefs.untracked(),
+    p4_watermark_cbor: self.p4_watermark_cbor.v,
+    p4_vault_id: self.p4_vault_id.v,
+    p4_sub: self.p4_sub.v,
+    p4_server_url: self.p4_server_url.v,
+    p4_alert_kind: alert_kind,
+    p4_alert_detail: alert_detail,
   }
 }
 
@@ -520,7 +580,7 @@ fn MobileState::persist_with_notice(
       self.last_failed_seq.v = fail_seq
       self.has_unsaved_changes.set(true)
       self.last_save_error.set(err)
-      self.notify(.Failure, err)
+      self.notify_save_failure(err)
       return false
     }
   }
@@ -544,7 +604,7 @@ fn MobileState::persist_with_notice(
     if seq > self.last_failed_seq.v { self.last_failed_seq.v = seq }
     self.has_unsaved_changes.set(true)
     self.last_save_error.set("后台存储未就绪")
-    self.notify(.Failure, "保存失败：后台存储未就绪")
+    self.notify_save_failure("保存失败：后台存储未就绪")
     return false
   }
   true
@@ -590,6 +650,22 @@ pub fn MobileState::apply_event(self : MobileState, ev : MobileEvent) -> Unit {
               self.grants.set(snap.grants)
               self.logs.set(cap_access_logs(snap.logs))
               self.prefs.set(snap.prefs)
+              self.p4_watermark_cbor.v = snap.p4_watermark_cbor
+              self.p4_vault_id.v = snap.p4_vault_id
+              self.p4_sub.v = snap.p4_sub
+              self.p4_server_url.v = snap.p4_server_url
+              match security_alert_from_fields(snap.p4_alert_kind, snap.p4_alert_detail) {
+                Ok(alert_opt) => {
+                  self.p4_security_alert.set(alert_opt)
+                  self.p4_sync_blocked.set(alert_opt.is_some())
+                  let _ = self.p4_worker.send(.SetBlocked(alert_opt.is_some(), snap.p4_alert_kind, snap.p4_alert_detail))
+                }
+                Err(_) => {
+                  self.p4_security_alert.set(None)
+                  self.p4_sync_blocked.set(false)
+                  let _ = self.p4_worker.send(.SetBlocked(false, "", ""))
+                }
+              }
               // Never resurrect dismissed/fixture pending requests on restore.
               self.replace_pending([])
               self.load_state.set(.Ready)
@@ -597,7 +673,7 @@ pub fn MobileState::apply_event(self : MobileState, ev : MobileEvent) -> Unit {
               let pending_err = self.last_save_error.untracked()
               if pending_err != "" {
                 self.has_unsaved_changes.set(true)
-                self.notify(.Failure, "上次锁定前保存失败：" + pending_err)
+                self.notify_save_failure("上次锁定前保存失败：" + pending_err)
               } else {
                 self.has_unsaved_changes.set(self.save_in_flight_count.v > 0 || self.save_dirty.v)
               }
@@ -620,7 +696,7 @@ pub fn MobileState::apply_event(self : MobileState, ev : MobileEvent) -> Unit {
           let pending_err = self.last_save_error.untracked()
           if pending_err != "" {
             self.has_unsaved_changes.set(true)
-            self.notify(.Failure, "上次锁定前保存失败：" + pending_err)
+            self.notify_save_failure("上次锁定前保存失败：" + pending_err)
           } else {
             self.has_unsaved_changes.set(self.save_in_flight_count.v > 0 || self.save_dirty.v)
           }
@@ -642,10 +718,20 @@ pub fn MobileState::apply_event(self : MobileState, ev : MobileEvent) -> Unit {
       match res {
         Ok(_) => {
           // A newer full snapshot completely supersedes any earlier failure with seq <= this ack.
-          if seq >= self.last_failed_seq.v && self.last_save_error.untracked() != "" {
-            self.last_save_error.set("")
-            if self.last_notice.untracked().starts_with("保存失败") {
-              self.last_notice.set("")
+          if seq >= self.last_failed_seq.v {
+            let had_err = self.last_save_error.untracked() != ""
+            let cur_notice = self.last_notice.untracked()
+            let stale_notice = cur_notice.starts_with("保存失败") || cur_notice.starts_with("上次锁定前保存失败")
+            let err_toast_active = self.save_error_toast_gen.v != 0 && self.toast_host.generation() == self.save_error_toast_gen.v
+            if had_err || stale_notice || err_toast_active {
+              self.last_save_error.set("")
+              if stale_notice || err_toast_active {
+                self.last_notice.set("")
+              }
+              if err_toast_active {
+                self.toast_host.hide()
+              }
+              self.save_error_toast_gen.v = 0
             }
           }
           if self.save_dirty.v && self.can_mutate_vault() {
@@ -673,7 +759,7 @@ pub fn MobileState::apply_event(self : MobileState, ev : MobileEvent) -> Unit {
           self.has_unsaved_changes.set(true)
           self.dirty_notice.v = None
           self.sync_notice_count()
-          self.notify(.Failure, "保存失败：" + err)
+          self.notify_save_failure("保存失败：" + err)
         }
       }
     }
@@ -936,6 +1022,30 @@ pub fn MobileState::approve_request(self : MobileState, req_id : String, duratio
     self.notify(.Failure, "未完成身份验证")
     return false
   }
+  if self.p4_pending_dtos.v.get(req_id) is Some(dto) {
+    if self.p4_sync_blocked.untracked() {
+      self.notify(.Failure, "同步已阻断，暂不可提交审批")
+      return false
+    }
+    self.touch_activity()
+    let now = self.now_sec.untracked()
+    if now <= 0L {
+      self.notify(.Failure, "系统时钟无效，已拒绝提交远端审批")
+      return false
+    }
+    guard self.p4_approval_ctx_provider.v is Some(provider) else {
+      self.notify(.Failure, "缺少审批上下文，未提交远端决定")
+      return false
+    }
+    let ctx = match provider(dto, .Approved, duration_idx) {
+      Ok(c) => c
+      Err(msg) => {
+        self.notify(.Failure, msg)
+        return false
+      }
+    }
+    return self.dispatch_p4_decide_approval(req_id, .Approved, ctx, now.to_uint64())
+  }
   let taken = self.inbox.v.take(req_id)
   guard taken is Some(req) else { return false }
   self.touch_activity()
@@ -997,6 +1107,30 @@ pub fn MobileState::approve_request(self : MobileState, req_id : String, duratio
 pub fn MobileState::deny_request(self : MobileState, req_id : String) -> Bool {
   self.refresh_clock()
   if !self.can_mutate_vault() { return false }
+  if self.p4_pending_dtos.v.get(req_id) is Some(dto) {
+    if self.p4_sync_blocked.untracked() {
+      self.notify(.Failure, "同步已阻断，暂不可提交审批")
+      return false
+    }
+    self.touch_activity()
+    let now = self.now_sec.untracked()
+    if now <= 0L {
+      self.notify(.Failure, "系统时钟无效，已拒绝提交远端审批")
+      return false
+    }
+    guard self.p4_approval_ctx_provider.v is Some(provider) else {
+      self.notify(.Failure, "缺少审批上下文，未提交远端决定")
+      return false
+    }
+    let ctx = match provider(dto, .Denied, 0) {
+      Ok(c) => c
+      Err(msg) => {
+        self.notify(.Failure, msg)
+        return false
+      }
+    }
+    return self.dispatch_p4_decide_approval(req_id, .Denied, ctx, now.to_uint64())
+  }
   let taken = self.inbox.v.take(req_id)
   guard taken is Some(req) else { return false }
   self.touch_activity()
@@ -1090,6 +1224,28 @@ pub fn MobileState::lock_vault(self : MobileState) -> Unit {
   self.grants.set([])
   self.logs.set([])
   self.replace_pending([])
+  if self.p4_session.v is Some(p4s) {
+    zeroize_p4_session(p4s)
+  }
+  if self.p4_watermark_cbor.v is Some(wm_bytes) {
+    p4::p4_zero_bytes(wm_bytes)
+  }
+  if self.p4_pending_succession.v is Some(succ_out) {
+    zeroize_sync_outcome(succ_out)
+  }
+  self.p4_session.v = None
+  self.p4_connected.set(false)
+  self.p4_watermark_cbor.v = None
+  self.p4_vault_id.v = ""
+  self.p4_sub.v = ""
+  self.p4_server_url.v = ""
+  self.p4_applied_vers.v = Map::new()
+  self.p4_security_alert.set(None)
+  self.p4_sync_blocked.set(false)
+  self.p4_pending_succession.v = None
+  self.p4_pending_dtos.v = Map::new()
+  self.p4_plugin_grants.set([])
+  let _ = self.p4_worker.send(.Lock)
   self.in_flight_notice.v = None
   self.dirty_notice.v = None
   self.sync_notice_count()
