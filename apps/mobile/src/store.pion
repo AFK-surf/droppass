@@ -14,7 +14,6 @@ import "rand"
 import "signals"
 import "ui"
 
-let MOBILE_SNAPSHOT_V2 : UInt64 = 2UL
 let MOBILE_SNAPSHOT_VERSION : UInt64 = 3UL
 
 ///| Serialized vault state persisted across launches (encrypted inside `core::Envelope`).
@@ -28,6 +27,7 @@ pub struct MobileSnapshot {
   pub p4_sub : String
   pub p4_server_url : String
   pub p4_alert_kind : String
+  pub device_seed : Option[Bytes]
   pub p4_alert_detail : String
 }
 
@@ -88,6 +88,7 @@ pub fn encode_snapshot_cbor(snap : MobileSnapshot) -> Result[Bytes, String] {
     .Text(snap.p4_server_url),
     .Text(snap.p4_alert_kind),
     .Text(snap.p4_alert_detail),
+    match snap.device_seed { None => .Null; Some(seed) => .Bytes(seed) },
   ])
   let root : cbor::CborValue = .Array([
     .Unsigned(MOBILE_SNAPSHOT_VERSION),
@@ -104,15 +105,14 @@ pub fn encode_snapshot_cbor(snap : MobileSnapshot) -> Result[Bytes, String] {
 }
 
 ///| Decode a `MobileSnapshot` from deterministic CBOR, validating preferences via `droppass_vault_service`.
-///| Accepts both v2 (5-element legacy snapshot, defaulting `p4_*` empty) and v3 (6-element snapshot).
+///| Only six-element snapshots containing Profile 4 state are accepted.
 pub fn decode_snapshot_cbor(bytes : Bytes) -> Result[MobileSnapshot, String] {
   let root = match core::local_wire_decode(bytes) {
-    Ok(.Array(parts)) if parts.length() == 5 || parts.length() == 6 => parts
+    Ok(.Array(parts)) if parts.length() == 6 => parts
     _ => return Err("本地保险库快照格式无效")
   }
-  let snap_ver = match root[0] {
-    .Unsigned(v) if v == MOBILE_SNAPSHOT_V2 && root.length() == 5 => v
-    .Unsigned(v) if v == MOBILE_SNAPSHOT_VERSION && root.length() == 6 => v
+  match root[0] {
+    .Unsigned(v) if v == MOBILE_SNAPSHOT_VERSION => ()
     _ => return Err("不支持的快照版本")
   }
   let entries : Array[core::SecretEntry] = []
@@ -162,44 +162,45 @@ pub fn decode_snapshot_cbor(bytes : Bytes) -> Result[MobileSnapshot, String] {
     }
     _ => return Err("偏好设置格式无效")
   }
-  let (p4_watermark_cbor, p4_vault_id, p4_sub, p4_server_url, p4_alert_kind, p4_alert_detail) = if snap_ver == MOBILE_SNAPSHOT_V2 {
-    (None, "", "", "", "", "")
-  } else {
-    match root[5] {
-      .Array(parts) if parts.length() == 6 => {
-        let wm = match parts[0] {
-          .Null => None
-          .Bytes(b) => Some(b)
-          _ => return Err("同步水位格式无效")
-        }
-        let (vid, sub, url, akind, adetail) = match (parts[1], parts[2], parts[3], parts[4], parts[5]) {
-          (.Text(a), .Text(b), .Text(c), .Text(d), .Text(e)) => (a, b, c, d, e)
-          _ => return Err("同步元数据格式无效")
-        }
-        let normalized_url = if url != "" {
-          match p4c::normalize_origin(url) {
-            Ok(norm) => norm
-            Err(err) => return Err("同步地址无效：" + p4c::client_error_message(err))
-          }
-        } else {
-          ""
-        }
-        if wm is Some(raw) {
-          if vid == "" {
-            return Err("同步水位缺少保险库标识")
-          }
-          match p4_decode_session_watermark(raw, vid) {
-            Ok(_) => ()
-            Err(err) => return Err("同步水位校验失败：" + p4c::client_error_message(err))
-          }
-        }
-        if security_alert_from_fields(akind, adetail) is Err(err) {
-          return Err(err)
-        }
-        (wm, vid, sub, normalized_url, akind, adetail)
+  let (p4_watermark_cbor, p4_vault_id, p4_sub, p4_server_url, p4_alert_kind, p4_alert_detail, device_seed) = match root[5] {
+    .Array(parts) if parts.length() == 7 => {
+      let seed = match parts[6] {
+        .Null => None
+        .Bytes(bytes) if bytes.length() == 32 => Some(bytes)
+        _ => return Err("设备密钥无效")
       }
-      _ => return Err("同步状态格式无效")
+      let wm = match parts[0] {
+        .Null => None
+        .Bytes(b) => Some(b)
+        _ => return Err("同步水位格式无效")
+      }
+      let (vid, sub, url, akind, adetail) = match (parts[1], parts[2], parts[3], parts[4], parts[5]) {
+        (.Text(a), .Text(b), .Text(c), .Text(d), .Text(e)) => (a, b, c, d, e)
+        _ => return Err("同步元数据格式无效")
+      }
+      let normalized_url = if url != "" {
+        match p4c::normalize_origin(url) {
+          Ok(norm) => norm
+          Err(err) => return Err("同步地址无效：" + p4c::client_error_message(err))
+        }
+      } else {
+        ""
+      }
+      if wm is Some(raw) {
+        if vid == "" {
+          return Err("同步水位缺少保险库标识")
+        }
+        match p4_decode_session_watermark(raw, vid) {
+          Ok(_) => ()
+          Err(err) => return Err("同步水位校验失败：" + p4c::client_error_message(err))
+        }
+      }
+      if security_alert_from_fields(akind, adetail) is Err(err) {
+        return Err(err)
+      }
+      (wm, vid, sub, normalized_url, akind, adetail, seed)
     }
+    _ => return Err("同步状态格式无效")
   }
   Ok(MobileSnapshot::{
     entries,
@@ -211,6 +212,7 @@ pub fn decode_snapshot_cbor(bytes : Bytes) -> Result[MobileSnapshot, String] {
     p4_sub,
     p4_server_url,
     p4_alert_kind,
+    device_seed,
     p4_alert_detail,
   })
 }

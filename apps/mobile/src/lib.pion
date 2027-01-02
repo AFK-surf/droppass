@@ -215,6 +215,9 @@ pub fn run_mobile(
   world : World,
   storage_path : String,
   key_bundle : ImmBytes,
+  bind_oauth_callback~ : ((String) -> Bool) -> Unit = fn(_) { () },
+  afk_issuer~ : String = "https://auth.afk.surf",
+  afk_open~ : (String) -> Bool = fn(target) { ui::open_url(target) },
   auth_check~ : () -> Bool = fn() { false },
   unlock_key_provider~ : () -> Result[ImmBytes, String] = fn() { Err("原生密钥库认证桥接尚未接入") },
 ) -> Int {
@@ -232,10 +235,12 @@ pub fn run_mobile(
       system_dark=dark,
       show_system_bars=false,
       clock_sec=real_unix_seconds,
+      afk_issuer~, afk_open~,
       auth_check~,
       unlock_key_provider~,
       p4_worker~,
     )
+    bind_oauth_callback(fn(target) { state.handle_oauth_callback_url(target) })
     let _ = state.worker.send(.Load(key_bundle))
     ui::run(
       "DropPass",

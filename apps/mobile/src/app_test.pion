@@ -262,7 +262,7 @@ test "P0-2: changing preferences before Loaded never overwrites existing vault o
   match write_sealed_via_disk(w, path, MOBILE_VAULT_ID, MobileSnapshot::{
     entries: [seed_note], grants: [], logs: [], prefs: default_preferences(),
     p4_watermark_cbor: None, p4_vault_id: "", p4_sub: "", p4_server_url: "",
-    p4_alert_kind: "", p4_alert_detail: "",
+    device_seed: None, p4_alert_kind: "", p4_alert_detail: "",
   }) {
     Ok(_) => ()
     Err(e) => panic(e)
@@ -958,69 +958,15 @@ test "PR #77 P2 UI: first write fail + last snapshot ok dismisses stale error to
   t.dispose()
 }
 
-test "R2 P0-1: legacy v2 (5-element) encrypted snapshot loads cleanly and upgrades to v3 on save" {
-  let seed_note = build_entry_from_draft(
-    ItemFormDraft::{
-      id: None, name: "Legacy V2 Note", kind: .Note, owner_scope: .Personal,
-      subtitle: "", url: "", secret_value: "", username: "", totp_secret: "",
-      note: "keep my old vault",
-    },
-    "note-v2-1",
-    MOBILE_DEFAULT_NOW_SEC,
-    None,
-  )
-  let prefs_val : cbor::CborValue = .Array([.Text("dark"), .Bool(true), .Unsigned(15UL)])
-  let v2_root : cbor::CborValue = .Array([
-    .Unsigned(2UL),
-    .Array([core::entry_value(seed_note)]),
-    core::authorization_records_value([]),
-    .Array([]),
-    prefs_val,
-  ])
-  let v2_cbor = match core::local_wire_encode(v2_root) { Ok(b) => b; Err(_) => panic("encode v2") }
-  let keys = match core::import_vault_keys(demo_key_bundle().to_bytes()) { Ok(k) => k; Err(_) => panic("keys") }
-  let nonces = CounterNonce::new()
-  let sealed = match seal_snapshot_bytes(keys, MOBILE_VAULT_ID, nonces.next(), v2_cbor) {
-    Ok(s) => s
-    Err(e) => panic("seal v2: " + e)
-  }
-  let saved : signals::Ref[Option[ImmBytes]] = signals::ref_new(Some(sealed))
-  let count : signals::Ref[Int] = signals::ref_new(0)
-  let worker = inline_memory_worker(MOBILE_VAULT_ID, saved, count)
-  let key_bundle = demo_key_bundle()
-  let st = MobileState::new(
-    worker,
-    clock_sec=fn() { MOBILE_DEFAULT_NOW_SEC },
-    auth_check=fn() { true },
-    unlock_key_provider=fn() { Ok(key_bundle) },
-  )
-  let _ = st.worker.send(.Load(key_bundle))
-  flush_worker(st)
-  debug_assert(st.load_state.untracked() == LoadState::Ready, "v2 snapshot reached Ready")
-  debug_assert(st.entries.untracked().length() == 1 && st.entries.untracked()[0].name == "Legacy V2 Note", "v2 entry restored")
-  debug_assert(st.prefs.untracked().appearance == .Dark && st.prefs.untracked().auto_lock_minutes == 15, "v2 prefs restored")
-  debug_assert(st.p4_watermark_cbor.v.is_none() && st.p4_vault_id.v == "" && st.p4_security_alert.untracked().is_none(), "p4 defaults empty")
-
-  st.lock_vault()
-  flush_worker(st)
-  debug_assert(st.unlock_vault(), "v2 snapshot unlocks cleanly after lock")
-  flush_worker(st)
-  debug_assert(st.entries.untracked().length() == 1, "entry intact after unlock")
-
-  // Subsequent save naturally upgrades persisted snapshot to v3 (6-element root)
-  st.set_appearance(.Light)
-  flush_worker(st)
-  guard saved.v is Some(upgraded_sealed) else { panic("missing upgraded snapshot") }
-  let upgraded_plain = match open_snapshot_bytes(keys, MOBILE_VAULT_ID, upgraded_sealed) { Ok(b) => b; Err(e) => panic(e) }
-  match core::local_wire_decode(upgraded_plain) {
-    Ok(.Array(parts)) => {
-      debug_assert(parts.length() == 6, "upgraded snapshot is 6-element v3")
-      match parts[0] {
-        .Unsigned(3UL) => ()
-        _ => panic("upgraded snapshot version != 3")
-      }
-    }
-    _ => panic("unexpected upgraded cbor")
+test "snapshot rejects legacy shape and version" {
+  let parts : Array[cbor::CborValue] = [
+    .Unsigned(2UL), .Array([]), .Array([]), .Array([]),
+    .Array([.Text("dark"), .Bool(true), .Unsigned(15UL)]),
+  ]
+  for i in 0..<2 {
+    let bytes = match core::local_wire_encode(.Array(parts)) { Ok(b) => b; Err(_) => panic("encode") }
+    debug_assert(decode_snapshot_cbor(bytes) is Err(_), "reject v2")
+    parts.push(.Array([.Null, .Text(""), .Text(""), .Text(""), .Text(""), .Text("")]))
   }
 }
 
@@ -1089,6 +1035,8 @@ test "audit iOS 44pt + idle 2000ms: all 7 primary screens" {
   audit_view("ios-item-detail-openai", false, false, fn(s) { s.open_item("openai") })
   audit_view("ios-item-detail-light", false, false, fn(s) { s.open_item("stripe") }, max_idle=2)
   audit_view("ios-approvals-tab-light", false, false, fn(s) { s.selected_tab.set(1) })
+  audit_view("ios-account-connected", false, false, fn(s) { s.selected_tab.set(2); s.p4_connected.set(true) })
+  audit_view("android-account-recovery", false, true, fn(s) { s.selected_tab.set(2); s.recovery_open.set(true) })
   audit_view("ios-account-tab-light", false, false, fn(s) { s.selected_tab.set(2) })
 }
 

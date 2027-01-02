@@ -142,12 +142,22 @@ pub struct MobileState {
   pub editor_subtitle : ui::Field
   pub editor_url : ui::Field
   pub editor_username : ui::Field
+  pub afk_pending : signals::Ref[Option[AfkRequest]]
+  pub afk_wait_save : signals::Ref[Bool]
+  pub afk_busy : signals::Signal[Bool]
+  pub afk_issuer : String
+  pub afk_open : (String) -> Bool
+  pub recovery_input : ui::Field
+  pub recovery_open : signals::Signal[Bool]
+  pub backup_words : signals::Signal[String]
+  pub device_seed : signals::Ref[Option[Bytes]]
   pub editor_secret : ui::Field
   pub editor_totp : ui::Field
   pub editor_note : ui::Field
   pub editor_error : signals::Signal[String]
 
   // Profile 4 `/v4/` client sync, security alert, mutual approval CAS & plugin grants
+  pub session_gen : signals::Ref[UInt64]
   pub p4_worker : ui::Worker[P4WorkerCmd, P4WorkerEvent]
   pub p4_session : signals::Ref[Option[MobileP4Session]]
   pub p4_connected : signals::Signal[Bool]
@@ -160,6 +170,7 @@ pub struct MobileState {
   pub p4_sync_blocked : signals::Signal[Bool]
   pub p4_pending_succession : signals::Ref[Option[p4c::SyncOutcome]]
   pub p4_pending_dtos : signals::Ref[Map[String, p4c::ApprovalRecordDto]]
+  pub p4_leases : RevBox[Array[p4c::LeaseSummaryDto]]
   pub p4_plugin_grants : RevBox[Array[p4c::PluginGrantDto]]
   pub p4_approval_ctx_provider : signals::Ref[Option[(p4c::ApprovalRecordDto, p4::ApprovalDecisionP4, Int) -> Result[P4ApprovalContext, String]]]
 
@@ -182,6 +193,8 @@ pub fn MobileState::new(
   clock_sec~ : () -> Int64 = real_unix_seconds,
   auth_check~ : () -> Bool = fn() { false },
   unlock_key_provider~ : () -> Result[ImmBytes, String] = fn() { Err("原生密钥库认证桥接尚未接入") },
+  afk_issuer~ : String = "https://auth.afk.surf",
+  afk_open~ : (String) -> Bool = fn(_) { false },
   p4_worker? : ui::Worker[P4WorkerCmd, P4WorkerEvent],
 ) -> MobileState {
   let start_now = clock_sec()
@@ -248,10 +261,15 @@ pub fn MobileState::new(
     editor_subtitle: ui::Field::new(),
     editor_url: ui::Field::new(),
     editor_username: ui::Field::new(),
+    afk_wait_save: signals::ref_new(false), afk_pending: signals::ref_new(None), afk_busy: signals::signal(false),
+    afk_issuer, afk_open, recovery_input: ui::Field::new(),
+    recovery_open: signals::signal(false), backup_words: signals::signal(""),
+    device_seed: signals::ref_new(None),
     editor_secret: ui::Field::new(),
     editor_totp: ui::Field::new(),
     editor_note: ui::Field::new(),
     editor_error: signals::signal(""),
+    session_gen: signals::ref_new(0UL),
     p4_worker: net_worker,
     p4_session: p4_session_ref,
     p4_connected: signals::signal(false),
@@ -264,6 +282,7 @@ pub fn MobileState::new(
     p4_sync_blocked: signals::signal(false),
     p4_pending_succession: p4_pending_succ_ref,
     p4_pending_dtos: p4_pending_dtos_ref,
+    p4_leases: RevBox::new([]),
     p4_plugin_grants: RevBox::new([]),
     p4_approval_ctx_provider: signals::ref_new(None),
     sheet_presence: mobile_ui::SheetPresence::new(),
@@ -543,6 +562,7 @@ pub fn MobileState::snapshot(self : MobileState) -> MobileSnapshot {
     p4_sub: self.p4_sub.v,
     p4_server_url: self.p4_server_url.v,
     p4_alert_kind: alert_kind,
+    device_seed: self.device_seed.v,
     p4_alert_detail: alert_detail,
   }
 }
@@ -650,7 +670,14 @@ pub fn MobileState::apply_event(self : MobileState, ev : MobileEvent) -> Unit {
               self.grants.set(snap.grants)
               self.logs.set(cap_access_logs(snap.logs))
               self.prefs.set(snap.prefs)
+              self.device_seed.v = snap.device_seed
               self.p4_watermark_cbor.v = snap.p4_watermark_cbor
+              self.p4_applied_vers.v = Map::new()
+              if snap.p4_watermark_cbor is Some(raw) && p4c::decode_watermark_state(raw) is Ok(watermark) {
+                for row in watermark.versions {
+                  self.p4_applied_vers.v.set(record_ver_map_key(row.item_id, row.field_key), row.ver)
+                }
+              }
               self.p4_vault_id.v = snap.p4_vault_id
               self.p4_sub.v = snap.p4_sub
               self.p4_server_url.v = snap.p4_server_url
@@ -658,12 +685,12 @@ pub fn MobileState::apply_event(self : MobileState, ev : MobileEvent) -> Unit {
                 Ok(alert_opt) => {
                   self.p4_security_alert.set(alert_opt)
                   self.p4_sync_blocked.set(alert_opt.is_some())
-                  let _ = self.p4_worker.send(.SetBlocked(alert_opt.is_some(), snap.p4_alert_kind, snap.p4_alert_detail))
+                  let _ = self.send_p4(.SetBlocked(alert_opt.is_some(), snap.p4_alert_kind, snap.p4_alert_detail))
                 }
                 Err(_) => {
                   self.p4_security_alert.set(None)
                   self.p4_sync_blocked.set(false)
-                  let _ = self.p4_worker.send(.SetBlocked(false, "", ""))
+                  let _ = self.send_p4(.SetBlocked(false, "", ""))
                 }
               }
               // Never resurrect dismissed/fixture pending requests on restore.
@@ -745,6 +772,10 @@ pub fn MobileState::apply_event(self : MobileState, ev : MobileEvent) -> Unit {
           } else {
             if seq >= self.last_dispatched_seq.v && !self.save_dirty.v && self.save_in_flight_count.v == 0 && self.last_save_error.untracked() == "" {
               self.has_unsaved_changes.set(false)
+              if self.afk_wait_save.v && self.can_mutate_vault() {
+                self.afk_wait_save.v = false
+                self.open_pending_login()
+              }
             }
             if notice is Some((kind, msg)) {
               self.notify(kind, msg)
@@ -752,6 +783,11 @@ pub fn MobileState::apply_event(self : MobileState, ev : MobileEvent) -> Unit {
           }
         }
         Err(err) => {
+          if self.afk_wait_save.v {
+            self.afk_wait_save.v = false
+            self.afk_pending.v = None
+            self.afk_busy.set(false)
+          }
           if seq > self.last_failed_seq.v {
             self.last_failed_seq.v = seq
           }
@@ -971,7 +1007,21 @@ pub fn MobileState::save_editor_item(self : MobileState) -> Bool {
   self.editor_sheet.close()
   self.prepend_log(saved_id, "本机", if is_edit { "编辑条目" } else { "新建条目" }, "刚刚")
   let ok_msg = if is_edit { "已更新条目" } else { "已保存密钥" }
-  self.persist_with_notice(Some((mobile_ui::ToastKind::Success, ok_msg)))
+  let saved = self.persist_with_notice(Some((mobile_ui::ToastKind::Success, ok_msg)))
+  if saved && self.p4_connected.untracked() && !self.p4_sync_blocked.untracked() {
+    for entry in next {
+      if entry.id == saved_id {
+        match core::local_wire_encode(core::entry_value(entry)) {
+          Ok(raw) => {
+            if !self.send_p4(.WriteEntry(saved_id, raw.to_imm(), self.entry_base_ver(saved_id))) { self.notify(.Failure, "条目未同步") }
+          }
+          Err(_) => self.notify(.Failure, "条目编码失败")
+        }
+        break
+      }
+    }
+  }
+  saved
 }
 
 ///| Delete the single exact entry matching `item_id`, removing its grants and popping detail route.
@@ -1000,7 +1050,10 @@ pub fn MobileState::delete_item(self : MobileState, item_id : String) -> Unit {
   if self.vault_nav.current() is Some(cur_entry) && cur_entry.route == VaultRoute::Detail(item_id) {
     let _ = self.vault_nav.pop()
   }
-  let _ = self.persist_with_notice(Some((mobile_ui::ToastKind::Note, "已删除条目")))
+  let saved = self.persist_with_notice(Some((mobile_ui::ToastKind::Note, "已删除条目")))
+  if saved && self.p4_connected.untracked() && !self.p4_sync_blocked.untracked() {
+    if !self.send_p4(.DeleteEntry(item_id, self.entry_base_ver(item_id))) { self.notify(.Failure, "删除未同步") }
+  }
 }
 
 ///| Open the push-to-approve bottom sheet for a specific pending request.
@@ -1152,7 +1205,32 @@ pub fn MobileState::revoke_grant(self : MobileState, grant_id : String) -> Unit 
   self.refresh_clock()
   if !self.can_mutate_vault() { return }
   self.touch_activity()
+  self.dispatch_grant_edit(grant_id, None)
+}
+
+pub fn MobileState::dispatch_grant_edit(self : MobileState, grant_id : String, edit : Option[Option[Int64]]) -> Unit {
+  if !self.can_mutate_vault() { return }
+  for g in self.grants.untracked() {
+    if g.id == grant_id {
+      if g.lease_id is Some(lease) {
+        if !self.p4_connected.untracked() || self.p4_sync_blocked.untracked() || !self.send_p4(.EditLease(grant_id, lease, edit)) {
+          self.notify(.Failure, "请先恢复同步再修改远端授权")
+        }
+      } else {
+        self.apply_grant_edit(grant_id, edit)
+      }
+      return
+    }
+  }
+}
+
+fn MobileState::apply_grant_edit(self : MobileState, grant_id : String, edit : Option[Option[Int64]]) -> Unit {
   let before = self.grants.untracked()
+  if edit is Some(deadline) {
+    self.grants.set(vault_service::edit_grants(before, .SetExpiry(grant_id, deadline)))
+    let _ = self.persist_with_notice(Some((mobile_ui::ToastKind::Note, "已更新授权时间")))
+    return
+  }
   let mut revoked_name = ""
   let mut revoked_item = ""
   for g in before {
@@ -1235,6 +1313,14 @@ pub fn MobileState::lock_vault(self : MobileState) -> Unit {
   }
   self.p4_session.v = None
   self.p4_connected.set(false)
+  self.afk_pending.v = None
+  self.afk_wait_save.v = false
+  self.afk_busy.set(false)
+  self.recovery_open.set(false)
+  self.recovery_input.set("")
+  self.backup_words.set("")
+  if self.device_seed.v is Some(seed) { p4::p4_zero_bytes(seed) }
+  self.device_seed.v = None
   self.p4_watermark_cbor.v = None
   self.p4_vault_id.v = ""
   self.p4_sub.v = ""
@@ -1244,8 +1330,10 @@ pub fn MobileState::lock_vault(self : MobileState) -> Unit {
   self.p4_sync_blocked.set(false)
   self.p4_pending_succession.v = None
   self.p4_pending_dtos.v = Map::new()
+  self.p4_leases.set([])
   self.p4_plugin_grants.set([])
-  let _ = self.p4_worker.send(.Lock)
+  self.session_gen.v = self.session_gen.v + 1UL
+  let _ = self.send_p4(.Lock)
   self.in_flight_notice.v = None
   self.dirty_notice.v = None
   self.sync_notice_count()

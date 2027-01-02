@@ -70,6 +70,67 @@ pub fn account_tab_content(tab_root : view::View, state : MobileState) -> Unit {
 
     let _ = mobile_ui::Spacer(col, h=fn() { mobile_tokens::sp_16 })
 
+    col.show(fn() { state.backup_words.get() != "" }, fn(slot : view::View) -> Unit {
+      let _ = mobile_ui::SectionFooter(slot, text=fn() { "请离线抄写这 24 个词，关闭后不再显示。" + state.backup_words.get() }, style=mobile_ui::SectionStyle::Inset)
+      let _ = mobile_ui::PageInset(slot, side=mobile_ui::InsetSide::Chrome, children=fn(ins : view::View) -> Unit {
+        let _ = dp_outline_button(ins, label=fn() { "已备份恢复词" }, on_press=fn() { state.backup_words.set("") },
+          icon=invar_icons::lock(), size=mobile_ui::ButtonSize::M, fill=true)
+      })
+      let _ = mobile_ui::Spacer(slot, h=fn() { mobile_tokens::sp_16 })
+    })
+    col.show(fn() { !state.p4_connected.get() }, fn(slot : view::View) -> Unit {
+      let _ = mobile_ui::PageInset(slot, side=mobile_ui::InsetSide::Chrome, children=fn(ins : view::View) -> Unit {
+        let _ = dp_outline_button(
+          ins,
+          label=fn() { if state.afk_busy.get() { "正在登录" } else { "用 AFK ID 登录同步" } },
+          on_press=fn() { state.start_afk_login() },
+          icon=invar_icons::users(),
+          size=mobile_ui::ButtonSize::M,
+          fill=true,
+        )
+      })
+      let _ = mobile_ui::Spacer(slot, h=fn() { mobile_tokens::sp_16 })
+      let _ = mobile_ui::PageInset(slot, side=mobile_ui::InsetSide::Chrome, children=fn(ins : view::View) -> Unit {
+        let _ = dp_outline_button(
+          ins, label=fn() { "用 24 词恢复" }, icon=invar_icons::lock(),
+          on_press=fn() {
+            state.recovery_open.set(!state.recovery_open.untracked())
+            state.recovery_input.set("")
+          },
+          size=mobile_ui::ButtonSize::M, fill=true,
+        )
+        ins.show(fn() { state.recovery_open.get() }, fn(field : view::View) -> Unit {
+          let _ = mobile_ui::PasswordField(field, field=state.recovery_input,
+            placeholder=fn() { "按顺序输入 24 个英文单词后登录" }, label=fn() { "恢复助记词" })
+        })
+      })
+      let _ = mobile_ui::Spacer(slot, h=fn() { mobile_tokens::sp_16 })
+    })
+    col.show(fn() { state.p4_connected.get() }, fn(slot : view::View) -> Unit {
+      let _ = mobile_ui::PageInset(slot, side=mobile_ui::InsetSide::Chrome, children=fn(ins : view::View) -> Unit {
+        let _ = dp_outline_button(
+          ins,
+          label=fn() { "立即同步" },
+          on_press=fn() { state.dispatch_p4_sync() },
+          icon=invar_icons::refresh(),
+          size=mobile_ui::ButtonSize::M,
+          fill=true,
+        )
+      })
+      let _ = mobile_ui::Spacer(slot, h=fn() { mobile_tokens::sp_16 })
+      let _ = mobile_ui::PageInset(slot, side=mobile_ui::InsetSide::Chrome, children=fn(ins : view::View) -> Unit {
+        let _ = dp_outline_button(
+          ins,
+          label=fn() { "退出同步" },
+          on_press=fn() { state.disconnect_p4_worker() },
+          icon=invar_icons::log_out(),
+          size=mobile_ui::ButtonSize::M,
+          fill=true,
+        )
+      })
+      let _ = mobile_ui::Spacer(slot, h=fn() { mobile_tokens::sp_16 })
+    })
+
     // Bottom explicit `锁定` action (outlined button, unmistakable on light and dark canvas)
     let _ = mobile_ui::PageInset(col, side=mobile_ui::InsetSide::Chrome, children=fn(ins : view::View) -> Unit {
       let _ = dp_outline_button(
