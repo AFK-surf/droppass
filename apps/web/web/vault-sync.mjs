@@ -15,6 +15,10 @@ export function encodeBase64(bytes) {
   return btoa(binary);
 }
 
+export function encodeBase64Url(bytes) {
+  return encodeBase64(bytes).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+}
+
 export function decodeBase64(value) {
   if (typeof value !== "string") throw new Error("Invalid vault response");
   return Uint8Array.from(atob(value), byte => byte.charCodeAt(0));
@@ -33,7 +37,9 @@ export async function requestVault(id, action = "", { bearer, body, method = "GE
   const headers = {};
   if (bearer) headers.Authorization = "Bearer " + bearer;
   if (body && !binary) headers["Content-Type"] = "application/json";
-  const response = await fetch("/v1/vaults/" + id + action, {
+  const lease = action.startsWith("/leases/");
+  if (lease && !idPattern.test(action.slice("/leases/".length))) throw new Error("Invalid lease ID");
+  const response = await fetch(action.startsWith("/approvals/") ? "/v4" + action : "/v4/vaults/" + id + action, {
     method, headers, body: body && !binary ? JSON.stringify(body) : body, redirect: "error",
   });
   if (!response.ok) {
@@ -49,44 +55,6 @@ export async function requestVault(id, action = "", { bearer, body, method = "GE
   }
   if (response.status === 204) return null;
   return binary ? new Uint8Array(await response.arrayBuffer()) : response.json();
-}
-
-// Only packet validation errors from open_approval justify a destructive
-// action. A locked vault, damaged local signing record or WASM failure does not.
-const invalidApproval = new Set([
-  "Remote approval expired",
-  "Malformed vault record", // packet base64 (bootstrap is encoded locally)
-  "Could not authenticate the encrypted remote request",
-  "Invalid signed remote request",
-  "Invalid signed remote approval",
-  "The signed request targets a different vault or request",
-]);
-
-export async function openApproval(vaultId, bearer, id, open) {
-  try {
-    return await open();
-  } catch (error) {
-    if (invalidApproval.has(error.message)) {
-      await requestVault(vaultId, "/approvals/" + id + "/request", { bearer, method: "DELETE" }).catch(() => {});
-    }
-    throw error;
-  }
-}
-
-const blobKey = (vault, item, blob) => [vault, "blobs", item, blob];
-const digestKey = (vault, item, blob) => [vault, "digests", item, blob];
-const tombstoneKey = (vault, item) => [vault, "deleted", item];
-
-async function readReplayIndex(db, vault, store = indexedStore) {
-  const [keys, ...values] = await Promise.all([
-    store.listEncryptedKeys(db, [vault]),
-    ...["versions", "digests", "deleted", "outbox"].map(collection => store.listEncryptedRecords(db, [vault, collection])),
-  ]);
-  const records = keys.map(key => ({ key, value: null }));
-  for (const rows of values) {
-    for (const [key, bytes] of rows) records.push({ key, value: encodeBase64(bytes) });
-  }
-  return records;
 }
 
 const indexedStore = { commitEncryptedRecords, listEncryptedKeys, listEncryptedRecords, readEncryptedRecord };
@@ -115,31 +83,6 @@ export async function changedItems(edits, readCurrent) {
 
 // Commits each page with its cursor and, in the same transaction, the
 // grant and lease-outbox writes `forget` returns for the items it changed.
-export async function pullVault(db, { id, bearer }, planReplay, { forget = async () => [], store = indexedStore, request = requestVault } = {}) {
-  const cursorKey = [id, "sync", "cursor"];
-  let cursor = readJson(await store.readEncryptedRecord(db, cursorKey), 0);
-  const clockKey = [id, "sync", "clock"];
-  while (true) {
-    const page = await request(id, "/pull?after=" + cursor, { bearer });
-    if (page?.through < cursor || (page?.snapshot && page.snapshot.through < cursor)) {
-      throw new Error("Remote snapshot rolls back the local vault cursor");
-    }
-    const records = await readReplayIndex(db, id, store);
-    const clock = readJson(await store.readEncryptedRecord(db, clockKey), 0);
-    const replay = await planReplay({ after: cursor, clock, records, page });
-    if (replay.through < cursor) {
-      throw new Error("Remote sync cursor moved backward");
-    }
-    const changed = await changedItems(replay.edits, item => store.readEncryptedRecord(db, [id, "items", item]));
-    const leases = changed.length ? await forget(changed) : [];
-    await store.commitEncryptedRecords(db, [...replay.edits.map(({ key, value }) => ({
-      key, value: value === null ? null : decodeBase64(value),
-    })), ...leases]);
-    cursor = replay.through;
-    if (replay.complete) return cursor;
-  }
-}
-
 // Submits an approval response to win the server's single-point CAS before
 // calling `onWin` to commit local grants/audit or publish a lease half.
 export async function submitApprovalResponse({ submit, onWin, readTerminal }) {
@@ -156,47 +99,6 @@ export async function submitApprovalResponse({ submit, onWin, readTerminal }) {
   return { won: true };
 }
 
-// The relay accepts approval bodies up to this size.
-const REMOTE_APPROVAL_MAX_BYTES = 65_536;
-
-// Whether a sealed approval reply fits the relay's {"packet":"<Base64>"} body.
-export function approvalReplyFits(sealed) {
-  return Math.ceil(sealed.length / 3) * 4 + '{"packet":""}'.length <= REMOTE_APPROVAL_MAX_BYTES;
-}
-
-// Seals an approval reply, with a lease when one is offered and the doubled
-// reply fits the relay and `publish` confirms the server half; otherwise
-// with the plain reply. Each seal draws fresh KEM, X25519 and nonce
-// randomness, so a fallback never reuses the first seal's. `state.erasing`
-// tells the caller a published or possibly published half must be erased.
-export async function sealLeaseReply(args, lease, { invoke, publish, fits = approvalReplyFits, state = {} }) {
-  const seal = async () => {
-    const random = crypto.getRandomValues(new Uint8Array(64 + 12));
-    args.random = encodeBase64(random);
-    try {
-      return await invoke(args);
-    } finally {
-      random.fill(0);
-      delete args.random;
-    }
-  };
-  state.erasing = false;
-  if (!lease) return { sealed: await seal(), leased: false };
-  args.lease = lease;
-  let sealed;
-  try {
-    sealed = await seal();
-  } finally {
-    delete args.lease;
-  }
-  if (fits(sealed) && await publish()) return { sealed, leased: true };
-  state.erasing = true;
-  return { sealed: await seal(), leased: false };
-}
-
-// Whether the service settled a lease change for good: it succeeded, or it
-// reports the half or its vault gone. Any other answer, including a 404 or
-// 410 a proxy sent, keeps the change queued.
 export function leaseChangeSettled(status, code) {
   if (status === 404) return code === "lease_unavailable" || code === "vault_not_found";
   if (status === 410) return code === "lease_expired" || code === "lease_unavailable" || code === "vault_deleted";
@@ -206,14 +108,14 @@ export function leaseChangeSettled(status, code) {
 // Sends every queued lease change, even after one fails, and removes a change
 // only once settled and unless a newer change replaced it meanwhile. Throws
 // the first failure after trying them all.
-export async function flushLeaseOutbox(db, { id, bearer }, { store = indexedStore, request = requestVault } = {}) {
+export async function flushLeaseOutbox(db, { id, remote = id, bearer }, { store = indexedStore, request = requestVault } = {}) {
   let failure = null;
   for (const [key, raw] of await store.listEncryptedRecords(db, [id, "lease-outbox"])) {
     const op = readJson(raw);
     const change = op.op === "patch" ? { method: "PATCH", bearer, body: { expires: op.expires ?? null } }
       : { method: "DELETE", bearer };
     try {
-      await request(id, "/leases/" + key[2], change);
+      await request(remote, "/leases/" + key[2], change);
     } catch (error) {
       if (!leaseChangeSettled(error.status, error.code)) {
         failure ??= error;
@@ -226,129 +128,143 @@ export async function flushLeaseOutbox(db, { id, bearer }, { store = indexedStor
   if (failure) throw failure;
 }
 
-export async function queueItem(db, { id, cloud }, item, changes, useService, live, { isCreate = false, store = indexedStore } = {}) {
-  const [clock, cursor, outbox] = await Promise.all([
-    store.readEncryptedRecord(db, [id, "sync", "clock"]),
-    store.readEncryptedRecord(db, [id, "sync", "cursor"]),
-    isCreate ? Promise.resolve([]) : store.listEncryptedRecords(db, [id, "outbox"]),
-  ]);
+export async function queueItem(db, { id, cloud }, item, changes, _service, live, { isCreate = false, store = indexedStore } = {}) {
   if (live && !isCreate) {
-    const keys = await store.listEncryptedKeys(db, [id, "blobs", item]);
-    changes.push(...obsoleteBlobs(keys, live, outbox.map(([, bytes]) => readJson(bytes))));
-  }
-  const edits = await useService("plan_indexed_outbox", {
-    cloud, item, clock: readJson(clock, 0), cursor: readJson(cursor, 0),
-    now: Math.floor(Date.now() / 1000), operation: randomHex(16),
-    outbox: outbox.map(([key, value]) => ({ key, value: encodeBase64(value) })),
-    changes: changes.map(({ key, value }) => ({ key, value: value === null ? null : encodeBase64(value) })),
-  });
-  for (const { key, value } of edits) changes.push({ key, value: value === null ? null : decodeBase64(value) });
-}
-
-export async function attachVault(db, id, useService) {
-  const [clock, items, blobs] = await Promise.all([
-    readEncryptedRecord(db, [id, "sync", "clock"]),
-    listEncryptedRecords(db, [id, "items"]),
-    listEncryptedRecords(db, [id, "blobs"]),
-  ]);
-  const edits = await useService("plan_indexed_attach", {
-    clock: readJson(clock, 0), now: Math.floor(Date.now() / 1000),
-    items: items.map(([key, value]) => ({ key, value: encodeBase64(value), operation: randomHex(16) })),
-    blobs: blobs.map(([key, value]) => ({ key, value: encodeBase64(value) })),
-  });
-  await commitEncryptedRecords(db, edits.map(({ key, value }) => ({
-    key, value: value === null ? null : decodeBase64(value),
-  })));
-}
-
-// `forget` returns the writes that end the leases of items other devices
-// changed; they commit with the page that changed them.
-export async function syncVault(db, session, useService, forget) {
-  const advance = event => useService("advance_web_sync", event);
-  const { id, bearer } = session;
-  const perform = async effect => {
-    switch (effect.kind) {
-      case "pull":
-        return { kind: "pulled", cursor: await pullVault(db, session, request => useService("plan_indexed_replay", request), { forget }) };
-      case "read-pending": {
-        const [entry] = await listEncryptedRecords(db, [id, "outbox"]);
-        return entry ? { kind: "pending", key: String(entry[0][2]), operation: readJson(entry[1]) }
-          : { kind: "pending", key: "" };
-      }
-      case "prepare":
-        for (const { item, id: blob, digest } of effect.blobs) {
-          const [bytes, tombstone] = await Promise.all([
-            readEncryptedRecord(db, blobKey(id, item, blob)),
-            readEncryptedRecord(db, tombstoneKey(id, item)),
-          ]);
-          const upload = await useService("vault_sync_requires_blob", {
-            present: bytes !== null, tombstoned: tombstone !== null,
-          });
-          if (!upload) return { kind: "prepared", ready: false };
-          await requestVault(id, "/blob/" + item + "/" + digest, {
-            method: "PUT", bearer, body: bytes, binary: true,
-          });
-        }
-        return { kind: "prepared", ready: true };
-      case "append":
-        try {
-          await requestVault(id, "/append", { method: "POST", bearer, body: effect.operation });
-          return { kind: "appended" };
-        } catch (error) {
-          if (error.code === "tombstoned") return { kind: "tombstoned" };
-          throw error;
-        }
-      case "acknowledge": {
-        const key = [id, "outbox", Number(effect.key)];
-        const edits = [{ key, value: null }];
-        const operation = readJson(await readEncryptedRecord(db, key));
-        const item = operation?.mutations.find(m => m.blob)?.record.item;
-        if (item) {
-          const bytes = await readEncryptedRecord(db, [id, "items", item]);
-          const live = bytes ? await useService("change_record", {
-            operation: "references", id: item, ciphertext: encodeBase64(bytes),
-          }) : [];
-          const keys = await listEncryptedKeys(db, [id, "blobs", item]);
-          if (keys.some(key => !live.includes(key[3]))) {
-            const pending = await listEncryptedRecords(db, [id, "outbox"]);
-            edits.push(...obsoleteBlobs(keys, live, pending.filter(([k]) => k[2] !== key[2]).map(([, b]) => readJson(b))));
-          }
-        }
-        await commitEncryptedRecords(db, edits);
-        return { kind: "acknowledged" };
-      }
-      default:
-        throw new Error("Invalid browser synchronization effect");
+    const keep = new Set(live);
+    for (const key of await store.listEncryptedKeys(db, [id, "blobs", item])) {
+      if (!keep.has(key[3])) changes.push({ key, value: null });
     }
+  }
+  if (cloud || await store.readEncryptedRecord(db, [id, "p4", "remote"])) {
+    changes.push({ key: [id, "pending", item], value: crypto.getRandomValues(new Uint8Array(16)) });
+  }
+}
+
+export async function profile4(operation, args, invoke, origin = self.location.origin) {
+  const random = crypto.getRandomValues(new Uint8Array(65536));
+  let entropy = encodeBase64(random);
+  random.fill(0);
+  const responses = [];
+  for (;;) {
+    const step = await invoke("profile4_step", { ...args, origin, operation, responses, entropy });
+    if (step.moreEntropy) {
+      const next = crypto.getRandomValues(new Uint8Array(65535));
+      const prior = decodeBase64(entropy);
+      const expanded = new Uint8Array(prior.length + next.length);
+      expanded.set(prior); expanded.set(next, prior.length);
+      entropy = encodeBase64(expanded);
+      prior.fill(0); next.fill(0); expanded.fill(0);
+      continue;
+    }
+    if (!step.http) return step.result;
+    const { url, method, headers, body } = step.http;
+    const target = new URL(url);
+    if (target.origin !== origin || !target.pathname.startsWith("/v4/") || target.username || target.password)
+      throw new Error("Invalid Profile 4 endpoint");
+    const res = await fetch(target.pathname + target.search, { method, headers, body: body ? decodeBase64(body) : undefined,
+      credentials: "omit", redirect: "error", cache: "no-store", signal: AbortSignal.timeout(15000) });
+    if (target.pathname.endsWith("/decision") && res.status >= 400 && res.status < 500) {
+      throw Object.assign(new Error("Decision rejected"), { status: res.status });
+    }
+    responses.push({ fingerprint: step.fingerprint, status: res.status,
+      headers: Array.from(res.headers, ([name, value]) => ({ name, value })),
+      body: encodeBase64(new Uint8Array(await res.arrayBuffer())) });
+  }
+}
+
+export async function attachVault(db, id, binding, remote, store = indexedStore) {
+  if (!idPattern.test(remote)) throw new Error("Invalid remote vault");
+  const previous = await store.readEncryptedRecord(db, [id, "p4", "remote"]);
+  if (previous && text.decode(previous) !== remote) throw new Error("Account does not match this vault");
+  const changes = [
+    { key: [id, "p4", "binding"], value: decodeBase64(binding) },
+    { key: [id, "p4", "remote"], value: utf8.encode(remote) },
+    { key: [id, "cloud"], value: new Uint8Array([1]) },
+  ];
+  if (!previous) for (const key of await store.listEncryptedKeys(db, [id, "items"])) {
+    changes.push({ key: [id, "pending", key[2]], value: crypto.getRandomValues(new Uint8Array(16)) });
+  }
+  await store.commitEncryptedRecords(db, changes);
+}
+
+export async function acknowledgeSuccession(db, transport, store = indexedStore) {
+  const key = [transport.id, "p4", "security_alert"];
+  const expected = utf8.encode("SuccessionDetected");
+  const saved = await store.readEncryptedRecord(db, key);
+  if (transport.alert !== "SuccessionDetected" || !saved || !sameBytes(saved, expected))
+    throw new Error("Security alert cannot be acknowledged");
+  await store.commitEncryptedRecords(db, [{ key, value: null, expected, strict: true }]);
+  transport.alert = "";
+}
+
+export async function syncVault(db, transport, invoke, forget, store = indexedStore, run = profile4) {
+  const { id, binding } = transport;
+  if (transport.alert || await store.readEncryptedRecord(db, [id, "p4", "security_alert"]))
+    throw new Error("Security alert blocks sync");
+  const watermarkKey = [id, "p4", "watermark"];
+  const pending = new Map((await store.listEncryptedRecords(db, [id, "pending"])).map(([k,v]) => [k[2],v]));
+  const exchange = async (writes, completed) => {
+    const state = await store.readEncryptedRecord(db, watermarkKey);
+    const { watermark, edits, succession } = await run("sync", { binding, writes, watermark: state ? encodeBase64(state) : "" }, invoke);
+    const changes = [{ key: watermarkKey, value: decodeBase64(watermark) }];
+    const changed = new Set();
+    for (const { item, blob, value } of edits) {
+      if (pending.has(item)) {
+        if (item === completed) continue;
+        const raw = await store.readEncryptedRecord(db, [id, "items", item]);
+        if (raw) {
+          const copy = randomHex(16);
+          const blobs = (await store.listEncryptedRecords(db, [id, "blobs", item])).map(([key, data]) =>
+            ({ old: key[3], next: randomHex(16), value: encodeBase64(data) }));
+          const fork = await run("fork", { item, copy, blobs, value: encodeBase64(raw) }, invoke);
+          changes.push({ key: [id, "items", copy], value: decodeBase64(fork.value) });
+          for (const row of fork.blobs)
+            changes.push({ key: [id, "blobs", copy, row.blob], value: decodeBase64(row.value) });
+          const marker = crypto.getRandomValues(new Uint8Array(16));
+          changes.push({ key: [id, "pending", copy], value: marker });
+          pending.set(copy, marker);
+        }
+        changes.push({ key: [id, "pending", item], value: null, expected: pending.get(item), strict: true });
+        pending.delete(item);
+      }
+      const key = blob ? [id, "blobs", item, blob] : [id, "items", item];
+      changes.push({ key, value: value === null ? null : decodeBase64(value) });
+      if (!blob) changed.add(item);
+      if (!blob && value === null) {
+        for (const collection of ["activity", "blobs"]) {
+          for (const k of await store.listEncryptedKeys(db, [id, collection, item])) changes.push({ key: k, value: null });
+        }
+      }
+    }
+    if (completed) {
+      const key = [id, "pending", completed];
+      const expected = pending.get(completed);
+      const current = await store.readEncryptedRecord(db, key);
+      if (current && sameBytes(current, expected)) changes.push({ key, value: null, expected });
+    }
+    if (succession) changes.push({ key: [id, "p4", "security_alert"], value: utf8.encode("SuccessionDetected") });
+    if (changed.size) changes.push(...await forget([...changed]));
+    await store.commitEncryptedRecords(db, changes);
+    if (succession) {
+      transport.alert = "SuccessionDetected";
+      throw new Error(transport.alert);
+    }
+    if (completed) pending.delete(completed);
   };
-  let effect = await advance({ kind: "begin" });
-  while (effect.kind !== "complete") effect = await advance(await perform(effect));
-}
-
-export async function fetchBlob(db, { id, bearer }, item, blob, verify) {
-  const key = blobKey(id, item, blob);
-  const local = await readEncryptedRecord(db, key);
-  if (local) return local;
-  const encoded = await readEncryptedRecord(db, digestKey(id, item, blob));
-  if (!encoded) return null;
-  const expected = text.decode(encoded);
-  if (!digestPattern.test(expected)) throw new Error("Invalid cached blob digest");
-  const bytes = await requestVault(id, "/blob/" + item + "/" + expected, { bearer, binary: true });
-  await verify(expected, bytes);
-  await commitEncryptedRecords(db, [{ key, value: bytes }]);
-  return bytes;
-}
-
-export function obsoleteBlobs(keys, live, pending) {
-  const keep = new Set(live);
-  for (const { mutations } of pending) {
-    for (const { record, blob } of mutations) {
-      if (blob && record.item === keys[0]?.[2]) keep.add(record.field);
+  await exchange([]);
+  for (const item of pending.keys()) {
+    const raw = await store.readEncryptedRecord(db, [id, "items", item]);
+    const writes = [];
+    if (raw) for (const [key, data] of await store.listEncryptedRecords(db, [id, "blobs", item])) {
+      writes.push({ item, blob: key[3], value: encodeBase64(data) });
     }
+    writes.push({ item, value: raw ? encodeBase64(raw) : null });
+    await exchange(writes, item);
   }
-  return keys.filter(key => !keep.has(key[3])).flatMap(key => [
-    { key, value: null }, { key: digestKey(key[0], key[2], key[3]), value: null },
-  ]);
+}
+
+export function fetchBlob(db, { id }, item, blob) {
+  return readEncryptedRecord(db, [id, "blobs", item, blob]);
 }
 
 export function monitorPorts(discard, rejoin = () => {}) {
@@ -393,10 +309,10 @@ export function monitorPorts(discard, rejoin = () => {}) {
   };
 }
 
-export function watchVault({ id, bearer }, signal, onMessage, { idle = 30000, timeout = 10000 } = {}) {
+export function watchVault({ id, remote = id, bearer }, signal, onMessage, { idle = 30000, timeout = 10000 } = {}) {
   return new Promise(resolve => {
     if (signal.aborted) { resolve(); return; }
-    const url = new URL("/v1/vaults/" + id + "/events", self.location.origin);
+    const url = new URL("/v4/vaults/" + remote + "/events", self.location.origin);
     url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
     const socket = new WebSocket(url);
     let timer;

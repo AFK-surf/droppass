@@ -1,0 +1,32 @@
+import "droppass_profile4_client" as p4c
+import "json"
+
+test "Profile 4 CLI claims a sealed lease without a session and drops revoked leases" (world : World) {
+  let vault = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let lease = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  let rng = p4c::native_random_source(world)
+  guard p4c::seal_lease_bundle(rng, vault, lease, "", "", "fixture".to_bytes()) is Ok((bundle, _, share)) else { panic("seal") }
+  let calls : Array[String] = []
+  let transport = p4c::HttpTransport::{ send: fn(req : p4c::HttpRequest) -> Result[p4c::HttpResponse, p4c::ClientError] {
+    debug_assert(req.url == "https://sync.example.com/v4/vaults/" + vault + "/leases/" + lease + "/claim" && req.method == "POST", "claim path")
+    for header in req.headers { debug_assert(p4c::ascii_lower(header.name) != "authorization", "no bearer") }
+    guard json::parse(req.body.to_string()) is Ok(body) && json::obj_get(body, "claim_token") is Some(.JStr(token)) else { panic("claim token") }
+    debug_assert(token == p4c::b64url_encode(bundle.claim_token), "token encoding")
+    calls.push(req.url)
+    if calls.length() == 1 {
+      return Ok(p4c::HttpResponse::{ status: 200, headers: [], body: ("{\"share\":\"" + p4c::b64url_encode(share) + "\",\"expires\":null}").to_bytes() })
+    }
+    if calls.length() == 3 { return Ok(p4c::HttpResponse::{ status: 404, headers: [], body: "{}".to_bytes() }) }
+    if calls.length() == 4 { return Ok(p4c::HttpResponse::{ status: 404, headers: [], body: "{\"error\":\"lease_expired\"}".to_bytes() }) }
+    Ok(p4c::HttpResponse::{ status: 410, headers: [], body: "{\"error\":\"lease_unavailable\"}".to_bytes() })
+  } }
+  guard p4c::new_p4_client("https://sync.example.com", transport, rng) is Ok(client) else { panic("client") }
+  let c = p4c::with_bearer(client, "forbidden")
+  guard claim_lease_share(c, vault, lease, bundle.claim_token) is Ok(.Share(half)) &&
+    p4c::open_lease_bundle(bundle, half) is Ok(data) else { panic("claim") }
+  debug_assert(data.to_string() == "fixture", "lease opens with both halves")
+  debug_assert(claim_lease_share(c, vault, lease, bundle.claim_token) is Ok(.Gone), "revoked")
+  debug_assert(claim_lease_share(c, vault, lease, bundle.claim_token) is Err(_), "proxy 404 preserves lease")
+  debug_assert(claim_lease_share(c, vault, lease, bundle.claim_token) is Ok(.Gone), "verified expiry")
+  p4c::zero_lease_bundle(bundle)
+}

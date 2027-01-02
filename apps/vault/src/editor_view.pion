@@ -458,7 +458,7 @@ fn editor(
                 })
                 template.set("account")
                 inline_draft.set(true)
-              }, description="创建不含接入向导的普通用户名和密码条目。")
+              }, description="直接保存用户名和密码，不配置自动接入。")
             }} />
           }} />
           <ui::Col in={section} ref_view={fn(foot : view::View) -> Unit {
@@ -501,19 +501,19 @@ fn editor(
             }} />
           }} />
           <ui::Col in={section} gap={SPACE_2}>
-            <SectionLabel text="认证方式" />
+            <SectionLabel text="登录方式" />
             if stage.1 == "edit" {
               let current_label = fn() -> String {
                 match desktop_auth_method(Some(selected_method.get())) {
                   Some(known) => known.name
-                  None => "无特定方式"
+                  None => "普通"
                 }
               }
               let current_service = fn() -> String {
                 match desktop_auth_method(Some(selected_method.get())) { Some(known) => known.service; None => "" }
               }
               <ui::Col ref_view={fn(choice : view::View) -> Unit {
-                let _ = headless::button(choice, fn() { "更改认证方式" }, fn(_) {
+                let _ = headless::button(choice, fn() { "切换登录方式" }, fn(_) {
                   selecting_method.set(!selecting_method.untracked())
                 }, fn(button : view::View, state : headless::Button) -> Unit {
                   let _ = button.min_height(view::Live::By(fn() { Some(if compact() { TOUCH_TARGET } else { 36.0 }) }))
@@ -538,7 +538,7 @@ fn editor(
               <ui::Show when=>{ selecting_method.get() } children={fn(options : view::View) -> Unit {
                 let scroll = ui::scroll_box(options, fn(choices : view::View) -> Unit {
                   let _ = choices.gap(view::Live::Is(2.0))
-                  detail_toolbar_action(choices, "无特定方式", fn() {
+                  detail_toolbar_action(choices, "普通", fn() {
                     selected_method.set("")
                     selecting_method.set(false)
                   })
@@ -573,7 +573,7 @@ fn editor(
               }
               let (label, origin) = match chosen {
                 Some(known) => (known.name, known.service)
-                None => if item is Some(current) && current.url == "" { ("自定义条目", "自定义") } else { ("无特定方式", "") }
+                None => if item is Some(current) && current.url == "" { ("自定义条目", "自定义") } else { ("普通", "") }
               }
               desktop_icon(method, provider.icon, 16.0, fn() { desktop_service_color(provider, 255) })
               <DesktopText in={method} text={label} size={TYPE_BODY} weight={500} lines={1} />

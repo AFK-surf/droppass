@@ -41,11 +41,18 @@ fn browser_authorizations(records : Array[json::JsonValue]) -> Array[core::Autho
 
 fn apply_reply(reply : json::JsonValue, emit : (vault::AppEvent) -> Unit) -> Unit {
   if json::obj_get(reply, "error") is Some(.JStr(message)) {
-    emit(.Error(message))
+    emit(.Error(vault::humanize_vault_error(message)))
     return
   }
   match text(reply, "event") {
-    "sync-status" => { emit(.SyncStatus(text(reply, "status"), text(reply, "detail"))); return }
+    "security-alert" => {
+      let detail = text(reply, "detail")
+      if detail.contains("pinned_key_mismatch") { emit(.SecurityAlert(Some(.PinnedKeyMismatch("")))) }
+      else if detail.contains("SuccessionDetected") || detail.contains("invalid_transition") { emit(.SecurityAlert(Some(.SuccessionDetected("")))) }
+      else { emit(.SecurityAlert(Some(.RollbackBlocked))) }
+      return
+    }
+    "sync-status" => { emit(.SyncStatus(text(reply, "status"), vault::humanize_vault_error(text(reply, "detail")))); return }
     "finished" => { emit(.Finished(text(reply, "id"))); return }
     "prompt" => {
       let prompt = property(reply, "prompt")
@@ -78,7 +85,7 @@ fn apply_reply(reply : json::JsonValue, emit : (vault::AppEvent) -> Unit) -> Uni
     let info = property(result, "agent_code")
     let err = text(info, "error")
     if err != "" {
-      emit(.AgentCodeIssued(Err(err)))
+      emit(.AgentCodeIssued(Err(vault::humanize_vault_error(err))))
     } else {
       emit(.AgentCodeIssued(Ok((text(info, "code"), json::as_int(property(info, "expires")).unwrap_or(0L), text(info, "server")))))
     }
@@ -190,7 +197,7 @@ fn apply_reply(reply : json::JsonValue, emit : (vault::AppEvent) -> Unit) -> Uni
     }))
   }
   let cloud = json::as_bool(json::obj_get(result, "cloud").unwrap_or(.JNull)).unwrap_or(false)
-  let sync_error = text(result, "syncError")
+  let sync_error = vault::humanize_vault_error(text(result, "syncError"))
   let sync_state = if sync_error != "" { "OFFLINE" } else if cloud { "SYNCED" } else { "LOCAL ONLY" }
   emit(.SyncStatus(sync_state, sync_error))
   if property(result, "items") is .JArr(entries) {
@@ -202,6 +209,15 @@ fn apply_reply(reply : json::JsonValue, emit : (vault::AppEvent) -> Unit) -> Uni
     emit(.Agents(vault::summarize_agents(browser_authorizations(records))))
   }
   emit(.VaultReady(id != "", unlocked))
+  emit(.RemoteVaultId(text(result, "remote"), text(result, "server")))
+  let alert = text(result, "securityAlert")
+  if property(result, "securityAlert") is .JStr("") { emit(.SecurityAlert(None)) }
+  if alert != "" {
+    if alert.contains("pinned_key_mismatch") { emit(.SecurityAlert(Some(.PinnedKeyMismatch("")))) }
+    else if alert.contains("rollback_detected") { emit(.SecurityAlert(Some(.RollbackBlocked))) }
+    else { emit(.SecurityAlert(Some(.SuccessionDetected(text(result,"remote"))))) }
+  }
+  if text(result, "phrase") != "" { emit(.RecoveryWords(text(result, "phrase"))) }
 }
 
 fn browser_commands() -> ui::Worker[vault::AppCommand, vault::AppEvent] {
@@ -236,10 +252,13 @@ fn browser_commands() -> ui::Worker[vault::AppCommand, vault::AppEvent] {
         let (kind, password, id) = match command {
           .Load => ("load", "", "")
           .CreateSynced(_, password) => ("create-cloud", password, "")
-          .ConnectVault(id, password) => ("connect", password, id)
+          .RecoverWithWords(words) => ("recover", words, "")
+          .ConfirmWebSecurityAlert => ("ack-security", "", "")
+          .ConfirmRecoveryBackup => return
+          .SignOutAfkId => ("sign-out", "", "")
           .EnableSync => ("enable-sync", "", "")
           .SyncNow => ("sync", "", "")
-          .IssueAgentCode => ("agent-code", "", "")
+          .IssueAgentCode(keys) => ("agent-code", "", keys)
           .Unlock(password) => ("unlock", password, "")
           .Lock => ("lock", "", "")
           .Touch => ("touch", "", "")

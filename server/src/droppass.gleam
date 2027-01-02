@@ -1,21 +1,17 @@
-import droppass/blob_http
-import droppass/lease_http
-import droppass/remote_relay
+import droppass/json_http
 import droppass/sync_events
-import droppass/sync_http
-import droppass/sync_store
-import droppass/sync_compaction
 import droppass/v4_afk_auth
 import droppass/v4_events_dialer
 import droppass/v4_http
 import droppass/web_http
 import envoy
-import gleam/bytes_tree
+import gleam/json
+
 import gleam/dict
 import gleam/erlang/process
 import gleam/http.{Get}
 import gleam/http/request
-import gleam/http/response
+
 import gleam/int
 import gleam/io
 import gleam/option.{None, Some}
@@ -35,7 +31,7 @@ pub fn main() -> Nil {
 }
 
 fn init() -> Result(Nil, String) {
-  use _ <- result.try(case remote_relay.mldsa87_supported() {
+  use _ <- result.try(case supported() {
     True -> Ok(Nil)
     False ->
       Error("OTP crypto does not support mldsa87 (OpenSSL >= 3.5 required)")
@@ -44,13 +40,6 @@ fn init() -> Result(Nil, String) {
     Ok("s3://" <> spec) -> s3.from_env(spec)
     _ -> Error("DROPPASS_STORAGE must be s3://bucket[/prefix]")
   })
-  use grace <- result.try(case envoy.get("DROPPASS_BLOB_RECLAIM_GRACE_SECONDS") {
-    Error(_) -> Ok(sync_store.blob_reclaim_grace_seconds)
-    Ok(raw) -> case int.parse(raw) {
-      Ok(seconds) if seconds >= 0 -> Ok(seconds)
-      _ -> Error("invalid DROPPASS_BLOB_RECLAIM_GRACE_SECONDS")
-    }
-  })
   let bind = envoy.get("DROPPASS_BIND") |> result.unwrap("127.0.0.1")
   use port_number <- result.try(
     case envoy.get("DROPPASS_PORT") |> result.unwrap("8080") |> int.parse {
@@ -58,9 +47,7 @@ fn init() -> Result(Nil, String) {
       _ -> Error("invalid DROPPASS_PORT")
     },
   )
-  let root =
-    supervisor.new(supervisor.RestForOne)
-    |> supervisor.add(sync_compaction.supervised())
+  let root = supervisor.new(supervisor.RestForOne)
   use #(root, bus) <- result.try(case envoy.get("DROPPASS_REDIS_URL") {
     Error(_) | Ok("") ->
       sync_events.start_local()
@@ -73,8 +60,6 @@ fn init() -> Result(Nil, String) {
       )
     }
   })
-  // Isolate `/v1/` from malformed `/v4/` AFK ID JWKS configuration:
-  // log and degrade `/v4/auth/afk-id` to 503 instead of aborting server startup.
   let v4_auth = case envoy.get("DROPPASS_AFK_ID_JWKS") {
     Error(_) | Ok("") ->
       Ok(v4_afk_auth.AuthConfig(
@@ -117,41 +102,24 @@ fn init() -> Result(Nil, String) {
     }
     _ -> root
   }
-  let http = fn(req) {
-    case request.path_segments(req) {
-      ["v1", "vaults", vault, "agents", action] ->
-        remote_relay.handle_agents(req, storage, vault, action, bus)
-      ["v1", "vaults", vault, "approvals", id, action] ->
-        remote_relay.handle(req, storage, vault, id, action, bus)
-      ["v1", "vaults", vault, "leases", lease] ->
-        lease_http.handle(req, storage, vault, lease, None)
-      ["v1", "vaults", vault, "leases", lease, action] ->
-        lease_http.handle(req, storage, vault, lease, Some(action))
-      _ -> sync_http.handle(req, storage, grace, fn(vault, generation, head, due) {
-        sync_events.publish(bus, vault, generation, head)
-        case due {
-          True -> sync_compaction.request(storage, vault, grace)
-          False -> Nil
-        }
-      }, fn(vault, generation) { sync_events.disconnect(bus, vault, generation) })
-    }
-  }
   let web_root = envoy.get("DROPPASS_WEB_ROOT") |> result.unwrap("")
   let handler = fn(req: request.Request(mist.Connection)) {
     case req.method, request.path_segments(req) {
       _, ["v4", ..rest] -> v4_http.handle(req, storage, bus, v4_auth, rest)
-      Get, ["v1", "vaults", vault, "events"] ->
-        case sync_http.valid_id(vault) {
-          False -> plain_error(400, "{\"error\":\"invalid_vault_id\"}")
-          True -> sync_events.websocket(req, bus, storage, vault)
-        }
-      _, ["v1", "vaults", vault, "blob", item, digest] -> blob_http.handle(req, storage, vault, item, digest)
+      Get, ["healthz"] ->
+        json_http.reply(200, json.object([#("ok", json.bool(True))]))
       Get, path if web_root != "" ->
-        case web_http.serve(web_root, path, request.get_header(req, "if-none-match") |> result.unwrap("")) {
+        case
+          web_http.serve(
+            web_root,
+            path,
+            request.get_header(req, "if-none-match") |> result.unwrap(""),
+          )
+        {
           Some(page) -> page
-          None -> http(req)
+          None -> json_http.error(404, "not_found")
         }
-      _, _ -> http(req)
+      _, _ -> json_http.error(404, "not_found")
     }
   }
   use _ <- result.map(
@@ -168,14 +136,8 @@ fn init() -> Result(Nil, String) {
   Nil
 }
 
-fn plain_error(
-  status: Int,
-  body: String,
-) -> response.Response(mist.ResponseData) {
-  response.new(status)
-  |> response.set_header("content-type", "application/json")
-  |> response.set_body(mist.Bytes(bytes_tree.from_string(body)))
-}
+@external(erlang, "droppass_v4_crypto_ffi", "mldsa87_supported")
+fn supported() -> Bool
 
 @external(erlang, "erlang", "halt")
 fn halt(status: Int) -> Nil

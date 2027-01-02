@@ -1,3 +1,5 @@
+import "json"
+import "droppass_profile4_client" as p4c
 import "droppass_core" as core
 import "droppass_vault_service" as service
 import "fs"
@@ -12,7 +14,7 @@ fn storage_scalar(db : Database, sql : String) -> Result[String, String] {
 
 fn storage_counts(world : World, root : String) -> Result[String, String] {
   with_db(world, root, fn(db : Database) -> Result[String, String] {
-    storage_scalar(db, "SELECT (SELECT count(*) FROM records WHERE collection='blobs') || '/' || (SELECT count(*) FROM streamed_blobs) || '/' || (SELECT count(*) FROM records WHERE collection GLOB 'sync_blobs:*')")
+    storage_scalar(db, "SELECT (SELECT count(*) FROM records WHERE collection='blobs') || '/' || (SELECT count(*) FROM streamed_blobs) || '/' || (SELECT count(*) FROM records WHERE collection='p4_pending')")
   })
 }
 
@@ -25,7 +27,7 @@ fn storage_fixture(world : World, root : String) -> Result[Unit, String] {
     io_println(world, "journal=" + mode + " busy_timeout=" + timeout)
     debug_assert(mode == "wal" && timeout == "5000", "connection settings")
     control(db, "CREATE TEMP TABLE reused (i INTEGER)")?
-    insert_record(db, "sync", "server", "https://example.com".to_bytes())
+    insert_record(db, "local", "p4-device", "fixture".to_bytes())
   })?
   with_db(world, root + "/.", fn(db : Database) { control(db, "DROP TABLE reused") })?
   let draft = ItemDraft::{ name: "fixture", url: "", tags: [], auth_method: None, fields: [
@@ -41,17 +43,13 @@ fn storage_fixture(world : World, root : String) -> Result[Unit, String] {
   let second = save_item(world, root, vault, draft, Some(first))?
   let last = save_item(world, root, vault, draft, Some(second))?
   let before = storage_counts(world, root)?
-  debug_assert(before == "4/2/6", "preserve unacknowledged blobs")
-  debug_assert(read_field(world, root, vault, first, "file") is Ok(_), "streamed blob remains readable")
-  while sync_first_pending(world, root)? is Some((key, _)) { sync_ack(world, root, vault, key)? }
+  debug_assert(before == "2/0/1", "coalesce unsent edits")
   let after = storage_counts(world, root)?
-  debug_assert(after == "2/0/2", "collect replaced blobs on ack")
+  debug_assert(after == "2/0/1", "collect replaced blobs on ack")
   debug_assert(read_field(world, root, vault, last, "password") is Ok(_), "live field survives")
-  let snapshot = service::SyncSnapshot::{ through: 1L, changes: [], tombstones: [] }
-  let page = service::SyncPull::{ head: 1L, through: 1L, snapshot: Some(snapshot), changes: [] }
-  sync_apply_page(world, root, vault, 0L, page, PreparedSyncBlobs::{ downloaded: [], deleted: [] })?
+  delete_item(world, root, vault, core::SecretEntry::{ ..last, trashed: true })?
   let reset = storage_counts(world, root)?
-  debug_assert(reset == "0/0/0", "collect snapshot orphans")
+  debug_assert(reset == "0/0/1", "collect snapshot orphans")
   io_println(world, "blobs/streamed/digests pending=" + before + " ack=" + after + " snapshot=" + reset)
   let live = save_item(world, root, vault, draft, None)?
   with_db(world, root, fn(db : Database) -> Result[Unit, String] {
@@ -60,8 +58,7 @@ fn storage_fixture(world : World, root : String) -> Result[Unit, String] {
   debug_assert(list_items(world, root, vault) is Err(_), "full scan encounters corrupt sibling")
   debug_assert(get_item(world, root, vault, live.id)? is Some(_), "indexed read ignores corrupt sibling")
   let edited = save_item(world, root, vault, draft, Some(live))?
-  debug_assert(storage_counts(world, root)? == "4/0/4", "pending links survive an edit with a corrupt sibling")
-  while sync_first_pending(world, root)? is Some((key, _)) { sync_ack(world, root, vault, key)? }
+  debug_assert(storage_counts(world, root)? == "2/0/2", "pending links survive an edit with a corrupt sibling")
   debug_assert(storage_counts(world, root)? == "2/0/2", "ack collects only obsolete links despite corrupt sibling")
   let _ = save_item(world, root, vault, draft, Some(edited))?
   debug_assert(storage_counts(world, root)? == "2/0/2", "edit immediately collects acknowledged fields")
@@ -79,50 +76,6 @@ test "storage WAL, indexed reads, outbox and snapshot garbage collection" (world
   guard fs::canonicalize(world, root) is Ok(root) else { panic("path") }
   let result = storage_fixture(world, root)
   unsafe { flush_db() }
-  let _ = fs::remove_all(world, root)
-  if result is Err(error) { panic(error) }
-}
-
-test "storage cleans failed and gone downloads" (world : World) {
-  guard fs::create_temp_dir(world, "", "dp-*") is Ok(root) else { panic("temp") }
-  let listener = tcp_listen(world, "127.0.0.1", 0)
-  let base = "http://127.0.0.1:" + tcp_local_port(world, listener).to_string()
-  let client = SyncClient::{ base, vault: "vault", bearer: "test" }
-  scope(world, fn(tasks : Scope) -> Unit {
-    spawn(tasks, fn() -> Unit {
-      for body in ["{\"error\":\"tombstoned\"}", "{\"error\":\"blob_unavailable\"}", "gone"] {
-        let peer = tcp_accept(world, listener)
-        let _ = tcp_read(world, peer, SYNC_STREAM_READ_BYTES)
-        let _ = tcp_write(world, peer, "HTTP/1.1 410 Gone\r\nContent-Length: " + body.length().to_string() + "\r\n\r\n" + body)
-        tcp_close(world, peer)
-      }
-    })
-    debug_assert(stage_sync_blob(world, root, client, "item", "id", "digest") is Ok(None), "410 tombstoned")
-    debug_assert(stage_sync_blob(world, root, client, "item", "id", "digest") is Err(_), "410 blob_unavailable")
-    debug_assert(stage_sync_blob(world, root, client, "item", "id", "digest") is Err(_), "410 non-JSON")
-  })
-  tcp_close(world, listener)
-  debug_assert(stage_sync_blob(world, root, client, "item", "id", "digest") is Err(_), "connection refused")
-  guard fs::read_dir(world, root) is Ok(files) else { panic("directory") }
-  debug_assert(files.is_empty(), "no sync-stage files")
-  let _ = fs::remove_all(world, root)
-}
-
-test "storage worker processes touch and lock during a stalled cloud request" (world : World) {
-  guard fs::create_temp_dir(world, "", "dp-*") is Ok(root) else { panic("temp") }
-  let listener = tcp_listen(world, "127.0.0.1", 0)
-  let server = "http://127.0.0.1:" + tcp_local_port(world, listener).to_string()
-  guard save_settings(world, root, DesktopSettings::{ ..desktop_defaults(), sync_server: server }) is Ok(_) else { panic("settings") }
-  let result = with_test_app(world, root, fn(worker : ui::Worker[AppCommand, AppEvent], notify : Channel[Unit]) -> Unit {
-    let _ = worker.send(.ConnectVault("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "password"))
-    let peer = tcp_accept(world, listener)
-    let _ = tcp_read(world, peer, SYNC_STREAM_READ_BYTES)
-    let _ = worker.send(.Touch)
-    let _ = worker.send(.Lock)
-    wait_for_sync_event(notify, worker, "lock while HTTP blocked", fn(event) { event is .VaultReady(false, false) })
-    tcp_close(world, peer)
-  })
-  tcp_close(world, listener)
   let _ = fs::remove_all(world, root)
   if result is Err(error) { panic(error) }
 }
@@ -220,11 +173,12 @@ fn lease_storage_fixture(world : World, root : String) -> Result[Unit, String] {
   // cursor, in the same transaction.
   let other = save_item(world, root, vault, draft, None)?
   save_grants(world, root, vault, [lease_record(other.id, [], "00112233445566778899aabbccddeeff")])?
-  let page = service::SyncPull::{ head: 1L, through: 1L, snapshot: Some(service::SyncSnapshot::{ through: 1L, changes: [], tombstones: [] }), changes: [] }
-  debug_assert(sync_apply_page(world, root, vault, sync_cursor(world, root)?, page, PreparedSyncBlobs::{ downloaded: [], deleted: [] })?,
-    "a snapshot without the item ends its lease")
-  debug_assert(queued_lease_ops(world, root)?.contains("00112233445566778899aabbccddeeff") && sync_cursor(world, root)? == 1L,
-    "erasure and cursor commit together")
+  with_db(world, root, fn(db : Database) {
+    p4_merge_records(db, P4LocalStore::{ world, vault }, [p4c::DecodedRecord::{ seq: 1UL, epoch: 1UL,
+      item_id: other.id, field_key: "__entry__", ver: 2UL, base_ver: 1UL, kind: .Tombstone,
+      payload: Bytes::new(0), author_sub: "fixture" }])
+  })?
+  debug_assert(queued_lease_ops(world, root)?.contains("00112233445566778899aabbccddeeff"), "remote tombstone ends lease")
   Ok(())
 }
 
@@ -275,13 +229,15 @@ test "queued lease erasures go out when the event stream is refused" (world : Wo
     panic("vault")
   }
   let lease = "0123456789abcdef0123456789abcdef"
-  guard with_db(world, root, fn(db : Database) { insert_record(db, "sync", "server", server.to_bytes()) }) is Ok(_) &&
-    queue_lease_deletion(world, root, lease) is Ok(_) else { panic("fixture") }
+  guard queue_lease_deletion(world, root, lease) is Ok(_) else { panic("fixture") }
   let state = Mutex::new(Session::{ answers: Mutex::new(service::ApprovalInbox::new()),
     catalog: VaultCatalog::{ active: id, vaults: [LocalVault::{ id, name: "fixture", legacy_dir: true }] },
     settings: desktop_defaults(), runtime: service::VaultSession::new(), access: [], capture: None, capture_generation: 0L, capture_cancel: -1,
     pending_import: None, leases: Map::new(), lease_changes: false, p4_session: None })
-  state.with_lock(fn(session : Session) { session.runtime.install(vault, clock_monotonic_us()) })
+  state.with_lock(fn(session : Session) {
+    session.runtime.install(vault, clock_monotonic_us())
+    session.p4_session = Some(P4SessionView::{ vault_id: id, base_url: server, bearer_token: "fixture", security_alert: None, plugin_grants: [] })
+  })
   let (_worker, raw) : (ui::Worker[AppCommand, AppEvent], ui::WorkerCtx[AppCommand, AppEvent]) = ui::Worker::pair()
   let wake : Channel[Unit] = Channel::new()
   let approvals : Channel[(ActiveSync, String)] = Channel::new()
@@ -301,7 +257,7 @@ test "queued lease erasures go out when the event stream is refused" (world : Wo
           if chunk == "" { break }
           head += chunk
         }
-        if head.starts_with("DELETE /v1/vaults/" + id + "/leases/" + lease + " ") {
+        if head.starts_with("DELETE /v4/vaults/" + id + "/leases/" + lease + " ") {
           let _ = tcp_write(world, peer, "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
           tcp_close(world, peer)
           let _ = erased.send(lease)
@@ -322,4 +278,16 @@ test "queued lease erasures go out when the event stream is refused" (world : Wo
     "the settled erasure left the queue")
   unsafe { flush_db() }
   let _ = fs::remove_all(world, root)
+}
+
+test "Profile 4 lease deadline changes retain null and use PATCH" {
+  let id = "0123456789abcdef0123456789abcdef"
+  let (method, timed) = lease_request(.Patch(id, Some(1700000000L)))
+  guard timed is Some(value) else { panic("missing deadline") }
+  debug_assert(method == "PATCH" && json::stringify(value) == "{\"expires\":1700000000}", "timed")
+  let (update, forever) = lease_request(.Patch(id, None))
+  guard forever is Some(body) else { panic("missing reset") }
+  debug_assert(update == "PATCH" && json::stringify(body) == "{\"expires\":null}", "no expiry")
+  let (remove, empty) = lease_request(.Delete(id))
+  debug_assert(remove == "DELETE" && empty.is_none(), "revoke")
 }

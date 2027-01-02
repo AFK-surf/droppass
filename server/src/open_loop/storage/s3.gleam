@@ -269,12 +269,7 @@ fn list_all(
   let directories =
     list.filter_map(page.prefixes, fn(raw) {
       use child <- result.map(child_name(raw, prefix, True, page.url_encoded))
-      Entry(
-        path: path <> "/" <> child,
-        is_dir: True,
-        size: 0,
-        etag: None,
-      )
+      Entry(path: path <> "/" <> child, is_dir: True, size: 0, etag: None)
     })
   let entries = list.append(files, list.append(directories, entries))
   case page.next {
@@ -393,7 +388,14 @@ fn send(
   let headers =
     s3_sigv4.sign(request, client.credentials, client.region, amz_date())
   use #(status, headers, body) <- result.try(
-    http_request(method, url, headers, body, connect_timeout_ms, request_timeout_ms)
+    http_request(
+      method,
+      url,
+      headers,
+      body,
+      connect_timeout_ms,
+      request_timeout_ms,
+    )
     |> result.map_error(fn(_) {
       case conditional_write {
         True -> port.OutcomeUnknown("S3 conditional write outcome unknown")
@@ -444,7 +446,10 @@ fn amz_date() -> String
 type BlobPeer
 
 fn blob_request(
-  client: Client, path: String, method: String, hash: String,
+  client: Client,
+  path: String,
+  method: String,
+  hash: String,
   extra: List(#(String, String)),
 ) -> #(String, List(#(String, String))) {
   let target = client.bucket_path <> "/" <> key(client, path)
@@ -456,27 +461,51 @@ fn blob_request(
 }
 
 fn upload_blob(
-  client: Client, path: String, length: Int, digest: String,
+  client: Client,
+  path: String,
+  length: Int,
+  digest: String,
   read: fn(Int) -> Result(port.BlobInput, Nil),
 ) -> Result(Nil, StorageError) {
-  let #(url, headers) = blob_request(client, path, "PUT", digest, [
-    #("if-none-match", "*"),
-    #("content-length", int.to_string(length)),
-    #("content-type", "application/octet-stream"),
-  ])
-  case stream_upload(url, headers, length, digest, read, connect_timeout_ms, request_timeout_ms) {
+  let #(url, headers) =
+    blob_request(client, path, "PUT", digest, [
+      #("if-none-match", "*"),
+      #("content-length", int.to_string(length)),
+      #("content-type", "application/octet-stream"),
+    ])
+  case
+    stream_upload(
+      url,
+      headers,
+      length,
+      digest,
+      read,
+      connect_timeout_ms,
+      request_timeout_ms,
+    )
+  {
     Ok(#(status, _, _)) if status >= 200 && status < 300 -> Ok(Nil)
-    Ok(#(status, headers, body)) -> Error(http_error(Response(status, headers, body), True))
+    Ok(#(status, headers, body)) ->
+      Error(http_error(Response(status, headers, body), True))
     Error("digest_mismatch") -> Error(port.DigestMismatch)
     Error("invalid_body") -> Error(port.InvalidBody)
     Error(_) -> Error(port.ConnectionFailed("S3 blob upload interrupted"))
   }
 }
 
-fn download_blob(client: Client, path: String) -> Result(port.BlobStream, StorageError) {
-  let #(url, headers) = blob_request(client, path, "GET", s3_sigv4.hash(<<>>), [])
+fn download_blob(
+  client: Client,
+  path: String,
+) -> Result(port.BlobStream, StorageError) {
+  let #(url, headers) =
+    blob_request(client, path, "GET", s3_sigv4.hash(<<>>), [])
   case stream_download(url, headers, connect_timeout_ms, request_timeout_ms) {
-    Ok(peer) -> Ok(port.BlobStream(fn() { read_blob(peer, request_timeout_ms) }, fn() { close_blob(peer) }))
+    Ok(peer) ->
+      Ok(
+        port.BlobStream(fn() { read_blob(peer, request_timeout_ms) }, fn() {
+          close_blob(peer)
+        }),
+      )
     Error("not_found") -> Error(port.NotFound)
     Error(_) -> Error(port.ConnectionFailed("Could not open S3 blob download"))
   }
@@ -484,13 +513,21 @@ fn download_blob(client: Client, path: String) -> Result(port.BlobStream, Storag
 
 @external(erlang, "open_loop_s3_http", "upload_blob")
 fn stream_upload(
-  url: String, headers: List(#(String, String)), length: Int, digest: String,
-  read: fn(Int) -> Result(port.BlobInput, Nil), connect_ms: Int, idle_ms: Int,
+  url: String,
+  headers: List(#(String, String)),
+  length: Int,
+  digest: String,
+  read: fn(Int) -> Result(port.BlobInput, Nil),
+  connect_ms: Int,
+  idle_ms: Int,
 ) -> Result(#(Int, List(#(String, String)), BitArray), String)
 
 @external(erlang, "open_loop_s3_http", "open_blob")
 fn stream_download(
-  url: String, headers: List(#(String, String)), connect_ms: Int, idle_ms: Int,
+  url: String,
+  headers: List(#(String, String)),
+  connect_ms: Int,
+  idle_ms: Int,
 ) -> Result(BlobPeer, String)
 
 @external(erlang, "open_loop_s3_http", "read_blob")

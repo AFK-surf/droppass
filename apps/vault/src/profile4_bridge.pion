@@ -1,10 +1,10 @@
+import "fetch"
+import "rand"
 import "cbor"
 import "droppass_core" as core
 import "droppass_profile4" as p4
 import "droppass_profile4_client" as p4c
-import "fetch"
 import "mlkem768"
-import "rand"
 
 // Independent SQLite record keys inside the existing "sync" collection so
 // Profile 4 state never collides with Profile 1/2/3 keys ("server", "cursor", "clock").
@@ -24,20 +24,20 @@ pub enum P4SecurityAlert {
 
 pub fn p4_alert_title(alert : P4SecurityAlert) -> String {
   match alert {
-    .PinnedKeyMismatch(_) => "成员公钥异常，已停止同步"
-    .SuccessionDetected(_) => "检测到组织负责人变更，已暂停写入"
-    .RollbackBlocked => "检测到远端回滚风险，已停止同步"
+    .PinnedKeyMismatch(_) => "需要核实成员身份"
+    .SuccessionDetected(_) => "团队管理员已变更"
+    .RollbackBlocked => "同步数据异常"
   }
 }
 
 pub fn p4_alert_message(alert : P4SecurityAlert) -> String {
   match alert {
     .PinnedKeyMismatch(sub) =>
-      "成员 " + sub + " 的加密或签名公钥与本机已固定的记录不一致。系统已阻止同步与写入，不会自动覆盖旧公钥，请先线下核实身份。"
-    .SuccessionDetected(vault_id) =>
-      "共享密钥库 " + vault_id + " 发生了负责人继任或成员移除变更。系统已暂停自动写入，请在「授权管理」核对当前成员后继续。"
+      "成员「" + sub + "」的加密身份与之前不一致（可能是对方重置了账号，也可能是异常冒充）。为保护团队密码，已暂停同步，请先当面或电话向对方确认。"
+    .SuccessionDetected(_) =>
+      "团队管理员或成员发生变动。为防止未经授权的操作，已暂停同步，请先向团队确认变更属实。"
     .RollbackBlocked =>
-      "服务端返回的密钥库水位低于或冲突于本机已验证记录。系统已阻止同步与写入，请检查服务端状态或网络环境。"
+      "服务器返回的数据与本机记录不一致，为防止数据被回退或篡改，已暂停同步。可稍后重试；若持续出现，可退出同步后用 24 词重新恢复。"
   }
 }
 
@@ -234,7 +234,7 @@ let P4_RESPONSE_HEADERS : Array[String] = [
 fn p4_fetch_transport(world : World, default_timeout_ms : Int) -> p4c::HttpTransport {
   p4c::HttpTransport::{
     send: fn(req : p4c::HttpRequest) -> Result[p4c::HttpResponse, p4c::ClientError] {
-      let origin_check = p4c::normalize_origin(req.url)
+      let origin_check = p4c::normalize_origin(req.url.split("?")[0])
       let _ = origin_check?
       let frec = fetch::minimal(req.method, req.url)
       if p4c::ascii_lower(req.url).starts_with("http://") {
@@ -388,7 +388,14 @@ fn p4_load_watermark_db(db : Database, vault_id : String) -> Result[Option[p4c::
   }
 }
 
-fn p4_save_watermark_db(db : Database, state : p4c::VaultSyncState) -> Result[Unit, p4c::ClientError] {
+struct P4LocalStore {
+  world : World
+  vault : UnlockedVault
+}
+
+fn p4_save_watermark_db(db : Database, state : p4c::VaultSyncState,
+  store~ : Option[P4LocalStore] = None, records~ : Array[p4c::DecodedRecord] = [], succession~ : Bool = false, pushed_item~ : Option[String] = None,
+) -> Result[Unit, p4c::ClientError] {
   let vault_id = state.watermark.vault_id
   let mut typed_err : Option[p4c::ClientError] = None
   let res = transaction(db, fn() -> Result[Unit, String] {
@@ -415,6 +422,10 @@ fn p4_save_watermark_db(db : Database, state : p4c::VaultSyncState) -> Result[Un
         return Err(p4c::client_error_message(err))
       }
     }
+    if succession {
+      replace_record(db, "sync", p4_alert_key(vault_id), p4_alert_encode(.SuccessionDetected(vault_id))?)?
+    }
+    if store is Some(local) { p4_merge_records(db, local, records, pushed_item=pushed_item)? }
     replace_record(db, "sync", p4_watermark_key(vault_id), encoded)
   })
   match res {
@@ -616,10 +627,206 @@ fn p4_acknowledge_alert_db(
   }
 }
 
+// Removes ONLY `sub`'s pinned key and clears a strictly matching
+// `PinnedKeyMismatch(sub)` alert inside one SQLite immediate transaction.
+// Never modifies other members' pins and never weakens signature/transition
+// checks during the subsequent real sync.
+fn p4_trust_member_new_identity_db(
+  db : Database,
+  session : P4VaultSession,
+  sub : String,
+) -> Result[Bool, p4c::ClientError] {
+  let expected = P4SecurityAlert::PinnedKeyMismatch(sub)
+  let mut typed_err : Option[p4c::ClientError] = None
+  let mut observed_disk : Option[P4SecurityAlert] = None
+  let mut next_state_opt : Option[p4c::VaultSyncState] = None
+  let res = transaction(db, fn() -> Result[Bool, String] {
+    let disk_alert = match p4_load_alert_db(db, session.vault_id) {
+      Ok(a) => a
+      Err(err) => {
+        typed_err = Some(err)
+        return Err(p4c::client_error_message(err))
+      }
+    }
+    observed_disk = disk_alert
+    match disk_alert {
+      Some(active) if active == expected => {
+        if session.security_alert is Some(mem) && mem != expected {
+          typed_err = Some(.Forbidden("alert_mismatch"))
+          return Err("alert_mismatch")
+        }
+      }
+      _ => {
+        typed_err = Some(.Forbidden("alert_mismatch"))
+        return Err("alert_mismatch")
+      }
+    }
+    let disk_state = match p4_load_watermark_db(db, session.vault_id) {
+      Ok(s) => s
+      Err(err) => {
+        typed_err = Some(err)
+        return Err(p4c::client_error_message(err))
+      }
+    }
+    let base_state = match disk_state {
+      None => session.state
+      Some(disk) => {
+        let disk_dom_mem = p4_check_watermark_monotonic(session.state.watermark, disk.watermark) is Ok(())
+        let mem_dom_disk = p4_check_watermark_monotonic(disk.watermark, session.state.watermark) is Ok(())
+        if disk_dom_mem && !mem_dom_disk { disk }
+        else if mem_dom_disk { session.state }
+        else {
+          typed_err = Some(.RollbackDetected)
+          return Err("rollback_detected")
+        }
+      }
+    }
+    let next_pins : Array[p4::PinnedMemberKey] = []
+    for p in base_state.pins {
+      if p.sub != sub { next_pins.push(p) }
+    }
+    let updated = p4c::VaultSyncState::{ ..base_state, pins: next_pins }
+    let encoded = match p4c::encode_watermark_state(updated) {
+      Ok(b) => b
+      Err(err) => {
+        typed_err = Some(err)
+        return Err(p4c::client_error_message(err))
+      }
+    }
+    match replace_record(db, "sync", p4_watermark_key(session.vault_id), encoded) {
+      Ok(()) => ()
+      Err(msg) => return Err(msg)
+    }
+    match p4_save_alert_db(db, session.vault_id, None) {
+      Ok(()) => {
+        next_state_opt = Some(updated)
+        Ok(true)
+      }
+      Err(err) => {
+        typed_err = Some(err)
+        Err(p4c::client_error_message(err))
+      }
+    }
+  })
+  match res {
+    Ok(cleared) => {
+      if next_state_opt is Some(updated) { session.state = updated }
+      session.security_alert = None
+      Ok(cleared)
+    }
+    Err(msg) => {
+      if observed_disk is Some(_) {
+        session.security_alert = observed_disk
+      }
+      Err(match typed_err { Some(e) => e; None => .TransportError(msg) })
+    }
+  }
+}
+
+// Re-runs a full cryptographic `sync_vault` verification without bypassing any
+// signature, transition, or pin check. Only clears a `PinnedKeyMismatch` or
+// `RollbackBlocked` alert if the real sync succeeds cleanly. Never auto-clears
+// `SuccessionDetected` (which requires explicit user confirmation).
+fn p4_recheck_security_alert_db(
+  db : Database,
+  client : p4c::P4Client,
+  session : P4VaultSession,
+  my_enc_key : mlkem768::X25519MlKem768ClientKey,
+  store~ : Option[P4LocalStore] = None,
+) -> Result[P4SyncResult, p4c::ClientError] {
+  let active = match p4_load_alert_db(db, session.vault_id)? {
+    Some(persisted) => {
+      session.security_alert = Some(persisted)
+      Some(persisted)
+    }
+    None => session.security_alert
+  }
+  match active {
+    None => return p4_sync_vault_db(db, client, session, my_enc_key, store=store)
+    Some(.SuccessionDetected(_)) => return Err(.Forbidden("succession_alert_pending"))
+    Some(.PinnedKeyMismatch(_)) | Some(.RollbackBlocked) => ()
+  }
+  p4_reload_higher_watermark_db(db, session)?
+  let outcome = match p4c::sync_vault(client, session.vault_id, session.state, session.my_sub, my_enc_key) {
+    Ok(v) => v
+    Err(err) => return Err(p4_capture_error_alert_db(db, session, err)),
+  }
+  p4c::zero_epoch_keys(outcome.epoch_keys)
+  let mut typed_err : Option[p4c::ClientError] = None
+  let tx = transaction(db, fn() -> Result[Unit, String] {
+    match p4_load_watermark_db(db, session.vault_id) {
+      Err(err) => {
+        typed_err = Some(err)
+        return Err(p4c::client_error_message(err))
+      }
+      Ok(Some(existing)) => {
+        match p4_check_watermark_monotonic(existing.watermark, outcome.state.watermark) {
+          Ok(()) => ()
+          Err(err) => {
+            typed_err = Some(err)
+            return Err(p4c::client_error_message(err))
+          }
+        }
+      }
+      Ok(None) => ()
+    }
+    let encoded = match p4c::encode_watermark_state(outcome.state) {
+      Ok(b) => b
+      Err(err) => {
+        typed_err = Some(err)
+        return Err(p4c::client_error_message(err))
+      }
+    }
+    let next_alert : Option[P4SecurityAlert] = if outcome.succession_seen {
+      Some(.SuccessionDetected(session.vault_id))
+    } else {
+      None
+    }
+    match p4_save_alert_db(db, session.vault_id, next_alert) {
+      Ok(()) => ()
+      Err(err) => {
+        typed_err = Some(err)
+        return Err(p4c::client_error_message(err))
+      }
+    }
+    if store is Some(local) {
+      p4_merge_records(db, local, outcome.records)?
+    }
+    replace_record(db, "sync", p4_watermark_key(session.vault_id), encoded)
+  })
+  if tx is Err(msg) {
+    p4_zero_records(outcome.records)
+    let err = match typed_err { Some(e) => e; None => .TransportError(msg) }
+    return Err(p4_capture_error_alert_db(db, session, err))
+  }
+  session.state = outcome.state
+  session.last_head = Some(outcome.head)
+  session.last_manifest = Some(outcome.manifest)
+  let mut alert : Option[P4SecurityAlert] = None
+  if outcome.succession_seen {
+    let succ = P4SecurityAlert::SuccessionDetected(session.vault_id)
+    session.security_alert = Some(succ)
+    alert = Some(succ)
+  } else {
+    session.security_alert = None
+  }
+  Ok(P4SyncResult::{
+    head: outcome.head,
+    manifest: outcome.manifest,
+    records: outcome.records,
+    succession_seen: outcome.succession_seen,
+    security_alert: alert,
+  })
+}
+
 // --- Sync, Write, Blob Overflow & Tombstone ---
 
 fn p4_capture_error_alert_db(db : Database, session : P4VaultSession, err : p4c::ClientError) -> p4c::ClientError {
   match err {
+    .InvalidTransition => {
+      let _ = p4_record_alert_db(db, session, .SuccessionDetected(session.vault_id))
+      .InvalidTransition
+    }
     .PinnedKeyMismatch(sub) => {
       let _ = p4_record_alert_db(db, session, .PinnedKeyMismatch(sub))
       .PinnedKeyMismatch(sub)
@@ -637,6 +844,7 @@ fn p4_sync_vault_db(
   client : p4c::P4Client,
   session : P4VaultSession,
   my_enc_key : mlkem768::X25519MlKem768ClientKey,
+  store~ : Option[P4LocalStore] = None,
 ) -> Result[P4SyncResult, p4c::ClientError] {
   p4_ensure_unblocked_db(db, session)?
   p4_reload_higher_watermark_db(db, session)?
@@ -645,7 +853,7 @@ fn p4_sync_vault_db(
     Err(err) => return Err(p4_capture_error_alert_db(db, session, err)),
   }
   p4c::zero_epoch_keys(outcome.epoch_keys)
-  if p4_save_watermark_db(db, outcome.state) is Err(err) {
+  if p4_save_watermark_db(db, outcome.state, store=store, records=outcome.records, succession=outcome.succession_seen) is Err(err) {
     p4_zero_records(outcome.records)
     return Err(p4_capture_error_alert_db(db, session, err))
   }
@@ -655,10 +863,7 @@ fn p4_sync_vault_db(
   let mut alert : Option[P4SecurityAlert] = None
   if outcome.succession_seen {
     let succ = P4SecurityAlert::SuccessionDetected(session.vault_id)
-    if p4_record_alert_db(db, session, succ) is Err(err) {
-      p4_zero_records(outcome.records)
-      return Err(err)
-    }
+    session.security_alert = Some(succ)
     alert = Some(succ)
   }
   Ok(P4SyncResult::{
@@ -673,9 +878,10 @@ fn p4_sync_vault_db(
 fn p4_finish_commit_db(
   db : Database,
   session : P4VaultSession,
-  outcome : p4c::CommitOutcome,
+  outcome : p4c::CommitOutcome, pushed_item~ : Option[String] = None,
+  store~ : Option[P4LocalStore] = None,
 ) -> Result[P4WriteResult, p4c::ClientError] {
-  if p4_save_watermark_db(db, outcome.state) is Err(err) {
+  if p4_save_watermark_db(db, outcome.state, store=store, records=outcome.records, succession=outcome.succession_seen, pushed_item=pushed_item) is Err(err) {
     p4_zero_records(outcome.records)
     return Err(p4_capture_error_alert_db(db, session, err))
   }
@@ -684,10 +890,7 @@ fn p4_finish_commit_db(
   let mut alert : Option[P4SecurityAlert] = None
   if outcome.succession_seen {
     let succ = P4SecurityAlert::SuccessionDetected(session.vault_id)
-    if p4_record_alert_db(db, session, succ) is Err(err) {
-      p4_zero_records(outcome.records)
-      return Err(err)
-    }
+    session.security_alert = Some(succ)
     alert = Some(succ)
   }
   Ok(P4WriteResult::{
@@ -707,6 +910,7 @@ fn p4_write_field_db(
   item_id : String,
   field_key : String,
   plaintext : Bytes,
+  store~ : Option[P4LocalStore] = None,
 ) -> Result[P4WriteResult, p4c::ClientError] {
   p4_ensure_unblocked_db(db, session)?
   p4_reload_higher_watermark_db(db, session)?
@@ -717,7 +921,7 @@ fn p4_write_field_db(
     Ok(v) => v
     Err(err) => return Err(p4_capture_error_alert_db(db, session, err)),
   }
-  p4_finish_commit_db(db, session, outcome)
+  p4_finish_commit_db(db, session, outcome, store=store, pushed_item=Some(item_id))
 }
 
 fn p4_write_attachment_or_inline_db(
@@ -729,6 +933,7 @@ fn p4_write_attachment_or_inline_db(
   item_id : String,
   field_key : String,
   payload : Bytes,
+  store~ : Option[P4LocalStore] = None,
 ) -> Result[P4WriteResult, p4c::ClientError] {
   p4_ensure_unblocked_db(db, session)?
   p4_reload_higher_watermark_db(db, session)?
@@ -739,7 +944,7 @@ fn p4_write_attachment_or_inline_db(
     Ok(v) => v
     Err(err) => return Err(p4_capture_error_alert_db(db, session, err)),
   }
-  p4_finish_commit_db(db, session, outcome)
+  p4_finish_commit_db(db, session, outcome, store=store, pushed_item=Some(item_id))
 }
 
 fn p4_delete_field_tombstone_db(
@@ -750,6 +955,7 @@ fn p4_delete_field_tombstone_db(
   my_sign_sk : Bytes,
   item_id : String,
   field_key : String,
+  store~ : Option[P4LocalStore] = None,
 ) -> Result[P4WriteResult, p4c::ClientError] {
   p4_ensure_unblocked_db(db, session)?
   p4_reload_higher_watermark_db(db, session)?
@@ -760,7 +966,7 @@ fn p4_delete_field_tombstone_db(
     Ok(v) => v
     Err(err) => return Err(p4_capture_error_alert_db(db, session, err)),
   }
-  p4_finish_commit_db(db, session, outcome)
+  p4_finish_commit_db(db, session, outcome, store=store, pushed_item=Some(item_id))
 }
 
 // --- Team Shared Vault Membership & Hard Alerts ---
@@ -1156,7 +1362,7 @@ pub fn p4_revoke_plugin_grants_batch(
       Ok(()) => revoked.push(gid)
       Err(err) => {
         if first_error.is_none() {
-          first_error = Some(p4_error_message(err))
+          first_error = Some(humanize_p4_client_error(err))
         }
       }
     }

@@ -1,0 +1,175 @@
+import "droppass_local_ipc" as ipc
+import "droppass_core" as core
+import "droppass_profile4" as p4
+import "droppass_profile4_client" as p4c
+import "mlkem768"
+
+fn afk_device(world : World, dir : String, vault : UnlockedVault) -> Result[mlkem768::X25519MlKem768ClientKey, String] {
+  let seed = with_db(world, dir, fn(db : Database) -> Result[Bytes, String] {
+    if read_record(db, "local", "p4-seed")? is Some(raw) {
+      return open_envelope(vault, .Grant, "", "p4-seed", raw)
+    }
+    let seed = random_bytes(world, 96)?
+    let saved = fn() -> Result[Unit, String] {
+      let envelope = seal(world, vault, .Grant, "", "p4-seed", seed)?
+      insert_record(db, "local", "p4-seed", encode(core::envelope_value(envelope))?)
+    }()
+    if saved is Err(error) { core::zero_bytes(seed); return Err(error) }
+    Ok(seed)
+  })?
+  if seed.length() != 96 { core::zero_bytes(seed); return Err("Invalid device seed") }
+  let kem = seed.slice(0, 64)
+  let x = seed.slice(64, 96)
+  core::zero_bytes(seed)
+  let result = mlkem768::x25519_mlkem768_client_keygen(kem, x)
+  core::zero_bytes(kem)
+  core::zero_bytes(x)
+  match result { Ok(key) => Ok(key); Err(_) => Err("Could not initialize device") }
+}
+
+fn afk_unlock_account(world : World, client : p4c::P4Client, sub : String, device : mlkem768::X25519MlKem768ClientKey,
+  words : String, backup : (String) -> Result[Unit, String],
+) -> Result[(p4::AccountKeyset, Bytes, String), String] {
+  let device_id = p4::p4_pk_hash(device.share).slice(0, 32)
+  let target = p4::DeviceTarget::{ device_id, device_enc_pk: device.share }
+  let create = match p4c::fetch_keyset(client, sub) {
+    Ok((ks, _)) => {
+      if p4::open_device_envelope(ks, device_id, device) is Ok(root) { return Ok((ks, root, "")) }
+      if words == "" { return Err("新设备请先输入 24 个恢复词再登录") }
+      false
+    }
+    Err(.NotFound) => {
+      if words != "" { return Err("当前账号没有可恢复的密钥库") }
+      true
+    }
+    Err(error) => return Err(humanize_p4_client_error(error))
+  }
+  let entropy = if create { random_bytes(world, 32)? } else { desktop_p4(p4c::mnemonic_24_to_entropy(words.trim()))? }
+  let phrase = if create {
+    match desktop_p4(p4c::entropy_to_mnemonic_24(entropy)) {
+      Ok(words) => words
+      Err(error) => { core::zero_bytes(entropy); return Err(error) }
+    }
+  } else { "" }
+  let hybrid = p4::p4_derive_monoid_recovery_hybrid(entropy)
+  let signing = p4::p4_derive_recovery_sign_key(entropy)
+  core::zero_bytes(entropy)
+  guard hybrid is Ok((pubkey, secret)) && signing is Ok((pk, sk)) else {
+    if hybrid is Ok((_, half)) { core::zero_bytes(half) }
+    if signing is Ok((_, half)) { core::zero_bytes(half) }
+    return Err("Invalid recovery key")
+  }
+  let result = if create {
+    match random_bytes(world, 32) {
+      Ok(root) => match p4_create_account_keyset(client, sub, root, pubkey, pk, sk, [target], device_id) {
+        Ok((ks, _)) => match backup(phrase) {
+          Ok(_) => Ok((ks, root, phrase))
+          Err(error) => { core::zero_bytes(root); Err(error) }
+        }
+        Err(error) => { core::zero_bytes(root); Err(humanize_p4_client_error(error)) }
+      }
+      Err(error) => Err(error)
+    }
+  } else {
+    match p4_enroll_device_with_recovery(client, sub, secret, pk, Some(sk), target, []) {
+      Ok((ks, _, root)) => Ok((ks, root, ""))
+      Err(error) => Err(humanize_p4_client_error(error))
+    }
+  }
+  core::zero_bytes(secret)
+  core::zero_bytes(sk)
+  result
+}
+
+fn afk_find_or_create(world : World, client : p4c::P4Client, ks : p4::AccountKeyset, root : Bytes) -> Result[String, String] {
+  if desktop_p4(afk_personal_vault(client))? is Some(id) { return Ok(id) }
+  let epoch = random_bytes(world, 32)?
+  guard p4::p4_derive_user_keys_from_root(root) is Ok(keys) else { core::zero_bytes(epoch); return Err("Invalid account key") }
+  let created = p4_create_vault(client, None, ks.sub, keys.user_enc_key.share, keys.user_sign_pk, keys.user_sign_sk,
+    ks.recovery_envelope.recovery_sign_pk, epoch, Some(ks.key_version))
+  p4::p4_zeroize_derived_keys(keys)
+  core::zero_bytes(epoch)
+  let (head, _, _, _) = desktop_p4(created)?
+  Ok(head.vault_id)
+}
+
+fn afk_connect_active(world : World, root : String, state : Mutex[Session], expected : Int64, words : String,
+  emit : (AppEvent) -> Unit,
+) -> Result[Unit, String] {
+  let (dir, vault, server) = state.with_lock(fn(session : Session) -> Result[(String, UnlockedVault, String), String] {
+    guard session.runtime.generation == expected && session.runtime.current is Some(vault) else { return Err("请先解锁密钥库") }
+    Ok((active_directory(root, session)?, vault, session.settings.sync_server))
+  })?
+  let pending = pending_words(world, dir, vault)?
+  if pending != "" { emit(.RecoveryWords(pending)); return Err("请先保存恢复词") }
+  let device = afk_device(world, dir, vault)?
+  let pipe = state.with_lock(fn(session : Session) -> Result[(Int, Int), String] {
+    if session.runtime.generation != expected { return Err("密钥库已切换") }
+    discard_capture(world, session)
+    let (reader, writer) = ipc::signal_pipe(world)?
+    session.capture_cancel = writer
+    Ok((reader, writer))
+  })
+  if pipe is Err(_) { device.zeroize() }
+  let (reader, writer) = pipe?
+  let login = afk_sign_in(world, p4::p4_pk_hash(device.share).slice(0, 32), reader, server)
+  ipc::close_peer(world, reader)
+  state.with_lock(fn(session : Session) {
+    if session.runtime.generation == expected && session.capture_cancel == writer {
+      ipc::close_peer(world, writer)
+      session.capture_cancel = -1
+    }
+  })
+  let (identity, client) = match login {
+    Ok(pair) => pair
+    Err(error) => { device.zeroize(); return Err(error) }
+  }
+  if !state.with_lock(fn(session : Session) { session.runtime.generation == expected }) {
+    device.zeroize()
+    return Err("密钥库已切换")
+  }
+  let unlocked = afk_unlock_account(world, client, identity.sub, device, words, fn(phrase) {
+    // The successful keyset belongs to the original vault even if the user
+    // switched while waiting for the server. Never display it in another vault.
+    save_pending_words(world, dir, vault, phrase)
+  })
+  device.zeroize()
+  let (ks, key, phrase) = unlocked?
+  if !state.with_lock(fn(session : Session) { session.runtime.generation == expected }) {
+    core::zero_bytes(key)
+    return Err("密钥库已切换")
+  }
+  let found = afk_find_or_create(world, client, ks, key)
+  let result = state.with_lock(fn(session : Session) -> Result[Unit, String] {
+    if session.runtime.generation != expected { return Err("密钥库已切换") }
+    if phrase != "" { emit(.RecoveryWords(phrase)) }
+    let remote = found?
+    p4_attach_local(world, dir, vault, P4Binding::{
+      server: client.base_url, sub: identity.sub, remote, bearer: identity.session_token, root: key,
+    })?
+    session.p4_session = p4_restore_view(world, dir, vault)?
+    emit(.RemoteVaultId(remote, client.base_url))
+    emit(.SyncStatus("SYNCING", ""))
+    Ok(())
+  })
+  core::zero_bytes(key)
+  result
+}
+
+fn save_pending_words(world : World, dir : String, vault : UnlockedVault, phrase : String) -> Result[Unit, String] {
+  let bytes = phrase.to_bytes()
+  let encrypted = seal(world, vault, .Grant, "", "p4-backup", bytes)
+  core::zero_bytes(bytes)
+  let raw = encode(core::envelope_value(encrypted?))?
+  with_db(world, dir, fn(db : Database) { replace_record(db, "local", "p4-backup", raw) })
+}
+
+fn pending_words(world : World, dir : String, vault : UnlockedVault) -> Result[String, String] {
+  with_db(world, dir, fn(db : Database) -> Result[String, String] {
+    guard read_record(db, "local", "p4-backup")? is Some(raw) else { return Ok("") }
+    let bytes = open_envelope(vault, .Grant, "", "p4-backup", raw)?
+    let phrase = bytes.to_string()
+    core::zero_bytes(bytes)
+    Ok(phrase)
+  })
+}

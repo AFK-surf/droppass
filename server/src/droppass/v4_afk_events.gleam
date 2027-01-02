@@ -32,12 +32,19 @@ import gleam/string
 import open_loop/storage/port.{type Storage}
 
 const cursor_path = "v4/afk_events/cursor"
+
 const retry_vaults_path = "v4/afk_events/retry_vaults"
+
 const max_cursor_retries = 8
+
 const max_retry_queue_retries = 8
+
 const max_sse_buffer_bytes = 262_144
+
 const retry_backoff_base_seconds = 5
+
 const retry_backoff_max_seconds = 300
+
 const max_abandoned_create_retries = 12
 
 @external(erlang, "droppass_remote_clock", "unix_seconds")
@@ -67,7 +74,11 @@ pub type RetryVaultEntry {
 
 pub type EventOutcome {
   SkippedStale
-  Processed(sessions_revoked: Int, vaults_flagged: Int, disconnected_vaults: List(String))
+  Processed(
+    sessions_revoked: Int,
+    vaults_flagged: Int,
+    disconnected_vaults: List(String),
+  )
 }
 
 pub opaque type SseParser {
@@ -114,14 +125,22 @@ pub fn read_cursor(storage: Storage) -> Result(#(Int, Option(String)), String) {
     Error(port.NotFound) -> Ok(#(0, None))
     Error(_) -> Error("cursor_read_failed")
     Ok(obj) -> {
-      use text <- result.try(bit_array.to_string(obj.bytes) |> result.replace_error("invalid_cursor"))
-      use seq <- result.map(int.parse(string.trim(text)) |> result.replace_error("invalid_cursor"))
+      use text <- result.try(
+        bit_array.to_string(obj.bytes) |> result.replace_error("invalid_cursor"),
+      )
+      use seq <- result.map(
+        int.parse(string.trim(text)) |> result.replace_error("invalid_cursor"),
+      )
       #(seq, Some(obj.etag))
     }
   }
 }
 
-fn advance_cursor(storage: Storage, target_seq: Int, attempts: Int) -> Result(Nil, String) {
+fn advance_cursor(
+  storage: Storage,
+  target_seq: Int,
+  attempts: Int,
+) -> Result(Nil, String) {
   use #(current, etag_opt) <- result.try(read_cursor(storage))
   case target_seq <= current {
     True -> Ok(Nil)
@@ -133,7 +152,8 @@ fn advance_cursor(storage: Storage, target_seq: Int, attempts: Int) -> Result(Ni
       }
       case res {
         Ok(_) -> Ok(Nil)
-        Error(port.PreconditionFailed) if attempts > 1 -> advance_cursor(storage, target_seq, attempts - 1)
+        Error(port.PreconditionFailed) if attempts > 1 ->
+          advance_cursor(storage, target_seq, attempts - 1)
         Error(_) -> Error("cursor_write_failed")
       }
     }
@@ -144,13 +164,10 @@ fn encode_retry_entries(entries: List(RetryVaultEntry)) -> BitArray {
   json.array(entries, fn(e) {
     json.object([
       #("vault_id", json.string(e.vault_id)),
-      #(
-        "org_id",
-        case e.org_id {
-          Some(o) -> json.string(o)
-          None -> json.null()
-        },
-      ),
+      #("org_id", case e.org_id {
+        Some(o) -> json.string(o)
+        None -> json.null()
+      }),
       #("sub", json.string(e.sub)),
       #("event_seq", json.int(e.event_seq)),
       #("attempts", json.int(e.attempts)),
@@ -161,16 +178,31 @@ fn encode_retry_entries(entries: List(RetryVaultEntry)) -> BitArray {
   |> bit_array.from_string
 }
 
-fn decode_retry_entries(raw: BitArray) -> Result(List(RetryVaultEntry), String) {
-  use text <- result.try(bit_array.to_string(raw) |> result.replace_error("invalid_retry_queue"))
+fn decode_retry_entries(
+  raw: BitArray,
+) -> Result(List(RetryVaultEntry), String) {
+  use text <- result.try(
+    bit_array.to_string(raw) |> result.replace_error("invalid_retry_queue"),
+  )
   let entry_dec = {
     use vault_id <- decode.field("vault_id", decode.string)
-    use org_id <- decode.optional_field("org_id", None, decode.optional(decode.string))
+    use org_id <- decode.optional_field(
+      "org_id",
+      None,
+      decode.optional(decode.string),
+    )
     use sub <- decode.field("sub", decode.string)
     use event_seq <- decode.optional_field("event_seq", 0, decode.int)
     use attempts <- decode.optional_field("attempts", 0, decode.int)
     use next_retry_at <- decode.optional_field("next_retry_at", 0, decode.int)
-    decode.success(RetryVaultEntry(vault_id:, org_id:, sub:, event_seq:, attempts:, next_retry_at:))
+    decode.success(RetryVaultEntry(
+      vault_id:,
+      org_id:,
+      sub:,
+      event_seq:,
+      attempts:,
+      next_retry_at:,
+    ))
   }
   case json.parse(text, decode.list(entry_dec)) {
     Ok(entries) -> Ok(entries)
@@ -199,27 +231,55 @@ fn record_retry_vault(
   attempts: Int,
 ) -> Result(Nil, String) {
   let key = retry_entry_key(vault_id, sub, event_seq)
-  let fresh = RetryVaultEntry(vault_id:, org_id:, sub:, event_seq:, attempts: 0, next_retry_at: now_unix)
+  let fresh =
+    RetryVaultEntry(
+      vault_id:,
+      org_id:,
+      sub:,
+      event_seq:,
+      attempts: 0,
+      next_retry_at: now_unix,
+    )
   case storage.read_object(retry_vaults_path) {
     Error(port.NotFound) -> {
       let body = encode_retry_entries([fresh])
       case storage.put_if_none_match(retry_vaults_path, body) {
         Ok(_) -> Ok(Nil)
         Error(port.PreconditionFailed) if attempts > 1 ->
-          record_retry_vault(storage, vault_id, org_id, sub, event_seq, now_unix, attempts - 1)
+          record_retry_vault(
+            storage,
+            vault_id,
+            org_id,
+            sub,
+            event_seq,
+            now_unix,
+            attempts - 1,
+          )
         Error(_) -> Error("retry_queue_write_failed")
       }
     }
     Ok(obj) -> {
       use items <- result.try(decode_retry_entries(obj.bytes))
-      case list.any(items, fn(e) { retry_entry_key(e.vault_id, e.sub, e.event_seq) == key }) {
+      case
+        list.any(items, fn(e) {
+          retry_entry_key(e.vault_id, e.sub, e.event_seq) == key
+        })
+      {
         True -> Ok(Nil)
         False -> {
           let body = encode_retry_entries([fresh, ..items])
           case storage.put_if_match(retry_vaults_path, obj.etag, body) {
             Ok(_) -> Ok(Nil)
             Error(port.PreconditionFailed) if attempts > 1 ->
-              record_retry_vault(storage, vault_id, org_id, sub, event_seq, now_unix, attempts - 1)
+              record_retry_vault(
+                storage,
+                vault_id,
+                org_id,
+                sub,
+                event_seq,
+                now_unix,
+                attempts - 1,
+              )
             Error(_) -> Error("retry_queue_write_failed")
           }
         }
@@ -229,7 +289,9 @@ fn record_retry_vault(
   }
 }
 
-pub fn read_retry_entries(storage: Storage) -> Result(List(RetryVaultEntry), String) {
+pub fn read_retry_entries(
+  storage: Storage,
+) -> Result(List(RetryVaultEntry), String) {
   case storage.read_object(retry_vaults_path) {
     Error(port.NotFound) -> Ok([])
     Error(_) -> Error("retry_queue_read_failed")
@@ -276,7 +338,11 @@ pub fn process_retry_vaults(
             Some(org_id), True ->
               case v4_store.read_org_member(storage, org_id, entry.sub) {
                 Ok(Some(state)) -> {
-                  let observed = v4_store.pending_intents_for_vault(state.pending_vaults, entry.vault_id)
+                  let observed =
+                    v4_store.pending_intents_for_vault(
+                      state.pending_vaults,
+                      entry.vault_id,
+                    )
                   Ok(#(state.status == "active", observed))
                 }
                 Ok(None) -> Ok(#(False, []))
@@ -292,11 +358,25 @@ pub fn process_retry_vaults(
             }
             Ok(#(False, observed_intents)) -> {
               let in_pending = !list.is_empty(observed_intents)
-              case v4_store.fence_or_remove_member_at(storage, entry.vault_id, entry.sub, entry.event_seq, in_pending) {
+              case
+                v4_store.fence_or_remove_member_at(
+                  storage,
+                  entry.vault_id,
+                  entry.sub,
+                  entry.event_seq,
+                  in_pending,
+                )
+              {
                 Ok(#(True, _)) -> {
                   case entry.org_id, in_pending {
                     Some(org_id), True -> {
-                      let _ = v4_store.finish_org_join_intents(storage, org_id, entry.sub, observed_intents)
+                      let _ =
+                        v4_store.finish_org_join_intents(
+                          storage,
+                          org_id,
+                          entry.sub,
+                          observed_intents,
+                        )
                       Nil
                     }
                     _, _ -> Nil
@@ -311,7 +391,13 @@ pub fn process_retry_vaults(
                 Ok(#(False, True)) -> {
                   case entry.org_id, in_pending {
                     Some(org_id), True -> {
-                      let _ = v4_store.finish_org_join_intents(storage, org_id, entry.sub, observed_intents)
+                      let _ =
+                        v4_store.finish_org_join_intents(
+                          storage,
+                          org_id,
+                          entry.sub,
+                          observed_intents,
+                        )
                       Nil
                     }
                     _, _ -> Nil
@@ -321,17 +407,31 @@ pub fn process_retry_vaults(
                 Ok(#(False, False)) ->
                   // Head not created yet; if still in pending_vaults, retry until
                   // bounded abandoned-create attempts expire, then clear only observed intents.
-                  case in_pending && entry.attempts + 1 < max_abandoned_create_retries {
+                  case
+                    in_pending
+                    && entry.attempts + 1 < max_abandoned_create_retries
+                  {
                     True -> bump()
                     False -> {
                       case entry.org_id, in_pending {
                         Some(org_id), True -> {
-                          let _ = v4_store.finish_org_join_intents(storage, org_id, entry.sub, observed_intents)
+                          let _ =
+                            v4_store.finish_org_join_intents(
+                              storage,
+                              org_id,
+                              entry.sub,
+                              observed_intents,
+                            )
                           Nil
                         }
                         _, _ -> Nil
                       }
-                      #(ok_cnt + 1, disc, dict.insert(done, key, Nil), retry_map)
+                      #(
+                        ok_cnt + 1,
+                        disc,
+                        dict.insert(done, key, Nil),
+                        retry_map,
+                      )
                     }
                   }
                 Error(_) -> bump()
@@ -339,7 +439,12 @@ pub fn process_retry_vaults(
             }
           }
         })
-      use _ <- result.map(apply_retry_delta(storage, done_keys, bumped, max_retry_queue_retries))
+      use _ <- result.map(apply_retry_delta(
+        storage,
+        done_keys,
+        bumped,
+        max_retry_queue_retries,
+      ))
       #(drained, list.reverse(disconnected))
     }
   }
@@ -368,7 +473,13 @@ fn apply_retry_delta(
               }
           }
         })
-      case storage.put_if_match(retry_vaults_path, obj.etag, encode_retry_entries(next)) {
+      case
+        storage.put_if_match(
+          retry_vaults_path,
+          obj.etag,
+          encode_retry_entries(next),
+        )
+      {
         Ok(_) -> Ok(Nil)
         Error(port.PreconditionFailed) if attempts > 1 ->
           apply_retry_delta(storage, done_keys, bumped, attempts - 1)
@@ -380,22 +491,45 @@ fn apply_retry_delta(
 
 pub fn parse_event_json(raw: String) -> Result(AfkEvent, String) {
   let payload_dec = {
-    use sub <- decode.optional_field("sub", None, decode.optional(decode.string))
-    use afk_sid <- decode.optional_field("afk_sid", None, decode.optional(decode.string))
-    use status <- decode.optional_field("status", None, decode.optional(decode.string))
+    use sub <- decode.optional_field(
+      "sub",
+      None,
+      decode.optional(decode.string),
+    )
+    use afk_sid <- decode.optional_field(
+      "afk_sid",
+      None,
+      decode.optional(decode.string),
+    )
+    use status <- decode.optional_field(
+      "status",
+      None,
+      decode.optional(decode.string),
+    )
     decode.success(#(sub, afk_sid, status))
   }
   let decoder = {
     use seq <- decode.field("seq", decode.int)
-    use org_id <- decode.optional_field("org_id", None, decode.optional(decode.string))
+    use org_id <- decode.optional_field(
+      "org_id",
+      None,
+      decode.optional(decode.string),
+    )
     use event_type <- decode.field("event_type", decode.string)
-    use #(sub, afk_sid, status) <- decode.optional_field("payload_json", #(None, None, None), payload_dec)
+    use #(sub, afk_sid, status) <- decode.optional_field(
+      "payload_json",
+      #(None, None, None),
+      payload_dec,
+    )
     decode.success(AfkEvent(seq:, org_id:, event_type:, sub:, afk_sid:, status:))
   }
   json.parse(raw, decoder) |> result.replace_error("invalid_event_json")
 }
 
-pub fn feed_sse_bytes(parser: SseParser, chunk: BitArray) -> Result(#(List(AfkEvent), SseParser), String) {
+pub fn feed_sse_bytes(
+  parser: SseParser,
+  chunk: BitArray,
+) -> Result(#(List(AfkEvent), SseParser), String) {
   let combined = normalize_crlf(bit_array.append(parser.buffer, chunk), <<>>)
   let #(complete, tail) = split_sse_blocks(combined, <<>>, [])
   case bit_array.byte_size(tail) > max_sse_buffer_bytes {
@@ -407,7 +541,10 @@ pub fn feed_sse_bytes(parser: SseParser, chunk: BitArray) -> Result(#(List(AfkEv
   }
 }
 
-pub fn feed_sse(parser: SseParser, chunk: String) -> Result(#(List(AfkEvent), SseParser), String) {
+pub fn feed_sse(
+  parser: SseParser,
+  chunk: String,
+) -> Result(#(List(AfkEvent), SseParser), String) {
   feed_sse_bytes(parser, bit_array.from_string(chunk))
 }
 
@@ -420,7 +557,11 @@ fn normalize_crlf(input: BitArray, acc: BitArray) -> BitArray {
   }
 }
 
-fn split_sse_blocks(input: BitArray, cur: BitArray, acc: List(BitArray)) -> #(List(BitArray), BitArray) {
+fn split_sse_blocks(
+  input: BitArray,
+  cur: BitArray,
+  acc: List(BitArray),
+) -> #(List(BitArray), BitArray) {
   case input {
     <<>> -> #(list.reverse(acc), cur)
     <<10, 10, rest:bytes>> -> split_sse_blocks(rest, <<>>, [cur, ..acc])
@@ -429,11 +570,17 @@ fn split_sse_blocks(input: BitArray, cur: BitArray, acc: List(BitArray)) -> #(Li
   }
 }
 
-fn parse_complete_block_bytes(blocks: List(BitArray), acc: List(AfkEvent)) -> Result(List(AfkEvent), String) {
+fn parse_complete_block_bytes(
+  blocks: List(BitArray),
+  acc: List(AfkEvent),
+) -> Result(List(AfkEvent), String) {
   case blocks {
     [] -> Ok(list.reverse(acc))
     [block_bytes, ..rest] -> {
-      use block <- result.try(bit_array.to_string(block_bytes) |> result.replace_error("invalid_event_utf8"))
+      use block <- result.try(
+        bit_array.to_string(block_bytes)
+        |> result.replace_error("invalid_event_utf8"),
+      )
       let data_lines =
         string.split(block, "\n")
         |> list.filter_map(fn(line) {
@@ -465,18 +612,33 @@ pub fn parse_sse_events(chunk: String) -> Result(List(AfkEvent), String) {
   events
 }
 
-pub fn process_event(storage: Storage, event: AfkEvent) -> Result(EventOutcome, String) {
+pub fn process_event(
+  storage: Storage,
+  event: AfkEvent,
+) -> Result(EventOutcome, String) {
   process_event_at(storage, event, unix_seconds())
 }
 
-pub fn process_event_at(storage: Storage, event: AfkEvent, now_unix: Int) -> Result(EventOutcome, String) {
+pub fn process_event_at(
+  storage: Storage,
+  event: AfkEvent,
+  now_unix: Int,
+) -> Result(EventOutcome, String) {
   use #(cursor, _) <- result.try(read_cursor(storage))
   case event.seq <= cursor {
     True -> Ok(SkippedStale)
     False -> {
-      use #(revoked, flagged, disconnected) <- result.try(apply_event_effect(storage, event, now_unix))
+      use #(revoked, flagged, disconnected) <- result.try(apply_event_effect(
+        storage,
+        event,
+        now_unix,
+      ))
       use _ <- result.try(advance_cursor(storage, event.seq, max_cursor_retries))
-      Ok(Processed(sessions_revoked: revoked, vaults_flagged: flagged, disconnected_vaults: disconnected))
+      Ok(Processed(
+        sessions_revoked: revoked,
+        vaults_flagged: flagged,
+        disconnected_vaults: disconnected,
+      ))
     }
   }
 }
@@ -503,24 +665,44 @@ fn apply_org_removal(
   )
   // Ignore lagging replica removals that were superseded by a newer event_seq
   // (e.g., member re-enrolled or new AutoJoin in flight).
-  case event_seq < latest_state.last_event_seq || latest_state.status != "removed" {
+  case
+    event_seq < latest_state.last_event_seq || latest_state.status != "removed"
+  {
     True -> Ok(#(0, 0, []))
     False -> {
       let pending_entries = latest_state.pending_vaults
       let pending_vids =
         list.map(pending_entries, v4_store.pending_intent_vault_id)
-      use org_vaults <- result.try(v4_store.list_org_vaults(storage, org_id) |> result.replace_error("org_index_failed"))
+      use org_vaults <- result.try(
+        v4_store.list_org_vaults(storage, org_id)
+        |> result.replace_error("org_index_failed"),
+      )
       let vaults = unique_concat(org_vaults, pending_vids)
       use #(flagged, disconnected) <- result.map(
         list.try_fold(vaults, #(0, []), fn(acc, vault_id) {
           let #(cnt, disc) = acc
-          let observed_intents = v4_store.pending_intents_for_vault(pending_entries, vault_id)
+          let observed_intents =
+            v4_store.pending_intents_for_vault(pending_entries, vault_id)
           let in_pending = !list.is_empty(observed_intents)
-          case v4_store.fence_or_remove_member_at(storage, vault_id, sub, event_seq, in_pending) {
+          case
+            v4_store.fence_or_remove_member_at(
+              storage,
+              vault_id,
+              sub,
+              event_seq,
+              in_pending,
+            )
+          {
             Ok(#(True, _)) -> {
               case in_pending {
                 True -> {
-                  let _ = v4_store.finish_org_join_intents(storage, org_id, sub, observed_intents)
+                  let _ =
+                    v4_store.finish_org_join_intents(
+                      storage,
+                      org_id,
+                      sub,
+                      observed_intents,
+                    )
                   Nil
                 }
                 False -> Nil
@@ -530,7 +712,13 @@ fn apply_org_removal(
             Ok(#(False, True)) -> {
               case in_pending {
                 True -> {
-                  let _ = v4_store.finish_org_join_intents(storage, org_id, sub, observed_intents)
+                  let _ =
+                    v4_store.finish_org_join_intents(
+                      storage,
+                      org_id,
+                      sub,
+                      observed_intents,
+                    )
                   Nil
                 }
                 False -> Nil
@@ -543,14 +731,30 @@ fn apply_org_removal(
                 True -> {
                   // Vault create registered pending_vaults but hasn't published head yet;
                   // enqueue retry bound to event_seq so even a post-head crash is reconciled.
-                  use _ <- result.map(record_retry_vault(storage, vault_id, Some(org_id), sub, event_seq, now_unix, max_cursor_retries))
+                  use _ <- result.map(record_retry_vault(
+                    storage,
+                    vault_id,
+                    Some(org_id),
+                    sub,
+                    event_seq,
+                    now_unix,
+                    max_cursor_retries,
+                  ))
                   #(cnt, disc)
                 }
               }
             Error(_) -> {
               // Persist failed vault for backoff retry BEFORE advancing cursor;
               // fail closed if even persisting the retry record fails.
-              use _ <- result.map(record_retry_vault(storage, vault_id, Some(org_id), sub, event_seq, now_unix, max_cursor_retries))
+              use _ <- result.map(record_retry_vault(
+                storage,
+                vault_id,
+                Some(org_id),
+                sub,
+                event_seq,
+                now_unix,
+                max_cursor_retries,
+              ))
               #(cnt, disc)
             }
           }
@@ -561,7 +765,11 @@ fn apply_org_removal(
   }
 }
 
-fn apply_event_effect(storage: Storage, event: AfkEvent, now_unix: Int) -> Result(#(Int, Int, List(String)), String) {
+fn apply_event_effect(
+  storage: Storage,
+  event: AfkEvent,
+  now_unix: Int,
+) -> Result(#(Int, Int, List(String)), String) {
   case event.event_type, event.org_id, event.sub, event.afk_sid {
     "member.removed", Some(org_id), Some(sub), _ ->
       apply_org_removal(storage, org_id, sub, event.seq, now_unix)
@@ -586,10 +794,17 @@ fn apply_event_effect(storage: Storage, event: AfkEvent, now_unix: Int) -> Resul
           }
       }
       case status {
-        "removed" -> apply_org_removal(storage, org_id, sub, event.seq, now_unix)
+        "removed" ->
+          apply_org_removal(storage, org_id, sub, event.seq, now_unix)
         _ -> {
           use _ <- result.map(
-            v4_store.apply_org_member_event(storage, org_id, sub, status, event.seq)
+            v4_store.apply_org_member_event(
+              storage,
+              org_id,
+              sub,
+              status,
+              event.seq,
+            )
             |> result.replace_error("org_member_write_failed"),
           )
           #(0, 0, [])
@@ -597,25 +812,40 @@ fn apply_event_effect(storage: Storage, event: AfkEvent, now_unix: Int) -> Resul
       }
     }
     "account.suspended", _, Some(sub), _ -> {
-      use applied <- result.try(v4_afk_auth.set_account_status_at(storage, sub, Suspended, event.seq) |> result.replace_error("account_status_failed"))
+      use applied <- result.try(
+        v4_afk_auth.set_account_status_at(storage, sub, Suspended, event.seq)
+        |> result.replace_error("account_status_failed"),
+      )
       case applied {
         False -> Ok(#(0, 0, []))
         True -> {
-          use count <- result.map(v4_afk_auth.revoke_matching_sessions(storage, sub, fn(_) { True }) |> result.replace_error("session_revoke_failed"))
+          use count <- result.map(
+            v4_afk_auth.revoke_matching_sessions(storage, sub, fn(_) { True })
+            |> result.replace_error("session_revoke_failed"),
+          )
           #(count, 0, [])
         }
       }
     }
     "account.unsuspended", _, Some(sub), _ -> {
-      use _ <- result.map(v4_afk_auth.set_account_status_at(storage, sub, Active, event.seq) |> result.replace_error("account_status_failed"))
+      use _ <- result.map(
+        v4_afk_auth.set_account_status_at(storage, sub, Active, event.seq)
+        |> result.replace_error("account_status_failed"),
+      )
       #(0, 0, [])
     }
     "account.deleted", _, Some(sub), _ -> {
-      use applied <- result.try(v4_afk_auth.set_account_status_at(storage, sub, Deleted, event.seq) |> result.replace_error("account_status_failed"))
+      use applied <- result.try(
+        v4_afk_auth.set_account_status_at(storage, sub, Deleted, event.seq)
+        |> result.replace_error("account_status_failed"),
+      )
       case applied {
         False -> Ok(#(0, 0, []))
         True -> {
-          use count <- result.map(v4_afk_auth.revoke_matching_sessions(storage, sub, fn(_) { True }) |> result.replace_error("session_revoke_failed"))
+          use count <- result.map(
+            v4_afk_auth.revoke_matching_sessions(storage, sub, fn(_) { True })
+            |> result.replace_error("session_revoke_failed"),
+          )
           #(count, 0, [])
         }
       }
@@ -623,20 +853,32 @@ fn apply_event_effect(storage: Storage, event: AfkEvent, now_unix: Int) -> Resul
     "session.revoked", _, Some(sub), sid_opt -> {
       case sid_opt {
         Some(afk_sid) -> {
-          use _ <- result.try(v4_afk_auth.mark_sid_revoked(storage, sub, afk_sid) |> result.replace_error("sid_revoke_failed"))
-          use _ <- result.try(v4_afk_auth.mark_revoked_before(storage, sub, now_unix) |> result.replace_error("revoked_before_failed"))
+          use _ <- result.try(
+            v4_afk_auth.mark_sid_revoked(storage, sub, afk_sid)
+            |> result.replace_error("sid_revoke_failed"),
+          )
+          use _ <- result.try(
+            v4_afk_auth.mark_revoked_before(storage, sub, now_unix)
+            |> result.replace_error("revoked_before_failed"),
+          )
           use count <- result.map(
             v4_afk_auth.revoke_matching_sessions(storage, sub, fn(s) {
-              s.afk_sid == Some(afk_sid) || { s.afk_sid == None && s.created_at <= now_unix }
+              s.afk_sid == Some(afk_sid)
+              || { s.afk_sid == None && s.created_at <= now_unix }
             })
             |> result.replace_error("session_revoke_failed"),
           )
           #(count, 0, [])
         }
         None -> {
-          use _ <- result.try(v4_afk_auth.mark_revoked_before(storage, sub, now_unix) |> result.replace_error("revoked_before_failed"))
+          use _ <- result.try(
+            v4_afk_auth.mark_revoked_before(storage, sub, now_unix)
+            |> result.replace_error("revoked_before_failed"),
+          )
           use count <- result.map(
-            v4_afk_auth.revoke_matching_sessions(storage, sub, fn(s) { s.created_at <= now_unix })
+            v4_afk_auth.revoke_matching_sessions(storage, sub, fn(s) {
+              s.created_at <= now_unix
+            })
             |> result.replace_error("session_revoke_failed"),
           )
           #(count, 0, [])

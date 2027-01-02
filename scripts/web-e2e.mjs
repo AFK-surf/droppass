@@ -413,7 +413,7 @@ try {
   await first.bringToFront();
   await activate(first, "设置");
   await activate(first, "高级选项");
-  await enter(first, "输入上方标识以解锁删除", created.id);
+  await enter(first, "输入上方编号", created.id);
   await activate(first, "彻底删除同步库");
   const removal = await (await first.waitForFunction(() => {
     const command = window.fixtureCommands.find(entry => entry.kind === "delete-remote");

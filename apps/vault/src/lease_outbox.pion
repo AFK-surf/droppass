@@ -1,3 +1,4 @@
+import "droppass_profile4_client" as p4c
 import "droppass_vault_service" as vault_service
 import "base64"
 import "droppass_core" as core
@@ -191,26 +192,19 @@ fn zero_prepared_lease(lease : PreparedLease) -> Unit {
 fn prepare_remote_lease(
   world : World, vault_id : String, candidate : LeaseCandidate, payload : ImmBytes,
 ) -> Option[(PreparedLease, Bytes)] {
-  guard random_bytes(world, core::LEASE_SECRET_RANDOM_BYTES) is Ok(random) else { return None }
-  guard random_id(world) is Ok(lease_id) else { core::zero_bytes(random); return None }
-  let key_end = core::LEASE_KEY_BYTES * 2
-  let token_end = key_end + core::LEASE_TOKEN_BYTES
-  let k_cli = random.slice(0, core::LEASE_KEY_BYTES)
-  let k_srv = random.slice(core::LEASE_KEY_BYTES, key_end)
-  let claim = random.slice(key_end, token_end)
-  let nonce = random.slice(token_end, token_end + core::RECORD_NONCE_BYTES)
-  core::zero_bytes(random)
-  let plain = payload.to_bytes()
-  let bundle = core::seal_lease(vault_id, lease_id, candidate.agent, candidate.access_scope,
-    candidate.expires_at, k_cli, k_srv, claim, nonce, plain)
+  guard random_id(world) is Ok(lease_id) else { return None }
+  let data = payload.to_bytes()
+  let encoded = core::local_wire_encode(.Array([.Text(candidate.agent),
+    .Text(match candidate.expires_at { Some(t) => t.to_string(); None => "" }),
+    core::lease_scope_value(candidate.access_scope), .Bytes(data)]))
+  core::zero_bytes(data)
+  guard encoded is Ok(plain) else { return None }
+  let result = p4c::seal_lease_bundle(p4_random_source(world), vault_id, lease_id, candidate.record, "", plain)
   core::zero_bytes(plain)
-  core::zero_bytes(k_cli)
-  let verifier = core::lease_verifier(claim)
-  core::zero_bytes(claim)
-  let (bundle, verifier) = match (bundle, verifier) {
-    (Ok(bundle), Ok(verifier)) => (bundle, verifier)
-    (Ok(bundle), _) => { core::zero_lease_bundle(bundle); core::zero_bytes(k_srv); return None }
-    _ => { core::zero_bytes(k_srv); return None },
+  guard result is Ok((sealed, verifier, k_srv)) else { return None }
+  let bundle = core::RemoteLeaseBundle::{
+    lease_id, vault_id, agent: candidate.agent, access_scope: candidate.access_scope, expires_at: candidate.expires_at,
+    k_cli: sealed.local_half, claim_token: sealed.claim_token, nonce: sealed.nonce, ciphertext: sealed.ciphertext,
   }
   let wire = match core::encode_lease_bundle(bundle) {
     Ok(bytes) => bytes
@@ -231,8 +225,9 @@ fn publish_prepared_lease(
   relay : (World, SyncClient, String, String, Option[json::JsonValue]) -> Result[json::JsonValue, SyncFailure],
 ) -> Bool {
   let body : json::JsonValue = .JObj([
-    json::field("verifier", .JStr(base64::encode(lease.verifier))),
-    json::field("share", .JStr(base64::encode(lease.share))),
+    json::field("label", .JStr("")),
+    json::field("verifier", .JStr(base64::url_encode_no_pad(lease.verifier))),
+    json::field("share", .JStr(base64::url_encode_no_pad(lease.share))),
     json::field("expires", match lease.expires_at { Some(time) => .JInt(time); None => .JNull }),
   ])
   match relay(world, target.client, "PUT", "/leases/" + lease.id, Some(body)) {
@@ -246,7 +241,7 @@ fn publish_prepared_lease(
       }
     }
     Err(failure) => {
-      if failure.status != 404 && failure.status != 400 {
+      if failure.status != 404 && failure.status != 400 && failure.status != 409 {
         let _ = queue_lease_deletion(world, target.dir, lease.id)
       }
       false

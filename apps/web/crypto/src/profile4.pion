@@ -1,0 +1,410 @@
+import "cbor"
+import "base64"
+import "crypto"
+import "json"
+import "mlkem768"
+import "droppass_core" as core
+import "droppass_profile4" as p4
+import "droppass_profile4_client" as client
+
+fn web_result[T](value : Result[T, client::ClientError]) -> Result[T, String] {
+  match value { Ok(v) => Ok(v); Err(e) => Err(client::client_error_message(e)) }
+}
+
+// A sync WASM call yields its first missing HTTP effect. Resume by replaying
+// the frozen inputs, including entropy. Never repeat an issued HTTP write.
+struct WebExchange {
+  mut index : Int
+  mut offset : Int
+  mut effect : Option[json::JsonValue]
+  responses : Array[json::JsonValue]
+  entropy : Bytes
+}
+
+fn web_send(exchange : WebExchange, request : client::HttpRequest) -> Result[client::HttpResponse, client::ClientError] {
+  let headers : Array[json::JsonValue] = []
+  for header in request.headers {
+    headers.push(.JArr([.JStr(header.name), .JStr(header.value)]))
+  }
+  let message : json::JsonValue = .JObj([json::field("method", .JStr(request.method)), json::field("url", .JStr(request.url)),
+    json::field("headers", .JArr(headers)), json::field("body", .JStr(base64::encode(request.body)))])
+  let fingerprint = crypto::sha256_hex(json::stringify(message).to_bytes())
+  if exchange.index >= exchange.responses.length() {
+    if exchange.effect.is_none() {
+      exchange.effect = Some(.JObj([json::field("http", message), json::field("fingerprint", .JStr(fingerprint))]))
+    }
+    return Err(.TransportError("pending"))
+  }
+  let reply = exchange.responses[exchange.index]
+  if text(reply, "fingerprint") != fingerprint { return Err(.InvalidTransition) }
+  exchange.index = exchange.index + 1
+  let fields : Array[client::HttpHeader] = []
+  for header in list(reply, "headers") {
+    fields.push(client::HttpHeader::{ name: text(header, "name"), value: text(header, "value") })
+  }
+  guard base64::decode(text(reply, "body")) is Ok(body) else { return Err(.InvalidFormat("body")) }
+  Ok(client::HttpResponse::{ status: json::as_int(property(reply, "status")).unwrap_or(0L).to_int(), headers: fields, body })
+}
+
+fn web_client(request : json::JsonValue, exchange : WebExchange) -> Result[client::P4Client, String] {
+  let rng = client::RandomSource::{ fill: fn(size : Int) -> Result[Bytes, client::ClientError] {
+    let start = exchange.offset
+    if size < 0 { return Err(.CryptoFailed) }
+    if start + size > exchange.entropy.length() {
+      if exchange.effect.is_none() { exchange.effect = Some(.JObj([json::field("moreEntropy", .JBool(true))])) }
+      return Err(.CryptoFailed)
+    }
+    exchange.offset = start + size
+    Ok(exchange.entropy.slice(start, start + size))
+  } }
+  let transport = client::HttpTransport::{ send: fn(req) { web_send(exchange, req) } }
+  web_result(client::new_p4_client(text(request, "origin"), transport, rng))
+}
+
+fn web_random(c : client::P4Client, size : Int) -> Result[Bytes, String] {
+  web_result(client::next_random_bytes(c.rng, size))
+}
+
+fn afk_unlock_account(client : client::P4Client, sub : String, device : mlkem768::X25519MlKem768ClientKey,
+  words : String,
+) -> Result[(p4::AccountKeyset, Bytes, String), String] {
+  let device_id = p4::p4_pk_hash(device.share).slice(0, 32)
+  let target = p4::DeviceTarget::{ device_id, device_enc_pk: device.share }
+  let create = match client::fetch_keyset(client, sub) {
+    Ok((ks, _)) => {
+      if p4::open_device_envelope(ks, device_id, device) is Ok(root) { return Ok((ks, root, "")) }
+      if words == "" { return Err("新设备请先输入 24 个恢复词再登录") }
+      false
+    }
+    Err(.NotFound) => {
+      if words != "" { return Err("当前账号没有可恢复的密钥库") }
+      true
+    }
+    Err(error) => return Err(client::client_error_message(error))
+  }
+  let entropy = if create { web_random(client, 32)? } else { web_result(client::mnemonic_24_to_entropy(words.trim()))? }
+  let phrase = if create {
+    match web_result(client::entropy_to_mnemonic_24(entropy)) {
+      Ok(words) => words
+      Err(error) => { core::zero_bytes(entropy); return Err(error) }
+    }
+  } else { "" }
+  let hybrid = p4::p4_derive_monoid_recovery_hybrid(entropy)
+  let signing = p4::p4_derive_recovery_sign_key(entropy)
+  core::zero_bytes(entropy)
+  guard hybrid is Ok((pubkey, secret)) && signing is Ok((pk, sk)) else {
+    if hybrid is Ok((_, half)) { core::zero_bytes(half) }
+    if signing is Ok((_, half)) { core::zero_bytes(half) }
+    return Err("Invalid recovery key")
+  }
+  let result = if create {
+    match web_random(client, 32) {
+      Ok(root) => match client::create_account_keyset_remote(client, sub, root, pubkey, pk, sk, [target], device_id) {
+        Ok((ks, _)) => Ok((ks, root, phrase))
+        Err(error) => { core::zero_bytes(root); Err(client::client_error_message(error)) }
+      }
+      Err(error) => Err(error)
+    }
+  } else {
+    match client::enroll_device_with_recovery(client, sub, secret, pk, Some(sk), target, []) {
+      Ok((ks, _, root)) => Ok((ks, root, ""))
+      Err(error) => Err(client::client_error_message(error))
+    }
+  }
+  core::zero_bytes(secret)
+  core::zero_bytes(sk)
+  result
+}
+
+fn afk_find_or_create(client : client::P4Client, ks : p4::AccountKeyset, root : Bytes) -> Result[String, String] {
+  if web_result(afk_personal_vault(client))? is Some(id) { return Ok(id) }
+  let epoch = web_random(client, 32)?
+  guard p4::p4_derive_user_keys_from_root(root) is Ok(keys) else { core::zero_bytes(epoch); return Err("Invalid account key") }
+  let created = client::create_vault_remote(client, None, ks.sub, keys.user_enc_key.share, keys.user_sign_pk, keys.user_sign_sk,
+    ks.recovery_envelope.recovery_sign_pk, epoch, Some(ks.key_version))
+  p4::p4_zeroize_derived_keys(keys)
+  core::zero_bytes(epoch)
+  let (head, _, _, _) = web_result(created)?
+  Ok(head.vault_id)
+}
+
+fn afk_personal_vault(client : client::P4Client) -> Result[Option[String], client::ClientError] {
+  let mut personal : Option[String] = None
+  for row in client::list_account_vaults(client)? {
+    if row.role == "owner" && row.org_id.is_none() {
+      if personal.is_some() { return Err(.InvalidFormat("multiple personal vaults")) }
+      personal = Some(row.vault_id)
+    }
+  }
+  Ok(personal)
+}
+
+fn web_login(id : String, keys : core::VaultKeys, base : client::P4Client, request : json::JsonValue) -> Result[json::JsonValue, String] {
+  let seed = open_bytes(id, keys, .Grant, "", "p4-seed", text(request, "seed"))?
+  if seed.length() != 96 { core::zero_bytes(seed); return Err("Invalid device") }
+  let kem = seed.slice(0,64)
+  let x = seed.slice(64,96)
+  let generated = mlkem768::x25519_mlkem768_client_keygen(kem, x)
+  core::zero_bytes(kem)
+  core::zero_bytes(x)
+  guard generated is Ok(device) else {
+    core::zero_bytes(seed)
+    return Err("Invalid device")
+  }
+  core::zero_bytes(seed)
+  let exchange = web_result(client::exchange_afk_token(base, text(request, "jwt"), p4::p4_pk_hash(device.share).slice(0,32)))
+  let (session, c) = match exchange { Ok(pair) => pair; Err(e) => { device.zeroize(); return Err(e) } }
+  let account = afk_unlock_account(c, session.sub, device, text(request, "words"))
+  device.zeroize()
+  let (ks, root, phrase) = account?
+  let found = afk_find_or_create(c, ks, root)
+  let nonce = web_random(c,12)
+  if nonce is Err(_) { core::zero_bytes(root) }
+  let root_box = seal_bytes(id, keys, .Grant, "", "p4-root", nonce?, root)
+  core::zero_bytes(root)
+  let remote = found?
+  let data : json::JsonValue = .JObj([json::field("sub", .JStr(session.sub)), json::field("remote", .JStr(remote)),
+    json::field("root", .JStr(root_box?)), json::field("bearer", .JStr(session.session_token))])
+  let iv = web_random(c,12)?
+  let material = json::stringify(data).to_bytes()
+  let encrypted = seal_bytes(id, keys, .Grant, "", "p4-device", iv, material)
+  core::zero_bytes(material)
+  let binding = encrypted?
+  Ok(.JObj([json::field("binding", .JStr(binding)), json::field("phrase", .JStr(phrase)), json::field("remote", .JStr(remote))]))
+}
+
+fn web_records(id : String, keys : core::VaultKeys, c : client::P4Client, request : json::JsonValue,
+  remote : String, sub : String, user : p4::DerivedUserKeys,
+) -> Result[json::JsonValue, String] {
+  let state = if text(request, "watermark") == "" { client::new_vault_sync_state(remote) } else {
+    let raw = open_bytes(id, keys, .Grant, "", remote, text(request, "watermark"))?
+    web_result(client::decode_watermark_state(raw))?
+  }
+  let mutations : Array[client::FieldMutation] = []
+  let result = fn() -> Result[json::JsonValue, String] {
+  for row in list(request, "writes") {
+    let item = text(row, "item")
+    let blob = text(row, "blob")
+    let field_key = if blob == "" { "__entry__" } else { "__blob___" + blob }
+    let intent : client::RecordWriteIntent = if property(row, "value") is .JNull { .Tombstone } else {
+      .AutoBlob(open_bytes(id, keys, if blob == "" { .Metadata } else { .Blob }, item, blob, text(row, "value"))?)
+    }
+    mutations.push(client::FieldMutation::{ item_id: item, field_key, intent })
+  }
+  if !mutations.is_empty() {
+    let item = mutations[0].item_id
+    for version in state.versions {
+      if version.item_id == item && version.field_key.starts_with("__blob___") &&
+        p4::p4_get_record_ver(state.watermark.seen_tombstones, item, version.field_key) < version.ver {
+        let mut retained = false
+        for change in mutations { if change.field_key == version.field_key { retained = true } }
+        if !retained {
+          mutations.push(client::FieldMutation::{ item_id: item, field_key: version.field_key, intent: .Tombstone })
+        }
+      }
+    }
+  }
+  let (updated, records, succession) = if mutations.is_empty() {
+    let out = web_result(client::sync_vault(c, remote, state, sub, user.user_enc_key))?
+    client::zero_epoch_keys(out.epoch_keys)
+    (out.state, out.records, out.succession_seen)
+  } else {
+    let out = web_result(client::commit_records_with_retry(c, remote, state, sub, user.user_enc_key, user.user_sign_sk, fn(head,_,seen) {
+      if head.seq != state.watermark.max_seq || !seen.is_empty() {
+        for r in seen { core::zero_bytes(r.payload) }
+        return []
+      }
+      mutations
+    }))?
+    (out.state, out.records, out.succession_seen)
+  }
+  let applied = fn() -> Result[json::JsonValue, String] {
+  let edits : Array[json::JsonValue] = []
+  for r in records {
+    let entry = r.field_key == "__entry__"
+    if !entry && !r.field_key.starts_with("__blob___") { return Err("Unsupported Profile 4 record") }
+    let blob = if entry { "" } else { r.field_key.slice(9, r.field_key.length()) }
+    let value : json::JsonValue = if r.kind is .Tombstone { .JNull } else {
+      if entry {
+        guard core::local_wire_decode(r.payload) is Ok(v) && core::entry_from_value(v) is Ok(item) && item.id == r.item_id else {
+          return Err("Invalid Profile 4 entry")
+        }
+      }
+      .JStr(seal_bytes(id, keys, if entry { .Metadata } else { .Blob }, r.item_id, blob, web_random(c,12)?, r.payload)?)
+    }
+    edits.push(.JObj([json::field("item", .JStr(r.item_id)), json::field("blob", .JStr(blob)), json::field("value", value)]))
+  }
+  let watermark = seal_bytes(id, keys, .Grant, "", remote, web_random(c,12)?, web_result(client::encode_watermark_state(updated))?)?
+  Ok(.JObj([json::field("succession", .JBool(succession)), json::field("watermark", .JStr(watermark)), json::field("edits", .JArr(edits))]))
+  }()
+  for record in records { core::zero_bytes(record.payload) }
+  applied
+  }()
+  for mutation in mutations { if mutation.intent is .AutoBlob(value) { core::zero_bytes(value) } }
+  result
+}
+
+fn web_operation(id : String, keys : core::VaultKeys, request : json::JsonValue, exchange : WebExchange) -> Result[json::JsonValue, String] {
+  let base = web_client(request, exchange)?
+  let op = text(request, "operation")
+  if op == "fork" { return web_fork(id, keys, base, request) }
+  if op == "seed" {
+    let iv = web_random(base,12)?
+    let seed = web_random(base,96)?
+    let ciphertext = seal_bytes(id, keys, .Grant, "", "p4-seed", iv, seed)
+    core::zero_bytes(seed)
+    return Ok(.JStr(ciphertext?))
+  }
+  if op == "login" { return web_login(id, keys, base, request) }
+  let bytes = open_bytes(id, keys, .Grant, "", "p4-device", text(request, "binding"))?
+  let decoded = json::parse(bytes.to_string())
+  core::zero_bytes(bytes)
+  guard decoded is Ok(account) else { return Err("Invalid local device") }
+  let remote = text(account,"remote")
+  let sub = text(account,"sub")
+  let bearer = text(account,"bearer")
+  let c = client::with_bearer(base, bearer)
+  if op == "restore" {
+    return Ok(.JObj([json::field("remote", .JStr(remote)), json::field("bearer", .JStr(bearer))]))
+  }
+  if op == "logout" {
+    let token = web_result(client::b64url_decode(bearer))?
+    let hash = crypto::sha256_hex(token)
+    core::zero_bytes(token)
+    return Ok(.JBool(web_result(client::revoke_session(c,hash))?))
+  }
+  let root = open_bytes(id,keys,.Grant,"","p4-root",text(account,"root"))?
+  let derived = p4::p4_derive_user_keys_from_root(root)
+  core::zero_bytes(root)
+  guard derived is Ok(user) else { return Err("Invalid account key") }
+  let result = match op {
+    "sync" => web_records(id, keys, c, request, remote, sub, user)
+    "pair" => web_pair(c, request, remote, sub, user)
+    "approval" | "decide" => web_approval(id, keys, c, request, remote, sub, user)
+    _ => Err("Unknown Profile 4 operation")
+  }
+  p4::p4_zeroize_derived_keys(user)
+  result
+}
+
+pub extern "C" fn profile4_step(input : Ptr, size : Int) -> Ptr = "profile4_step" {
+  let body = unsafe { bytes_from_ptr(input, size) }.to_string()
+  unsafe { free_input(input, size) }
+  guard json::parse(body) is Ok(request) && binary(text(request, "entropy")) is Ok(entropy) else {
+    return response(Err("Invalid Profile 4 request"))
+  }
+  let exchange = WebExchange::{ index: 0, offset: 0, effect: None, responses: list(request, "responses"), entropy }
+  let value = with_active_vault(fn(id : String, keys : core::VaultKeys) -> Result[Bytes, String] {
+    let result = web_operation(id, keys, request, exchange)
+    if exchange.effect is Some(effect) { return Ok(json::stringify(effect).to_bytes()) }
+    return Ok(json::stringify(.JObj([json::field("result", result?)])).to_bytes())
+  })
+  core::zero_bytes(entropy)
+  response(value)
+}
+
+fn web_pair(c : client::P4Client, request : json::JsonValue, remote : String, sub : String, user : p4::DerivedUserKeys) -> Result[json::JsonValue, String] {
+  guard base64::url_decode_no_pad(text(request,"public_keys").trim()) is Ok(raw) &&
+    core::local_wire_decode(raw) is Ok(.Array(parts)) && parts.length() == 2 &&
+    parts[0] is .Bytes(pk) && parts[1] is .Bytes(disk) && pk.length() == p4::P4_MLDSA87_PK_BYTES &&
+    disk.length() == p4::P4_HYBRID_CLIENT_SHARE_BYTES else { return Err("Invalid CLI keys") }
+  let caller = core::agent_fingerprint(pk)
+  let (_, token) = web_result(client::register_caller_remote(c, remote, caller, p4::p4_pk_hash(disk), pk, sub, user.user_sign_sk))?
+  let expires = json::as_int(property(request,"now")).unwrap_or(0L) + (core::REMOTE_APPROVAL_SECONDS as Int64)
+  let aad = ("droppass/p4-caller-pairing/v4:" + c.base_url + "/" + remote + "/" + caller).to_bytes()
+  guard core::local_wire_encode(.Array([.Text(token), .Bytes(user.user_enc_key.share), .Bytes(user.user_sign_pk), .Unsigned(expires as UInt64)])) is Ok(plain) else { return Err("Invalid pairing token") }
+  let noise = match web_result(client::next_seal_entropy(c.rng)) {
+    Ok(value) => value
+    Err(error) => { core::zero_bytes(plain); return Err(error) }
+  }
+  let sealed = p4::p4_seal_hybrid(disk, aad, plain, noise.mlkem_rand, noise.x25519_secret, noise.nonce)
+  client::zero_seal_entropy(noise)
+  core::zero_bytes(plain)
+  guard sealed is Ok(boxed) && core::local_wire_encode(p4::hybrid_box_value(boxed)) is Ok(encoded) else { return Err("Invalid pairing code") }
+  Ok(.JObj([json::field("code", .JStr(base64::url_encode_no_pad(encoded))), json::field("expires", .JInt(expires)), json::field("server", .JStr(c.base_url))]))
+}
+
+fn web_approval(id : String, keys : core::VaultKeys, c : client::P4Client, request : json::JsonValue,
+  remote : String, sub : String, user : p4::DerivedUserKeys,
+) -> Result[json::JsonValue, String] {
+  let req = text(request,"request_id")
+  let approval = web_result(client::fetch_approval_remote(c, req, None))?
+  let now = json::as_int(property(request,"now")).unwrap_or(0L) as UInt64
+  if approval.vault_id != remote || approval.req_id != req || approval.status != "pending" ||
+    now >= approval.created_at + approval.ttl_secs { return Err("Remote approval expired") }
+  let caller = web_result(client::fetch_caller_remote(c, remote, approval.caller_id))?
+  let signed = web_result(client::approval_dto_to_request(approval))?
+  if !caller.active || caller.registered_by != sub || !(signed.source is .DropPassCli) ||
+    !p4::p4_verify_caller_credential(client::caller_dto_to_p4(caller), user.user_sign_pk, remote, approval.caller_id) ||
+    !p4::p4_verify_approval_request_sig(signed, caller.caller_sign_pk) || p4::p4_validate_approval_request(signed) is Err(_) {
+    return Err("Invalid caller")
+  }
+  guard p4::p4_open_approval_request_envelope(req, remote, approval.caller_id, user.user_enc_key, approval.request_envelope) is Ok(plain) else { return Err("Invalid approval") }
+  let decoded = core::decode_local_request(plain)
+  core::zero_bytes(plain)
+  guard decoded is Ok(local) else { return Err("Invalid approval request") }
+  let fingerprint = crypto::sha256_hex(approval.request_envelope)
+  if text(request,"operation") == "approval" {
+    guard json::parse(approval_summary(req, caller.caller_sign_pk, local)?.to_string()) is Ok(summary) else { return Err("Invalid request") }
+    return Ok(.JObj([json::field("signed",summary), json::field("digest",.JStr(fingerprint)),
+      json::field("expires",.JInt((approval.created_at + approval.ttl_secs) as Int64))]))
+  }
+  if text(request,"digest") != fingerprint { return Err("Approval changed") }
+  let raw = open_bytes(id, keys, .Grant, "", remote, text(request,"watermark"))?
+  let state = web_result(client::decode_watermark_state(raw))?
+  let latest = web_result(client::sync_vault(c, remote, state, sub, user.user_enc_key))?
+  client::zero_epoch_keys(latest.epoch_keys)
+  for record in latest.records { core::zero_bytes(record.payload) }
+  if latest.succession_seen { return Err("SuccessionDetected") }
+  if latest.head.seq != state.watermark.max_seq { return Err("Sync before approving") }
+  let allow = property(request,"allow") is .JBool(true)
+  let mut leased = false
+  let value = if allow {
+    let data = approved_value(id,keys,request,local.operation)?
+    let parts : Array[cbor::CborValue] = [.Text("ok"), data]
+    if browser_lease(id,keys,request,remote,caller.caller_sign_pk,local,data)? is Some(bundle) {
+      parts.push(.Bytes(bundle))
+      leased = true
+    }
+    core::local_wire_encode(.Array(parts))
+  } else { core::local_wire_encode(.Array([.Text("error"),.Text("Authorization denied")])) }
+  guard value is Ok(payload) else { return Err("Invalid approval payload") }
+  let result = client::decide_approval_checked_remote(c, approval, caller, latest.head, latest.manifest, latest.state.pins,
+    if allow { .Approved } else { .Denied }, sub, user.user_sign_sk, now, [], [], None, payload)
+  core::zero_bytes(payload)
+  let outcome = web_result(result)?
+  Ok(.JObj([json::field("won",.JBool(outcome is .Resolved(_))), json::field("leased",.JBool(leased))]))
+}
+
+fn web_fork(id : String, keys : core::VaultKeys, c : client::P4Client, request : json::JsonValue) -> Result[json::JsonValue, String] {
+  let item = text(request, "item")
+  let copy = text(request, "copy")
+  let entry = open_entry(id, keys, item, text(request, "value"))?
+  let fields : Array[core::Field] = []
+  let blobs : Array[json::JsonValue] = []
+  for field in entry.fields {
+    if field.value is .BlobReference(old) {
+      let mut found = false
+      for row in list(request, "blobs") {
+        if text(row, "old") == old {
+          let next = text(row, "next")
+          let nonce = web_random(c, 12)?
+          let plain = open_bytes(id, keys, .Blob, item, old, text(row, "value"))?
+          let encrypted = seal_bytes(id, keys, .Blob, copy, next, nonce, plain)
+          core::zero_bytes(plain)
+          fields.push(core::Field::{ ..field, value: .BlobReference(next) })
+          blobs.push(.JObj([json::field("blob", .JStr(next)), json::field("value", .JStr(encrypted?))]))
+          found = true
+          break
+        }
+      }
+      if !found { return Err("Missing conflict attachment") }
+    } else { fields.push(field) }
+  }
+  let nonce = web_random(c, 12)?
+  let fork = core::SecretEntry::{ ..entry, id: copy, fields, name: entry.name + "（冲突副本）" }
+  guard core::local_wire_encode(core::entry_value(fork)) is Ok(raw) else { return Err("Invalid conflict entry") }
+  let result = seal_bytes(id, keys, .Metadata, copy, "", nonce, raw)
+  core::zero_bytes(raw)
+  Ok(.JObj([json::field("value", .JStr(result?)), json::field("blobs", .JArr(blobs))]))
+}

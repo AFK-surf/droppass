@@ -147,6 +147,8 @@ test "main pages pass the UI craft audit in both layouts and themes and rest wit
       audit_page(world, "update-banner", compact, dark, none)
       audit_page(world, "item-detail", compact, dark, fn(t) { t.click(.Button, label="GitHub 工作账号") })
       audit_page(world, "settings", compact, dark, none)
+      audit_page(world, "settings-backup", compact, dark, none)
+      audit_page(world, "settings-recover", compact, dark, none)
       audit_page(world, "agents-populated", compact, dark, none)
       audit_page(world, "setup-agent", compact, dark, fn(t) { if compact { t.click(.Button, label="分类"); t.click(.Button, label="授权管理") } })
       audit_page(world, "setup-agent-code", compact, dark, fn(t) { if compact { t.click(.Button, label="分类"); t.click(.Button, label="授权管理") } }, check_idle=false)
@@ -587,7 +589,7 @@ test "setup agent dialog shows registration code button only when cloud sync is 
     setup_agent_view(root, "8c44b96a8c44b96a8c44b96a8c44b96a", fn() {})
   }, w=640.0, h=700.0, theme=fn() { legacy_theme(false) })
   settle(local_t)
-  debug_assert(local_t.query(.Button, label="生成一次性连接码").is_none(), "hidden for local-only vault")
+  debug_assert(local_t.query(.Button, label="生成设备连接码").is_none(), "hidden for local-only vault")
   debug_assert(local_t.find("droppass connect local --agent-name \"My Agent\" --agent-description \"Coding assistant\"").is_some(), "local connect command displayed")
   local_t.dispose()
 
@@ -601,27 +603,27 @@ test "setup agent dialog shows registration code button only when cloud sync is 
       sync_status=fn() { ("SYNCED", "") },
       sync_server=fn() { "https://default.example.com" },
       agent_code=code_state,
-      on_issue_code=fn() { issued.set(issued.untracked() + 1) },
+      on_issue_code=fn(_) { issued.set(issued.untracked() + 1) },
       runtime=VaultViewRuntime::{ ..desktop_view_runtime(), now_seconds: fn() { now_sig.get() } },
     )
   }, w=640.0, h=700.0, theme=fn() { legacy_theme(false) })
   settle(cloud_t)
-  debug_assert(cloud_t.query(.Button, label="生成一次性连接码").is_some(), "button visible for cloud vault")
-  debug_assert(cloud_t.find("请先生成有效的一次性连接码，生成后将在此显示完整连接命令。").is_some(), "cloud connect command gated before code issued")
-  debug_assert(cloud_t.find("droppass connect 8c44b96a8c44b96a8c44b96a8c44b96a").is_none(), "broken command without --code must not be shown")
-  cloud_t.click(.Button, label="生成一次性连接码")
+  debug_assert(cloud_t.query(.Button, label="生成设备连接码").is_some(), "button visible for cloud vault")
+  debug_assert(cloud_t.find("先复制下方命令到终端，粘贴返回的公钥，再生成连接码。").is_some(), "pairing instructions")
+  debug_assert(cloud_t.find("droppass connect 8c44b96a8c44b96a8c44b96a8c44b96a --backend https://default.example.com --agent-name \"My Agent\" --agent-description \"Coding assistant\"").is_some(), "initial command prints device public keys")
+  cloud_t.click(.Button, label="生成设备连接码")
   settle(cloud_t)
   debug_assert(issued.untracked() == 1, "clicking emits issue callback")
   debug_assert(cloud_t.query(.Button, label="正在生成…").is_some(), "loading state shown while issuing")
   code_state.set(.Ready("K7M9P2QX4R8W", 1300L, "https://bound.example.com"))
   settle(cloud_t)
   debug_assert(cloud_t.find("K7M9P2QX4R8W").is_some(), "12-char registration code displayed")
-  debug_assert(cloud_t.find("5 分钟后过期，单次有效。").is_some(), "expiry displayed")
+  debug_assert(cloud_t.find("5 分钟后过期，仅限此设备。").is_some(), "expiry displayed")
   debug_assert(cloud_t.find("droppass connect 8c44b96a8c44b96a8c44b96a8c44b96a --backend https://bound.example.com --code K7M9P2QX4R8W --agent-name \"My Agent\" --agent-description \"Coding assistant\"").is_some(), "connect command displayed")
   now_sig.set(1400L)
   settle(cloud_t)
   debug_assert(cloud_t.find("连接码已过期").is_some(), "expired code state displayed")
-  debug_assert(cloud_t.find("droppass connect 8c44b96a8c44b96a8c44b96a8c44b96a").is_none(), "expired code command hidden")
+  debug_assert(cloud_t.find("K7M9P2QX4R8W").is_none(), "expired code hidden")
   cloud_t.assert_idle()
   now_sig.set(1000L)
   settle(cloud_t)
@@ -719,4 +721,157 @@ test "agents view displays fixed request scope and web hides software update" {
   debug_assert(empty_auth.find("谁有权访问").is_none(), "empty 谁有权访问 section hidden")
   debug_assert(empty_auth.find("暂无工具或插件访问此条目。").is_none(), "empty access placeholder hidden")
   empty_auth.dispose()
+}
+
+test "recovery backup modal renders 24 words, downloads recovery kit, dismisses to reopen entry, and confirms backup" {
+  let words = signals::signal(test_valid_mnemonic())
+  let all_words = split_recovery_words(words.untracked())
+  let backup_open = signals::signal(true)
+  let confirmed = signals::signal(0)
+  let saved : Array[(String, Bytes)] = []
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+    provide_droppass_suite(root, fn() { false }, zoom_keys=false)
+    let worker : ui::Worker[AppCommand, AppEvent] = ui::Worker::inline(fn(_, _) {})
+    settings_view(root, worker, signals::signal(desktop_defaults()), "id", "个人",
+      signals::signal([("id", "个人", false)]), true, fn() {}, fn() {}, fn() { ("SYNCED", "") },
+      recovery_words=words,
+      backup_modal_open=fn() { backup_open.get() },
+      on_open_backup=fn() { backup_open.set(true) })
+    <ModalShow in={root} when=>{ words.get() != "" && backup_open.get() } children={fn(modal : view::View) -> Unit {
+      recovery_backup_modal(
+        modal, words,
+        close=fn() { backup_open.set(false) },
+        on_confirm=fn() { confirmed.set(confirmed.untracked() + 1); backup_open.set(false); words.set("") },
+        on_save=fn(name : String, data : Bytes) -> Bool {
+          saved.push((name, data))
+          true
+        },
+      )
+    }} />
+  }, w=1280.0, h=900.0, theme=fn() { legacy_theme(false) })
+  settle(t)
+  debug_assert(t.query(.Dialog, label="保存恢复词").is_some(), "backup dialog opens when recovery words exist")
+  debug_assert(t.find(all_words[0]).is_some() && t.find(all_words[23]).is_some(), "first and last recovery words visible")
+  debug_assert(t.find("退出同步").is_some() && t.find("退出 AFK ID").is_none(), "shortened sync sign-out label")
+  debug_assert(t.find("01").is_none() && t.find("09").is_none(), "no zero-padded indices")
+  debug_assert(t.query(.Button, label="下载恢复文件").is_some(), "download recovery kit button shown")
+  debug_assert(t.query(.Button, label="复制").is_some(), "copy button shown")
+  t.click(.Button, label="下载恢复文件")
+  settle(t)
+  debug_assert(saved.length() == 1 && saved[0].0 == "droppass-recovery-kit.txt", "save callback receives recovery kit filename")
+  let parsed = parse_recovery_kit_bytes(saved[0].0, saved[0].1)
+  debug_assert(parsed.length() == 24 && parsed[0] == all_words[0] && parsed[23] == all_words[23], "downloaded kit round-trips 24 words")
+  debug_assert(t.query(.Button, label="已下载").is_some(), "download button switches to 已下载 after save")
+  t.click(.Button, label="关闭")
+  settle(t)
+  debug_assert(t.query(.Dialog, label="保存恢复词").is_none(), "backup dialog closes without confirming")
+  debug_assert(t.query(.Button, label="查看恢复词").is_some(), "light reopen entry shown when unconfirmed")
+  t.click(.Button, label="查看恢复词")
+  settle(t)
+  debug_assert(t.query(.Dialog, label="保存恢复词").is_some(), "backup dialog reopens from light entry")
+  t.click(.Button, label="我已保存")
+  settle(t)
+  debug_assert(confirmed.get() == 1 && words.get() == "", "confirm clears recovery words")
+  debug_assert(t.query(.Dialog, label="保存恢复词").is_none(), "backup dialog dismissed after confirm")
+  debug_assert(t.query(.Button, label="查看恢复词").is_none(), "reopen entry hidden after confirm")
+  t.dispose()
+}
+
+test "recover words modal smart-pastes 24 words, validates BIP-39 checksum, and dispatches RecoverWithWords" {
+  let valid_phrase = test_valid_mnemonic()
+  let valid_words = split_recovery_words(valid_phrase)
+  let sent : Array[String] = []
+  let open = signals::signal(false)
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+    provide_droppass_suite(root, fn() { false }, zoom_keys=false)
+    let worker : ui::Worker[AppCommand, AppEvent] = ui::Worker::inline(fn(cmd, _) {
+      match cmd {
+        .RecoverWithWords(w) => sent.push(w)
+        _ => ()
+      }
+    })
+    settings_view(root, worker, signals::signal(desktop_defaults()), "id", "个人",
+      signals::signal([("id", "个人", false)]), true, fn() {}, fn() {}, fn() { ("LOCAL ONLY", "") },
+      on_open_recover=fn() { open.set(true) })
+    <ModalShow in={root} when=>{ open.get() } children={fn(modal : view::View) -> Unit {
+      recover_words_modal(modal, worker, fn() { open.set(false) })
+    }} />
+  }, w=1280.0, h=900.0, theme=fn() { legacy_theme(false) })
+  settle(t)
+  debug_assert(t.query(.Button, label="AFK ID 登录").is_some(), "short AFK ID login label shown")
+  debug_assert(t.query(.Button, label="用 AFK ID 登录开启同步").is_none(), "old long sync label removed")
+  t.click(.Button, label="24 词恢复")
+  settle(t)
+  debug_assert(t.query(.Dialog, label="用 24 词恢复").is_some(), "recover dialog opens")
+  debug_assert(t.find("已填 0 / 24").is_some(), "initial empty count shown")
+  debug_assert(t.query(.Button, label="导入文件").is_some() && t.query(.Button, label="粘贴").is_some(), "import and paste buttons shown")
+  debug_assert(t.query(.Button, label="登录并恢复").is_some(), "submit button shown")
+  debug_assert(t.query(.Button, label="清空").is_none(), "clear hidden when empty")
+  // Paste an invalid 24-word phrase (last word altered to break checksum).
+  let bad_words = valid_words.copy()
+  bad_words[23] = if valid_words[23] == "abandon" { "ability" } else { "abandon" }
+  t.clipboard_gives(bad_words.join(" "))
+  t.click(.Button, label="粘贴")
+  settle(t)
+  debug_assert(t.find("已填 24 / 24").is_some(), "all 24 slots filled from clipboard")
+  debug_assert(t.find("恢复词有误，请检查拼写或顺序").is_some(), "checksum error shown")
+  debug_assert(t.query(.Button, label="清空").is_some(), "clear shown once filled")
+  t.click(.Button, label="登录并恢复")
+  settle(t)
+  debug_assert(sent.is_empty(), "invalid checksum keeps submit disabled")
+  // Clear all slots back to 0 / 24.
+  t.click(.Button, label="清空")
+  settle(t)
+  debug_assert(t.find("已填 0 / 24").is_some(), "clear resets count to 0 / 24")
+  // Smart-paste valid 24 words directly into slot 1 via clipboard paste event.
+  t.clipboard_gives(valid_phrase)
+  t.click(.Button, label="粘贴")
+  settle(t)
+  debug_assert(t.find("24 / 24 可恢复").is_some(), "valid 24 words pass BIP-39 checksum")
+  debug_assert(t.find("恢复词有误，请检查拼写或顺序").is_none(), "checksum error cleared")
+  t.click(.Button, label="登录并恢复")
+  settle(t)
+  debug_assert(sent.length() == 1 && sent[0] == valid_phrase, "submit dispatches normalized valid 24-word phrase")
+  t.dispose()
+}
+
+test "recover words modal smart-pastes numbered list into slot 1 field and flags invalid characters" {
+  let valid_phrase = test_valid_mnemonic()
+  let valid_words = split_recovery_words(valid_phrase)
+  let numbered : Array[String] = []
+  for i in 0..<24 { numbered.push((i + 1).to_string() + ". " + valid_words[i]) }
+  let sent : Array[String] = []
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+    provide_droppass_suite(root, fn() { false }, zoom_keys=false)
+    let worker : ui::Worker[AppCommand, AppEvent] = ui::Worker::inline(fn(cmd, _) {
+      match cmd {
+        .RecoverWithWords(w) => sent.push(w)
+        _ => ()
+      }
+    })
+    recover_words_modal(root, worker, fn() {})
+  }, w=1280.0, h=900.0, theme=fn() { legacy_theme(false) })
+  settle(t)
+  // Slot 1 is auto-focused on open; Cmd+V should immediately read clipboard and fill all 24 slots.
+  t.clipboard_gives(numbered.join("\n"))
+  t.key(ui::key_of_char('v'), mods=ui::mod_cmd)
+  settle(t)
+  debug_assert(t.find("24 / 24 可恢复").is_some(), "Cmd+V numbered list fills all 24 slots and passes checksum")
+  // Clear, type a bad non-alpha token, verify red error banner appears.
+  t.click(.Button, label="清空")
+  settle(t)
+  t.type_text("ab1!")
+  settle(t)
+  debug_assert(t.find("标红格子包含非英文字符，请只输入英文字母").is_some(), "non-alpha input triggers inline danger message")
+  // Re-paste valid numbered list to replace all 24 slots and submit.
+  t.click(.Button, label="清空")
+  settle(t)
+  t.clipboard_gives(numbered.join("\n"))
+  t.key(ui::key_of_char('v'), mods=ui::mod_cmd)
+  settle(t)
+  debug_assert(t.find("24 / 24 可恢复").is_some(), "re-pasting valid list clears error and passes checksum")
+  t.click(.Button, label="登录并恢复")
+  settle(t)
+  debug_assert(sent.length() == 1 && sent[0] == valid_phrase, "smart-pasted numbered list submits valid phrase")
+  t.dispose()
 }

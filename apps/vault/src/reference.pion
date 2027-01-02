@@ -135,6 +135,7 @@ fn reference_page(root : view::View, page : String, compact : Bool, runtime : Va
   let active_vault = fn() { id }
   let vault_name = fn() { "个人" }
   let local_sync = fn() { ("LOCAL ONLY", "") }
+  let synced_sync = fn() { ("SYNCED", "") }
   let search = ui::Field::new()
   let pending_zero = fn() { 0 }
   let sample_pending : signals::Signal[ImmArray[Prompt]] = signals::signal([
@@ -201,13 +202,24 @@ fn reference_page(root : view::View, page : String, compact : Bool, runtime : Va
         sample_vaults, active_vault, vault_name, fn() { 1 }, signals::signal(ItemFilter::All),
         signals::signal(if !compact { "example-item" } else { "" }),
         search, fn() {}, fn() {}, fn() {}, update_banner=render_ready_banner, runtime=runtime)
-    "p4-pinned-mismatch" =>
+    "p4-pinned-mismatch" => {
+      let trust_sub : signals::Signal[Option[String]] = signals::signal(None)
+      let alert_sig = signals::signal(Some(P4SecurityAlert::PinnedKeyMismatch("lin@example.com")))
       vault_content(root, worker, items, records, activity, inspection, draft_inspection, connections, reveal,
         sample_vaults, active_vault, vault_name, pending_zero, signals::signal(ItemFilter::All),
         signals::signal(if !compact { "example-item" } else { "" }),
         search, fn() {}, fn() {}, fn() {},
-        security_alert=signals::signal(Some(P4SecurityAlert::PinnedKeyMismatch("lin@example.com"))),
+        security_alert=alert_sig,
+        on_trust_member=fn(sub) { trust_sub.set(Some(sub)) },
         runtime=runtime)
+      <ModalShow in={root} when=>{ trust_sub.get().is_some() } children={fn(modal : view::View) -> Unit {
+        if trust_sub.untracked() is Some(sub) {
+          trust_member_modal(modal, sub,
+            close=fn() { trust_sub.set(None) },
+            on_confirm=fn() { trust_sub.set(None); alert_sig.set(None) })
+        }
+      }} />
+    }
     "p4-plugin-grants" => {
       let plugin_grant = p4c::PluginGrantDto::{
         grant_id: "grant-fixture-01",
@@ -309,9 +321,17 @@ fn reference_page(root : view::View, page : String, compact : Bool, runtime : Va
           }} />
       }} />
     }
-    "agents" | "agents-populated" | "settings" | "danger-zone" | "vault-manager" | "create-form" | "connect-form" => {
+    "agents" | "agents-populated" | "settings" | "settings-backup" | "settings-recover" | "danger-zone" | "vault-manager" | "create-form" => {
       let pending_for_view : signals::Signal[ImmArray[Prompt]] = if page == "agents-populated" { sample_pending } else { signals::signal([]) }
       let count_for_view = fn() { pending_for_view.get().length() }
+      let sample_entropy = Bytes::new(32)
+      for i in 0..<32 { sample_entropy[i] = (i * 7 + 3) as Byte }
+      let valid_phrase = match p4c::entropy_to_mnemonic_24(sample_entropy) {
+        Ok(phrase) => phrase
+        Err(_) => ""
+      }
+      let backup_words = signals::signal(if page == "settings-backup" { valid_phrase } else { "" })
+      let backup_open = signals::signal(page == "settings-backup")
       <ui::Row in={root} fill>
         <ui::Show when=>{ root.window_w() > COMPACT_WIDTH }>
           <ui::Col ref_view={fn(sidebar : view::View) -> Unit {
@@ -326,13 +346,35 @@ fn reference_page(root : view::View, page : String, compact : Bool, runtime : Va
               show_connect=fn() { page == "agents-populated" }, runtime=runtime)
           } else {
             settings_view(pane, worker, signals::signal(desktop_defaults()), id, "个人",
-              sample_vaults, true, fn() {}, fn() {}, local_sync,
+              sample_vaults, true, fn() {}, fn() {},
+              if page == "settings-backup" { synced_sync } else { local_sync },
+              recovery_words=backup_words,
+              backup_modal_open=fn() { backup_open.get() },
+              on_open_backup=fn() { backup_open.set(true) },
               touch_id=fn() { true }, agents=records,
               update_state=update_avail_state, app_version=fn() { "0.1.0" })
           }
         }} />
       </ui::Row>
-      if page == "vault-manager" || page == "create-form" || page == "connect-form" {
+      if page == "settings-backup" {
+        <ui::Show in={root} when=>{ backup_open.get() && backup_words.get() != "" } children={fn(modal : view::View) -> Unit {
+          let _ = modal.over(view::Live::Is(true))
+          recovery_backup_modal(
+            modal, backup_words,
+            close=fn() { backup_open.set(false) },
+            on_confirm=fn() { backup_open.set(false); backup_words.set("") },
+          )
+        }} />
+      }
+      if page == "settings-recover" {
+        let all_words = split_recovery_words(valid_phrase)
+        let preview_words : Array[String] = []
+        for i in 0..<4 {
+          if i < all_words.length() { preview_words.push(all_words[i]) }
+        }
+        recover_words_modal(root, worker, fn() {}, initial_words=preview_words)
+      }
+      if page == "vault-manager" || page == "create-form" {
         manage_vaults(root, worker, sample_vaults, signals::signal(id),
           fn() { DEFAULT_TIMEOUT_MINUTES }, fn() {}, signals::signal(""))
       }
@@ -409,6 +451,7 @@ fn reference_interaction(
   let active = signals::signal("")
   let search = ui::Field::new()
   let local_sync = fn() { ("LOCAL ONLY", "") }
+  let synced_sync = fn() { ("SYNCED", "") }
   let open_settings = fn() { settings_open.set(true) }
   let open_manager = fn() { managing.set(true) }
   let active_vault = fn() { id }
