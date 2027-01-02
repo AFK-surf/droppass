@@ -897,7 +897,9 @@ test "p4 bridge: PinnedKeyMismatch hard-blocks without overwriting pin and audit
   // Verify alert card UI passes iOS 44pt + idle 0 frames
   let t = ui::Tester::tree(fn(root : view::View) { mobile_app_view(root, st) }, w=dp_phone_w, h=dp_phone_h, dark=false, platform=1)
   mobile_audit::walk_on(t, 20)
-  debug_assert(t.find("成员安全密钥变化").is_some(), "red alert title rendered")
+  debug_assert(t.find("需要核实成员身份").is_some(), "red alert title rendered")
+  debug_assert(t.find("已确认是本人，恢复同步").is_some(), "trust member primary button rendered")
+  debug_assert(t.find("重新检查").is_some(), "recheck secondary button rendered")
   mobile_audit::assert_mobile_native(t, label="ios-pinned-key-mismatch", allow_glass=false, android=false, sheet_buttons=true)
   mobile_audit::assert_idle_quiet(t, ms=2000.0, most=0, label="ios-pinned-key-mismatch")
   t.dispose()
@@ -977,7 +979,8 @@ test "p4 bridge: EmergencySuccession amber alert pauses sync, preserves pins unt
 
   let t = ui::Tester::tree(fn(root : view::View) { mobile_app_view(root, st) }, w=dp_phone_w, h=dp_phone_h, dark=false, platform=1)
   mobile_audit::walk_on(t, 20)
-  debug_assert(t.find("管理员已变更").is_some(), "amber alert title rendered")
+  debug_assert(t.find("团队管理员已变更").is_some(), "amber alert title rendered")
+  debug_assert(t.find("已核实，恢复同步").is_some(), "succession confirm button rendered")
   mobile_audit::assert_mobile_native(t, label="ios-emergency-succession", allow_glass=false, android=false, sheet_buttons=true)
   mobile_audit::assert_idle_quiet(t, ms=2000.0, most=0, label="ios-emergency-succession")
   t.dispose()
@@ -2109,4 +2112,225 @@ test "expired login and callback lock before dispatch" {
     st.apply_p4_event(.BackupWords("old"))
     debug_assert(st.backup_words.untracked() == "", "old login discarded")
   }
+}
+
+test "TrustMemberKey removes only target pin after confirmation and preserves other pins" {
+  let setup = setup_test_vault("alice", 81, org_id="org-demo")
+  let bob_enc = bridge_hybrid(811)
+  let (bob_pk, _) = bridge_mldsa(812)
+  let (bob_rec_pk, _) = bridge_mldsa(813)
+  let alice_pin = p4::PinnedMemberKey::{
+    sub: "alice",
+    enc_pk_hash: p4::p4_pk_hash(setup.enc_key.share),
+    sign_pk_hash: p4::p4_pk_hash(setup.sign_pk),
+    recovery_sign_pk_hash: p4::p4_pk_hash(setup.rec_pk),
+    key_version: 1UL,
+  }
+  let m1_head = p4c::vault_head_summary(setup.head, "")
+  let (m2, h2, pins2) = match p4::p4_auto_join_org_member(
+    setup.manifest, m1_head, [alice_pin], "alice", setup.epoch_key, [],
+    "bob", .Member, bob_enc.share, bob_pk, bob_rec_pk,
+    [bridge_pattern(32, 814)], [bridge_pattern(32, 815)], [bridge_pattern(12, 816)],
+  ) {
+    Ok(v) => v
+    Err(_) => panic("auto join bob")
+  }
+  let m2_cbor = match p4::encode_manifest(m2) { Ok(b) => b; Err(_) => panic("m2 cbor") }
+  let m2_sig = match p4::p4_sign_manifest(m2, setup.sign_sk) { Ok(b) => b; Err(_) => panic("m2 sig") }
+  let _ = append_manifest_marker(setup, m2, m2_cbor, "alice", m2_sig, false, [])
+
+  let saved : signals::Ref[Option[ImmBytes]] = signals::ref_new(None)
+  let count : signals::Ref[Int] = signals::ref_new(0)
+  let st = make_ready_mobile_state(saved, count)
+  let session = match p4_connect_with_afk_token(
+    setup.deps, "https://api.droppass.example", "tok", "ios-1", setup.vault_id,
+    "alice", setup.enc_key, setup.sign_pk, setup.sign_sk, None,
+  ) { Ok(s) => s; Err(e) => panic(p4c::client_error_message(e)) }
+  st.attach_p4_session(session)
+  let _ = match st.p4_sync_now() { Ok(o) => o; Err(e) => panic(p4c::client_error_message(e)) }
+  let alice_pin_before = match st.p4_session.v {
+    Some(s) => {
+      let mut h = ""
+      for p in s.sync_state.pins { if p.sub == "alice" { h = p.sign_pk_hash } }
+      h
+    }
+    None => ""
+  }
+  let bob_old_pin = match st.p4_session.v {
+    Some(s) => {
+      let mut h = ""
+      for p in s.sync_state.pins { if p.sub == "bob" { h = p.sign_pk_hash } }
+      h
+    }
+    None => ""
+  }
+  debug_assert(alice_pin_before != "" && bob_old_pin != "", "initial pins recorded")
+
+  // Alice removes Bob (rev 3) and re-adds Bob with new keys (rev 4, simulating real account reset).
+  // Without clearing Bob's old pin, sync_vault blocks with PinnedKeyMismatch("bob").
+  let h2_synced = p4::VaultHeadP4::{ ..h2, seq: 1UL }
+  let (m3, h3, _) = match p4::p4_remove_member_and_rekey(
+    m2, h2_synced, pins2, "alice", ["bob"], None, bridge_pattern(32, 817),
+    [bridge_pattern(32, 818)], [bridge_pattern(32, 819)], [bridge_pattern(12, 820)],
+  ) {
+    Ok(v) => v
+    Err(_) => panic("remove bob")
+  }
+  let m3_cbor = match p4::encode_manifest(m3) { Ok(b) => b; Err(_) => panic("m3 cbor") }
+  let m3_sig = match p4::p4_sign_manifest(m3, setup.sign_sk) { Ok(b) => b; Err(_) => panic("m3 sig") }
+  let _ = append_manifest_marker(setup, m3, m3_cbor, "alice", m3_sig, false, [])
+
+  let new_bob_enc = bridge_hybrid(821)
+  let (new_bob_pk, _) = bridge_mldsa(822)
+  let (new_bob_rec_pk, _) = bridge_mldsa(823)
+  let (rev4, _h4, _) = match p4::p4_auto_join_org_member(
+    m3, p4::VaultHeadP4::{ ..h3, seq: 2UL }, [alice_pin], "alice", bridge_pattern(32, 817), [],
+    "bob", .Member, new_bob_enc.share, new_bob_pk, new_bob_rec_pk,
+    [bridge_pattern(32, 824)], [bridge_pattern(32, 825)], [bridge_pattern(12, 826)],
+  ) {
+    Ok(v) => v
+    Err(_) => panic("re-add bob")
+  }
+  let rev4_cbor = match p4::encode_manifest(rev4) { Ok(b) => b; Err(_) => panic("rev4 cbor") }
+  let rev4_sig = match p4::p4_sign_manifest(rev4, setup.sign_sk) { Ok(b) => b; Err(_) => panic("rev4 sig") }
+  let _ = append_manifest_marker(setup, rev4, rev4_cbor, "alice", rev4_sig, false, [])
+  debug_assert(st.p4_sync_now() is Err(.PinnedKeyMismatch("bob")), "mismatch surfaced")
+
+  // Clicking primary button opens confirmation dialog; alert stays blocked & old pin intact before confirming
+  let t = ui::Tester::tree(fn(root : view::View) { mobile_app_view(root, st) }, w=dp_phone_w, h=dp_phone_h, dark=false, platform=1)
+  mobile_audit::walk_on(t, 20)
+  t.click(.Button, label="已确认是本人，恢复同步")
+  mobile_audit::walk_on(t, 12)
+  debug_assert(t.find("确认信任新身份").is_some(), "confirmation dialog shown")
+  debug_assert(st.p4_is_sync_blocked(), "still blocked before confirm")
+  debug_assert(st.p4_security_alert.untracked() == Some(.PinnedKeyMismatch("bob")), "alert still active before confirm")
+
+  // Confirming dispatches TrustMemberKey("bob"), re-pins only bob, keeps alice pin unchanged, clears alert
+  t.click(.Button, label="确认")
+  mobile_audit::walk_on(t, 20)
+  debug_assert(!st.p4_is_sync_blocked(), "sync resumed after trusting new identity")
+  debug_assert(st.p4_security_alert.untracked().is_none(), "alert cleared after re-sync")
+  let mut alice_pin_after = ""
+  let mut bob_new_pin = ""
+  match st.p4_session.v {
+    Some(s) => {
+      for p in s.sync_state.pins {
+        if p.sub == "alice" { alice_pin_after = p.sign_pk_hash }
+        if p.sub == "bob" { bob_new_pin = p.sign_pk_hash }
+      }
+    }
+    None => panic("missing session")
+  }
+  debug_assert(alice_pin_after == alice_pin_before, "alice pin preserved untouched")
+  debug_assert(bob_new_pin == p4::p4_pk_hash(new_bob_pk) && bob_new_pin != bob_old_pin, "bob re-pinned to new key")
+  t.dispose()
+}
+
+test "SessionExpired and SyncBlocked alert cards expose concrete recovery paths" {
+  // Alert mapping excludes local vault_locked / p4_not_connected
+  debug_assert(p4_security_alert_for_error(.StaleEpoch) == Some(.SessionExpired), "StaleEpoch -> SessionExpired")
+  debug_assert(p4_security_alert_for_error(.Unauthorized("expired")) == Some(.SessionExpired), "server 401 -> SessionExpired")
+  debug_assert(p4_security_alert_for_error(.Unauthorized("vault_locked")).is_none(), "vault_locked not SessionExpired")
+  debug_assert(p4_security_alert_for_error(.Unauthorized("p4_not_connected")).is_none(), "p4_not_connected not SessionExpired")
+  let (sk, sd) = security_alert_to_fields(Some(.SessionExpired))
+  debug_assert(sk == "session_expired" && sd == "", "SessionExpired serializes")
+  debug_assert(security_alert_from_fields(sk, sd) == Ok(Some(.SessionExpired)), "SessionExpired round-trips")
+
+  // SessionExpired card shows 重新登录 and sends BeginLogin even while p4_connected == true
+  let sent : signals::Ref[Array[P4WorkerCmd]] = signals::ref_new([])
+  let saved : signals::Ref[Option[ImmBytes]] = signals::ref_new(None)
+  let count : signals::Ref[Int] = signals::ref_new(0)
+  let p4_w = ui::Worker::inline(fn(cmd : P4WorkerCmd, _emit : (P4WorkerEvent) -> Unit) -> Unit {
+    sent.v.push(cmd)
+  })
+  let st = MobileState::new(
+    inline_memory_worker(MOBILE_VAULT_ID, saved, count),
+    clock_sec=fn() { MOBILE_DEFAULT_NOW_SEC },
+    p4_worker=p4_w,
+    platform=.Ios,
+  )
+  st.load_state.set(.Ready)
+  st.is_locked.set(false)
+  st.p4_connected.set(true)
+  st.p4_sync_blocked.set(true)
+  st.p4_security_alert.set(Some(.SessionExpired))
+  debug_assert(st.p4_sync_status_label() == "登录已失效", "status label updated")
+  let t = ui::Tester::tree(fn(root : view::View) { mobile_app_view(root, st) }, w=dp_phone_w, h=dp_phone_h, dark=false, platform=1)
+  mobile_audit::walk_on(t, 20)
+  debug_assert(t.find("同步登录已失效").is_some(), "SessionExpired title rendered")
+  debug_assert(t.find("重新登录").is_some(), "relogin button rendered")
+  mobile_audit::assert_mobile_native(t, label="ios-session-expired", allow_glass=false, android=false, sheet_buttons=true)
+  mobile_audit::assert_idle_quiet(t, ms=2000.0, most=0, label="ios-session-expired")
+  t.click(.Button, label="重新登录")
+  mobile_audit::walk_on(t, 10)
+  let mut saw_begin = false
+  for cmd in sent.v {
+    if cmd is .InSession(_, .BeginLogin(_, _)) || cmd is .BeginLogin(_, _) { saw_begin = true }
+  }
+  debug_assert(saw_begin, "relogin dispatched BeginLogin while connected")
+  t.dispose()
+
+  // SyncBlocked card renders 重试同步 + 退出同步 and disconnect confirmation works
+  let st2 = make_ready_mobile_state(saved, count)
+  st2.p4_connected.set(true)
+  st2.p4_sync_blocked.set(true)
+  st2.p4_security_alert.set(Some(.SyncBlocked("mismatch")))
+  debug_assert(st2.p4_sync_status_label() == "同步已暂停", "SyncBlocked status label")
+  let t2 = ui::Tester::tree(fn(root : view::View) { mobile_app_view(root, st2) }, w=dp_phone_w, h=dp_phone_h, dark=false, platform=1)
+  mobile_audit::walk_on(t2, 20)
+  debug_assert(t2.find("同步数据异常").is_some(), "SyncBlocked title rendered")
+  debug_assert(t2.find("重试同步").is_some() && t2.find("退出同步").is_some(), "SyncBlocked dual actions rendered")
+  mobile_audit::assert_mobile_native(t2, label="ios-sync-blocked", allow_glass=false, android=false, sheet_buttons=true)
+  mobile_audit::assert_idle_quiet(t2, ms=2000.0, most=0, label="ios-sync-blocked")
+  t2.click(.Button, label="退出同步")
+  mobile_audit::walk_on(t2, 12)
+  debug_assert(t2.find("退出后将停止与服务器同步").is_some(), "disconnect confirmation dialog shown")
+  t2.click(.Button, label="退出同步")
+  mobile_audit::walk_on(t2, 12)
+  debug_assert(!st2.p4_connected.untracked() && st2.p4_security_alert.untracked().is_none(), "disconnect cleared alert and connection")
+  t2.dispose()
+}
+
+test "p4_user_error_message maps ClientError variants without leaking raw codes" {
+  let samples : Array[p4c::ClientError] = [
+    .InvalidUrl("bad://url"),
+    .InvalidInput("watermark_vault_mismatch"),
+    .InvalidFormat("unknown_record_kind"),
+    .HttpError(502, "bad_gateway", "<html>"),
+    .HttpError(400, "bad_request", ""),
+    .Unauthorized("token_expired"),
+    .Forbidden("missing_role"),
+    .NotFound,
+    .VersionConflict("etag_mismatch"),
+    .AlreadyDecided("already_approved"),
+    .PreconditionRequired,
+    .RateLimited("retry_after"),
+    .OutcomeUnknown("timeout"),
+    .TransportError("dns_failed"),
+    .PinnedKeyMismatch("bob"),
+    .RollbackDetected,
+    .StaleEpoch,
+    .InvalidSignature,
+    .InvalidKey,
+    .MemberNotFound,
+    .RequestExpired,
+    .PayloadTooLarge,
+    .CryptoFailed,
+    .InvalidTransition,
+    .TooManyRetries,
+  ]
+  for err in samples {
+    let msg = p4_user_error_message(err)
+    debug_assert(msg != "", "non-empty message")
+    debug_assert(!msg.contains("http_502"), "no raw http status code")
+    debug_assert(!msg.contains("transport_error"), "no raw transport_error")
+    debug_assert(!msg.contains("precondition_required"), "no raw precondition_required")
+    debug_assert(!msg.contains("watermark_vault_mismatch"), "no raw watermark_vault_mismatch")
+    debug_assert(!msg.contains("invalid_signature"), "no raw invalid_signature")
+    debug_assert(!msg.contains("stale_epoch"), "no raw stale_epoch")
+    debug_assert(!msg.contains("dns_failed"), "no raw detail leak")
+    debug_assert(!msg.contains("bad_gateway"), "no raw server code leak")
+  }
+  debug_assert(p4_user_error_message(.HttpError(502, "x", "")) == "无法连接同步服务，请检查网络后重试", "5xx maps to network retry")
+  debug_assert(p4_user_error_message(.PreconditionRequired) == "数据需要刷新，请重试", "PreconditionRequired maps plainly")
 }

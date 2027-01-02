@@ -1226,3 +1226,32 @@ test "audit iOS + Android: create-item sheet and lock overlay" {
   audit_view("ios-lock-overlay", false, false, fn(s) { s.lock_vault() })
   audit_view("android-lock-overlay", false, true, fn(s) { s.lock_vault() })
 }
+
+test "LoadFailed overlay shows clickable 重试 button that triggers unlock_vault" {
+  let unlocked = signals::ref_new(0)
+  let worker_cmds = signals::ref_new(0)
+  let worker = ui::Worker::inline(fn(cmd : MobileCommand, _emit : (MobileEvent) -> Unit) -> Unit {
+    if cmd is .Unlock(_) { worker_cmds.v = worker_cmds.v + 1 }
+  })
+  let state = MobileState::new(
+    worker,
+    unlock_key_provider=fn() {
+      unlocked.v = unlocked.v + 1
+      Ok(Bytes::new(core::VAULT_KEY_BUNDLE_BYTES).to_imm())
+    },
+    clock_sec=fn() { MOBILE_DEFAULT_NOW_SEC },
+    platform=.Ios,
+  )
+  state.load_state.set(LoadState::LoadFailed("数据校验失败"))
+  state.is_locked.set(true)
+  let t = ui::Tester::tree(fn(root : view::View) { mobile_app_view(root, state) }, w=dp_phone_w, h=dp_phone_h, dark=false, platform=1)
+  mobile_audit::walk_on(t, 20)
+  debug_assert(t.find("无法打开密钥库").is_some(), "LoadFailed title rendered")
+  debug_assert(t.find("重试").is_some(), "LoadFailed retry button rendered")
+  mobile_audit::assert_mobile_native(t, label="ios-load-failed", allow_glass=false, android=false, sheet_buttons=true)
+  mobile_audit::assert_idle_quiet(t, ms=2000.0, most=0, label="ios-load-failed")
+  t.click(.Button, label="重试")
+  mobile_audit::walk_on(t, 12)
+  debug_assert(unlocked.v == 1 && worker_cmds.v == 1, "retry button called unlock_vault and dispatched Unlock")
+  t.dispose()
+}

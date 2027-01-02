@@ -167,7 +167,7 @@ pub fn decode_snapshot_cbor(bytes : Bytes) -> Result[MobileSnapshot, String] {
       let seed = match parts[6] {
         .Null => None
         .Bytes(bytes) if bytes.length() == 32 => Some(bytes)
-        _ => return Err("设备密钥无效")
+        _ => return Err("本机解锁凭证异常，请重启应用，或退出后用 24 词恢复")
       }
       let wm = match parts[0] {
         .Null => None
@@ -181,7 +181,7 @@ pub fn decode_snapshot_cbor(bytes : Bytes) -> Result[MobileSnapshot, String] {
       let normalized_url = if url != "" {
         match p4c::normalize_origin(url) {
           Ok(norm) => norm
-          Err(err) => return Err("同步地址无效：" + p4c::client_error_message(err))
+          Err(err) => return Err("同步地址无效：" + p4_user_error_message(err))
         }
       } else {
         ""
@@ -192,7 +192,7 @@ pub fn decode_snapshot_cbor(bytes : Bytes) -> Result[MobileSnapshot, String] {
         }
         match p4_decode_session_watermark(raw, vid) {
           Ok(_) => ()
-          Err(err) => return Err("同步进度校验失败：" + p4c::client_error_message(err))
+          Err(err) => return Err("同步进度校验失败：" + p4_user_error_message(err))
         }
       }
       if security_alert_from_fields(akind, adetail) is Err(err) {
@@ -295,7 +295,7 @@ fn handle_worker_command(
         Ok(k) => k
         Err(_) => {
           active_keys.v = None
-          emit(.Loaded(Err("无法读取设备密钥"), next_entropy()))
+          emit(.Loaded(Err("本机解锁凭证异常，请重启应用，或退出后用 24 词恢复"), next_entropy()))
           return
         }
       }

@@ -67,7 +67,8 @@ fn afk_exchange(deps : MobileP4Deps, req : AfkRequest, code : String, device : S
 
 pub fn MobileState::start_afk_login(self : MobileState) -> Unit {
   self.refresh_clock()
-  if !self.can_mutate_vault() || self.p4_connected.untracked() || self.afk_busy.untracked() { return }
+  let is_relogin = self.p4_security_alert.untracked() == Some(.SessionExpired)
+  if !self.can_mutate_vault() || (self.p4_connected.untracked() && !is_relogin) || self.afk_busy.untracked() { return }
   self.afk_pending.v = None
   self.afk_busy.set(true)
   let origin = if self.p4_server_url.v == "" { "https://sync.droppass.ai" } else { self.p4_server_url.v }

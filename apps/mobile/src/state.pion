@@ -219,7 +219,7 @@ pub fn MobileState::new(
   show_system_bars~ : Bool = false,
   clock_sec~ : () -> Int64 = real_unix_seconds,
   auth_check~ : () -> Bool = fn() { false },
-  unlock_key_provider~ : () -> Result[ImmBytes, String] = fn() { Err("当前设备暂不支持系统解锁") },
+  unlock_key_provider~ : () -> Result[ImmBytes, String] = fn() { Err("当前设备暂不支持面容或指纹解锁，请在系统设置开启后重试") },
   afk_issuer~ : String = "https://auth.afk.surf",
   afk_open~ : (String) -> Bool = fn(_) { false },
   p4_worker? : ui::Worker[P4WorkerCmd, P4WorkerEvent],
@@ -1051,7 +1051,7 @@ pub fn MobileState::save_editor_item(self : MobileState) -> Bool {
       if entry.id == saved_id {
         match core::local_wire_encode(core::entry_value(entry)) {
           Ok(raw) => {
-            if !self.send_p4(.WriteEntry(saved_id, raw.to_imm(), self.entry_base_ver(saved_id))) { self.notify(.Failure, "条目未同步") }
+            if !self.send_p4(.WriteEntry(saved_id, raw.to_imm(), self.entry_base_ver(saved_id))) { self.notify(.Failure, "已保存在本机，恢复同步后将自动上传") }
           }
           Err(_) => self.notify(.Failure, "条目编码失败")
         }
@@ -1090,7 +1090,7 @@ pub fn MobileState::delete_item(self : MobileState, item_id : String) -> Unit {
   }
   let saved = self.persist_with_notice(Some((mobile_ui::ToastKind::Note, "已删除条目")))
   if saved && self.p4_connected.untracked() && !self.p4_sync_blocked.untracked() {
-    if !self.send_p4(.DeleteEntry(item_id, self.entry_base_ver(item_id))) { self.notify(.Failure, "删除未同步") }
+    if !self.send_p4(.DeleteEntry(item_id, self.entry_base_ver(item_id))) { self.notify(.Failure, "已保存在本机，恢复同步后将自动上传") }
   }
 }
 
@@ -1121,11 +1121,11 @@ pub fn MobileState::approve_request(self : MobileState, req_id : String, duratio
     self.touch_activity()
     let now = self.now_sec.untracked()
     if now <= 0L {
-      self.notify(.Failure, "系统时间异常，暂无法提交审批")
+      self.notify(.Failure, "手机时间有误，请在系统设置开启「自动设置时间」后重试")
       return false
     }
     guard self.p4_approval_ctx_provider.v is Some(provider) else {
-      self.notify(.Failure, "请求信息不完整，暂无法提交")
+      self.notify(.Failure, "该审批请求已失效，请刷新后重试")
       return false
     }
     let ctx = match provider(dto, .Approved, duration_idx) {
@@ -1206,11 +1206,11 @@ pub fn MobileState::deny_request(self : MobileState, req_id : String) -> Bool {
     self.touch_activity()
     let now = self.now_sec.untracked()
     if now <= 0L {
-      self.notify(.Failure, "系统时间异常，暂无法提交审批")
+      self.notify(.Failure, "手机时间有误，请在系统设置开启「自动设置时间」后重试")
       return false
     }
     guard self.p4_approval_ctx_provider.v is Some(provider) else {
-      self.notify(.Failure, "请求信息不完整，暂无法提交")
+      self.notify(.Failure, "该审批请求已失效，请刷新后重试")
       return false
     }
     let ctx = match provider(dto, .Denied, 0) {
@@ -1252,7 +1252,7 @@ pub fn MobileState::dispatch_grant_edit(self : MobileState, grant_id : String, e
     if g.id == grant_id {
       if g.lease_id is Some(lease) {
         if !self.p4_connected.untracked() || self.p4_sync_blocked.untracked() || !self.send_p4(.EditLease(grant_id, lease, edit)) {
-          self.notify(.Failure, "请先恢复同步再修改远程授权")
+          self.notify(.Failure, "同步已暂停，请先在「密钥」页处理安全提示后再修改")
         }
       } else {
         self.apply_grant_edit(grant_id, edit)
@@ -1388,17 +1388,13 @@ pub fn MobileState::lock_vault(self : MobileState) -> Unit {
   let _ = self.worker.send(.Lock)
 }
 
-///| Request vault unlock via the injected key provider + Worker decrypt-and-reload.
-///| Fails closed honestly if native Keychain/biometric bridge is not connected.
+///| Request vault unlock (or retry after `LoadFailed`) via the injected key provider + Worker decrypt-and-reload.
+///| Fails closed honestly if native Keychain/biometric bridge is not connected; never overwrites disk on failure.
 pub fn MobileState::unlock_vault(self : MobileState) -> Bool {
-  if self.load_state.untracked() is LoadState::LoadFailed(err) {
-    self.notify(.Failure, "无法解锁：" + err)
-    return false
-  }
   let key_bundle = match (self.unlock_key_provider)() {
     Ok(bytes) if bytes.length() == core::VAULT_KEY_BUNDLE_BYTES => bytes
     Ok(_) => {
-      self.notify(.Failure, "设备密钥格式无效")
+      self.notify(.Failure, "本机解锁凭证异常，请重启应用，或退出后用 24 词恢复")
       return false
     }
     Err(err) => {

@@ -56,6 +56,17 @@ fn load_state_overlay(parent : view::View, state : MobileState) -> Unit {
             ink=mobile_ui::Ink::Secondary,
             centered=true,
           )
+          let _ = slot.box(fn(btn_slot : view::View) -> Unit {
+            let _ = btn_slot.width(view::Live::Is(Some(200.0))).padding(view::Live::Is((0.0, mobile_tokens::sp_4, 0.0, 0.0)))
+            let _ = mobile_ui::Button(
+              btn_slot,
+              label=fn() { "重试" },
+              on_press=fn() { let _ = state.unlock_vault() },
+              kind=mobile_ui::ButtonKind::Ink,
+              size=mobile_ui::ButtonSize::L,
+              fill=true,
+            )
+          })
         }
         .Ready => ()
       }
@@ -221,7 +232,7 @@ pub fn run_mobile(
   afk_issuer~ : String = "https://auth.afk.surf",
   afk_open~ : (String) -> Bool = fn(target) { ui::open_url(target) },
   auth_check~ : () -> Bool = fn() { false },
-  unlock_key_provider~ : () -> Result[ImmBytes, String] = fn() { Err("当前设备暂不支持系统解锁") },
+  unlock_key_provider~ : () -> Result[ImmBytes, String] = fn() { Err("当前设备暂不支持面容或指纹解锁，请在系统设置开启后重试") },
 ) -> Int {
   if key_bundle.length() != core::VAULT_KEY_BUNDLE_BYTES {
     return 1
