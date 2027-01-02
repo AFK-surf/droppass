@@ -6,13 +6,19 @@ pub struct AccountVaultDto {
   pub org_id : Option[String]
 }
 
-pub fn list_account_vaults(client : P4Client) -> Result[Array[AccountVaultDto], ClientError] {
+pub struct AccountDirectoryDto {
+  pub vaults : Array[AccountVaultDto]
+  pub org_ids : Array[String]
+}
+
+pub fn fetch_account_directory(client : P4Client) -> Result[AccountDirectoryDto, ClientError] {
   let resp = http_json_request(client, "GET", "/v4/vaults", [], None, true)?
   if resp.status != 200 {
     return Err(status_to_error(resp))
   }
+  let doc = parse_json_body(resp)?
   let rows : Array[AccountVaultDto] = []
-  for v in json_req_arr(parse_json_body(resp)?, "vaults")? {
+  for v in json_req_arr(doc, "vaults")? {
     let vault_id = json_req_str(v, "vault_id")?
     ensure_lower_hex(vault_id, p4::P4_ID_HEX_LEN, "vault_id")?
     let role = json_req_str(v, "role")?
@@ -21,5 +27,71 @@ pub fn list_account_vaults(client : P4Client) -> Result[Array[AccountVaultDto], 
     }
     rows.push(AccountVaultDto::{ vault_id, role, org_id: json_opt_str(v, "org_id")? })
   }
-  Ok(rows)
+  let org_ids : Array[String] = []
+  for o in json_opt_str_arr(doc, "org_ids")? {
+    if o != "" && !org_ids.contains(o) {
+      org_ids.push(o)
+    }
+  }
+  Ok(AccountDirectoryDto::{ vaults: rows, org_ids })
+}
+
+pub fn list_account_vaults(client : P4Client) -> Result[Array[AccountVaultDto], ClientError] {
+  Ok(fetch_account_directory(client)?.vaults)
+}
+
+// Idempotently creates the first shared team vault for each active org_id
+// in `directory.org_ids` that does not yet have a vault in `directory.vaults`.
+pub fn ensure_org_vaults_remote(
+  client : P4Client,
+  sub : String,
+  ks : p4::AccountKeyset,
+  root : Bytes,
+  directory : AccountDirectoryDto,
+) -> Result[Array[AccountVaultDto], ClientError] {
+  let all = directory.vaults.copy()
+  if directory.org_ids.is_empty() {
+    return Ok(all)
+  }
+  let keys = match p4::p4_derive_user_keys_from_root(root) {
+    Ok(k) => k
+    Err(e) => return Err(map_p4_error(e))
+  }
+  let result = fn() -> Result[Array[AccountVaultDto], ClientError] {
+    for org_id in directory.org_ids {
+      let mut exists = false
+      for row in all {
+        if row.org_id == Some(org_id) {
+          exists = true
+          break
+        }
+      }
+      if exists { continue }
+      let epoch = next_random_bytes(client.rng, 32)?
+      let created = create_vault_remote(
+        client, Some(org_id), sub, keys.user_enc_key.share,
+        keys.user_sign_pk, keys.user_sign_sk,
+        ks.recovery_envelope.recovery_sign_pk, epoch, Some(ks.key_version),
+      )
+      p4::p4_zero_bytes(epoch)
+      match created {
+        Ok((head, _, _, _)) => {
+          all.push(AccountVaultDto::{ vault_id: head.vault_id, role: "owner", org_id: Some(org_id) })
+        }
+        Err(.VersionConflict(_)) => {
+          // Concurrent creation by another org member: re-fetch directory and adopt existing org vault.
+          let refreshed = fetch_account_directory(client)?
+          for row in refreshed.vaults {
+            let mut seen = false
+            for cur in all { if cur.vault_id == row.vault_id { seen = true; break } }
+            if !seen { all.push(row) }
+          }
+        }
+        Err(err) => return Err(err)
+      }
+    }
+    Ok(all)
+  }()
+  p4::p4_zeroize_derived_keys(keys)
+  result
 }

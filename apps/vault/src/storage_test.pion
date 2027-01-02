@@ -21,7 +21,8 @@ fn storage_counts(world : World, root : String) -> Result[String, String] {
 fn storage_fixture(world : World, root : String) -> Result[Unit, String] {
   guard core::import_vault_keys(Bytes::new(core::VAULT_KEY_BUNDLE_BYTES)) is Ok(keys) else { panic("keys") }
   let vault = UnlockedVault::{ id: random_id(world)?, keys }
-  with_db(world, root, fn(db : Database) -> Result[Unit, String] {
+  let dir = ipc::ensure_private_dir(world, root + "/vault-" + vault.id)?
+  with_db(world, dir, fn(db : Database) -> Result[Unit, String] {
     let mode = storage_scalar(db, "PRAGMA journal_mode")?
     let timeout = storage_scalar(db, "PRAGMA busy_timeout")?
     io_println(world, "journal=" + mode + " busy_timeout=" + timeout)
@@ -29,42 +30,42 @@ fn storage_fixture(world : World, root : String) -> Result[Unit, String] {
     control(db, "CREATE TEMP TABLE reused (i INTEGER)")?
     insert_record(db, "local", "p4-device", "fixture".to_bytes())
   })?
-  with_db(world, root + "/.", fn(db : Database) { control(db, "DROP TABLE reused") })?
+  with_db(world, dir + "/.", fn(db : Database) { control(db, "DROP TABLE reused") })?
   let draft = ItemDraft::{ name: "fixture", url: "", tags: [], auth_method: None, fields: [
     FieldDraft::{ key: "password", kind: "password", label: "Password", value: .Text("password") },
     FieldDraft::{ key: "file", kind: "file", label: "file", value: .Text("bytes") },
   ] }
-  let first = save_item(world, root, vault, draft, None)?
+  let first = save_item(world, dir, vault, draft, None)?
   debug_assert(service::require_active_item(core::SecretEntry::{ ..first, trashed: true }) == Err("Item is in Trash"), "trash")
-  with_db(world, root, fn(db : Database) -> Result[Unit, String] {
+  with_db(world, dir, fn(db : Database) -> Result[Unit, String] {
     control(db, "INSERT INTO streamed_blobs SELECT id,value FROM records WHERE collection='blobs'")?
     control(db, "DELETE FROM records WHERE collection='blobs'")
   })?
-  let second = save_item(world, root, vault, draft, Some(first))?
-  let last = save_item(world, root, vault, draft, Some(second))?
-  let before = storage_counts(world, root)?
+  let second = save_item(world, dir, vault, draft, Some(first))?
+  let last = save_item(world, dir, vault, draft, Some(second))?
+  let before = storage_counts(world, dir)?
   debug_assert(before == "2/0/1", "coalesce unsent edits")
-  let after = storage_counts(world, root)?
+  let after = storage_counts(world, dir)?
   debug_assert(after == "2/0/1", "collect replaced blobs on ack")
-  debug_assert(read_field(world, root, vault, last, "password") is Ok(_), "live field survives")
-  delete_item(world, root, vault, core::SecretEntry::{ ..last, trashed: true })?
-  let reset = storage_counts(world, root)?
+  debug_assert(read_field(world, dir, vault, last, "password") is Ok(_), "live field survives")
+  delete_item(world, dir, vault, core::SecretEntry::{ ..last, trashed: true })?
+  let reset = storage_counts(world, dir)?
   debug_assert(reset == "0/0/1", "collect snapshot orphans")
   io_println(world, "blobs/streamed/digests pending=" + before + " ack=" + after + " snapshot=" + reset)
-  let live = save_item(world, root, vault, draft, None)?
-  with_db(world, root, fn(db : Database) -> Result[Unit, String] {
+  let live = save_item(world, dir, vault, draft, None)?
+  with_db(world, dir, fn(db : Database) -> Result[Unit, String] {
     insert_record(db, "entries", "unrelated", "invalid".to_bytes())
   })?
-  debug_assert(list_items(world, root, vault) is Err(_), "full scan encounters corrupt sibling")
-  debug_assert(get_item(world, root, vault, live.id)? is Some(_), "indexed read ignores corrupt sibling")
-  let edited = save_item(world, root, vault, draft, Some(live))?
-  debug_assert(storage_counts(world, root)? == "2/0/2", "pending links survive an edit with a corrupt sibling")
-  debug_assert(storage_counts(world, root)? == "2/0/2", "ack collects only obsolete links despite corrupt sibling")
-  let _ = save_item(world, root, vault, draft, Some(edited))?
-  debug_assert(storage_counts(world, root)? == "2/0/2", "edit immediately collects acknowledged fields")
+  debug_assert(list_items(world, dir, vault) is Err(_), "full scan encounters corrupt sibling")
+  debug_assert(get_item(world, dir, vault, live.id)? is Some(_), "indexed read ignores corrupt sibling")
+  let edited = save_item(world, dir, vault, draft, Some(live))?
+  debug_assert(storage_counts(world, dir)? == "2/0/2", "pending links survive an edit with a corrupt sibling")
+  debug_assert(storage_counts(world, dir)? == "2/0/2", "ack collects only obsolete links despite corrupt sibling")
+  let _ = save_item(world, dir, vault, draft, Some(edited))?
+  debug_assert(storage_counts(world, dir)? == "2/0/2", "edit immediately collects acknowledged fields")
   let catalog = VaultCatalog::{ active: vault.id, vaults: [
-    LocalVault::{ id: vault.id, name: "active", legacy_dir: true },
-    LocalVault::{ id: "missing", name: "other", legacy_dir: false },
+    LocalVault::{ id: vault.id, name: "active" },
+    LocalVault::{ id: "missing", name: "other" },
   ] }
   let names = catalog_names(world, root, catalog)
   debug_assert(names[0].2 && !names[1].2, "missing sibling directory cannot block the active vault")
@@ -225,13 +226,15 @@ test "queued lease erasures go out when the event stream is refused" (world : Wo
   guard fs::canonicalize(world, root) is Ok(root) else { panic("path") }
   let listener = tcp_listen(world, "127.0.0.1", 0)
   let server = "http://127.0.0.1:" + tcp_local_port(world, listener).to_string()
-  guard vault_signing_identity(world) is Ok((id, seed)) && create_vault(world, root, id, seed, "fixture") is Ok(vault) else {
+  let (id, seed) = match vault_signing_identity(world) { Ok(pair) => pair; Err(e) => panic(e) }
+  let dir = match ipc::ensure_private_dir(world, root + "/vault-" + id) { Ok(d) => d; Err(e) => panic(e) }
+  guard create_vault(world, dir, id, seed, "fixture") is Ok(vault) else {
     panic("vault")
   }
   let lease = "0123456789abcdef0123456789abcdef"
-  guard queue_lease_deletion(world, root, lease) is Ok(_) else { panic("fixture") }
+  guard queue_lease_deletion(world, dir, lease) is Ok(_) else { panic("fixture") }
   let state = Mutex::new(Session::{ answers: Mutex::new(service::ApprovalInbox::new()),
-    catalog: VaultCatalog::{ active: id, vaults: [LocalVault::{ id, name: "fixture", legacy_dir: true }] },
+    catalog: VaultCatalog::{ active: id, vaults: [LocalVault::{ id, name: "fixture" }] },
     settings: desktop_defaults(), runtime: service::VaultSession::new(), access: [], capture: None, capture_generation: 0L, capture_cancel: -1,
     pending_import: None, leases: Map::new(), lease_changes: false, p4_session: None })
   state.with_lock(fn(session : Session) {
@@ -274,7 +277,7 @@ test "queued lease erasures go out when the event stream is refused" (world : Wo
     debug_assert(sent is Ok(Some(value)) && value == lease, "the erasure was sent without an event stream")
   })
   tcp_close(world, listener)
-  debug_assert(with_db(world, root, fn(db : Database) { all_records(db, LEASE_OUTBOX) }) is Ok(rows) && rows.is_empty(),
+  debug_assert(with_db(world, dir, fn(db : Database) { all_records(db, LEASE_OUTBOX) }) is Ok(rows) && rows.is_empty(),
     "the settled erasure left the queue")
   unsafe { flush_db() }
   let _ = fs::remove_all(world, root)

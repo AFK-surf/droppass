@@ -183,10 +183,11 @@ test "hardening remote approval wins CAS before committing grants audit or lease
   guard fs::create_temp_dir(world, "", "dp-cas-*") is Ok(root) else { panic("temp") }
   guard fs::canonicalize(world, root) is Ok(root) else { panic("canonical temp path") }
   let (id, seed) = match vault_signing_identity(world) { Ok(pair) => pair; Err(error) => panic(error) }
-  let vault = match create_vault(world, root, id, seed, "fixture") { Ok(value) => value; Err(error) => panic(error) }
+  let dir = match ipc::ensure_private_dir(world, root + "/vault-" + id) { Ok(d) => d; Err(error) => panic(error) }
+  let vault = match create_vault(world, dir, id, seed, "fixture") { Ok(value) => value; Err(error) => panic(error) }
   let draft = ItemDraft::{ auth_method: None, name: "CAS Item", url: "", tags: [],
     fields: [FieldDraft::{ key: "password", kind: "password", label: "Password", value: .Text("secret") }] }
-  guard save_item(world, root, vault, draft, None) is Ok(entry) else { panic("save") }
+  guard save_item(world, dir, vault, draft, None) is Ok(entry) else { panic("save") }
   let agent_seed = Bytes::new(core::AGENT_SEED_BYTES)
   guard core::generate_agent_identity(agent_seed) is Ok((agent_pk, agent_sk)) else { panic("agent") }
   guard core::vault_request_descriptor(seed) is Ok(desc) && core::verify_vault_request_descriptor(id, desc) is Ok(share) else { panic("desc") }
@@ -208,7 +209,7 @@ test "hardening remote approval wins CAS before committing grants audit or lease
     .JObj([json::field("expires", .JInt(expiry as Int64)), json::field("packet", .JStr(base64::encode(sealed))), json::field("lease", .JBool(true))])
   }
   let answers : Mutex[service::ApprovalInbox[DecisionMailbox]] = Mutex::new(service::ApprovalInbox::new())
-  let state = Mutex::new(Session::{ answers, catalog: VaultCatalog::{ active: id, vaults: [LocalVault::{ id, name: "CAS", legacy_dir: true }] },
+  let state = Mutex::new(Session::{ answers, catalog: VaultCatalog::{ active: id, vaults: [LocalVault::{ id, name: "CAS" }] },
     settings: desktop_defaults(), runtime: service::VaultSession::new(), access: [], capture: None,
     capture_generation: 0L, capture_cancel: -1, pending_import: None, leases: Map::new(), lease_changes: false, p4_session: None })
   state.with_lock(fn(session : Session) -> Unit { session.runtime.install(vault, clock_monotonic_us()) })
@@ -216,7 +217,7 @@ test "hardening remote approval wins CAS before committing grants audit or lease
   let notify : Channel[Unit] = Channel::new()
   let events = AppEvents::{ ctx: raw, notify: Some(notify) }
   let client = SyncClient::{ base: "", vault: id, bearer: "fixture" }
-  let target = ActiveSync::{ epoch: state.with_lock(fn(s) { s.runtime.generation }), dir: root, client }
+  let target = ActiveSync::{ epoch: state.with_lock(fn(s) { s.runtime.generation }), dir, client }
   // 1) Losing CAS (409): no local grant, no activity, no lease PUT, reads back terminal state.
   let req_loss = "11111111111111111111111111111111"
   let calls_loss : Mutex[Array[String]] = Mutex::new([])
@@ -250,8 +251,8 @@ test "hardening remote approval wins CAS before committing grants audit or lease
     debug_assert(list.length() == 3 && list[0].starts_with("GET ") && list[1].starts_with("PUT /approvals/") && list[2].starts_with("GET "), "reads terminal state on 409 without lease PUT")
   })
   debug_assert(state.with_lock(fn(s) { s.access.is_empty() }), "no in-memory grant on 409")
-  guard load_grants(world, root, vault) is Ok(stored_loss) && stored_loss.is_empty() else { panic("no persisted grant on 409") }
-  guard load_activity(world, root, vault, entry.id) is Ok(act_loss) && act_loss.length() == 1 else { panic("no audit on 409") }
+  guard load_grants(world, dir, vault) is Ok(stored_loss) && stored_loss.is_empty() else { panic("no persisted grant on 409") }
+  guard load_activity(world, dir, vault, entry.id) is Ok(act_loss) && act_loss.length() == 1 else { panic("no audit on 409") }
   // 2) Winning CAS (200): PUT /response happens strictly before PUT /leases, and grant + audit commit.
   let req_win = "22222222222222222222222222222222"
   let calls_win : Mutex[Array[String]] = Mutex::new([])
@@ -279,7 +280,7 @@ test "hardening remote approval wins CAS before committing grants audit or lease
       list[1].starts_with("PUT /approvals/") && list[2].starts_with("PUT /leases/"), "CAS PUT strictly precedes lease PUT")
   })
   debug_assert(state.with_lock(fn(s) { s.access.length() == 1 }), "grant committed on 200")
-  guard load_activity(world, root, vault, entry.id) is Ok(act_win) && act_win.length() == 2 else { panic("audit committed on 200") }
+  guard load_activity(world, dir, vault, entry.id) is Ok(act_win) && act_win.length() == 2 else { panic("audit committed on 200") }
   core::zero_bytes(agent_sk)
   worker.close()
   let _ = fs::remove_all(world, root)

@@ -44,11 +44,12 @@ fn review_root(world : World) -> String {
   root
 }
 
-fn review_vault(world : World, root : String) -> (UnlockedVault, Bytes) {
+fn review_vault(world : World, root : String) -> (UnlockedVault, Bytes, String) {
   let (id, seed) = match vault_signing_identity(world) { Ok(pair) => pair; Err(error) => panic(error) }
   let copy = seed.slice(0, seed.length())
-  let vault = match create_vault(world, root, id, seed, "fixture") { Ok(value) => value; Err(error) => panic(error) }
-  (vault, copy)
+  let dir = match ipc::ensure_private_dir(world, root + "/vault-" + id) { Ok(d) => d; Err(error) => panic(error) }
+  let vault = match create_vault(world, dir, id, seed, "fixture") { Ok(value) => value; Err(error) => panic(error) }
+  (vault, copy, dir)
 }
 
 fn review_item(world : World, root : String, vault : UnlockedVault, name : String) -> core::SecretEntry {
@@ -59,7 +60,7 @@ fn review_item(world : World, root : String, vault : UnlockedVault, name : Strin
 
 fn review_session(vault : UnlockedVault) -> (Mutex[Session], Mutex[service::ApprovalInbox[DecisionMailbox]]) {
   let answers : Mutex[service::ApprovalInbox[DecisionMailbox]] = Mutex::new(service::ApprovalInbox::new())
-  let state = Mutex::new(Session::{ answers, catalog: VaultCatalog::{ active: vault.id, vaults: [LocalVault::{ id: vault.id, name: "Review", legacy_dir: true }] },
+  let state = Mutex::new(Session::{ answers, catalog: VaultCatalog::{ active: vault.id, vaults: [LocalVault::{ id: vault.id, name: "Review" }] },
     settings: desktop_defaults(), runtime: service::VaultSession::new(), access: [], capture: None,
     capture_generation: 0L, capture_cancel: -1, pending_import: None, leases: Map::new(), lease_changes: false, p4_session: None })
   state.with_lock(fn(session : Session) -> Unit { session.runtime.install(vault, clock_monotonic_us()) })
@@ -78,14 +79,14 @@ fn review_reads(world : World, root : String, vault : UnlockedVault, item : Stri
 test "review B1 revoke during in-flight reuse reply never resurrects (0/20)" (world : World) {
   for iter in 0 ..< 20 {
     let root = review_root(world)
-    let (vault, seed) = review_vault(world, root)
-    let item = review_item(world, root, vault, "B1 item")
+    let (vault, seed, dir) = review_vault(world, root)
+    let item = review_item(world, dir, vault, "B1 item")
     let agent = review_agent(vault.id, seed)
     let (state, answers) = review_session(vault)
     let (worker, raw) : (ui::Worker[AppCommand, AppEvent], ui::WorkerCtx[AppCommand, AppEvent]) = ui::Worker::pair()
     let notify : Channel[Unit] = Channel::new()
     let events = AppEvents::{ ctx: raw, notify: Some(notify) }
-    let target = ActiveSync::{ epoch: state.with_lock(fn(s : Session) { s.runtime.generation }), dir: root,
+    let target = ActiveSync::{ epoch: state.with_lock(fn(s : Session) { s.runtime.generation }), dir,
       client: SyncClient::{ base: "", vault: vault.id, bearer: "fixture" } }
     let first = "11111111111111111111111111111111"
     let first_raw = review_incoming(agent, first, item.id)
@@ -117,7 +118,7 @@ test "review B1 revoke during in-flight reuse reply never resurrects (0/20)" (wo
     })
     debug_assert(res is Ok(_) && revoked.load() == 1, "reuse answered")
     let memory = state.with_lock(fn(s : Session) { s.access.length() })
-    let disk = review_stored(world, root, vault)
+    let disk = review_stored(world, dir, vault)
     worker.close()
     let _ = fs::remove_all(world, root)
     debug_assert(memory == 0 && disk == 0, "B1 iter " + iter.to_string() + ": revoked agent came back")
@@ -127,9 +128,12 @@ test "review B1 revoke during in-flight reuse reply never resurrects (0/20)" (wo
 // B3: agent holds grant A; person approves B, then revokes the agent while reply uploads.
 test "review B3 revoke during an in-flight new approval" (world : World) {
   let root = review_root(world)
-  let (vault, seed) = review_vault(world, root)
-  let a = review_item(world, root, vault, "B3 item A")
-  let b = review_item(world, root, vault, "B3 item B")
+  let (id, raw_seed) = match vault_signing_identity(world) { Ok(pair) => pair; Err(error) => panic(error) }
+  let seed = raw_seed.slice(0, raw_seed.length())
+  let dir = match ipc::ensure_private_dir(world, root + "/vault-" + id) { Ok(d) => d; Err(error) => panic(error) }
+  let vault = match create_vault(world, dir, id, raw_seed, "fixture") { Ok(value) => value; Err(error) => panic(error) }
+  let a = review_item(world, dir, vault, "B3 item A")
+  let b = review_item(world, dir, vault, "B3 item B")
   let agent = review_agent(vault.id, seed)
   let fingerprint = core::agent_fingerprint(agent.pk)
   let (state, answers) = review_session(vault)
@@ -137,12 +141,12 @@ test "review B3 revoke during an in-flight new approval" (world : World) {
   let held = core::AuthorizationRecord::{ wire_tail: None, id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", item_name: a.name, reason: "read", caller: "",
     grant: core::Grant::{ wire_tail: None, agent: fingerprint, grant_scope: .Metadata(a.id), expires_at: Some(now + 3600L), last_used_at: now },
     name: "Review Agent", description: "test", device: "CLI", remote: true, lease_id: None }
-  if save_grants(world, root, vault, [held]) is Err(error) { panic(error) }
+  if save_grants(world, dir, vault, [held]) is Err(error) { panic(error) }
   state.with_lock(fn(session : Session) -> Unit { session.access = [held] })
   let (worker, raw) : (ui::Worker[AppCommand, AppEvent], ui::WorkerCtx[AppCommand, AppEvent]) = ui::Worker::pair()
   let notify : Channel[Unit] = Channel::new()
   let events = AppEvents::{ ctx: raw, notify: Some(notify) }
-  let target = ActiveSync::{ epoch: state.with_lock(fn(s : Session) { s.runtime.generation }), dir: root,
+  let target = ActiveSync::{ epoch: state.with_lock(fn(s : Session) { s.runtime.generation }), dir,
     client: SyncClient::{ base: "", vault: vault.id, bearer: "fixture" } }
   let first = "33333333333333333333333333333333"
   let first_raw = review_incoming(agent, first, b.id)
@@ -162,7 +166,7 @@ test "review B3 revoke during an in-flight new approval" (world : World) {
     let _ = send_decision(world, answers, .Allow(first, [b.id].to_imm()))
   })
   let memory = state.with_lock(fn(s : Session) { s.access.length() })
-  let disk = review_stored(world, root, vault)
+  let disk = review_stored(world, dir, vault)
   worker.close()
   let _ = fs::remove_all(world, root)
   debug_assert(memory == 0 && disk == 0, "B3: revoking the agent did not cover the approval in flight")
@@ -171,15 +175,18 @@ test "review B3 revoke during an in-flight new approval" (world : World) {
 // B2: two overlapping approvals keep both grants.
 test "review B2 overlapping approvals keep both grants" (world : World) {
   let root = review_root(world)
-  let (vault, seed) = review_vault(world, root)
-  let a = review_item(world, root, vault, "B2 item A")
-  let b = review_item(world, root, vault, "B2 item B")
+  let (id, raw_seed) = match vault_signing_identity(world) { Ok(pair) => pair; Err(error) => panic(error) }
+  let seed = raw_seed.slice(0, raw_seed.length())
+  let dir = match ipc::ensure_private_dir(world, root + "/vault-" + id) { Ok(d) => d; Err(error) => panic(error) }
+  let vault = match create_vault(world, dir, id, raw_seed, "fixture") { Ok(value) => value; Err(error) => panic(error) }
+  let a = review_item(world, dir, vault, "B2 item A")
+  let b = review_item(world, dir, vault, "B2 item B")
   let agent = review_agent(vault.id, seed)
   let (state, answers) = review_session(vault)
   let (worker, raw) : (ui::Worker[AppCommand, AppEvent], ui::WorkerCtx[AppCommand, AppEvent]) = ui::Worker::pair()
   let notify : Channel[Unit] = Channel::new()
   let events = AppEvents::{ ctx: raw, notify: Some(notify) }
-  let target = ActiveSync::{ epoch: state.with_lock(fn(s : Session) { s.runtime.generation }), dir: root,
+  let target = ActiveSync::{ epoch: state.with_lock(fn(s : Session) { s.runtime.generation }), dir,
     client: SyncClient::{ base: "", vault: vault.id, bearer: "fixture" } }
   let first = "11111111111111111111111111111111"
   let second = "22222222222222222222222222222222"
@@ -206,7 +213,7 @@ test "review B2 overlapping approvals keep both grants" (world : World) {
     let _ = send_decision(world, answers, .Allow(second, [b.id].to_imm()))
   })
   let memory = state.with_lock(fn(s : Session) { s.access.length() })
-  let disk = review_stored(world, root, vault)
+  let disk = review_stored(world, dir, vault)
   worker.close()
   let _ = fs::remove_all(world, root)
   debug_assert(memory == 2 && disk == 2, "B2: one approval dropped the other's grant")
@@ -214,14 +221,14 @@ test "review B2 overlapping approvals keep both grants" (world : World) {
 
 fn review_lock_case(world : World, name : String) -> Unit {
   let root = review_root(world)
-  let (vault, seed) = review_vault(world, root)
-  let item = review_item(world, root, vault, "C1 item")
+  let (vault, seed, dir) = review_vault(world, root)
+  let item = review_item(world, dir, vault, "C1 item")
   let agent = review_agent(vault.id, seed)
   let (state, answers) = review_session(vault)
   let (worker, raw) : (ui::Worker[AppCommand, AppEvent], ui::WorkerCtx[AppCommand, AppEvent]) = ui::Worker::pair()
   let notify : Channel[Unit] = Channel::new()
   let events = AppEvents::{ ctx: raw, notify: Some(notify) }
-  let target = ActiveSync::{ epoch: state.with_lock(fn(s : Session) { s.runtime.generation }), dir: root,
+  let target = ActiveSync::{ epoch: state.with_lock(fn(s : Session) { s.runtime.generation }), dir,
     client: SyncClient::{ base: "", vault: vault.id, bearer: "fixture" } }
   let first = "11111111111111111111111111111111"
   let first_raw = review_incoming(agent, first, item.id)
@@ -244,10 +251,10 @@ fn review_lock_case(world : World, name : String) -> Unit {
     let _ = send_decision(world, answers, .Allow(first, [item.id].to_imm()))
   })
   let log = calls.with_lock(fn(list : Array[String]) { list.join(" > ") })
-  let reads = review_reads(world, root, vault, item.id)
-  let queued = match queued_lease_ops(world, root) { Ok(ops) => ops.length(); Err(error) => panic(error) }
+  let reads = review_reads(world, dir, vault, item.id)
+  let queued = match queued_lease_ops(world, dir) { Ok(ops) => ops.length(); Err(error) => panic(error) }
   let leased = log.contains("PUT /leases/")
-  let known = match load_grants(world, root, vault) {
+  let known = match load_grants(world, dir, vault) {
     Ok(rows) => { let mut found = false; for row in rows { if row.lease_id.is_some() { found = true } }; found }
     Err(error) => panic(error)
   }
@@ -265,14 +272,14 @@ test "review D lock during the reply upload still records the read" (world : Wor
 test "review D2 audit row persists on unknown PUT outcome and drops on explicit rejections" (world : World) {
   for status in [0, 503, 400, 401, 403, 404, 409, 410, 411, 413] {
     let root = review_root(world)
-    let (vault, seed) = review_vault(world, root)
-    let item = review_item(world, root, vault, "D2 item")
+    let (vault, seed, dir) = review_vault(world, root)
+    let item = review_item(world, dir, vault, "D2 item")
     let agent = review_agent(vault.id, seed)
     let (state, answers) = review_session(vault)
     let (worker, raw) : (ui::Worker[AppCommand, AppEvent], ui::WorkerCtx[AppCommand, AppEvent]) = ui::Worker::pair()
     let notify : Channel[Unit] = Channel::new()
     let events = AppEvents::{ ctx: raw, notify: Some(notify) }
-    let target = ActiveSync::{ epoch: state.with_lock(fn(s : Session) { s.runtime.generation }), dir: root,
+    let target = ActiveSync::{ epoch: state.with_lock(fn(s : Session) { s.runtime.generation }), dir,
       client: SyncClient::{ base: "", vault: vault.id, bearer: "fixture" } }
     let req_id = "44444444444444444444444444444444"
     let incoming = review_incoming(agent, req_id, item.id)
@@ -289,7 +296,7 @@ test "review D2 audit row persists on unknown PUT outcome and drops on explicit 
       wait_for_sync_event(notify, worker, "prompt", fn(ev) { ev is .Prompt(_) })
       let _ = send_decision(world, answers, .Allow(req_id, [item.id].to_imm()))
     })
-    let reads = review_reads(world, root, vault, item.id)
+    let reads = review_reads(world, dir, vault, item.id)
     worker.close()
     let _ = fs::remove_all(world, root)
     if status == 0 || status == 503 {
@@ -303,8 +310,8 @@ test "review D2 audit row persists on unknown PUT outcome and drops on explicit 
 // C2: revoke lands between the local commit and PUT /leases, and its DELETE is settled first.
 test "review C2 revoke before the lease half is published" (world : World) {
   let root = review_root(world)
-  let (vault, seed) = review_vault(world, root)
-  let item = review_item(world, root, vault, "C2 item")
+  let (vault, seed, dir) = review_vault(world, root)
+  let item = review_item(world, dir, vault, "C2 item")
   let agent = review_agent(vault.id, seed)
   let (state, answers) = review_session(vault)
   let (worker, raw) : (ui::Worker[AppCommand, AppEvent], ui::WorkerCtx[AppCommand, AppEvent]) = ui::Worker::pair()
@@ -312,7 +319,7 @@ test "review C2 revoke before the lease half is published" (world : World) {
   let events = AppEvents::{ ctx: raw, notify: Some(notify) }
   let listener = tcp_listen(world, "127.0.0.1", 0)
   let port = tcp_local_port(world, listener)
-  let target = ActiveSync::{ epoch: state.with_lock(fn(s : Session) { s.runtime.generation }), dir: root,
+  let target = ActiveSync::{ epoch: state.with_lock(fn(s : Session) { s.runtime.generation }), dir,
     client: SyncClient::{ base: "http://127.0.0.1:" + port.to_string(), vault: vault.id, bearer: base64::encode(Bytes::new(32)) } }
   let first = "11111111111111111111111111111111"
   let first_raw = review_incoming(agent, first, item.id)
@@ -325,7 +332,7 @@ test "review C2 revoke before the lease half is published" (world : World) {
           state.with_lock(fn(session : Session) -> Unit {
             if apply_command(world, root, session, .RevokeAgent(fingerprint), fn(_) {}) is Err(error) { panic(error) }
           })
-          let pending = match queued_lease_ops(world, root) { Ok(ops) => ops.length(); Err(error) => panic(error) }
+          let pending = match queued_lease_ops(world, dir) { Ok(ops) => ops.length(); Err(error) => panic(error) }
           if pending > 0 {
             scope(world, fn(inner : Scope) -> Unit {
               spawn(inner, fn() -> Unit {
@@ -345,8 +352,8 @@ test "review C2 revoke before the lease half is published" (world : World) {
     wait_for_sync_event(notify, worker, "prompt", fn(ev) { ev is .Prompt(_) })
     let _ = send_decision(world, answers, .Allow(first, [item.id].to_imm()))
   })
-  let grants = review_stored(world, root, vault)
-  let queued = match queued_lease_ops(world, root) { Ok(ops) => ops.length(); Err(error) => panic(error) }
+  let grants = review_stored(world, dir, vault)
+  let queued = match queued_lease_ops(world, dir) { Ok(ops) => ops.length(); Err(error) => panic(error) }
   tcp_close(world, listener)
   worker.close()
   let _ = fs::remove_all(world, root)
@@ -356,26 +363,26 @@ test "review C2 revoke before the lease half is published" (world : World) {
 // F: another device deleted X after the latest snapshot; this device edited X offline.
 test "review P1-2 stale DELETE receipt never clears re-queued lease deletion" (world : World) {
   let root = review_root(world)
-  let (_, _) = review_vault(world, root)
+  let (_, _, dir) = review_vault(world, root)
   let lease = "0123456789abcdef0123456789abcdef"
   let run = fn() -> Result[Unit, String] {
-    queue_lease_deletion(world, root, lease)?
-    let first_rows = read_lease_outbox(world, root)?
+    queue_lease_deletion(world, dir, lease)?
+    let first_rows = read_lease_outbox(world, dir)?
     debug_assert(first_rows.length() == 1 && first_rows[0].0 == lease, "first DELETE queued")
     let raw_1 = first_rows[0].1
-    queue_lease_deletion(world, root, lease)?
-    let second_rows = read_lease_outbox(world, root)?
+    queue_lease_deletion(world, dir, lease)?
+    let second_rows = read_lease_outbox(world, dir)?
     debug_assert(second_rows.length() == 1 && second_rows[0].0 == lease, "second DELETE queued")
     let raw_2 = second_rows[0].1
     debug_assert(raw_1 != raw_2, "each queued lease op carries unique raw bytes")
     debug_assert(decode_lease_outbox_op(lease, raw_2)? is .Delete(id) && id == lease, "wrapped op decodes cleanly")
     // Old DELETE completes with 204 and tries to confirm raw_1.
-    remove_delivered_lease(world, root, lease, raw_1)?
-    let remaining = read_lease_outbox(world, root)?
+    remove_delivered_lease(world, dir, lease, raw_1)?
+    let remaining = read_lease_outbox(world, dir)?
     debug_assert(remaining.length() == 1 && remaining[0].1 == raw_2, "stale 204 must keep re-queued DELETE")
     // New DELETE completes with 204 and confirms raw_2.
-    remove_delivered_lease(world, root, lease, raw_2)?
-    debug_assert(read_lease_outbox(world, root)?.is_empty(), "matching receipt clears queue")
+    remove_delivered_lease(world, dir, lease, raw_2)?
+    debug_assert(read_lease_outbox(world, dir)?.is_empty(), "matching receipt clears queue")
     // Backward compatibility with legacy unwrapped outbox values.
     let legacy_del = encode(service::lease_op_value(.Delete(lease)))?
     let legacy_patch = encode(service::lease_op_value(.Patch(lease, Some(123L))))?

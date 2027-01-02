@@ -7,6 +7,7 @@ pub struct SessionDto {
   pub sub : String
   pub device_id : String
   pub expires_at : UInt64
+  pub org_ids : Array[String]
 }
 
 pub struct ActiveSessionInfo {
@@ -160,6 +161,7 @@ pub struct ApprovalRecordDto {
   pub response_envelope : Option[Bytes]
   pub approver_signature : Option[Bytes]
   pub blob_ref : Option[String]
+  pub plugin_grant_id : Option[String]
 }
 
 pub enum ApprovalDecisionOutcome {
@@ -187,6 +189,23 @@ fn json_opt_str(obj : json::JsonValue, key : String) -> Result[Option[String], C
       Some(s) => Ok(Some(s))
       None => Err(.InvalidFormat("expected optional string: " + key))
     }
+  }
+}
+
+fn json_opt_str_arr(obj : json::JsonValue, key : String) -> Result[Array[String], ClientError] {
+  let out : Array[String] = []
+  match json::obj_get(obj, key) {
+    None | Some(.JNull) => Ok(out)
+    Some(.JArr(items)) => {
+      for item in items {
+        match json::as_str(item) {
+          Some(s) => out.push(s)
+          None => return Err(.InvalidFormat("expected string in array: " + key))
+        }
+      }
+      Ok(out)
+    }
+    _ => Err(.InvalidFormat("expected optional array: " + key))
   }
 }
 
@@ -238,25 +257,6 @@ fn json_req_arr(obj : json::JsonValue, key : String) -> Result[Array[json::JsonV
       None => Err(.InvalidFormat("expected array: " + key))
     }
     None => Err(.InvalidFormat("missing field: " + key))
-  }
-}
-
-fn json_opt_str_arr(obj : json::JsonValue, key : String) -> Result[Array[String], ClientError] {
-  match json::obj_get(obj, key) {
-    None => Ok([])
-    Some(v) => match json::as_arr(v) {
-      Some(items) => {
-        let out : Array[String] = []
-        for item in items {
-          match json::as_str(item) {
-            Some(s) => out.push(s)
-            None => return Err(.InvalidFormat("expected string element: " + key))
-          }
-        }
-        Ok(out)
-      }
-      None => Err(.InvalidFormat("expected array: " + key))
-    }
   }
 }
 
@@ -389,6 +389,7 @@ pub fn decode_session_dto(v : json::JsonValue) -> Result[SessionDto, ClientError
     sub: json_req_str(v, "sub")?,
     device_id: json_req_str(v, "device_id")?,
     expires_at: json_req_u64(v, "expires_at")?,
+    org_ids: json_opt_str_arr(v, "org_ids")?,
   })
 }
 
@@ -754,6 +755,7 @@ pub fn decode_approval_record_dto(v : json::JsonValue) -> Result[ApprovalRecordD
     response_envelope: json_opt_b64url(v, "response_envelope")?,
     approver_signature: json_opt_b64url(v, "approver_signature")?,
     blob_ref: json_opt_str(v, "blob_ref")?,
+    plugin_grant_id: json_opt_str(v, "plugin_grant_id")?,
   })
 }
 

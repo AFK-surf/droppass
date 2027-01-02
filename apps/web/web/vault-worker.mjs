@@ -94,10 +94,14 @@ async function loginProfile(db, id, command) {
   }
   const login = await profile4("login", { jwt: command.jwt, words: command.kind === "recover" ? command.password : "",
     seed: encodeBase64(seed) }, useService);
-  await attachVault(db, id, login.binding, login.remote);
   if (login.backup) {
     await commitEncryptedRecords(db, [{ key: [id, "p4", "backup"], value: decodeBase64(login.backup) }]);
   }
+  if (login.vault_error || !login.remote || !login.binding) {
+    connected = { ...(connected || {}), id, phrase: login.phrase || "" };
+    throw new Error(login.vault_error || "无法找到同步库，请先备份恢复词");
+  }
+  await attachVault(db, id, login.binding, login.remote);
   await restoreProfile(db, id);
   sessionEffect("cloud");
   return login.phrase;
