@@ -1,0 +1,151 @@
+///| Thin native launcher package bridging iOS (ObjC/Keychain/LAContext/APNs) and
+///| Android (Java/Keystore/BiometricPrompt/Intent) C-ABI hooks into `droppass_mobile::run_mobile`.
+///| Fails closed on missing storage paths, corrupt/unavailable device keys, or rejected auth.
+
+import "droppass_core" as core
+import "droppass_mobile" as mobile
+import "host"
+import "hostapi"
+import "signals"
+import "ui"
+
+let OAUTH_CALLBACK_PREFIX : String = "droppass://auth/callback"
+let STORAGE_PATH_CAP : Int = 4096
+let OAUTH_URL_CAP : Int = 4096
+let ERR_BUF_CAP : Int = 512
+
+extern "C" fn c_storage_path(buf : Ptr, cap : Int64) -> Int64 = "droppass_platform_storage_path"
+extern "C" fn c_read_key_bundle(buf : Ptr, cap : Int64, err_buf : Ptr, err_cap : Int64) -> Int64 = "droppass_platform_read_key_bundle"
+extern "C" fn c_auth_check() -> Int = "droppass_platform_auth_check"
+extern "C" fn c_take_pending_oauth_url(buf : Ptr, cap : Int64) -> Int64 = "droppass_platform_take_pending_oauth_url"
+extern "C" fn c_log_error(msg : Ptr, msg_len : Int64) -> Unit = "droppass_platform_log_error"
+
+fn bytes_prefix_string(buf : Bytes, n : Int) -> String {
+  if n <= 0 { return "" }
+  let out = Bytes::new(n)
+  for i in 0 ..< n {
+    out[i] = buf[i]
+  }
+  out.to_string()
+}
+
+fn log_error(msg : String) -> Unit {
+  unsafe { c_log_error(str_data_ptr(msg), msg.length().to_int64()) }
+}
+
+fn read_storage_path() -> Result[String, String] {
+  let buf = Bytes::new(STORAGE_PATH_CAP)
+  let n = unsafe { c_storage_path(bytes_data_ptr(buf), STORAGE_PATH_CAP.to_int64()) }
+  if n <= 0L || n > STORAGE_PATH_CAP.to_int64() {
+    return Err("无法获取应用安全存储路径")
+  }
+  let path = bytes_prefix_string(buf, n.to_int())
+  if path == "" {
+    return Err("应用安全存储路径为空")
+  }
+  Ok(path)
+}
+
+fn read_key_bundle_raw() -> Result[ImmBytes, String] {
+  let need = core::VAULT_KEY_BUNDLE_BYTES
+  let buf = Bytes::new(need)
+  let err_buf = Bytes::new(ERR_BUF_CAP)
+  let n = unsafe {
+    c_read_key_bundle(
+      bytes_data_ptr(buf),
+      need.to_int64(),
+      bytes_data_ptr(err_buf),
+      ERR_BUF_CAP.to_int64(),
+    )
+  }
+  if n != need.to_int64() {
+    core::zero_bytes(buf)
+    let detail = if n < 0L {
+      let err_len = (-n).to_int()
+      if err_len > 0 && err_len <= ERR_BUF_CAP {
+        bytes_prefix_string(err_buf, err_len)
+      } else {
+        ""
+      }
+    } else {
+      ""
+    }
+    return if detail != "" {
+      Err(detail)
+    } else {
+      Err("无法读取本机安全密钥，请在系统设置中检查解锁状态后重试")
+    }
+  }
+  let immutable = buf.to_imm()
+  core::zero_bytes(buf)
+  Ok(immutable)
+}
+
+fn platform_auth_check() -> Bool {
+  unsafe { c_auth_check() == 1 }
+}
+
+fn platform_unlock_key_provider() -> Result[ImmBytes, String] {
+  if !platform_auth_check() {
+    return Err("未完成身份验证，无法解锁密钥库")
+  }
+  read_key_bundle_raw()
+}
+
+fn take_pending_oauth_url() -> Option[String] {
+  let buf = Bytes::new(OAUTH_URL_CAP)
+  let n = unsafe { c_take_pending_oauth_url(bytes_data_ptr(buf), OAUTH_URL_CAP.to_int64()) }
+  if n <= 0L || n > OAUTH_URL_CAP.to_int64() {
+    return None
+  }
+  let url = bytes_prefix_string(buf, n.to_int())
+  if url.starts_with(OAUTH_CALLBACK_PREFIX) { Some(url) } else { None }
+}
+
+fn drain_pending_oauth(cb_ref : signals::Ref[(String) -> Bool]) -> Unit {
+  if take_pending_oauth_url() is Some(url) {
+    let _ = (cb_ref.v)(url)
+  }
+}
+
+fn bind_oauth_callback(cb : (String) -> Bool) -> Unit {
+  let cb_ref : signals::Ref[(String) -> Bool] = signals::ref_new(cb)
+  ui::on_message(hostapi::system_channel, fn(json : String, _ : Option[Bytes]) -> Unit {
+    for said in hostapi::system_said(json) {
+      match said {
+        hostapi::SystemSaid::Link(url) if url.starts_with(OAUTH_CALLBACK_PREFIX) => {
+          let _ = (cb_ref.v)(url)
+        }
+        hostapi::SystemSaid::Shown(_) => drain_pending_oauth(cb_ref)
+        _ => ()
+      }
+    }
+  })
+  drain_pending_oauth(cb_ref)
+}
+
+pub fn main(world : World) -> Int {
+  host::install()
+  let storage_path = match read_storage_path() {
+    Ok(p) => p
+    Err(err) => {
+      log_error(err)
+      return 1
+    }
+  }
+  let key_bundle = match read_key_bundle_raw() {
+    Ok(bundle) => bundle
+    Err(err) => {
+      log_error(err)
+      return 1
+    }
+  }
+  mobile::run_mobile(
+    world,
+    storage_path,
+    key_bundle,
+    bind_oauth_callback=bind_oauth_callback,
+    auth_check=platform_auth_check,
+    unlock_key_provider=platform_unlock_key_provider,
+  )
+}
