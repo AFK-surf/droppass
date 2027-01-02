@@ -15,12 +15,89 @@ fn cli_result[T](result : Result[T, String], code~ : Int = 4) -> Result[T, CliEr
 }
 
 // The v1 IPC and encrypted relay error payloads contain only a message.
-fn peer_error(message : String) -> CliError {
-  let code = match message {
-    "Authorization denied" | "Authorization denied or expired" | "Remote approval expired" | "Remote approval expired or became unavailable" => 1
-    "Item not found" | "Requested field does not exist" | "Could not find the remote vault" => 2
-    "Could not connect to the local vault" | "Could not reach the remote approval relay" | "Connect this agent to a vault first" | "Unlock the vault to approve this request" => 3
-    _ => 4
+// Exit codes:
+//   1: authorization denied / expired / cancelled
+//   2: item or field not found, or ambiguous item name
+//   3: vault unreachable, locked, not created, or agent not connected
+//   4: invalid arguments, env file, secret reference, or wire error
+fn error_code_for_message(message : String, exit_code : Int) -> String {
+  if message.starts_with("Ambiguous item name") || message.starts_with("Ambiguous item ID") {
+    return "item_ambiguous"
   }
-  cli_error(message, code=code)
+  if message.starts_with("Local socket path is too long") {
+    return "socket_path_too_long"
+  }
+  if message.starts_with("Vault has not been created") {
+    return "vault_not_created"
+  }
+  if message.starts_with("Unlock the vault") || message.starts_with("Vault locked") {
+    return "vault_locked"
+  }
+  if message.starts_with("Connect this agent to a vault first") {
+    return "agent_not_connected"
+  }
+  if message.starts_with("Could not connect to the local vault") {
+    return "vault_unreachable"
+  }
+  if message.starts_with("Could not reach the remote approval relay") || message.starts_with("Remote approval queue is busy") {
+    return "remote_unreachable"
+  }
+  if message.starts_with("Authorization denied") {
+    return "authorization_denied"
+  }
+  if message.starts_with("Remote approval expired") || message == "Expired" {
+    return "approval_expired"
+  }
+  if message.starts_with("Item not found") || message.starts_with("Could not find the remote vault") {
+    return "item_not_found"
+  }
+  if message.starts_with("Requested field does not exist") {
+    return "field_not_found"
+  }
+  if message.starts_with("The vault sent an invalid local response") {
+    return "invalid_response"
+  }
+  match exit_code {
+    1 => "authorization_denied"
+    2 => "not_found"
+    3 => "vault_unavailable"
+    _ => "invalid_request"
+  }
+}
+
+fn enrich_peer_message(message : String) -> String {
+  match message {
+    "Could not connect to the local vault" =>
+      "Could not connect to the local vault — start DropPass (or verify DROPPASS_DATA_DIR / --socket-path) and retry."
+    "Unlock the vault to approve this request" =>
+      "Unlock the vault to approve this request — open DropPass and unlock your vault, then retry."
+    "Unlock the vault first" =>
+      "Unlock the vault first — open DropPass and unlock your vault, then retry."
+    "Vault locked" =>
+      "Vault locked — open DropPass and unlock your vault, then retry."
+    "Vault has not been created" =>
+      "Vault has not been created — open DropPass, create a vault first, then run `droppass connect local`."
+    "Connect this agent to a vault first" =>
+      "Connect this agent to a vault first — run `droppass connect local --agent-name NAME --agent-description DESCRIPTION`."
+    "Authorization denied" =>
+      "Authorization denied — approve the request in DropPass to continue, or retry."
+    _ => message
+  }
+}
+
+fn peer_error(message : String) -> CliError {
+  let code = if message.starts_with("Ambiguous item name") || message.starts_with("Ambiguous item ID") {
+    2
+  } else if message.starts_with("Local socket path is too long") {
+    3
+  } else {
+    match message {
+      "Authorization denied" | "Authorization denied or expired" | "Remote approval expired" | "Remote approval expired or became unavailable" => 1
+      "Item not found" | "Requested field does not exist" | "Could not find the remote vault" => 2
+      "Could not connect to the local vault" | "Could not reach the remote approval relay" | "Connect this agent to a vault first" |
+      "Unlock the vault to approve this request" | "Unlock the vault first" | "Vault locked" | "Vault has not been created" => 3
+      _ => 4
+    }
+  }
+  cli_error(enrich_peer_message(message), code=code)
 }

@@ -5,7 +5,7 @@ import "droppass_local_ipc" as ipc
 import "json"
 import "os"
 
-let USAGE : String = "Usage: droppass connect local --agent-name NAME --agent-description DESCRIPTION\n       droppass connect VAULT-ID --backend URL [--code CODE]\n       droppass status\n       droppass list [--provider ID] [--tags TAGS] [--limit N] [--offset N]\n       droppass search QUERY [--provider ID] [--tags TAGS] [--page N] [--limit N]\n       droppass get NAME [--fields FIELD,FIELD]\n       droppass get --id ID [--fields FIELD,FIELD]\n       droppass run [--env-file FILE]... [--no-masking] [--socket-path PATH] [--name CALLER] [--] CMD [ARGS...]\n       droppass add [--app PROVIDER] [--secret-name NAME]\n       droppass version\n       droppass verify-release MANIFEST SIGNATURE ARCHIVE"
+let USAGE : String = "Usage: droppass connect local --agent-name NAME --agent-description DESCRIPTION [--json]\n       droppass connect VAULT-ID --backend URL [--code CODE]\n       droppass status [--json]\n       droppass list [--provider ID] [--tags TAGS] [--limit N] [--offset N]\n       droppass search QUERY [--provider ID] [--tags TAGS] [--page N] [--limit N]\n       droppass get NAME [--fields FIELD,FIELD]\n       droppass get --id ID [--fields FIELD,FIELD]\n       droppass run [--env-file FILE]... [--no-masking] [--socket-path PATH] [--name CALLER] [--] CMD [ARGS...]\n       droppass add [--app PROVIDER] [--secret-name NAME]\n       droppass version\n       droppass verify-release MANIFEST SIGNATURE ARCHIVE\n\nExit codes:\n  1  Authorization denied, expired, or cancelled\n  2  Item or field not found, or ambiguous item name\n  3  Vault unreachable, locked, not created, or agent not connected\n  4  Invalid arguments, env file, secret reference, or wire error\n  *  `droppass run` forwards the spawned command's exit code once started"
 let VERSION : String = "0.1.0"
 let DEFAULT_SEARCH_LIMIT : Int = 5
 
@@ -95,7 +95,10 @@ fn exchange(world : World, dir : String, identity : AgentIdentity, request : cor
     if read_remote_target(world, dir)? is Some(target) { return exchange_remote(world, dir, target, identity, request) }
   }
   let socket = if socket == "" { local_socket_path(world, dir)? } else { socket }
-  let fd = cli_result(ipc::connect_local_path(world, socket), code=3)?
+  let fd = match ipc::connect_local_path(world, socket) {
+    Ok(fd) => fd
+    Err(message) => return Err(peer_error(message))
+  }
   let result = exchange_connected(world, fd, identity, request)
   ipc::close_peer(world, fd)
   result
@@ -147,7 +150,7 @@ fn signed_exchange(world : World, fd : Int, request : core::LocalRequest, public
   let (first, first_values) = cli_result(ipc::receive_message(world, fd))?
   let response = if first == pending {
     if first_values.length() != 0 { return Err(wire_error()) }
-    let _ = os::stderr_write_str(world, "Waiting for approval…\n")
+    let _ = os::stderr_write_str(world, "Waiting for approval in DropPass (press Ctrl+C to cancel)…\n")
     cli_result(ipc::receive_message(world, fd))?
   } else {
     (first, first_values)
@@ -326,6 +329,36 @@ fn run_get(world : World, dir : String, identity : AgentIdentity, flags : Argume
   format_fields(world, value, flags.json)
 }
 
+fn validate_connect_local_status(status : String) -> Result[String, CliError] {
+  if status == "Vault has not been created" {
+    return Err(peer_error("Vault has not been created"))
+  }
+  Ok(status)
+}
+
+fn format_connect_local_ok(status : String, socket : String, as_json : Bool) -> String {
+  if as_json {
+    json::stringify(.JObj([
+      json::field("connected", .JBool(true)),
+      json::field("mode", .JStr("local")),
+      json::field("status", .JStr(status)),
+      json::field("socket_path", .JStr(socket)),
+    ]))
+  } else {
+    status
+  }
+}
+
+fn connect_local_error_json(error : CliError) -> String {
+  json::stringify(.JObj([
+    json::field("connected", .JBool(false)),
+    json::field("status", .JStr("error")),
+    json::field("error_code", .JStr(error_code_for_message(error.message, error.exit_code))),
+    json::field("exit_code", .JInt(error.exit_code.to_int64())),
+    json::field("message", .JStr(error.message)),
+  ]))
+}
+
 fn run(world : World, flags : Arguments) -> Result[Unit, CliError] {
   match flags.command {
     "help" => return print_line(world, USAGE),
@@ -347,26 +380,36 @@ fn run(world : World, flags : Arguments) -> Result[Unit, CliError] {
     return print_line(world, "Connected to droppass (remote mode)\nBackend URL: " + target.backend + "\nVault ID:    " + target.vault)
   }
   let path = dir + "/agent.cbor"
+  if flags.command == "connect" && flags.target == "local" {
+    let existing = cli_result(read_identity(world, path))?
+    let candidate = match existing {
+      Some(identity) => identity
+      None => cli_result(ephemeral_identity(world, flags.agent_name, flags.agent_description))?
+    }
+    let identity = if flags.caller_name == "" { candidate } else { AgentIdentity::{ ..candidate, name: flags.caller_name } }
+    let socket = if flags.socket == "" { dir + "/vault.sock" } else { flags.socket }
+    let response = exchange(world, dir, identity, request(identity, .Status, "Check vault status"), socket)?
+    guard response is .Text(raw_status) else { return Err(wire_error()) }
+    let status = validate_connect_local_status(raw_status)?
+    if existing.is_none() {
+      let _ = cli_result(register_identity_with_seed(world, dir, path, candidate))?
+    }
+    select_local_target(world, dir, socket)?
+    return print_line(world, format_connect_local_ok(status, socket, flags.json))
+  }
   let registered = if flags.command == "connect" {
     cli_result(register_identity(world, dir, path, flags.agent_name, flags.agent_description))?
   } else {
     match cli_result(read_identity(world, path))? {
       Some(identity) => identity
-      None => return Err(cli_error("Connect this agent to a vault first", code=3))
+      None => return Err(peer_error("Connect this agent to a vault first"))
     }
   }
   let identity = if flags.caller_name == "" { registered } else { AgentIdentity::{ ..registered, name: flags.caller_name } }
   if flags.command == "connect" {
-    if flags.target != "local" {
-      let backend = if flags.backend != "" { flags.backend }
-        else { match env_get(world, "DROPPASS_BACKEND") { Some(value) => value; None => return Err(cli_error("Remote connect requires --backend or DROPPASS_BACKEND")) } }
-      return connect_remote_target(world, dir, flags.target, backend, identity.seed, flags.code)
-    }
-    let socket = if flags.socket == "" { dir + "/vault.sock" } else { flags.socket }
-    let response = exchange(world, dir, identity, request(identity, .Status, "Check vault status"), socket)?
-    guard response is .Text(status) else { return Err(wire_error()) }
-    select_local_target(world, dir, socket)?
-    return print_line(world, status)
+    let backend = if flags.backend != "" { flags.backend }
+      else { match env_get(world, "DROPPASS_BACKEND") { Some(value) => value; None => return Err(cli_error("Remote connect requires --backend or DROPPASS_BACKEND")) } }
+    return connect_remote_target(world, dir, flags.target, backend, identity.seed, flags.code)
   }
   if flags.command == "get" { return run_get(world, dir, identity, flags) }
   if flags.command == "add" { return run_add(world, dir, identity, flags) }
@@ -386,18 +429,26 @@ pub fn main(world : World) -> Int {
   if argv.length() > 1 && argv[1] == "run" {
     return run_command(world, argv)
   }
+  let mut json_connect_local = false
   let result = if argv.length() > 1 && argv[1] == "verify-release" {
     verify_release_archive(world, argv)
   } else {
     match parse_args(argv) {
-      Ok(parsed) => run(world, parsed)
+      Ok(parsed) => {
+        json_connect_local = parsed.json && parsed.command == "connect" && parsed.target == "local"
+        run(world, parsed)
+      }
       Err(error) => Err(error)
     }
   }
   match result {
     Ok(_) => 0
     Err(error) => {
-      let _ = os::stderr_write_str(world, error.message + "\n")
+      if json_connect_local {
+        let _ = os::stdout_write_str(world, connect_local_error_json(error) + "\n")
+      } else {
+        let _ = os::stderr_write_str(world, error.message + "\n")
+      }
       error.exit_code
     }
   }
@@ -438,4 +489,25 @@ test "hardening CLI positionals binary and exit codes" {
   debug_assert(field_text(bytes) == "base64:/w==" && field_text("秘密".to_bytes()) == "秘密", "binary and text")
   debug_assert(peer_error("Authorization denied").exit_code == 1 && peer_error("Item not found").exit_code == 2 &&
     peer_error("Unlock the vault to approve this request").exit_code == 3 && cli_error("Item not found").exit_code == 4, "wire only")
+  debug_assert(peer_error("Ambiguous item name \"演示服务\": 2 items match (IDs: a, b).").exit_code == 2, "ambiguity exit 2")
+  debug_assert(peer_error("Local socket path is too long (104 bytes)").exit_code == 3, "socket path too long exit 3")
+  debug_assert(peer_error("Vault has not been created").exit_code == 3, "uncreated exit 3")
+  debug_assert(peer_error("Could not connect to the local vault").message.contains("DropPass"), "unreachable hint")
+  debug_assert(peer_error("Unlock the vault to approve this request").message.contains("unlock"), "locked hint")
+  debug_assert(peer_error("Vault has not been created").message.contains("create a vault"), "uncreated hint")
+  debug_assert(validate_connect_local_status("Vault has not been created") is Err(nc_err) && nc_err.exit_code == 3, "connect local rejects uncreated vault")
+  debug_assert(validate_connect_local_status("Vault unlocked") is Ok("Vault unlocked"), "connect local accepts unlocked")
+  debug_assert(validate_connect_local_status("Vault locked") is Ok("Vault locked"), "connect local accepts locked")
+  guard json::parse(connect_local_error_json(peer_error("Vault has not been created"))) is Ok(err_json) &&
+    json::obj_get(err_json, "connected") is Some(.JBool(false)) &&
+    json::obj_get(err_json, "status") is Some(.JStr("error")) &&
+    json::obj_get(err_json, "error_code") is Some(.JStr("vault_not_created")) &&
+    json::obj_get(err_json, "exit_code") is Some(.JInt(3L)) else {
+    panic("connect local JSON error object")
+  }
+  guard json::parse(format_connect_local_ok("Vault unlocked", "/tmp/v.sock", true)) is Ok(ok_json) &&
+    json::obj_get(ok_json, "connected") is Some(.JBool(true)) &&
+    json::obj_get(ok_json, "status") is Some(.JStr("Vault unlocked")) else {
+    panic("connect local JSON ok object")
+  }
 }

@@ -66,6 +66,33 @@ fn read_identity_file(world : World, file : fs::File) -> Result[Option[AgentIden
   }
 }
 
+fn ephemeral_identity(world : World, name : String, description : String) -> Result[AgentIdentity, String] {
+  if name.trim() == "" || description.trim() == "" {
+    return Err("First connect requires --agent-name and --agent-description")
+  }
+  let seed = match rand::random_bytes(world, core::AGENT_SEED_BYTES) {
+    Ok(seed) => seed
+    Err(error) => return Err(error.message)
+  }
+  Ok(AgentIdentity::{ name, description, seed })
+}
+
+fn register_identity_with_seed(world : World, dir : String, path : String, candidate : AgentIdentity) -> Result[AgentIdentity, String] {
+  let lock_path = dir + "/agent.lock"
+  identity_ipc::create_private_file(world, lock_path)?
+  let options = fs::OpenOptions::{ ..fs::open_options(), write: true }
+  let lock = match fs::open(world, lock_path, options) {
+    Ok(file) => file
+    Err(error) => return Err(error.message)
+  }
+  let result = match fs::lock(world, lock) {
+    Ok(_) => register_locked_with_seed(world, dir, path, candidate)
+    Err(error) => Err(error.message)
+  }
+  let _ = fs::close(world, lock)
+  result
+}
+
 fn register_identity(world : World, dir : String, path : String, name : String, description : String) -> Result[AgentIdentity, String] {
   let lock_path = dir + "/agent.lock"
   identity_ipc::create_private_file(world, lock_path)?
@@ -87,14 +114,20 @@ fn register_locked(world : World, dir : String, path : String, name : String, de
     Some(identity) => return Ok(identity)
     None => ()
   }
-  if name.trim() == "" || description.trim() == "" {
-    return Err("First connect requires --agent-name and --agent-description")
+  let candidate = ephemeral_identity(world, name, description)?
+  write_identity_candidate(world, dir, path, candidate)
+}
+
+fn register_locked_with_seed(world : World, dir : String, path : String, candidate : AgentIdentity) -> Result[AgentIdentity, String] {
+  match read_identity(world, path)? {
+    Some(identity) => return Ok(identity)
+    None => ()
   }
-  let seed = match rand::random_bytes(world, core::AGENT_SEED_BYTES) {
-    Ok(seed) => seed
-    Err(error) => return Err(error.message)
-  }
-  let bytes = match core::local_wire_encode(.Array([.Text(name), .Text(description), .Bytes(seed)])) {
+  write_identity_candidate(world, dir, path, candidate)
+}
+
+fn write_identity_candidate(world : World, dir : String, path : String, candidate : AgentIdentity) -> Result[AgentIdentity, String] {
+  let bytes = match core::local_wire_encode(.Array([.Text(candidate.name), .Text(candidate.description), .Bytes(candidate.seed)])) {
     Ok(data) => data
     Err(_) => return Err("Could not encode agent identity")
   }
@@ -115,7 +148,7 @@ fn register_locked(world : World, dir : String, path : String, name : String, de
   let result = write_identity(world, temp, path, bytes)
   if result is Err(_) { let _ = fs::remove_file(world, temp.path) }
   result?
-  Ok(AgentIdentity::{ name, description, seed })
+  Ok(candidate)
 }
 
 fn write_identity(world : World, temp : fs::File, path : String, data : Bytes) -> Result[Unit, String] {

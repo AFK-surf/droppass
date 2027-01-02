@@ -8,7 +8,7 @@ import "os"
 import "proc"
 
 let RUN_USAGE : String = "Usage: droppass run [--env-file FILE]... [--no-masking] [--socket-path PATH] [--name CALLER] [--] CMD [ARGS...]"
-let RUN_HELP : String = RUN_USAGE + "\n\nScans the full merged environment (parent variables overlaid by --env-file)\nfor dp:// and droppass:// references; invalid references abort before spawning."
+let RUN_HELP : String = RUN_USAGE + "\n\nScans --env-file entries (including embedded templates) and parent environment\nvariables starting with dp:// or droppass:// for secret references; unrelated\nparent variables containing dp:// substrings are ignored. Invalid references\nabort before spawning.\n\nExit codes before spawning:\n  1  Authorization denied, expired, or cancelled\n  2  Item or field not found, or ambiguous item name\n  3  Vault unreachable, locked, not created, or agent not connected\n  4  Invalid arguments, env file, secret reference, or wire error\nOnce started, the target command's own exit code is forwarded verbatim."
 let ENV_FILE_MAX_BYTES : Int = 1048576
 let RUN_STREAM_CHUNK_BYTES : Int = 65536
 let RUN_POST_EXIT_DRAIN_MS : Int = 250
@@ -519,7 +519,17 @@ fn record_ref_field(order : Array[String], groups : Map[String, Array[String]], 
   }
 }
 
+fn is_standalone_parent_ref(value : String) -> Bool {
+  value.starts_with("dp://") || value.starts_with("droppass://")
+}
+
 fn collect_references(env_map : Map[String, String]) -> Result[ParsedReferences, CliError] {
+  collect_references_with_explicit(env_map, env_map)
+}
+
+fn collect_references_with_explicit(
+  env_map : Map[String, String], explicit_keys : Map[String, String],
+) -> Result[ParsedReferences, CliError] {
   let keys = env_map.keys()
   keys.sort()
   let templates : Array[(String, Array[TemplatePart])] = []
@@ -529,6 +539,8 @@ fn collect_references(env_map : Map[String, String]) -> Result[ParsedReferences,
   let id_fields : Map[String, Array[String]] = Map::new()
   for key in keys {
     guard env_map.get(key) is Some(value) else { continue }
+    let from_env_file = explicit_keys.get(key).is_some()
+    if !from_env_file && !is_standalone_parent_ref(value) { continue }
     match parse_value_template(key, value)? {
       None => ()
       Some(parts) => {
@@ -609,9 +621,88 @@ fn decode_blob_map(requested : Array[String], response : cbor::CborValue) -> Res
   Ok((values, mask_bytes))
 }
 
+fn sanitize_reason_text(text : String, max_bytes : Int) -> String {
+  let src = text.to_bytes()
+  let out : Array[Byte] = []
+  let mut i = 0
+  while i < src.length() {
+    let b = src[i].to_int()
+    if b < 32 || b == 127 {
+      if out.length() < max_bytes { out.push(32 as Byte) }
+      i += 1
+      continue
+    }
+    let width = if b < 128 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 }
+    if i + width > src.length() { break }
+    if out.length() + width > max_bytes { break }
+    for j in 0 ..< width { out.push(src[i + j]) }
+    i += width
+  }
+  let buf = Bytes::new(out.length())
+  for idx in 0 ..< out.length() { buf[idx] = out[idx] }
+  let rendered = buf.to_string().trim()
+  if i < src.length() { rendered + "…" } else { rendered }
+}
+
+fn is_sensitive_flag(flag : String) -> Bool {
+  match flag {
+    "--token" | "--password" | "--secret" | "--key" | "--api-key" | "--auth" | "--bearer" | "-p" => true
+    _ => false
+  }
+}
+
+fn basename_of(path : String) -> String {
+  let normalized = path.replace("\\", "/")
+  let parts = normalized.split("/")
+  if parts.is_empty() { path } else { parts[parts.length() - 1] }
+}
+
+fn summarize_command(cmd : Array[String]) -> String {
+  if cmd.is_empty() { return "<unknown>" }
+  let raw_exe = cmd[0]
+  let exe = sanitize_reason_text(if raw_exe.to_bytes().length() > 48 { basename_of(raw_exe) } else { raw_exe }, 48)
+  if cmd.length() == 1 { return exe }
+  let parts : Array[String] = [exe]
+  let mut redact_next = false
+  let max_args = if cmd.length() < 4 { cmd.length() } else { 4 }
+  for i in 1 ..< max_args {
+    let arg = cmd[i]
+    if redact_next {
+      parts.push("<redacted>")
+      redact_next = false
+      continue
+    }
+    if arg == "-c" || arg == "-e" || arg == "--eval" || is_sensitive_flag(arg) {
+      parts.push(sanitize_reason_text(arg, 24))
+      redact_next = true
+      continue
+    }
+    if arg.contains("=") || arg.contains("://") || arg.contains("$") {
+      parts.push("<redacted>")
+      continue
+    }
+    parts.push(sanitize_reason_text(arg, 24))
+  }
+  if cmd.length() > max_args {
+    parts.push("(+" + (cmd.length() - max_args).to_string() + " args)")
+  }
+  sanitize_reason_text(parts.join(" "), 80)
+}
+
+fn format_run_approval_reason(base : String, cmd : Array[String], cwd : String) -> String {
+  let cmd_summary = summarize_command(cmd)
+  let clean_cwd = sanitize_reason_text(cwd, 120)
+  if clean_cwd == "" {
+    base + " (cmd: " + cmd_summary + ")"
+  } else {
+    base + " (cmd: " + cmd_summary + ", cwd: " + clean_cwd + ")"
+  }
+}
+
 fn record_entry_field(
   entry : core::SecretEntry, item_id : String, field_name : String,
-  inline_values : Map[String, Map[String, String]], blob_order : Array[String], blob_groups : Map[String, Array[String]],
+  inline_values : Map[String, Map[String, String]], inline_masks : Array[Bytes],
+  blob_order : Array[String], blob_groups : Map[String, Array[String]],
 ) -> Result[Unit, CliError] {
   match find_entry_field(entry, field_name) {
     None => Err(peer_error("Requested field does not exist"))
@@ -624,6 +715,11 @@ fn record_entry_field(
         if core::sensitive_field(field.kind) && text == "" {
           return Err(peer_error("Requested field does not exist"))
         }
+        let raw = text.to_bytes()
+        if raw.length() >= RUN_MIN_MASK_BYTES {
+          inline_masks.push(copy_bytes(raw))
+        }
+        core::zero_bytes(raw)
         store_nested_value(inline_values, item_id, field_name, text)
         Ok(())
       }
@@ -633,25 +729,39 @@ fn record_entry_field(
 
 fn resolve_references(
   world : World, dir : String, identity : AgentIdentity, socket : String, refs : ParsedReferences,
+  cmd : Array[String], cwd : String,
 ) -> Result[ResolvedSecrets, CliError] {
   let name_to_id : Map[String, String] = Map::new()
   let metadata_by_id : Map[String, core::SecretEntry] = Map::new()
   let inline_values : Map[String, Map[String, String]] = Map::new()
   let blob_order : Array[String] = []
   let blob_groups : Map[String, Array[String]] = Map::new()
+  let mask_secrets : Array[Bytes] = []
 
   for item_name in refs.name_order {
-    let reason = "View details for " + json::stringify(.JStr(item_name))
-    let response = exchange(world, dir, identity, request(identity, .Metadata(item_name, false), reason), socket)?
+    let reason = format_run_approval_reason("View details for " + json::stringify(.JStr(item_name)), cmd, cwd)
+    let response = match exchange(world, dir, identity, request(identity, .Metadata(item_name, false), reason), socket) {
+      Ok(value) => value
+      Err(error) => {
+        zero_bytes_list(mask_secrets)
+        return Err(error)
+      }
+    }
     let entry = match core::entry_from_value(response) {
       Ok(entry) => entry
-      Err(_) => return Err(wire_error())
+      Err(_) => {
+        zero_bytes_list(mask_secrets)
+        return Err(wire_error())
+      }
     }
     name_to_id.set(item_name, entry.id)
     metadata_by_id.set(entry.id, entry)
     guard refs.name_fields.get(item_name) is Some(fields) else { continue }
     for field_name in fields {
-      record_entry_field(entry, entry.id, field_name, inline_values, blob_order, blob_groups)?
+      if record_entry_field(entry, entry.id, field_name, inline_values, mask_secrets, blob_order, blob_groups) is Err(error) {
+        zero_bytes_list(mask_secrets)
+        return Err(error)
+      }
     }
   }
 
@@ -660,7 +770,10 @@ fn resolve_references(
     match metadata_by_id.get(item_id) {
       Some(entry) => {
         for field_name in fields {
-          record_entry_field(entry, item_id, field_name, inline_values, blob_order, blob_groups)?
+          if record_entry_field(entry, item_id, field_name, inline_values, mask_secrets, blob_order, blob_groups) is Err(error) {
+            zero_bytes_list(mask_secrets)
+            return Err(error)
+          }
         }
       }
       None => {
@@ -670,15 +783,15 @@ fn resolve_references(
   }
 
   let blob_values : Map[String, Map[String, String]] = Map::new()
-  let mask_secrets : Array[Bytes] = []
   for item_id in blob_order {
     guard blob_groups.get(item_id) is Some(fields) else { continue }
     fields.sort()
-    let reason = if fields.length() == 1 {
+    let base_reason = if fields.length() == 1 {
       "Read sensitive field " + json::stringify(.JStr(fields[0]))
     } else {
       "Read " + fields.length().to_string() + " sensitive fields"
     }
+    let reason = format_run_approval_reason(base_reason, cmd, cwd)
     let response = match exchange(world, dir, identity, request(identity, .Blob(item_id, fields), reason), socket) {
       Ok(value) => value
       Err(error) => {
@@ -1087,7 +1200,7 @@ fn execute_run_with_env(
   inherit_stdio_when_unmasked : Bool,
 ) -> Result[Int, CliError] {
   let (env_map, file_overrides) = load_env_with_files(world, base_env, flags.env_files)?
-  let refs = collect_references(env_map)?
+  let refs = collect_references_with_explicit(env_map, file_overrides)?
   let mut resolved_overrides : Map[String, String] = Map::new()
   let mut mask_secrets : Array[Bytes] = []
   if !refs.templates.is_empty() {
@@ -1095,10 +1208,11 @@ fn execute_run_with_env(
     let path = dir + "/agent.cbor"
     let registered = match cli_result(read_identity(world, path))? {
       Some(identity) => identity
-      None => return Err(cli_error("Connect this agent to a vault first", code=3))
+      None => return Err(peer_error("Connect this agent to a vault first"))
     }
     let identity = if flags.caller_name == "" { registered } else { AgentIdentity::{ ..registered, name: flags.caller_name } }
-    let resolved = resolve_references(world, dir, identity, flags.socket, refs)?
+    let cwd = match os::cwd(world) { Ok(p) => p; Err(_) => "" }
+    let resolved = resolve_references(world, dir, identity, flags.socket, refs, flags.cmd, cwd)?
     resolved_overrides = resolved.overrides
     mask_secrets = resolved.mask_secrets
   }
@@ -1360,4 +1474,35 @@ test "run streaming masker handles chunk boundaries overlaps short secrets and U
   debug_assert(pref_masker.push("X".to_bytes()).to_string() == "<concealed by DropPass>X", "shorter secret masked once longer ruled out")
   debug_assert(pref_masker.push("foob".to_bytes()).length() == 0, "hold again before EOF")
   debug_assert(pref_masker.finish().to_string() == "<concealed by DropPass>", "shorter secret masked on EOF")
+}
+
+test "run ignores unrelated parent env vars with dp:// substrings and summarizes cmd and cwd" {
+  let env : Map[String, String] = Map::new()
+  env.set("ANTIGRAVITY_SOURCE_METADATA", "{\"note\":\"not a ref dp://\"}")
+  env.set("RANDOM_NOTE", "example dp://ProdDB/password or droppass://bad")
+  env.set("REAL_PARENT_REF", "dp://id:item-db/password")
+  env.set("EXPLICIT_TEMPLATE", "postgres://dp://ProdDB/username:dp://ProdDB/password@host/db")
+  let explicit : Map[String, String] = Map::new()
+  explicit.set("EXPLICIT_TEMPLATE", "postgres://dp://ProdDB/username:dp://ProdDB/password@host/db")
+  guard collect_references_with_explicit(env, explicit) is Ok(refs) else { panic("unrelated parent substrings ignored") }
+  debug_assert(refs.templates.length() == 2, "only standalone parent ref and explicit env-file template selected")
+  debug_assert(refs.id_order == ["item-db"], "standalone parent ref parsed")
+  debug_assert(refs.name_order == ["ProdDB"], "explicit env-file template parsed")
+
+  let shell_reason = format_run_approval_reason("Read sensitive field \"password\"", ["/bin/sh", "-c", "curl -H 'Authorization: Bearer secret'"], "/work/app")
+  debug_assert(
+    shell_reason.contains("Read sensitive field \"password\"") &&
+    shell_reason.contains("cmd: /bin/sh -c <redacted>") &&
+    shell_reason.contains("cwd: /work/app") &&
+    !shell_reason.contains("secret"),
+    "shell -c redacted and cwd included: " + shell_reason,
+  )
+
+  let flag_reason = format_run_approval_reason("View details for \"ProdDB\"", ["node", "deploy.js", "--token", "tok123", "ENV=foo"], "/srv/demo")
+  debug_assert(
+    flag_reason.contains("node deploy.js --token <redacted>") &&
+    flag_reason.contains("cwd: /srv/demo") &&
+    !flag_reason.contains("tok123") && !flag_reason.contains("ENV=foo"),
+    "sensitive flag values redacted: " + flag_reason,
+  )
 }
