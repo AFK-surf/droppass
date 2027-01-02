@@ -1,0 +1,678 @@
+///| Pure Pion Recovery Kit PNG generator and parser (zero external native dependencies).
+///| - Renders a crisp 960×1280 indexed-color PNG card with Swiss 3×8 numbered BIP-39 grid,
+///|   anti-aliased rounded corners & badge, and a built-in 5×7 font with true descenders.
+///| - Embeds a standard PNG `tEXt` chunk (`DropPassRecovery\0<space-joined words>`) before `IEND`
+///|   for lossless one-tap re-import on mobile (`从相册导入`) and desktop (`导入文件`).
+///| - `parse_recovery_kit_bytes` reads `tEXt` from PNG bytes or falls back to `parse_recovery_text`.
+
+let rk_width : Int = 960
+let rk_height : Int = 1280
+let rk_text_keyword : String = "DropPassRecovery"
+
+// --- Palette indices (8-bit indexed PNG `color_type = 3`) ---
+// 0..15: smooth ramp from #FFFFFF (canvas) to #111827 (primary ink / badge)
+// 16: #F4F5F7 (inner card well fill)
+// 17: #E5E7EB (1px border / row hairline)
+// 18: #6B7280 (secondary ink: subtitle / footer)
+// 19: #9CA3AF (tertiary ink: 1..24 indices / footnote)
+// 20..27: smooth ramp from #FFFFFF (canvas) to #F4F5F7 (card fill)
+// 28..35: smooth ramp from #FFFFFF (canvas) to #E5E7EB (border)
+// 36..43: smooth ramp from #F4F5F7 (card fill) to #E5E7EB (border)
+// 44..59: smooth ramp from #F4F5F7 (card fill) to #111827 (word ink)
+// 60..75: smooth ramp from #F4F5F7 (card fill) to #9CA3AF (index ink)
+let pal_white : Int = 0
+let pal_ink : Int = 15
+let pal_card : Int = 16
+let pal_border : Int = 17
+let pal_secondary : Int = 18
+let pal_tertiary : Int = 19
+
+fn lerp_u8(a : Int, b : Int, t : Int, denom : Int) -> Byte {
+  let v = a + (b - a) * t / denom
+  (if v < 0 { 0 } else if v > 255 { 255 } else { v }) as Byte
+}
+
+fn push_rgb(out : Array[Byte], r : Int, g : Int, b : Int) -> Unit {
+  out.push(r as Byte)
+  out.push(g as Byte)
+  out.push(b as Byte)
+}
+
+fn push_ramp(out : Array[Byte], r0 : Int, g0 : Int, b0 : Int, r1 : Int, g1 : Int, b1 : Int, steps : Int) -> Unit {
+  for i in 0 ..< steps {
+    let denom = steps - 1
+    out.push(lerp_u8(r0, r1, i, denom))
+    out.push(lerp_u8(g0, g1, i, denom))
+    out.push(lerp_u8(b0, b1, i, denom))
+  }
+}
+
+fn build_palette() -> Bytes {
+  let p : Array[Byte] = []
+  // 0..15: white -> #111827
+  push_ramp(p, 0xFF, 0xFF, 0xFF, 0x11, 0x18, 0x27, 16)
+  // 16: card #F4F5F7
+  push_rgb(p, 0xF4, 0xF5, 0xF7)
+  // 17: border #E5E7EB
+  push_rgb(p, 0xE5, 0xE7, 0xEB)
+  // 18: secondary #6B7280
+  push_rgb(p, 0x6B, 0x72, 0x80)
+  // 19: tertiary #9CA3AF
+  push_rgb(p, 0x9C, 0xA3, 0xAF)
+  // 20..27: white -> #F4F5F7
+  push_ramp(p, 0xFF, 0xFF, 0xFF, 0xF4, 0xF5, 0xF7, 8)
+  // 28..35: white -> #E5E7EB
+  push_ramp(p, 0xFF, 0xFF, 0xFF, 0xE5, 0xE7, 0xEB, 8)
+  // 36..43: #F4F5F7 -> #E5E7EB
+  push_ramp(p, 0xF4, 0xF5, 0xF7, 0xE5, 0xE7, 0xEB, 8)
+  // 44..59: #F4F5F7 -> #111827
+  push_ramp(p, 0xF4, 0xF5, 0xF7, 0x11, 0x18, 0x27, 16)
+  // 60..75: #F4F5F7 -> #9CA3AF
+  push_ramp(p, 0xF4, 0xF5, 0xF7, 0x9C, 0xA3, 0xAF, 16)
+  let out = Bytes::new(p.length())
+  for i in 0 ..< p.length() {
+    out[i] = p[i]
+  }
+  out
+}
+
+// --- CRC32 (IEEE 802.3) & Adler32 ---
+fn crc32_update(crc_in : UInt, data : Bytes, start : Int, len : Int) -> UInt {
+  let mut crc = crc_in
+  for i in start ..< (start + len) {
+    crc = crc ^ (data[i].to_int() as UInt)
+    for _ in 0 ..< 8 {
+      if (crc & 1U) != 0U {
+        crc = (crc >> 1) ^ 0xEDB88320U
+      } else {
+        crc = crc >> 1
+      }
+    }
+  }
+  crc
+}
+
+fn adler32_raw(raw : Bytes) -> UInt {
+  let mut s1 : UInt = 1U
+  let mut s2 : UInt = 0U
+  let n = raw.length()
+  let mut i = 0
+  while i < n {
+    let mut end = i + 5552
+    if end > n { end = n }
+    while i < end {
+      s1 = s1 + (raw[i].to_int() as UInt)
+      s2 = s2 + s1
+      i = i + 1
+    }
+    s1 = s1 % 65521U
+    s2 = s2 % 65521U
+  }
+  (s2 << 16) | s1
+}
+
+fn push_u32_be(out : Array[Byte], v : UInt) -> Unit {
+  out.push(((v >> 24) & 0xFFU) as Byte)
+  out.push(((v >> 16) & 0xFFU) as Byte)
+  out.push(((v >> 8) & 0xFFU) as Byte)
+  out.push((v & 0xFFU) as Byte)
+}
+
+fn push_chunk(out : Array[Byte], kind : String, data : Bytes) -> Unit {
+  let len = data.length()
+  push_u32_be(out, len as UInt)
+  let kb = kind.to_bytes()
+  let mut crc : UInt = 0xFFFFFFFFU
+  for i in 0 ..< 4 {
+    out.push(kb[i])
+  }
+  crc = crc32_update(crc, kb, 0, 4)
+  for i in 0 ..< len {
+    out.push(data[i])
+  }
+  crc = crc32_update(crc, data, 0, len)
+  push_u32_be(out, crc ^ 0xFFFFFFFFU)
+}
+
+///| Encode raw scanlines into standard zlib stream using stored DEFLATE blocks (max 65535 B each).
+fn zlib_stored(raw : Bytes) -> Bytes {
+  let n = raw.length()
+  let blocks = if n == 0 { 1 } else { (n + 65534) / 65535 }
+  let out : Array[Byte] = []
+  // CMF=0x78 (deflate, 32K window), FLG=0x01 (check bits valid, no dict, level 0)
+  out.push(0x78 as Byte)
+  out.push(0x01 as Byte)
+  let mut pos = 0
+  for b in 0 ..< blocks {
+    let is_last = b == blocks - 1
+    let mut blen = n - pos
+    if blen > 65535 { blen = 65535 }
+    let nlen = 65535 - blen
+    out.push((if is_last { 0x01 } else { 0x00 }) as Byte)
+    out.push((blen & 0xFF) as Byte)
+    out.push(((blen >> 8) & 0xFF) as Byte)
+    out.push((nlen & 0xFF) as Byte)
+    out.push(((nlen >> 8) & 0xFF) as Byte)
+    for i in pos ..< (pos + blen) {
+      out.push(raw[i])
+    }
+    pos = pos + blen
+  }
+  push_u32_be(out, adler32_raw(raw))
+  let res = Bytes::new(out.length())
+  for i in 0 ..< out.length() {
+    res[i] = out[i]
+  }
+  res
+}
+
+fn encode_indexed_png(pixels : Bytes, w : Int, h : Int, palette : Bytes, text_keyword : String, text_value : String) -> Bytes {
+  let out : Array[Byte] = []
+  // PNG signature
+  let sig : Array[Int] = [137, 80, 78, 71, 13, 10, 26, 10]
+  for s in sig { out.push(s as Byte) }
+
+  // IHDR (13 bytes)
+  let ihdr : Array[Byte] = []
+  push_u32_be(ihdr, w as UInt)
+  push_u32_be(ihdr, h as UInt)
+  ihdr.push(8 as Byte) // bit depth
+  ihdr.push(3 as Byte) // color type: indexed
+  ihdr.push(0 as Byte) // compression
+  ihdr.push(0 as Byte) // filter
+  ihdr.push(0 as Byte) // interlace
+  let ihdr_b = Bytes::new(13)
+  for i in 0 ..< 13 { ihdr_b[i] = ihdr[i] }
+  push_chunk(out, "IHDR", ihdr_b)
+
+  // PLTE
+  push_chunk(out, "PLTE", palette)
+
+  // Raw scanlines with filter byte 0 per row
+  let stride = 1 + w
+  let raw = Bytes::new(h * stride)
+  for y in 0 ..< h {
+    let dst = y * stride
+    let src = y * w
+    raw[dst] = 0 as Byte
+    for x in 0 ..< w {
+      raw[dst + 1 + x] = pixels[src + x]
+    }
+  }
+  push_chunk(out, "IDAT", zlib_stored(raw))
+
+  // tEXt chunk with DropPassRecovery\0<phrase>
+  if text_keyword != "" && text_value != "" {
+    let kb = text_keyword.to_bytes()
+    let vb = text_value.to_bytes()
+    let tb = Bytes::new(kb.length() + 1 + vb.length())
+    for i in 0 ..< kb.length() { tb[i] = kb[i] }
+    tb[kb.length()] = 0 as Byte
+    for i in 0 ..< vb.length() { tb[kb.length() + 1 + i] = vb[i] }
+    push_chunk(out, "tEXt", tb)
+  }
+
+  // IEND
+  push_chunk(out, "IEND", Bytes::new(0))
+
+  let res = Bytes::new(out.length())
+  for i in 0 ..< out.length() { res[i] = out[i] }
+  res
+}
+
+// --- Built-in crisp 5×7 ASCII bitmap font with true descenders ---
+fn glyph_bitmap(code : Int) -> (Array[String], Int) {
+  match code {
+    // Digits 0-9
+    48 => ([" ### ", "#   #", "#   #", "#   #", "#   #", "#   #", " ### "], 0) // 0
+    49 => (["  #  ", " ##  ", "  #  ", "  #  ", "  #  ", "  #  ", " ### "], 0) // 1
+    50 => ([" ### ", "#   #", "    #", "  ## ", " #   ", "#    ", "#####"], 0) // 2
+    51 => (["#### ", "    #", "    #", " ### ", "    #", "    #", "#### "], 0) // 3
+    52 => (["   # ", "  ## ", " # # ", "#  # ", "#####", "   # ", "   # "], 0) // 4
+    53 => (["#####", "#    ", "#### ", "    #", "    #", "#   #", " ### "], 0) // 5
+    54 => ([" ### ", "#    ", "#    ", "#### ", "#   #", "#   #", " ### "], 0) // 6
+    55 => (["#####", "    #", "   # ", "  #  ", "  #  ", " #   ", " #   "], 0) // 7
+    56 => ([" ### ", "#   #", "#   #", " ### ", "#   #", "#   #", " ### "], 0) // 8
+    57 => ([" ### ", "#   #", "#   #", " ####", "    #", "    #", " ### "], 0) // 9
+    // Punctuation
+    45 => (["     ", "     ", "     ", "#####", "     ", "     ", "     "], 0) // -
+    46 => (["     ", "     ", "     ", "     ", "     ", " ##  ", " ##  "], 0) // .
+    58 => (["     ", " ##  ", " ##  ", "     ", " ##  ", " ##  ", "     "], 0) // :
+    // Uppercase A-Z
+    65 => ([" ### ", "#   #", "#   #", "#####", "#   #", "#   #", "#   #"], 0) // A
+    66 => (["#### ", "#   #", "#   #", "#### ", "#   #", "#   #", "#### "], 0) // B
+    67 => ([" ### ", "#   #", "#    ", "#    ", "#    ", "#   #", " ### "], 0) // C
+    68 => (["#### ", "#   #", "#   #", "#   #", "#   #", "#   #", "#### "], 0) // D
+    69 => (["#####", "#    ", "#    ", "#### ", "#    ", "#    ", "#####"], 0) // E
+    70 => (["#####", "#    ", "#    ", "#### ", "#    ", "#    ", "#    "], 0) // F
+    71 => ([" ### ", "#   #", "#    ", "# ###", "#   #", "#   #", " ####"], 0) // G
+    72 => (["#   #", "#   #", "#   #", "#####", "#   #", "#   #", "#   #"], 0) // H
+    73 => ([" ### ", "  #  ", "  #  ", "  #  ", "  #  ", "  #  ", " ### "], 0) // I
+    74 => (["  ###", "   # ", "   # ", "   # ", "   # ", "#  # ", " ##  "], 0) // J
+    75 => (["#   #", "#  # ", "# #  ", "##   ", "# #  ", "#  # ", "#   #"], 0) // K
+    76 => (["#    ", "#    ", "#    ", "#    ", "#    ", "#    ", "#####"], 0) // L
+    77 => (["#   #", "## ##", "# # #", "#   #", "#   #", "#   #", "#   #"], 0) // M
+    78 => (["#   #", "##  #", "# # #", "#  ##", "#   #", "#   #", "#   #"], 0) // N
+    79 => ([" ### ", "#   #", "#   #", "#   #", "#   #", "#   #", " ### "], 0) // O
+    80 => (["#### ", "#   #", "#   #", "#### ", "#    ", "#    ", "#    "], 0) // P
+    81 => ([" ### ", "#   #", "#   #", "#   #", "# # #", "#  # ", " ## #"], 0) // Q
+    82 => (["#### ", "#   #", "#   #", "#### ", "# #  ", "#  # ", "#   #"], 0) // R
+    83 => ([" ####", "#    ", "#    ", " ### ", "    #", "    #", "#### "], 0) // S
+    84 => (["#####", "  #  ", "  #  ", "  #  ", "  #  ", "  #  ", "  #  "], 0) // T
+    85 => (["#   #", "#   #", "#   #", "#   #", "#   #", "#   #", " ### "], 0) // U
+    86 => (["#   #", "#   #", "#   #", "#   #", "#   #", " # # ", "  #  "], 0) // V
+    87 => (["#   #", "#   #", "#   #", "#   #", "# # #", "## ##", "#   #"], 0) // W
+    88 => (["#   #", "#   #", " # # ", "  #  ", " # # ", "#   #", "#   #"], 0) // X
+    89 => (["#   #", "#   #", " # # ", "  #  ", "  #  ", "  #  ", "  #  "], 0) // Y
+    90 => (["#####", "    #", "   # ", "  #  ", " #   ", "#    ", "#####"], 0) // Z
+    // Lowercase a-z (clean x-height + descenders on g,j,p,q,y)
+    97 => (["     ", "     ", " ### ", "    #", " ####", "#   #", " ####"], 0) // a
+    98 => (["#    ", "#    ", "#### ", "#   #", "#   #", "#   #", "#### "], 0) // b
+    99 => (["     ", "     ", " ####", "#    ", "#    ", "#    ", " ####"], 0) // c
+    100 => (["    #", "    #", " ####", "#   #", "#   #", "#   #", " ####"], 0) // d
+    101 => (["     ", "     ", " ### ", "#   #", "#####", "#    ", " ####"], 0) // e
+    102 => (["  ###", " #   ", "#### ", " #   ", " #   ", " #   ", " #   "], 0) // f
+    103 => ([" ####", "#   #", "#   #", " ####", "    #", "#   #", " ### "], 2) // g (descender)
+    104 => (["#    ", "#    ", "#### ", "#   #", "#   #", "#   #", "#   #"], 0) // h
+    105 => (["  #  ", "     ", " ##  ", "  #  ", "  #  ", "  #  ", " ### "], 0) // i
+    106 => (["   # ", "     ", "  ## ", "   # ", "   # ", "#  # ", " ##  "], 2) // j (descender)
+    107 => (["#    ", "#    ", "#  # ", "# #  ", "##   ", "# #  ", "#  # "], 0) // k
+    108 => ([" ##  ", "  #  ", "  #  ", "  #  ", "  #  ", "  #  ", " ### "], 0) // l
+    109 => (["     ", "     ", "## # ", "# # #", "# # #", "#   #", "#   #"], 0) // m
+    110 => (["     ", "     ", "#### ", "#   #", "#   #", "#   #", "#   #"], 0) // n
+    111 => (["     ", "     ", " ### ", "#   #", "#   #", "#   #", " ### "], 0) // o
+    112 => (["#### ", "#   #", "#   #", "#### ", "#    ", "#    ", "#    "], 2) // p (descender)
+    113 => ([" ####", "#   #", "#   #", " ####", "    #", "    #", "    #"], 2) // q (descender)
+    114 => (["     ", "     ", "# ## ", "##  #", "#    ", "#    ", "#    "], 0) // r
+    115 => (["     ", "     ", " ####", "#    ", " ### ", "    #", "#### "], 0) // s
+    116 => ([" #   ", " #   ", "#### ", " #   ", " #   ", " #  #", "  ## "], 0) // t
+    117 => (["     ", "     ", "#   #", "#   #", "#   #", "#   #", " ####"], 0) // u
+    118 => (["     ", "     ", "#   #", "#   #", "#   #", " # # ", "  #  "], 0) // v
+    119 => (["     ", "     ", "#   #", "#   #", "# # #", "# # #", " # # "], 0) // w
+    120 => (["     ", "     ", "#   #", " # # ", "  #  ", " # # ", "#   #"], 0) // x
+    121 => (["#   #", "#   #", "#   #", " ####", "    #", "#   #", " ### "], 2) // y (descender)
+    122 => (["     ", "     ", "#####", "   # ", "  #  ", " #   ", "#####"], 0) // z
+    _ => (["     ", "     ", "     ", "     ", "     ", "     ", "     "], 0)
+  }
+}
+
+fn px_set(buf : Bytes, x : Int, y : Int, color : Int) -> Unit {
+  if x >= 0 && x < rk_width && y >= 0 && y < rk_height {
+    buf[y * rk_width + x] = color as Byte
+  }
+}
+
+fn fill_rect(buf : Bytes, x0 : Int, y0 : Int, w : Int, h : Int, color : Int) -> Unit {
+  for y in y0 ..< (y0 + h) {
+    if y < 0 || y >= rk_height { continue }
+    let row = y * rk_width
+    for x in x0 ..< (x0 + w) {
+      if x >= 0 && x < rk_width {
+        buf[row + x] = color as Byte
+      }
+    }
+  }
+}
+
+fn dist_sq_corner(dx : Double, dy : Double) -> Double {
+  dx * dx + dy * dy
+}
+
+fn round_card_sdf(x : Double, y : Double, x0 : Double, y0 : Double, x1 : Double, y1 : Double, r : Double) -> Double {
+  let cx = if x < x0 + r { x0 + r - x } else if x > x1 - r { x - (x1 - r) } else { 0.0 }
+  let cy = if y < y0 + r { y0 + r - y } else if y > y1 - r { y - (y1 - r) } else { 0.0 }
+  if cx > 0.0 && cy > 0.0 {
+    dist_sq_corner(cx, cy).sqrt() - r
+  } else {
+    let dx = (x0 - x).max(x - x1)
+    let dy = (y0 - y).max(y - y1)
+    dx.max(dy)
+  }
+}
+
+fn clamp_idx(base : Int, max_off : Int, t : Double) -> Int {
+  let mut k = (t * max_off.to_double() + 0.5).to_int()
+  if k < 0 { k = 0 }
+  if k > max_off { k = max_off }
+  base + k
+}
+
+///| Draw a crisp rounded card with 1px border and anti-aliased outer/inner corners.
+fn draw_rounded_card(buf : Bytes, x0 : Int, y0 : Int, w : Int, h : Int, r : Double) -> Unit {
+  let x1 = x0 + w
+  let y1 = y0 + h
+  let fx0 = x0.to_double()
+  let fy0 = y0.to_double()
+  let fx1 = x1.to_double()
+  let fy1 = y1.to_double()
+  for y in y0 ..< y1 {
+    for x in x0 ..< x1 {
+      let d = round_card_sdf(x.to_double() + 0.5, y.to_double() + 0.5, fx0, fy0, fx1, fy1, r)
+      if d <= -1.5 {
+        px_set(buf, x, y, pal_card)
+      } else if d < -0.5 {
+        // Inner border transition: card -> border
+        let cov = d + 1.5
+        px_set(buf, x, y, clamp_idx(36, 7, cov))
+      } else if d <= 0.0 {
+        // Border core
+        px_set(buf, x, y, pal_border)
+      } else if d < 1.0 {
+        // Outer edge transition: border -> white
+        let cov = 1.0 - d
+        px_set(buf, x, y, clamp_idx(28, 7, cov))
+      }
+    }
+  }
+}
+
+///| Draw the minimal DropPass rounded dark badge with crisp white geometric keyhole glyph.
+fn draw_brand_badge(buf : Bytes, x0 : Int, y0 : Int, size : Int) -> Unit {
+  let r = size.to_double() * 0.25
+  let fx0 = x0.to_double()
+  let fy0 = y0.to_double()
+  let fx1 = (x0 + size).to_double()
+  let fy1 = (y0 + size).to_double()
+  let cx = fx0 + size.to_double() * 0.5
+  let cy = fy0 + size.to_double() * 0.5
+  // Keyhole circle center slightly above midpoint
+  let kc_y = cy - size.to_double() * 0.08
+  let kr = size.to_double() * 0.145
+  let stem_hw = size.to_double() * 0.072
+  let stem_y0 = kc_y + kr * 0.45
+  let stem_y1 = cy + size.to_double() * 0.24
+  for y in (y0 - 1) ..< (y0 + size + 1) {
+    for x in (x0 - 1) ..< (x0 + size + 1) {
+      let fx = x.to_double() + 0.5
+      let fy = y.to_double() + 0.5
+      let bd = round_card_sdf(fx, fy, fx0, fy0, fx1, fy1, r)
+      let outer_cov = if bd <= -0.5 { 1.0 } else if bd >= 0.5 { 0.0 } else { 0.5 - bd }
+      if outer_cov <= 0.0 { continue }
+      // Keyhole SDF (union of circle and rounded stem)
+      let cd = ((fx - cx) * (fx - cx) + (fy - kc_y) * (fy - kc_y)).sqrt() - kr
+      let sd = round_card_sdf(fx, fy, cx - stem_hw, stem_y0, cx + stem_hw, stem_y1, stem_hw * 0.4)
+      let hd = cd.min(sd)
+      let hole_cov = if hd <= -0.5 { 1.0 } else if hd >= 0.5 { 0.0 } else { 0.5 - hd }
+      let ink = outer_cov * (1.0 - hole_cov)
+      if ink > 0.02 {
+        px_set(buf, x, y, clamp_idx(0, 15, ink))
+      }
+    }
+  }
+}
+
+fn draw_char(buf : Bytes, x : Int, y : Int, code : Int, scale : Int, color : Int) -> Unit {
+  let (rows, y_off) = glyph_bitmap(code)
+  let base_y = y + y_off * scale
+  for ry in 0 ..< rows.length() {
+    let line = rows[ry]
+    for rx in 0 ..< line.length() {
+      if line.code_unit_at(rx) == 35 {
+        fill_rect(buf, x + rx * scale, base_y + ry * scale, scale, scale, color)
+      }
+    }
+  }
+}
+
+fn draw_text(buf : Bytes, x : Int, y : Int, s : String, scale : Int, color : Int, advance_extra~ : Int = 1) -> Unit {
+  let step = (5 + advance_extra) * scale
+  let mut cx = x
+  for i in 0 ..< s.length() {
+    let code = s.code_unit_at(i)
+    if code != 32 {
+      draw_char(buf, cx, y, code, scale, color)
+    }
+    cx = cx + step
+  }
+}
+
+fn text_width(s : String, scale : Int, advance_extra~ : Int = 1) -> Int {
+  let n = s.length()
+  if n == 0 { return 0 }
+  let step = (5 + advance_extra) * scale
+  n * step - advance_extra * scale
+}
+
+///| Lowercase ASCII `A-Z` -> `a-z`.
+pub fn ascii_lower_str(s : String) -> String {
+  let n = s.length()
+  let mut has_upper = false
+  for i in 0 ..< n {
+    let b = s.code_unit_at(i)
+    if b >= 65 && b <= 90 {
+      has_upper = true
+      break
+    }
+  }
+  if !has_upper { return s }
+  let out = Bytes::new(n)
+  for i in 0 ..< n {
+    let b = s.code_unit_at(i)
+    out[i] = (if b >= 65 && b <= 90 { b + 32 } else { b }) as Byte
+  }
+  out.to_string()
+}
+
+fn is_ascii_digit(b : Int) -> Bool {
+  b >= 48 && b <= 57
+}
+
+fn is_sep_byte(b : Int) -> Bool {
+  b == 32 || b == 9 || b == 10 || b == 13 || b == 44 || b == 59
+}
+
+fn is_edge_punct(b : Int) -> Bool {
+  b == 46 || b == 44 || b == 59 || b == 58 || b == 40 || b == 41 || b == 35
+}
+
+///| Strip leading numbering prefixes like `1.`, `12)`, `3:`, `#4` from a single token.
+///| Returns `""` for standalone numeric indices (`1`, `1.`, `24)`) so pasted numbered lists parse cleanly.
+fn clean_recovery_token(raw : String) -> String {
+  let s = raw.trim()
+  let n = s.length()
+  if n == 0 { return "" }
+  let mut lo = 0
+  let mut hi = n
+  // Skip optional leading '#'
+  if lo < hi && s.code_unit_at(lo) == 35 {
+    lo = lo + 1
+  }
+  // If token starts with digits followed by optional '.', ')', ':', skip them when letters follow;
+  // if the entire token is digits + trailing punctuation, discard it as an index label.
+  let mut d = lo
+  while d < hi && is_ascii_digit(s.code_unit_at(d)) {
+    d = d + 1
+  }
+  if d > lo {
+    let mut p = d
+    while p < hi && is_edge_punct(s.code_unit_at(p)) {
+      p = p + 1
+    }
+    if p == hi {
+      return ""
+    }
+    if p > d {
+      lo = p
+    }
+  }
+  while lo < hi && is_edge_punct(s.code_unit_at(lo)) {
+    lo = lo + 1
+  }
+  while hi > lo && is_edge_punct(s.code_unit_at(hi - 1)) {
+    hi = hi - 1
+  }
+  if lo >= hi { return "" }
+  ascii_lower_str(s.slice(lo, hi))
+}
+
+///| Parse pasted or imported recovery text into normalized lowercase words.
+///| Handles spaces, tabs, newlines, full-width spaces, commas, semicolons, and `1.`/`1)`/`1:` numbering.
+pub fn parse_recovery_text(raw : String) -> Array[String] {
+  let norm = raw.replace("　", " ")
+  let out : Array[String] = []
+  let n = norm.length()
+  let mut start = -1
+  for i in 0 ..< n {
+    let b = norm.code_unit_at(i)
+    if is_sep_byte(b) {
+      if start >= 0 {
+        let tok = clean_recovery_token(norm.slice(start, i))
+        if tok != "" { out.push(tok) }
+        start = -1
+      }
+    } else if start < 0 {
+      start = i
+    }
+  }
+  if start >= 0 {
+    let tok = clean_recovery_token(norm.slice(start, n))
+    if tok != "" { out.push(tok) }
+  }
+  out
+}
+
+fn read_u32_be(data : Bytes, off : Int) -> Int {
+  ((data[off].to_int() & 0xFF) << 24)
+  | ((data[off + 1].to_int() & 0xFF) << 16)
+  | ((data[off + 2].to_int() & 0xFF) << 8)
+  | (data[off + 3].to_int() & 0xFF)
+}
+
+fn has_png_sig(data : Bytes) -> Bool {
+  if data.length() < 8 { return false }
+  data[0].to_int() == 137
+  && data[1].to_int() == 80
+  && data[2].to_int() == 78
+  && data[3].to_int() == 71
+  && data[4].to_int() == 13
+  && data[5].to_int() == 10
+  && data[6].to_int() == 26
+  && data[7].to_int() == 10
+}
+
+fn slice_bytes(data : Bytes, start : Int, end : Int) -> Bytes {
+  let len = end - start
+  if len <= 0 { return Bytes::new(0) }
+  let out = Bytes::new(len)
+  for i in 0 ..< len {
+    out[i] = data[start + i]
+  }
+  out
+}
+
+///| Extract recovery words from a DropPass Recovery Kit PNG (`tEXt` chunk `DropPassRecovery`)
+///| or from plain UTF-8 text. Returns `[]` for non-DropPass PNGs so raw binary bytes are never parsed.
+pub fn parse_recovery_kit_bytes(data : Bytes) -> Array[String] {
+  if !has_png_sig(data) {
+    return parse_recovery_text(data.to_string())
+  }
+  let kw_bytes = rk_text_keyword.to_bytes()
+  let mut pos = 8
+  let total = data.length()
+  while pos + 12 <= total {
+    let chunk_len = read_u32_be(data, pos)
+    if chunk_len < 0 || pos + 12 + chunk_len > total {
+      return []
+    }
+    let t0 = data[pos + 4].to_int()
+    let t1 = data[pos + 5].to_int()
+    let t2 = data[pos + 6].to_int()
+    let t3 = data[pos + 7].to_int()
+    let payload_start = pos + 8
+    // tEXt = 116, 69, 88, 116
+    if t0 == 116 && t1 == 69 && t2 == 88 && t3 == 116 {
+      let mut nul = -1
+      for i in 0 ..< chunk_len {
+        if data[payload_start + i].to_int() == 0 {
+          nul = i
+          break
+        }
+      }
+      if nul == kw_bytes.length() {
+        let mut matched = true
+        for i in 0 ..< nul {
+          if data[payload_start + i] != kw_bytes[i] {
+            matched = false
+            break
+          }
+        }
+        if matched {
+          let text_bytes = slice_bytes(data, payload_start + nul + 1, payload_start + chunk_len)
+          return parse_recovery_text(text_bytes.to_string())
+        }
+      }
+    }
+    // IEND = 73, 69, 78, 68
+    if t0 == 73 && t1 == 69 && t2 == 78 && t3 == 68 {
+      break
+    }
+    pos = pos + 12 + chunk_len
+  }
+  []
+}
+
+///| Render a high-resolution 960×1280 DropPass Recovery Kit PNG containing the 3×8 numbered words
+///| and an embedded `tEXt` chunk (`DropPassRecovery`) for lossless re-import.
+pub fn render_recovery_card_png(phrase : String) -> Bytes {
+  let words = parse_recovery_text(phrase)
+  let clean_phrase = words.join(" ")
+  let pixels = Bytes::new(rk_width * rk_height)
+  // Fill pure white canvas (#FFFFFF = index 0)
+  for i in 0 ..< pixels.length() {
+    pixels[i] = pal_white as Byte
+  }
+
+  // Header block: crisp rounded badge + title + subtitle
+  draw_brand_badge(pixels, 64, 72, 68)
+  draw_text(pixels, 154, 70, "DropPass Recovery Kit", 4, pal_ink)
+  draw_text(pixels, 154, 122, "Keep offline. Never share.", 3, pal_secondary)
+
+  // Inner well card (#F4F5F7 with 1px #E5E7EB border, radius 28)
+  let card_x = 56
+  let card_y = 200
+  let card_w = rk_width - 112
+  let card_h = 928
+  draw_rounded_card(pixels, card_x, card_y, card_w, card_h, 28.0)
+
+  // Swiss 3×8 numbered grid optically centered inside the well card
+  let inner_pad_x = 40
+  let inner_pad_y = 32
+  let grid_x = card_x + inner_pad_x
+  let grid_y = card_y + inner_pad_y
+  let grid_w = card_w - inner_pad_x * 2
+  let row_h = (card_h - inner_pad_y * 2) / 8
+  let col_gap = 28
+  let col_w = 224
+  let content_x = card_x + 64
+
+  for r in 0 ..< 8 {
+    let ry = grid_y + r * row_h
+    if r > 0 {
+      // Hairline horizontal row divider inside card (no outer edges, no bottom line)
+      fill_rect(pixels, grid_x, ry, grid_w, 1, pal_border)
+    }
+    let text_y = ry + (row_h - 21) / 2
+    for c in 0 ..< 3 {
+      let idx = r * 3 + c
+      if idx >= words.length() { continue }
+      let cx = content_x + c * (col_w + col_gap)
+      let num_str = "\{idx + 1}"
+      let nw = text_width(num_str, 3)
+      // Right-aligned index in 42px slot
+      draw_text(pixels, cx + 42 - nw, text_y, num_str, 3, pal_tertiary)
+      // Word starts after 16px breathing gap
+      draw_text(pixels, cx + 58, text_y, words[idx], 3, pal_ink)
+    }
+  }
+
+  // Quiet centered footer lines
+  let foot1 = "Keep this image offline. Import in DropPass to restore."
+  let foot1_w = text_width(foot1, 2)
+  draw_text(pixels, (rk_width - foot1_w) / 2, 1166, foot1, 2, pal_secondary)
+
+  let foot2 = "24-word BIP-39 recovery kit"
+  let foot2_w = text_width(foot2, 2)
+  draw_text(pixels, (rk_width - foot2_w) / 2, 1202, foot2, 2, pal_tertiary)
+
+  encode_indexed_png(pixels, rk_width, rk_height, build_palette(), rk_text_keyword, clean_phrase)
+}

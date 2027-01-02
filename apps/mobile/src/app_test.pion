@@ -1049,8 +1049,9 @@ test "audit iOS 44pt + idle 2000ms: all 7 primary screens" {
     s.backup_words.set("abandon ability able about above absent absorb abstract absurd abuse access accident account accuse achieve acid acoustic acquire across act action actor actress actual")
     s.backup_sheet.open(detent=.Large)
   })
-  audit_view("ios-account-recovery", false, false, fn(s) { s.selected_tab.set(2); s.recovery_sheet.open(detent=.Medium) })
-  audit_view("android-account-recovery", false, true, fn(s) { s.selected_tab.set(2); s.recovery_sheet.open(detent=.Medium) })
+  audit_view("ios-account-recovery", false, false, fn(s) { s.selected_tab.set(2); s.recovery_sheet.open(detent=.Large) })
+  audit_view("ios-account-recovery-dark", true, false, fn(s) { s.selected_tab.set(2); s.recovery_sheet.open(detent=.Large) })
+  audit_view("android-account-recovery", false, true, fn(s) { s.selected_tab.set(2); s.recovery_sheet.open(detent=.Large) })
   audit_view("android-account-backup", false, true, fn(s) {
     s.selected_tab.set(2)
     s.p4_connected.set(true)
@@ -1062,7 +1063,7 @@ test "audit iOS 44pt + idle 2000ms: all 7 primary screens" {
 }
 
 test "backup words sheet and recovery input sheet interactive flows" {
-  let words = "abandon ability able about above absent absorb abstract absurd abuse access accident account accuse achieve acid acoustic acquire across act action actor actress actual"
+  let words = "legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth title"
   let (state, _, _) = test_state(initial_tab=2)
   let t = ui::Tester::tree(fn(root : view::View) { mobile_app_view(root, state) }, w=dp_phone_w, h=dp_phone_h, dark=false, platform=1)
   mobile_audit::walk_on(t, 20)
@@ -1071,27 +1072,45 @@ test "backup words sheet and recovery input sheet interactive flows" {
   t.click(.Button, label="用 24 词恢复")
   mobile_audit::walk_on(t, 30)
   debug_assert(state.recovery_sheet.is_open(), "recovery sheet opened")
-  state.recovery_input.set(words)
+  let _ = state.recovery_fill_words(parse_recovery_text(words))
+  mobile_audit::walk_on(t, 4)
+  debug_assert(state.recovery_filled_count() == 24, "all 24 cells filled")
+  debug_assert(state.recovery_is_valid(), "valid BIP-39 phrase marked ready")
   t.click(.Button, label="取消")
   mobile_audit::walk_on(t, 20)
   debug_assert(!state.recovery_sheet.is_open(), "recovery sheet closed on cancel")
+  debug_assert(state.recovery_filled_count() == 0, "recovery cells cleared on cancel")
 
   // Backup words event opens backup sheet automatically
   state.p4_connected.set(true)
   state.apply_p4_event(.BackupWords(words))
   mobile_audit::walk_on(t, 40)
   debug_assert(state.backup_sheet.is_open(), "backup sheet auto-opened on BackupWords")
-  debug_assert(t.find("abandon").is_some() && t.find("actual").is_some(), "all 24 BIP-39 words rendered")
+  debug_assert(t.find("legal").is_some() && t.find("title").is_some(), "all 24 BIP-39 words rendered")
   debug_assert(t.find("24").is_some() && t.find("1").is_some(), "1..24 indices rendered")
 
-  // Copy toggles to 已复制 and resets when sheet closes
-  t.click(.Button, label="复制恢复词")
+  // Save to Photos uses KeepWay::Photos and emits valid round-trippable PNG
+  t.click(.Button, label="保存到相册")
+  mobile_audit::walk_on(t, 10)
+  debug_assert(state.backup_saved_photo.untracked(), "backup_saved_photo set after save")
+  debug_assert(t.find("已存相册").is_some(), "save button shows 已存相册")
+  debug_assert(state.last_notice.untracked() == "已保存恢复卡片到相册", "save toast emitted")
+  let ways = t.kept_ways()
+  debug_assert(ways.length() == 1 && ways[0].0 == "droppass-recovery-kit.png" && ways[0].1 == hostapi::KeepWay::Photos, "kept via KeepWay::Photos")
+  let kept_files = t.kept()
+  debug_assert(kept_files.length() == 1, "kept PNG file present")
+  let parsed_back = parse_recovery_kit_bytes(kept_files[0].2)
+  debug_assert(parsed_back.length() == 24 && parsed_back.join(" ") == words, "saved PNG tEXt round-trips exact 24 words")
+
+  // Copy toggles to 已复制 and both flags reset when sheet closes
+  t.click(.Button, label="复制")
   mobile_audit::walk_on(t, 6)
   debug_assert(state.backup_copied.untracked(), "backup_copied set after clipboard write")
   debug_assert(t.find("已复制").is_some(), "copy button shows 已复制")
   state.backup_sheet.close()
   mobile_audit::walk_on(t, 40)
   debug_assert(!state.backup_copied.untracked(), "backup_copied resets when sheet closes")
+  debug_assert(!state.backup_saved_photo.untracked(), "backup_saved_photo resets when sheet closes")
 
   // Reopen via pending row on account tab and confirm saved
   t.click(.Button, label="保存 24 位恢复词")
@@ -1105,18 +1124,88 @@ test "backup words sheet and recovery input sheet interactive flows" {
   t.dispose()
 }
 
+test "recovery_kit PNG generation, tEXt round-trip, and numbered text parsing" {
+  let valid = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art"
+  let png = render_recovery_card_png(valid)
+  debug_assert(png.length() > 100000, "PNG has full card pixel data")
+  debug_assert(png[0].to_int() == 137 && png[1].to_int() == 80 && png[2].to_int() == 78 && png[3].to_int() == 71, "valid PNG signature")
+  let parsed = parse_recovery_kit_bytes(png)
+  debug_assert(parsed.length() == 24 && parsed.join(" ") == valid, "PNG tEXt round-trips 24 words")
+
+  // Non-DropPass PNG must return empty array (never parse raw binary bytes as words)
+  let bare_png = Bytes::new(16)
+  bare_png[0] = 137 as Byte
+  bare_png[1] = 80 as Byte
+  bare_png[2] = 78 as Byte
+  bare_png[3] = 71 as Byte
+  bare_png[4] = 13 as Byte
+  bare_png[5] = 10 as Byte
+  bare_png[6] = 26 as Byte
+  bare_png[7] = 10 as Byte
+  debug_assert(parse_recovery_kit_bytes(bare_png).length() == 0, "PNG without tEXt returns empty")
+
+  // Numbered, uppercase, mixed-separator text parsing
+  let messy = "1. LEGAL  2) Winner\n3: THANK\t4.year, 5) wave; 6 sausage"
+  let p = parse_recovery_text(messy)
+  debug_assert(p.length() == 6 && p[0] == "legal" && p[1] == "winner" && p[2] == "thank" && p[3] == "year" && p[4] == "wave" && p[5] == "sausage", "messy numbered list normalized")
+}
+
+test "recovery input sheet: import from photos, paste, and BIP-39 checksum gating" {
+  let valid = "legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth title"
+  let invalid = "legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth abandon"
+  let png = render_recovery_card_png(valid)
+
+  let (state, _, _) = test_state(initial_tab=2)
+  let t = ui::Tester::tree(fn(root : view::View) { mobile_app_view(root, state) }, w=dp_phone_w, h=dp_phone_h, dark=false, platform=1)
+  mobile_audit::walk_on(t, 20)
+  t.click(.Button, label="用 24 词恢复")
+  mobile_audit::walk_on(t, 30)
+  debug_assert(state.recovery_sheet.is_open(), "recovery sheet open")
+  debug_assert(!state.recovery_is_valid(), "empty grid is invalid")
+  debug_assert(t.find("0 / 24").is_some(), "shows 0 / 24 initially")
+
+  // Invalid 24-word checksum shows clear red error and blocks submit
+  let _ = state.recovery_fill_words(parse_recovery_text(invalid))
+  mobile_audit::walk_on(t, 4)
+  debug_assert(!state.recovery_is_valid(), "bad checksum rejected")
+  debug_assert(state.recovery_validation_error() != "", "validation error populated")
+  debug_assert(t.find("校验和未通过，请检查单词与顺序").is_some(), "checksum error visible")
+
+  // Import from Photos restores exact 24 words from PNG tEXt chunk
+  t.picks([("droppass-recovery-kit.png", png)])
+  t.click(.Button, label="从相册导入")
+  mobile_audit::walk_on(t, 12)
+  debug_assert(state.recovery_filled_count() == 24, "photo import filled 24 cells")
+  debug_assert(state.recovery_is_valid(), "photo import passed BIP-39 check")
+  debug_assert(t.find("已就绪").is_some(), "shows 已就绪 when valid")
+  debug_assert(state.last_notice.untracked() == "已从相册导入 24 个恢复词", "photo import toast emitted")
+
+  // Paste from clipboard handles numbered multi-line phrase
+  state.recovery_clear_cells()
+  mobile_audit::walk_on(t, 4)
+  t.clipboard_gives("1. " + valid.replace(" ", " "))
+  t.click(.Button, label="粘贴")
+  mobile_audit::walk_on(t, 12)
+  debug_assert(state.recovery_filled_count() == 24, "clipboard paste filled 24 cells")
+  debug_assert(state.recovery_is_valid(), "clipboard paste passed BIP-39 check")
+  debug_assert(state.recovery_words_joined() == valid, "joined phrase matches original")
+  t.dispose()
+}
+
 test "login failure recovery=true auto-opens recovery sheet and 登录并恢复 keeps input" {
+  let valid = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art"
   let (state, _, _) = test_state(initial_tab=2)
   let t = ui::Tester::tree(fn(root : view::View) { mobile_app_view(root, state) }, w=dp_phone_w, h=dp_phone_h, dark=false, platform=1)
   mobile_audit::walk_on(t, 20)
   state.apply_p4_event(.LoginFailure(true))
   mobile_audit::walk_on(t, 30)
   debug_assert(state.recovery_sheet.is_open(), "recovery sheet auto-opened on LoginFailure(true)")
-  state.recovery_input.set("abandon ability")
+  let _ = state.recovery_fill_words(parse_recovery_text(valid))
+  mobile_audit::walk_on(t, 4)
   t.click(.Button, label="登录并恢复")
   mobile_audit::walk_on(t, 20)
   debug_assert(!state.recovery_sheet.is_open(), "recovery sheet closed on submit")
-  debug_assert(state.recovery_input.text() == "abandon ability", "recovery_input kept for OAuth callback")
+  debug_assert(state.recovery_input.text() == valid, "recovery_input kept for OAuth callback")
   t.dispose()
 }
 

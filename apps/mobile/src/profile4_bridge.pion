@@ -1866,11 +1866,12 @@ fn MobileState::apply_current_p4_event(self : MobileState, ev : P4WorkerEvent) -
     }
     .LoginFailure(recovery) => {
       self.afk_busy.set(false)
-      if recovery { self.recovery_sheet.open(detent=.Medium) }
+      if recovery { self.recovery_sheet.open(detent=.Large) }
       self.notify(.Failure, if recovery { "新设备请填写 24 词后再次登录" } else { "登录失败，请检查账号和恢复信息" })
     }
     .BackupWords(phrase) => {
       self.backup_copied.set(false)
+      self.backup_saved_photo.set(false)
       self.backup_words.set(phrase)
       if phrase != "" {
         self.backup_sheet.open(detent=.Large)
@@ -2113,7 +2114,8 @@ pub fn MobileState::disconnect_p4_worker(self : MobileState) -> Unit {
   self.backup_sheet.close()
   self.backup_words.set("")
   self.backup_copied.set(false)
-  self.recovery_input.set("")
+  self.backup_saved_photo.set(false)
+  self.recovery_clear_cells()
   self.recovery_sheet.close()
   self.p4_pending_dtos.v = Map::new()
   if self.p4_pending_succession.v is Some(old) { zeroize_sync_outcome(old) }
