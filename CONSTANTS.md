@@ -170,6 +170,9 @@ register. Repeated uses of the same setting in one file share a row.
 | `.github/workflows/ci.yml` | `--connect-timeout 10` | Ten-second connection deadline when fetching the Gleam release tarball on cache miss, matching `server/scripts/fetch-beamc.sh`. |
 | `.github/workflows/ci.yml` | `Retries 2` | Bounded `apt-get` mirror request retries (`Acquire::Retries=2`) on cache miss before failing over to the next Ubuntu mirror. |
 | `.github/workflows/ci.yml` | `Timeout 15` | Per-connection `apt-get` HTTP/HTTPS timeout in seconds (`Acquire::http::Timeout=15`, `Acquire::https::Timeout=15`) so a stalled mirror fails fast within the 3-minute job cap. |
+| `.github/workflows/prune-caches.yml` | `timeout-minutes 3` | Single-job deadline for the post-CI `main` cache pruning job, matching CI. |
+| `.github/workflows/prune-caches.yml` | `elapsed 60` | Slow-job warning threshold in seconds for cache pruning, matching CI. |
+| `.github/workflows/prune-caches.yml` | `actions/checkout 11d5960a326750d5838078e36cf38b85af677262` | Immutable checkout action shared with CI. |
 | `pion.toml` | `rev d3cf3d58aeeaa6aaa89ac52a5d191d7c630dfb7f` | Shared Invar revision paired with the Pion `052cf6d5` pin and `invar-ui@2523e2f6`. |
 | `pion.toml` | `rev 2523e2f6d6758a19f4bc588c6d37a81d952ba3c9` | Shared `invar-ui` revision supplying `desktop_ui`, `desktop_tokens`, `invar_icons`, and `desktop_audit`. |
 | `apps/vault/pion.toml` | `rev 5f6137f580d12e805b79a7e98afa1b0dbc975adb` | Existing date/time formatting package revision. |

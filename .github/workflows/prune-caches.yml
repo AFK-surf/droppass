@@ -1,0 +1,45 @@
+name: Prune main caches
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: prune-main-caches
+  cancel-in-progress: false
+
+jobs:
+  prune-caches:
+    name: Prune superseded caches
+    # Only the default branch supplies code. Never check out a triggering PR or its artifacts.
+    if: github.event.workflow_run.event == 'push' && github.event.workflow_run.head_repository.full_name == github.repository && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Record start
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Prune superseded main caches
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/prune-caches.py --repo "$GITHUB_REPOSITORY" --apply
+
+      - name: Report elapsed time
+        if: always()
+        run: |
+          elapsed=$(($(date +%s) - JOB_START_EPOCH))
+          echo "Elapsed: ${elapsed}s"
+          if [ "$elapsed" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::prune-caches took ${elapsed}s"
+          fi
