@@ -2,6 +2,7 @@
 -module(droppass_v4_crypto_ffi).
 
 -export([
+    mldsa87_supported/0,
     mldsa87_generate_key/0,
     mldsa87_sign/2,
     mldsa87_sign_domain/3,
@@ -172,3 +173,4 @@ norm(Other) -> Other.
 is_ws(<<>>) -> true;
 is_ws(<<C, Rest/binary>>) when C =:= 32; C =:= 9; C =:= 10; C =:= 13 -> is_ws(Rest);
 is_ws(_) -> false.
+mldsa87_supported() -> case mldsa87_generate_key() of {ok, _} -> true; _ -> false end.

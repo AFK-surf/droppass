@@ -6,12 +6,7 @@ import gleam/result
 import gleam/string
 
 pub type Entry {
-  Entry(
-    path: String,
-    is_dir: Bool,
-    size: Int,
-    etag: Option(String),
-  )
+  Entry(path: String, is_dir: Bool, size: Int, etag: Option(String))
 }
 
 pub type StoredObject {
