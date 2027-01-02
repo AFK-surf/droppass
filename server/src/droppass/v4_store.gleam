@@ -12,9 +12,9 @@
 ////   returning-member re-entry, endorsed member self-rotation preserving key history,
 ////   and active org membership checks on `AutoJoin`.
 
+import crypto_kit
 import droppass/v4_afk_auth
 import gleam/bit_array
-import gleam/crypto
 import gleam/dict.{type Dict}
 import gleam/dynamic/decode.{type Decoder}
 import gleam/int
@@ -322,12 +322,7 @@ pub fn vault_manifest_page_path(vault_id: String, page_hash: String) -> String {
 }
 
 pub fn version_shard_bucket(item_id: String, field_key: String) -> Int {
-  case
-    crypto.hash(
-      crypto.Sha256,
-      bit_array.from_string(item_id <> ":" <> field_key),
-    )
-  {
+  case ver_key_hash(item_id, field_key) {
     <<first_byte:8, _:bytes>> -> first_byte % ver_shard_count
     _ -> 0
   }
@@ -477,7 +472,7 @@ pub fn valid_recovery_pub(pub_text: String) -> Bool {
       case v4_afk_auth.valid_hex(hex, 64) {
         False -> False
         True ->
-          case bit_array.base16_decode(string.uppercase(hex)) {
+          case crypto_kit.hex_decode(hex) {
             Ok(raw) -> is_canonical_x25519(raw)
             Error(_) -> False
           }
@@ -1714,7 +1709,7 @@ fn encode_ref_page(
       {
         False -> Error(StorageUnavailable)
         True ->
-          case bit_array.base16_decode(string.uppercase(row.1)) {
+          case crypto_kit.hex_decode(row.1) {
             Ok(raw_digest) ->
               case bit_array.byte_size(raw_digest) == 32 {
                 True ->
@@ -1770,7 +1765,7 @@ fn parse_ref_page_rows(
       {
         False -> Error(Nil)
         True -> {
-          let hex = raw_digest |> bit_array.base16_encode |> string.lowercase
+          let hex = crypto_kit.hex_encode(raw_digest)
           parse_ref_page_rows(
             rest,
             expected_page_idx,
@@ -1864,7 +1859,7 @@ type VerTrieNode {
 }
 
 fn ver_key_hash(item_id: String, field_key: String) -> BitArray {
-  crypto.hash(crypto.Sha256, bit_array.from_string(item_id <> ":" <> field_key))
+  crypto_kit.sha256(bit_array.from_string(item_id <> ":" <> field_key))
 }
 
 // Byte 0's low bits select the bucket (% 64). Use bits 8..255 for trie splits.
@@ -1880,10 +1875,7 @@ fn encode_opt_hash32(opt: Option(String)) -> Result(BitArray, StoreError) {
   case opt {
     None -> Ok(<<0xf6>>)
     Some(hex) ->
-      case
-        v4_afk_auth.valid_hex(hex, 64),
-        bit_array.base16_decode(string.uppercase(hex))
-      {
+      case v4_afk_auth.valid_hex(hex, 64), crypto_kit.hex_decode(hex) {
         True, Ok(raw) ->
           case bit_array.byte_size(raw) == 32 {
             True -> Ok(cbor_bytes(raw))
@@ -1899,7 +1891,7 @@ fn decode_opt_hash32(val: CborVal) -> Result(Option(String), Nil) {
     CNull -> Ok(None)
     CBytes(raw) ->
       case bit_array.byte_size(raw) == 32 {
-        True -> Ok(Some(raw |> bit_array.base16_encode |> string.lowercase))
+        True -> Ok(Some(crypto_kit.hex_encode(raw)))
         False -> Error(Nil)
       }
     _ -> Error(Nil)
@@ -2969,7 +2961,8 @@ pub fn pending_intents_for_vault(
 }
 
 fn new_intent_entry(vault_id: String) -> String {
-  vault_id <> ":" <> v4_afk_auth.b64url_encode(crypto.strong_random_bytes(12))
+  let assert Ok(id) = crypto_kit.random_url_token(12)
+  vault_id <> ":" <> id
 }
 
 /// Write-ahead org intent: verifies `sub` is currently `"active"` and records

@@ -1,6 +1,6 @@
+import crypto_kit
 import gleam/bit_array
 import gleam/bytes_tree
-import gleam/crypto
 import gleam/dynamic.{type Dynamic}
 import gleam/http/response
 import gleam/list
@@ -23,7 +23,7 @@ pub fn serve(
         case read_file(root <> "/" <> name) {
           Ok(content) -> {
             let hash =
-              crypto.hash(crypto.Sha256, content)
+              crypto_kit.sha256(content)
               |> bit_array.base16_encode
               |> string.slice(0, 32)
             let tag = "\"" <> hash <> "\""

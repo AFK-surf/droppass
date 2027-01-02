@@ -1,5 +1,6 @@
 //// S3-compatible storage for JSON records, using signed OTP HTTP requests.
 
+import crypto_kit
 import envoy
 import gleam/bit_array
 import gleam/int
@@ -11,8 +12,9 @@ import gleam/uri
 import open_loop/storage/port.{
   type Storage, type StorageError, Entry, StoredObject,
 }
-import open_loop/storage/s3_sigv4.{type Credentials, Credentials, Request}
-import open_loop/storage/s3_xml
+import s3_sigv4.{type Credentials, Credentials, Request}
+import s3_xml
+import utc_time
 
 pub type Config {
   Config(
@@ -250,15 +252,10 @@ fn list_all(
     None -> query
     Some(token) -> [#("continuation-token", token), ..query]
   }
-  use page <- result.try(list_page(client, page_query))
+  use #(page, url_encoded) <- result.try(list_page(client, page_query))
   let files =
-    list.filter_map(page.objects, fn(object) {
-      use child <- result.map(child_name(
-        object.key,
-        prefix,
-        False,
-        page.url_encoded,
-      ))
+    list.filter_map(page.contents, fn(object) {
+      use child <- result.map(child_name(object.key, prefix, False, url_encoded))
       Entry(
         path: path <> "/" <> child,
         is_dir: False,
@@ -268,13 +265,14 @@ fn list_all(
     })
   let directories =
     list.filter_map(page.prefixes, fn(raw) {
-      use child <- result.map(child_name(raw, prefix, True, page.url_encoded))
+      use child <- result.map(child_name(raw, prefix, True, url_encoded))
       Entry(path: path <> "/" <> child, is_dir: True, size: 0, etag: None)
     })
   let entries = list.append(files, list.append(directories, entries))
-  case page.next {
-    None -> Ok(entries)
-    Some(next) ->
+  case page.is_truncated, page.next_token {
+    False, _ -> Ok(entries)
+    True, None -> Error(port.IoError("missing S3 continuation token"))
+    True, Some(next) ->
       case list.contains(seen, next) {
         True -> Error(port.IoError("repeated S3 continuation token"))
         False ->
@@ -323,7 +321,7 @@ fn child_name(
 fn list_page(
   client: Client,
   query: List(#(String, String)),
-) -> Result(s3_xml.Page, StorageError) {
+) -> Result(#(s3_xml.ListPage, Bool), StorageError) {
   use response <- result.try(
     send(client, Get, None, [#("list-type", "2"), ..query], [], <<>>),
   )
@@ -331,7 +329,48 @@ fn list_page(
     bit_array.to_string(response.body)
     |> result.replace_error(port.IoError("non-UTF-8 S3 list response")),
   )
-  s3_xml.parse_list(xml) |> result.map_error(port.IoError)
+  parse_list(xml)
+}
+
+// Never treat an incomplete listing as the last page. The shared decoder
+// defaults absent pagination state to false and skips missing prefixes.
+pub fn parse_list(
+  xml: String,
+) -> Result(#(s3_xml.ListPage, Bool), StorageError) {
+  use _ <- result.try(
+    case
+      string.contains(xml, "<ListBucketResult")
+      && string.contains(xml, "</ListBucketResult>")
+    {
+      True -> Ok(Nil)
+      False -> Error(port.IoError("invalid S3 list response"))
+    },
+  )
+  use _ <- result.try(case s3_xml.first_tag(xml, "IsTruncated") {
+    Ok("true") | Ok("false") -> Ok(Nil)
+    _ -> Error(port.IoError("missing S3 pagination state"))
+  })
+  use page <- result.try(
+    s3_xml.parse_list_v2(xml)
+    |> result.map_error(fn(reason) {
+      // Never expose object keys or response excerpts in error messages.
+      case reason {
+        "ListObjectsV2: IsTruncated=true without NextContinuationToken" ->
+          port.IoError("missing S3 continuation token")
+        "ListObjectsV2: invalid <Size>" <> _ ->
+          port.IoError("invalid S3 object size")
+        "missing <Key>" -> port.IoError("missing S3 XML field Key")
+        _ -> port.IoError("invalid S3 list response")
+      }
+    }),
+  )
+  case
+    list.length(page.prefixes)
+    == list.length(string.split(xml, "<CommonPrefixes>")) - 1
+  {
+    False -> Error(port.IoError("missing S3 XML field Prefix"))
+    True -> Ok(#(page, s3_xml.first_tag(xml, "EncodingType") == Ok("url")))
+  }
 }
 
 type Method {
@@ -382,11 +421,16 @@ fn send(
       path:,
       query:,
       headers: conditions,
-      payload_hash: s3_sigv4.hash(body),
+      payload_hash: crypto_kit.sha256_hex(body),
     )
   let conditional_write = method == Put && conditions != []
   let headers =
-    s3_sigv4.sign(request, client.credentials, client.region, amz_date())
+    s3_sigv4.sign(
+      request,
+      client.credentials,
+      client.region,
+      utc_time.amz_date_now(),
+    )
   use #(status, headers, body) <- result.try(
     http_request(
       method,
@@ -440,9 +484,6 @@ fn http_request(
   request_ms: Int,
 ) -> Result(#(Int, List(#(String, String)), BitArray), Nil)
 
-@external(erlang, "open_loop_s3_ffi", "amz_date")
-fn amz_date() -> String
-
 type BlobPeer
 
 fn blob_request(
@@ -456,7 +497,12 @@ fn blob_request(
   let request = Request(method, client.authority, target, [], extra, hash)
   #(
     client.origin <> s3_sigv4.encode_path(target),
-    s3_sigv4.sign(request, client.credentials, client.region, amz_date()),
+    s3_sigv4.sign(
+      request,
+      client.credentials,
+      client.region,
+      utc_time.amz_date_now(),
+    ),
   )
 }
 
@@ -498,7 +544,7 @@ fn download_blob(
   path: String,
 ) -> Result(port.BlobStream, StorageError) {
   let #(url, headers) =
-    blob_request(client, path, "GET", s3_sigv4.hash(<<>>), [])
+    blob_request(client, path, "GET", s3_sigv4.empty_payload_hash, [])
   case stream_download(url, headers, connect_timeout_ms, request_timeout_ms) {
     Ok(peer) ->
       Ok(

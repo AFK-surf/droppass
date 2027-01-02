@@ -30,6 +30,7 @@ import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
 import open_loop/storage/port.{type Storage}
+import utc_time
 
 const cursor_path = "v4/afk_events/cursor"
 
@@ -46,9 +47,6 @@ const retry_backoff_base_seconds = 5
 const retry_backoff_max_seconds = 300
 
 const max_abandoned_create_retries = 12
-
-@external(erlang, "droppass_remote_clock", "unix_seconds")
-fn unix_seconds() -> Int
 
 pub type AfkEvent {
   AfkEvent(
@@ -616,7 +614,7 @@ pub fn process_event(
   storage: Storage,
   event: AfkEvent,
 ) -> Result(EventOutcome, String) {
-  process_event_at(storage, event, unix_seconds())
+  process_event_at(storage, event, utc_time.now_seconds())
 }
 
 pub fn process_event_at(

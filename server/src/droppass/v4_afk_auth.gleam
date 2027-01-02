@@ -2,8 +2,8 @@
 //// tracking (safe fallback while narrow tokens omit `sid`), and per-device revocable
 //// DropPass Profile 4 session storage (pure S3/R2 CAS).
 
+import crypto_kit
 import gleam/bit_array
-import gleam/crypto
 import gleam/dict.{type Dict}
 import gleam/dynamic/decode
 import gleam/http/request.{type Request}
@@ -13,7 +13,9 @@ import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
+import jws
 import open_loop/storage/port.{type Storage}
+import utc_time
 
 const clock_skew_seconds = 30
 
@@ -71,16 +73,6 @@ pub type AuthError {
   StorageFailure(String)
 }
 
-@external(erlang, "droppass_remote_clock", "unix_seconds")
-fn unix_seconds() -> Int
-
-@external(erlang, "droppass_v4_crypto_ffi", "mldsa87_verify")
-pub fn mldsa87_verify(
-  public_key: BitArray,
-  message: BitArray,
-  signature: BitArray,
-) -> Bool
-
 @external(erlang, "droppass_v4_crypto_ffi", "mldsa87_verify_domain")
 pub fn mldsa87_verify_domain(
   public_key: BitArray,
@@ -89,8 +81,9 @@ pub fn mldsa87_verify_domain(
   signature: BitArray,
 ) -> Bool
 
-@external(erlang, "droppass_v4_crypto_ffi", "mldsa87_generate_key")
-pub fn mldsa87_generate_key() -> Result(#(BitArray, BitArray), String)
+pub fn mldsa87_generate_key() -> Result(#(BitArray, BitArray), String) {
+  jws.mldsa87_generate_key() |> result.replace_error("mldsa87 keygen failed")
+}
 
 @external(erlang, "droppass_v4_crypto_ffi", "mldsa87_sign")
 pub fn mldsa87_sign(
@@ -105,22 +98,23 @@ pub fn mldsa87_sign_domain(
   message: BitArray,
 ) -> Result(BitArray, String)
 
-@external(erlang, "droppass_v4_crypto_ffi", "ct_equal")
-pub fn ct_equal(a: BitArray, b: BitArray) -> Bool
+pub fn ct_equal(a: BitArray, b: BitArray) -> Bool {
+  crypto_kit.ct_equal(a, b)
+}
 
-@external(erlang, "droppass_v4_crypto_ffi", "base64url_encode")
-pub fn b64url_encode(bytes: BitArray) -> String
+pub fn b64url_encode(bytes: BitArray) -> String {
+  crypto_kit.base64url_encode(bytes)
+}
 
-@external(erlang, "droppass_v4_crypto_ffi", "base64url_decode")
-pub fn b64url_decode(encoded: String) -> Result(BitArray, Nil)
+pub fn b64url_decode(encoded: String) -> Result(BitArray, Nil) {
+  crypto_kit.base64url_decode(encoded)
+}
 
 @external(erlang, "droppass_v4_crypto_ffi", "json_decode_strict")
 pub fn json_decode_strict(raw: BitArray) -> Result(JVal, String)
 
 pub fn sha256_hex(bytes: BitArray) -> String {
-  crypto.hash(crypto.Sha256, bytes)
-  |> bit_array.base16_encode
-  |> string.lowercase
+  crypto_kit.sha256_hex(bytes)
 }
 
 fn int_to_bytes(value: Int) -> BitArray {
@@ -227,65 +221,40 @@ pub fn verify_afk_token(
   token: String,
   now_unix: Int,
 ) -> Result(VerifiedAfkClaims, AuthError) {
-  case string.split(token, ".") {
-    [hdr_b64, pay_b64, sig_b64] -> {
-      use hdr_bytes <- result.try(
-        b64url_decode(hdr_b64) |> result.replace_error(InvalidToken),
+  // The compact JWS verifier checks the algorithm and forbidden headers.
+  // Keep strict JSON decoding here to reject duplicate keys in both objects.
+  use header <- result.try(case string.split(token, ".") {
+    [encoded, _, _] -> {
+      use bytes <- result.try(
+        b64url_decode(encoded) |> result.replace_error(InvalidToken),
       )
-      use pay_bytes <- result.try(
-        b64url_decode(pay_b64) |> result.replace_error(InvalidToken),
-      )
-      use sig_bytes <- result.try(
-        b64url_decode(sig_b64) |> result.replace_error(InvalidToken),
-      )
-      use hdr_val <- result.try(
-        json_decode_strict(hdr_bytes) |> result.replace_error(InvalidToken),
-      )
-      use pay_val <- result.try(
-        json_decode_strict(pay_bytes) |> result.replace_error(InvalidToken),
-      )
-      use hdr <- result.try(case hdr_val {
-        JObject(p) -> Ok(p)
-        _ -> Error(InvalidToken)
-      })
-      use claims <- result.try(case pay_val {
-        JObject(p) -> Ok(p)
-        _ -> Error(InvalidToken)
-      })
-      let forbidden = ["crit", "jwk", "jku", "x5u", "x5c"]
-      case
-        list.any(forbidden, fn(k) { list.key_find(hdr, k) |> result.is_ok })
-      {
-        True -> Error(InvalidToken)
-        False -> {
-          use alg <- result.try(
-            j_string(hdr, "alg") |> result.replace_error(InvalidToken),
-          )
-          use typ <- result.try(
-            j_string(hdr, "typ") |> result.replace_error(InvalidToken),
-          )
-          use kid <- result.try(
-            j_string(hdr, "kid") |> result.replace_error(InvalidToken),
-          )
-          case
-            alg == "ML-DSA-87" && { typ == "afk-identity+jwt" || typ == "JWT" }
-          {
-            False -> Error(InvalidToken)
-            True -> {
-              use pk <- result.try(
-                dict.get(config.jwks, kid) |> result.replace_error(InvalidToken),
-              )
-              let signing_input =
-                bit_array.from_string(hdr_b64 <> "." <> pay_b64)
-              case mldsa87_verify(pk, signing_input, sig_bytes) {
-                False -> Error(InvalidToken)
-                True -> validate_claims(config, claims, now_unix)
-              }
-            }
-          }
-        }
-      }
+      strict_object(bytes)
     }
+    _ -> Error(InvalidToken)
+  })
+  use kid <- result.try(
+    j_string(header, "kid") |> result.replace_error(InvalidToken),
+  )
+  use pk <- result.try(
+    dict.get(config.jwks, kid) |> result.replace_error(InvalidToken),
+  )
+  let key = jws.Jwk(Some(kid), Some("ML-DSA-87"), None, jws.MlDsa87Public(pk))
+  use verified <- result.try(
+    jws.verify_with_jwk(token, key, [jws.MlDsa87])
+    |> result.replace_error(InvalidToken),
+  )
+  case verified.header.typ {
+    Some("afk-identity+jwt") | Some("JWT") -> {
+      use claims <- result.try(strict_object(verified.payload_bytes))
+      validate_claims(config, claims, now_unix)
+    }
+    _ -> Error(InvalidToken)
+  }
+}
+
+fn strict_object(bytes: BitArray) -> Result(List(#(String, JVal)), AuthError) {
+  case json_decode_strict(bytes) {
+    Ok(JObject(fields)) -> Ok(fields)
     _ -> Error(InvalidToken)
   }
 }
@@ -693,7 +662,7 @@ pub fn exchange_afk_token(
                   }
                 }),
               )
-              let bearer_bytes = crypto.strong_random_bytes(32)
+              let assert Ok(bearer_bytes) = crypto_kit.random_bytes(32)
               let bearer = b64url_encode(bearer_bytes)
               let token_hash = sha256_hex(bearer_bytes)
               let session =
@@ -783,7 +752,7 @@ pub fn verify_session_bearer(
   storage: Storage,
   bearer: String,
 ) -> Result(Session, AuthError) {
-  verify_session_bearer_at(storage, bearer, unix_seconds())
+  verify_session_bearer_at(storage, bearer, utc_time.now_seconds())
 }
 
 pub fn verify_session_bearer_at(

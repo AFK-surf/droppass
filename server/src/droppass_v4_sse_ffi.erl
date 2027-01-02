@@ -1,10 +1,7 @@
 %% Minimal OTP 29 httpc SSE streaming FFI for optional AFK ID events dialer.
 -module(droppass_v4_sse_ffi).
 
--export([open/3, next/2, cancel/1, monotonic_seconds/0]).
-
-monotonic_seconds() ->
-    erlang:monotonic_time(second).
+-export([open/3, next/2, cancel/1]).
 
 open(UrlBin, BearerBin, LastEventIdBin) when is_binary(UrlBin), is_binary(BearerBin), is_binary(LastEventIdBin) ->
     _ = application:ensure_all_started(inets),

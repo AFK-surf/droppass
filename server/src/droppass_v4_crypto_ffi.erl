@@ -2,15 +2,9 @@
 -module(droppass_v4_crypto_ffi).
 
 -export([
-    mldsa87_supported/0,
-    mldsa87_generate_key/0,
     mldsa87_sign/2,
     mldsa87_sign_domain/3,
-    mldsa87_verify/3,
     mldsa87_verify_domain/4,
-    ct_equal/2,
-    base64url_encode/1,
-    base64url_decode/1,
     json_decode_strict/1
 ]).
 
@@ -22,17 +16,6 @@ domain_message(Ctx, Msg) when is_binary(Ctx), is_binary(Msg), byte_size(Ctx) =< 
     {ok, <<(byte_size(Ctx)):8, Ctx/binary, Msg/binary>>};
 domain_message(_, _) ->
     error.
-
-mldsa87_generate_key() ->
-    try
-        {Pk, Sk} = crypto:generate_key(mldsa87, []),
-        case {byte_size(Pk), byte_size(Sk)} of
-            {?MLDSA87_PK_LEN, ?MLDSA87_SK_LEN} -> {ok, {Pk, Sk}};
-            _ -> {error, <<"unexpected mldsa87 key dimensions">>}
-        end
-    catch
-        _:_ -> {error, <<"mldsa87 keygen failed">>}
-    end.
 
 mldsa87_sign(SecretKey, Message) when is_binary(SecretKey), is_binary(Message) ->
     case byte_size(SecretKey) of
@@ -76,56 +59,6 @@ mldsa87_verify_domain(PublicKey, Ctx, Message, Signature) ->
         {ok, Framed} -> mldsa87_verify(PublicKey, Framed, Signature);
         error -> false
     end.
-
-ct_equal(A, B) when is_binary(A), is_binary(B) ->
-    case byte_size(A) =:= byte_size(B) of
-        true -> crypto:hash_equals(A, B);
-        false ->
-            _ = crypto:hash_equals(crypto:hash(sha384, A), crypto:hash(sha384, B)),
-            false
-    end;
-ct_equal(_, _) ->
-    false.
-
-base64url_encode(Data) when is_binary(Data) ->
-    base64:encode(Data, #{mode => urlsafe, padding => false}).
-
-base64url_decode(Encoded) when is_binary(Encoded) ->
-    Len = byte_size(Encoded),
-    case Len rem 4 of
-        1 -> {error, nil};
-        Rem ->
-            case is_valid_b64url(Encoded) andalso is_canonical_tail(Encoded, Len, Rem) of
-                false -> {error, nil};
-                true ->
-                    try
-                        {ok, base64:decode(Encoded, #{mode => urlsafe, padding => false})}
-                    catch
-                        _:_ -> {error, nil}
-                    end
-            end
-    end;
-base64url_decode(_) ->
-    {error, nil}.
-
-is_valid_b64url(<<>>) -> true;
-is_valid_b64url(<<C, Rest/binary>>) when
-    (C >= $A andalso C =< $Z);
-    (C >= $a andalso C =< $z);
-    (C >= $0 andalso C =< $9);
-    C =:= $-;
-    C =:= $_ -> is_valid_b64url(Rest);
-is_valid_b64url(_) -> false.
-
-is_canonical_tail(_, _, 0) -> true;
-is_canonical_tail(Bin, Len, 2) -> (b64val(binary:at(Bin, Len - 1)) band 16#0F) =:= 0;
-is_canonical_tail(Bin, Len, 3) -> (b64val(binary:at(Bin, Len - 1)) band 16#03) =:= 0.
-
-b64val(C) when C >= $A, C =< $Z -> C - $A;
-b64val(C) when C >= $a, C =< $z -> C - $a + 26;
-b64val(C) when C >= $0, C =< $9 -> C - $0 + 52;
-b64val($-) -> 62;
-b64val($_) -> 63.
 
 %% Duplicate-key-rejecting strict JSON decoder (OTP 27+ stdlib json).
 json_decode_strict(Bin) when is_binary(Bin) ->
@@ -173,4 +106,3 @@ norm(Other) -> Other.
 is_ws(<<>>) -> true;
 is_ws(<<C, Rest/binary>>) when C =:= 32; C =:= 9; C =:= 10; C =:= 13 -> is_ws(Rest);
 is_ws(_) -> false.
-mldsa87_supported() -> case mldsa87_generate_key() of {ok, _} -> true; _ -> false end.

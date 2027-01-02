@@ -2,6 +2,7 @@
 
 import droppass/v4_leases
 import gleam/dict
+import utc_time
 
 import droppass/json_http.{type Response, empty, error, reply}
 import droppass/sync_events.{type Bus}
@@ -35,9 +36,6 @@ const v4_read_chunk_bytes = 16_384
 
 const v4_ws_auth_timeout_ms = 15_000
 
-@external(erlang, "droppass_remote_clock", "unix_seconds")
-fn unix_seconds() -> Int
-
 pub fn handle(
   req: Request(mist.Connection),
   storage: Storage,
@@ -55,7 +53,11 @@ pub fn handle(
     Get, ["sessions"] ->
       with_session(req, storage, fn(session) {
         case
-          v4_afk_auth.list_active_sessions(storage, session.sub, unix_seconds())
+          v4_afk_auth.list_active_sessions(
+            storage,
+            session.sub,
+            utc_time.now_seconds(),
+          )
         {
           Ok(sessions) ->
             reply(
@@ -360,7 +362,7 @@ fn auth_exchange(
           auth,
           token,
           device_id,
-          unix_seconds(),
+          utc_time.now_seconds(),
         )
       {
         Ok(#(bearer, session)) ->
@@ -1214,7 +1216,7 @@ fn create_plugin_grant(
               granted_by: actor_sub,
               author_signature:,
               revoked: False,
-              created_at: unix_seconds(),
+              created_at: utc_time.now_seconds(),
             )
           case v4_approvals.create_plugin_grant(storage, grant) {
             Ok(saved) -> reply(201, v4_approvals.plugin_grant_json(saved))
@@ -1379,7 +1381,7 @@ fn list_vault_approvals(
       case is_active_member(head, actor_sub) {
         False -> error(403, "forbidden")
         True -> {
-          let now = unix_seconds()
+          let now = utc_time.now_seconds()
           case v4_approvals.list_pending_approvals(storage, vault_id, now) {
             Ok(list_recs) ->
               reply(
@@ -1409,7 +1411,7 @@ fn submit_approval(
   case extract_caller_token(req) {
     None -> error(401, "unauthorized")
     Some(caller_token) -> {
-      let now = unix_seconds()
+      let now = utc_time.now_seconds()
       let decoder = {
         use vault_id <- decode.field("vault_id", decode.string)
         use caller_id <- decode.field("caller_id", decode.string)
@@ -1501,7 +1503,10 @@ fn read_approval_http(
           case authorize_approval_reader(req, storage, rec) {
             Error(rejection) -> rejection
             Ok(_) ->
-              reply(200, v4_approvals.approval_json_at(rec, unix_seconds()))
+              reply(
+                200,
+                v4_approvals.approval_json_at(rec, utc_time.now_seconds()),
+              )
           }
       }
   }
@@ -1514,7 +1519,7 @@ fn decide_approval(
   req_id: String,
   actor_sub: String,
 ) -> Response {
-  let now = unix_seconds()
+  let now = utc_time.now_seconds()
   let decoder = {
     use decision <- decode.field("decision", decode.string)
     use response_envelope <- decode.field("response_envelope", decode.string)
@@ -1593,7 +1598,7 @@ fn put_approval_blob(
                 v4_approvals.Resolved(_, _, _, _, _, _) ->
                   error(409, "request_not_pending")
                 v4_approvals.Pending -> {
-                  let now = unix_seconds()
+                  let now = utc_time.now_seconds()
                   case
                     v4_approvals.validity_status(
                       rec.created_at,
@@ -1931,7 +1936,7 @@ fn lease_request(req: Request(mist.Connection), storage, id, parts, actor) {
             parts,
             None,
             raw,
-            unix_seconds,
+            utc_time.now_seconds,
           )
         Some(sub) -> member_lease(storage, id, req.method, parts, sub, raw)
       }
@@ -1952,7 +1957,7 @@ pub fn member_lease(storage, id, method, parts, sub, raw) {
             parts,
             Some(sub),
             raw,
-            unix_seconds,
+            utc_time.now_seconds,
           )
       }
   }
