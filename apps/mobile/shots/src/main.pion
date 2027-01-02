@@ -1,6 +1,7 @@
 ///| Renders all 7 DropPass Mobile 3× Metal offscreen screenshots (`390×844pt @ 3× = 1170×2532 px`).
 
 import "droppass_mobile" as mobile
+import "droppass_profile4_client" as p4c
 import "film"
 import "host"
 import "mobile_tokens"
@@ -85,6 +86,110 @@ fn shot_account(dark : Bool) -> (view::View) -> Unit {
   }
 }
 
+fn shot_pinned_mismatch(dark : Bool) -> (view::View) -> Unit {
+  fn(root : view::View) -> Unit {
+    let state = make_shot_state(dark, 0)
+    state.p4_connected.set(true)
+    state.p4_sync_blocked.set(true)
+    state.p4_security_alert.set(Some(.PinnedKeyMismatch("bob@example.com")))
+    mobile::mobile_app_view(root, state)
+  }
+}
+
+fn shot_emergency_succession(dark : Bool) -> (view::View) -> Unit {
+  fn(root : view::View) -> Unit {
+    let state = make_shot_state(dark, 0)
+    state.p4_connected.set(true)
+    state.p4_sync_blocked.set(true)
+    state.p4_security_alert.set(Some(.EmergencySuccession(3UL)))
+    mobile::mobile_app_view(root, state)
+  }
+}
+
+fn make_demo_p4_approval_dto() -> p4c::ApprovalRecordDto {
+  p4c::ApprovalRecordDto::{
+    req_id: "req-demo-24h",
+    vault_id: mobile::MOBILE_VAULT_ID,
+    caller_id: "cli-mac-studio",
+    source: "droppass_cli",
+    grant_kind: "short_lived:86400",
+    request_envelope: Bytes::new(0),
+    created_at: 1798825000UL,
+    ttl_secs: 86400UL,
+    req_eph_pk_hash: "",
+    req_eph_pk: Bytes::new(0),
+    eph_is_memory_only: true,
+    caller_signature: Bytes::new(0),
+    caller_sign_pk: Bytes::new(0),
+    registered_by: "lin@example.com",
+    registration_sig: Bytes::new(0),
+    status: "pending",
+    decision: None,
+    decided_by: None,
+    decided_at: None,
+    response_envelope: None,
+    approver_signature: None,
+    blob_ref: None,
+  }
+}
+
+fn make_demo_p4_plugin_grants() -> Array[p4c::PluginGrantDto] {
+  [
+    p4c::PluginGrantDto::{
+      grant_id: "pg-demo-gh",
+      vault_id: mobile::MOBILE_VAULT_ID,
+      plugin_id: "github-sync",
+      grant_scope: "secrets:write",
+      granted_by: "lin@example.com",
+      author_signature: Bytes::new(0),
+      revoked: false,
+      created_at: 1798820000UL,
+    },
+    p4c::PluginGrantDto::{
+      grant_id: "pg-demo-ci",
+      vault_id: mobile::MOBILE_VAULT_ID,
+      plugin_id: "ci-deploy",
+      grant_scope: "tokens:read",
+      granted_by: "lin@example.com",
+      author_signature: Bytes::new(0),
+      revoked: false,
+      created_at: 1798821000UL,
+    },
+  ]
+}
+
+fn seed_p4_approvals_state(state : mobile::MobileState) -> Unit {
+  state.p4_connected.set(true)
+  let dto = make_demo_p4_approval_dto()
+  match mobile::p4_dto_to_pending_approval(dto) {
+    Ok(row) => {
+      state.p4_pending_dtos.v.set(dto.req_id, dto)
+      state.replace_pending([row])
+    }
+    Err(_) => ()
+  }
+  state.p4_plugin_grants.set(make_demo_p4_plugin_grants())
+}
+
+fn shot_approvals_p4(dark : Bool) -> (view::View) -> Unit {
+  fn(root : view::View) -> Unit {
+    let state = make_shot_state(dark, 1)
+    seed_p4_approvals_state(state)
+    mobile::mobile_app_view(root, state)
+  }
+}
+
+fn shot_approval_sheet_24h(dark : Bool) -> (view::View) -> Unit {
+  fn(root : view::View) -> Unit {
+    let state = make_shot_state(dark, 1)
+    seed_p4_approvals_state(state)
+    mobile::mobile_app_view(root, state)
+    if state.pending.untracked().length() > 0 {
+      state.open_approval_sheet(state.pending.untracked()[0])
+    }
+  }
+}
+
 fn main() -> Int {
   host::install()
   let env_out = ui::env("DROPPASS_OUT")
@@ -97,6 +202,12 @@ fn main() -> Int {
     ("mobile-item-detail-light", false, shot_item_detail(false)),
     ("mobile-approvals-tab-light", false, shot_approvals(false)),
     ("mobile-account-tab-light", false, shot_account(false)),
+    ("mobile-pinned-mismatch-light", false, shot_pinned_mismatch(false)),
+    ("mobile-pinned-mismatch-dark", true, shot_pinned_mismatch(true)),
+    ("mobile-emergency-succession-light", false, shot_emergency_succession(false)),
+    ("mobile-approvals-p4-plugins-light", false, shot_approvals_p4(false)),
+    ("mobile-approvals-p4-plugins-dark", true, shot_approvals_p4(true)),
+    ("mobile-approval-sheet-24h-light", false, shot_approval_sheet_24h(false)),
   ]
   let mut failed = 0
   for s in shots {

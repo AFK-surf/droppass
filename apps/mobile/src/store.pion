@@ -7,13 +7,15 @@
 
 import "cbor"
 import "droppass_core" as core
+import "droppass_profile4_client" as p4c
 import "droppass_vault_service" as vault_service
 import "fs"
 import "rand"
 import "signals"
 import "ui"
 
-let MOBILE_SNAPSHOT_VERSION : UInt64 = 2UL
+let MOBILE_SNAPSHOT_V2 : UInt64 = 2UL
+let MOBILE_SNAPSHOT_VERSION : UInt64 = 3UL
 
 ///| Serialized vault state persisted across launches (encrypted inside `core::Envelope`).
 pub struct MobileSnapshot {
@@ -21,6 +23,12 @@ pub struct MobileSnapshot {
   pub grants : Array[core::AuthorizationRecord]
   pub logs : Array[AccessLogRow]
   pub prefs : MobilePreferences
+  pub p4_watermark_cbor : Option[Bytes]
+  pub p4_vault_id : String
+  pub p4_sub : String
+  pub p4_server_url : String
+  pub p4_alert_kind : String
+  pub p4_alert_detail : String
 }
 
 ///| Pure immutable command sent from render thread to Worker (`Send`-safe).
@@ -69,12 +77,25 @@ pub fn encode_snapshot_cbor(snap : MobileSnapshot) -> Result[Bytes, String] {
     .Bool(snap.prefs.biometric_unlock),
     .Unsigned(snap.prefs.auto_lock_minutes as UInt64),
   ])
+  let wm_val : cbor::CborValue = match snap.p4_watermark_cbor {
+    Some(raw) => .Bytes(raw)
+    None => .Null
+  }
+  let p4_val : cbor::CborValue = .Array([
+    wm_val,
+    .Text(snap.p4_vault_id),
+    .Text(snap.p4_sub),
+    .Text(snap.p4_server_url),
+    .Text(snap.p4_alert_kind),
+    .Text(snap.p4_alert_detail),
+  ])
   let root : cbor::CborValue = .Array([
     .Unsigned(MOBILE_SNAPSHOT_VERSION),
     .Array(entry_vals),
     grants_val,
     .Array(log_vals),
     prefs_val,
+    p4_val,
   ])
   match core::local_wire_encode(root) {
     Ok(bytes) => Ok(bytes)
@@ -83,13 +104,15 @@ pub fn encode_snapshot_cbor(snap : MobileSnapshot) -> Result[Bytes, String] {
 }
 
 ///| Decode a `MobileSnapshot` from deterministic CBOR, validating preferences via `droppass_vault_service`.
+///| Accepts both v2 (5-element legacy snapshot, defaulting `p4_*` empty) and v3 (6-element snapshot).
 pub fn decode_snapshot_cbor(bytes : Bytes) -> Result[MobileSnapshot, String] {
   let root = match core::local_wire_decode(bytes) {
-    Ok(.Array(parts)) if parts.length() == 5 => parts
+    Ok(.Array(parts)) if parts.length() == 5 || parts.length() == 6 => parts
     _ => return Err("本地保险库快照格式无效")
   }
-  match root[0] {
-    .Unsigned(v) if v == MOBILE_SNAPSHOT_VERSION => ()
+  let snap_ver = match root[0] {
+    .Unsigned(v) if v == MOBILE_SNAPSHOT_V2 && root.length() == 5 => v
+    .Unsigned(v) if v == MOBILE_SNAPSHOT_VERSION && root.length() == 6 => v
     _ => return Err("不支持的快照版本")
   }
   let entries : Array[core::SecretEntry] = []
@@ -139,7 +162,57 @@ pub fn decode_snapshot_cbor(bytes : Bytes) -> Result[MobileSnapshot, String] {
     }
     _ => return Err("偏好设置格式无效")
   }
-  Ok(MobileSnapshot::{ entries, grants, logs, prefs })
+  let (p4_watermark_cbor, p4_vault_id, p4_sub, p4_server_url, p4_alert_kind, p4_alert_detail) = if snap_ver == MOBILE_SNAPSHOT_V2 {
+    (None, "", "", "", "", "")
+  } else {
+    match root[5] {
+      .Array(parts) if parts.length() == 6 => {
+        let wm = match parts[0] {
+          .Null => None
+          .Bytes(b) => Some(b)
+          _ => return Err("同步水位格式无效")
+        }
+        let (vid, sub, url, akind, adetail) = match (parts[1], parts[2], parts[3], parts[4], parts[5]) {
+          (.Text(a), .Text(b), .Text(c), .Text(d), .Text(e)) => (a, b, c, d, e)
+          _ => return Err("同步元数据格式无效")
+        }
+        let normalized_url = if url != "" {
+          match p4c::normalize_origin(url) {
+            Ok(norm) => norm
+            Err(err) => return Err("同步地址无效：" + p4c::client_error_message(err))
+          }
+        } else {
+          ""
+        }
+        if wm is Some(raw) {
+          if vid == "" {
+            return Err("同步水位缺少保险库标识")
+          }
+          match p4_decode_session_watermark(raw, vid) {
+            Ok(_) => ()
+            Err(err) => return Err("同步水位校验失败：" + p4c::client_error_message(err))
+          }
+        }
+        if security_alert_from_fields(akind, adetail) is Err(err) {
+          return Err(err)
+        }
+        (wm, vid, sub, normalized_url, akind, adetail)
+      }
+      _ => return Err("同步状态格式无效")
+    }
+  }
+  Ok(MobileSnapshot::{
+    entries,
+    grants,
+    logs,
+    prefs,
+    p4_watermark_cbor,
+    p4_vault_id,
+    p4_sub,
+    p4_server_url,
+    p4_alert_kind,
+    p4_alert_detail,
+  })
 }
 
 ///| Encrypt deterministic CBOR snapshot bytes with AES-256-GCM + AAD via `droppass_core::seal_record`.

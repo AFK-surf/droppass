@@ -462,6 +462,7 @@ same Node embedder ABI on each platform.
 | `apps/mobile/src/model.pion` | `MOBILE_MAX_ACTIVITY_LOGS 200` | Caps encrypted mobile activity audit records persisted per local snapshot to bound CBOR size and full-snapshot encoding cost. |
 | `apps/mobile/src/model.pion` | `MOBILE_MAX_PENDING_APPROVALS 32` | Caps queued pending push-to-approve requests held in memory on mobile to avoid unbounded inbox growth. |
 | `apps/mobile/src/app_test.pion` | `deadline 5000000L` | 5-second guard preventing a failed background file-worker test from hanging indefinitely. |
+| `apps/mobile/pion.toml` | `rev 5f6137f580d12e805b79a7e98afa1b0dbc975adb` | Matches the workspace `pion-packages` pin used by `packages/profile4` and `packages/profile4_client` for `mlkem768`. |
 
 ## Profile 4 client engine
 
