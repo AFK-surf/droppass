@@ -37,20 +37,27 @@ def apply_boot_text(html: str, module_js: str, boot_text: dict[str, str]) -> tup
     aria_label = boot_text.get("ariaLabel")
     if aria_label:
         html = html.replace('aria-label="Loading"', f'aria-label="{aria_label}"')
+    def replace_boot_key(js: str, key: str, english: str, localized: str) -> str:
+        val_en = json.dumps(english, ensure_ascii=False)
+        val_zh = json.dumps(localized, ensure_ascii=False)
+        js = js.replace(f"{key}:{val_en}", f"{key}:{val_zh}")
+        js = js.replace(f"{json.dumps(key)}:{val_en}", f"{json.dumps(key)}:{val_zh}")
+        return js
+
     loading = boot_text.get("loading")
     if loading:
         html = html.replace('aria-valuetext="Loading runtime…"', f'aria-valuetext="{loading}"')
         html = html.replace('<div id="boot-s">Loading runtime…</div>', f'<div id="boot-s">{loading}</div>')
-        module_js = module_js.replace('loading:"Loading runtime…"', f'loading:{json.dumps(loading, ensure_ascii=False)}')
+        module_js = replace_boot_key(module_js, "loading", "Loading runtime…", loading)
     starting = boot_text.get("starting")
     if starting:
-        module_js = module_js.replace('starting:"Starting app…"', f'starting:{json.dumps(starting, ensure_ascii=False)}')
+        module_js = replace_boot_key(module_js, "starting", "Starting app…", starting)
     error_title = boot_text.get("errorTitle")
     if error_title:
-        module_js = module_js.replace('errorTitle:"Failed to load"', f'errorTitle:{json.dumps(error_title, ensure_ascii=False)}')
+        module_js = replace_boot_key(module_js, "errorTitle", "Failed to load", error_title)
     stopped_title = boot_text.get("stoppedTitle")
     if stopped_title:
-        module_js = module_js.replace('stoppedTitle:"This page stopped after an error."', f'stoppedTitle:{json.dumps(stopped_title, ensure_ascii=False)}')
+        module_js = replace_boot_key(module_js, "stoppedTitle", "This page stopped after an error.", stopped_title)
     retry_text = boot_text.get("retryText")
     if retry_text:
         html = html.replace('<button id="boot-r" type="button">Reload</button>', f'<button id="boot-r" type="button">{retry_text}</button>')

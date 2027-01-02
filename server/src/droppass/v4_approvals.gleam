@@ -1002,7 +1002,9 @@ pub fn submit_approval(
   }
 }
 
-fn validate_standing_grant_format(grant_kind: String) -> Result(Nil, ApprovalError) {
+fn validate_standing_grant_format(
+  grant_kind: String,
+) -> Result(Nil, ApprovalError) {
   case grant_kind {
     "plugin_standing:" <> rest ->
       case string.split_once(rest, ":") {
@@ -1036,8 +1038,7 @@ fn verify_plugin_grant_id_if_supplied(
                 "plugin_standing:" <> rest ->
                   case string.split_once(rest, ":") {
                     Ok(#(plugin_id, grant_scope))
-                      if g.plugin_id == plugin_id
-                      && g.grant_scope == grant_scope
+                      if g.plugin_id == plugin_id && g.grant_scope == grant_scope
                     -> Ok(Some(gid))
                     Ok(_) -> Error(CallerUnauthorized)
                     Error(_) -> Error(InvalidRequest("invalid_grant_kind"))

@@ -23,7 +23,7 @@ test("W6-Fix8 (M02): externalized boot.mjs resolves WASM and font from import.me
       '<noscript>Droppass requires JavaScript and WebGL2.</noscript>',
       '<script type="module">',
       'import{createPionRuntime as R}from"./pion_wasm_rt_web.min.mjs";',
-      'let C=Object.assign({loading:"Loading runtime…",starting:"Starting app…",errorTitle:"Failed to load",stoppedTitle:"This page stopped after an error."},/*__INVAR_BOOT_CONFIG__*/{},window.__invarBootConfig||{});',
+      'let C=Object.assign({loading:"Loading runtime…",starting:"Starting app…",errorTitle:"Failed to load",stoppedTitle:"This page stopped after an error."},{"loading":"Loading runtime…","starting":"Starting app…","errorTitle":"Failed to load","stoppedTitle":"This page stopped after an error."},window.__invarBootConfig||{});',
       'let o=window._wp,u=o?.u||"./droppass_web.wasm";',
       'window.__mbhost?.faceAddAsync?.(1,"./inter.woff2",0);',
       'if(!window.__mbhost)throw Error("Failed to initialize host.js");',
@@ -61,6 +61,10 @@ externalize_bootstrap(pathlib.Path(${JSON.stringify(dir)}), 'import "./browser-h
     assert.match(boot, /starting:\s*"正在启动 DropPass…"/);
     assert.match(boot, /errorTitle:\s*"加载失败"/);
     assert.match(boot, /stoppedTitle:\s*"页面遇到错误已停止运行。"/);
+    assert.match(boot, /"loading":\s*"正在加载运行环境…"/);
+    assert.match(boot, /"starting":\s*"正在启动 DropPass…"/);
+    assert.match(boot, /"errorTitle":\s*"加载失败"/);
+    assert.match(boot, /"stoppedTitle":\s*"页面遇到错误已停止运行。"/);
     assert.match(boot, /初始化运行环境失败，请重新加载。/);
     assert.doesNotMatch(boot, /Loading runtime…|Starting app…|Failed to load|This page stopped after an error\.|Failed to initialize host\.js/);
 

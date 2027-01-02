@@ -121,7 +121,10 @@ fn init() -> Result(Nil, String) {
         json_http.reply(200, json.object([#("ok", json.bool(True))]))
       Head, ["healthz"] ->
         response.new(200)
-        |> response.set_header("content-type", "application/json; charset=utf-8")
+        |> response.set_header(
+          "content-type",
+          "application/json; charset=utf-8",
+        )
         |> response.set_body(mist.Bytes(bytes_tree.new()))
       Get, path if web_root != "" ->
         case

@@ -895,22 +895,41 @@ test "r2 extra: Monoid JSON approval executes end-to-end via build_approval_repl
   guard build_approval_reply_payload(dto, enc, [entry], Map::new()) is Ok(reply_bytes) else {
     panic("build_approval_reply_payload failed for Monoid JSON")
   }
-  guard core::local_wire_decode(reply_bytes) is Ok(.Array(env_parts)) && env_parts.length() == 2 else {
-    panic("unexpected reply envelope")
+  guard json::parse(reply_bytes.to_string()) is Ok(.JObj(top_fields)) && top_fields.length() == 3 else {
+    panic("expected strict 3-key Monoid JSON reply")
   }
-  guard (env_parts[0], env_parts[1]) is (.Text("ok"), .Bytes(inner)) else {
-    panic("unexpected reply envelope fields")
+  let mut got_kind : Option[String] = None
+  let mut got_name : Option[String] = None
+  let mut got_secret : Option[String] = None
+  for pair in top_fields {
+    match pair.key {
+      "kind" =>
+        if pair.value is .JStr(k) {
+          got_kind = Some(k)
+        } else {
+          panic("kind must be string")
+        }
+      "name" =>
+        if pair.value is .JStr(n) {
+          got_name = Some(n)
+        } else {
+          panic("name must be string")
+        }
+      "fields" =>
+        if pair.value is .JObj(fmap) && fmap.length() == 1 {
+          guard fmap[0].key == "api_key" && fmap[0].value is .JStr(s) else {
+            panic("unexpected fields entry")
+          }
+          got_secret = Some(s)
+        } else {
+          panic("fields must be a 1-entry JSON object")
+        }
+      _ => panic("unexpected top-level key in Monoid JSON reply")
+    }
   }
-  guard core::local_wire_decode(inner) is Ok(.Array(inner_parts)) && inner_parts.length() == 2 else {
-    panic("unexpected inner payload")
-  }
-  guard (inner_parts[0], inner_parts[1]) is (.Text("fixture-app-id"), .Array(pair_arr)) && pair_arr.length() == 1 else {
-    panic("unexpected inner fields")
-  }
-  guard pair_arr[0] is .Array(kv) && kv.length() == 2 && (kv[0], kv[1]) is (.Text("api_key"), .Bytes(secret_bytes)) else {
-    panic("unexpected secret pair")
-  }
-  debug_assert(secret_bytes.to_string() == "sk-json-secret-value", "secret matched approved field")
+  debug_assert(got_kind is Some(k) && k.length() > 0, "kind populated")
+  debug_assert(got_name == Some("fixture-app"), "name matched item")
+  debug_assert(got_secret == Some("sk-json-secret-value"), "secret matched approved field")
 }
 
 test "r2 extra: legacy 5-element PendingMutation snapshot decodes with min_ver = base_ver + 1" {

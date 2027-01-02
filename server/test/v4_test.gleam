@@ -5794,12 +5794,12 @@ fn r2_hardening_regressions() -> Nil {
       json.to_string(v4_approvals.approval_json_at(wild_resolved, 1011)),
       "\"plugin_grant_id\":\"g_exact\"",
     )
-  let assert Ok(_) = v4_approvals.revoke_plugin_grant(app_storage, vid, "g_exact")
+  let assert Ok(_) =
+    v4_approvals.revoke_plugin_grant(app_storage, vid, "g_exact")
   let assert Ok(revoked_g) =
     v4_approvals.read_plugin_grant(app_storage, vid, "g_exact")
   let assert True = revoked_g.revoked
-  let assert Ok(["org_r2"]) =
-    v4_store.account_org_ids(app_storage, "alice")
+  let assert Ok(["org_r2"]) = v4_store.account_org_ids(app_storage, "alice")
   let _ = ah1
 
   // Partial target_subs must not silently drop pending_removals entries

@@ -315,7 +315,10 @@ fn append_unique_org(acc: List(String), org_id: String) -> List(String) {
   }
 }
 
-fn extract_org_ids_from_array(acc: List(String), items: List(JVal)) -> List(String) {
+fn extract_org_ids_from_array(
+  acc: List(String),
+  items: List(JVal),
+) -> List(String) {
   list.fold(items, acc, fn(cur, item) {
     case item {
       JString(s) -> append_unique_org(cur, s)
