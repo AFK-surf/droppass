@@ -567,6 +567,130 @@ fn decode_web_remote_request(
   Ok(core::LocalRequest::{ agent_name, agent_description: "Monoid 聊天请求", reason, operation })
 }
 
+fn monoid_web_request_meta(plain : Bytes) -> (String, String) {
+  let raw = plain.to_string().trim()
+  if json::parse(raw) is Ok(doc) {
+    (text(doc, "kind").trim(), text(doc, "name").trim())
+  } else {
+    ("", "")
+  }
+}
+
+fn monoid_web_dedup_fields(pairs : Array[(String, String)]) -> Array[json::JsonField] {
+  let seen : Array[String] = []
+  let out : Array[json::JsonField] = []
+  for pair in pairs {
+    if seen.contains(pair.0) { continue }
+    seen.push(pair.0)
+    out.push(json::field(pair.0, .JStr(pair.1)))
+  }
+  out
+}
+
+fn monoid_web_lease_json(origin : String, wire : Bytes) -> Result[json::JsonValue, String] {
+  let bundle = match core::decode_lease_bundle(wire) {
+    Ok(b) => b
+    Err(_) => return Err("Invalid lease bundle"),
+  }
+  let obj : json::JsonValue = .JObj([
+    json::field("vault", .JStr(bundle.vault_id)),
+    json::field("lease_id", .JStr(bundle.lease_id)),
+    json::field("origin", .JStr(origin)),
+    json::field("claim_token", .JStr(base64::url_encode_no_pad(bundle.claim_token))),
+    json::field("k_cli", .JStr(base64::url_encode_no_pad(bundle.k_cli))),
+    json::field("nonce", .JStr(base64::url_encode_no_pad(bundle.nonce))),
+    json::field("ciphertext", .JStr(base64::url_encode_no_pad(bundle.ciphertext))),
+    json::field("agent", .JStr(bundle.agent)),
+    json::field("expires_at", match bundle.expires_at { Some(t) => .JInt(t); None => .JNull }),
+  ])
+  core::zero_lease_bundle(bundle)
+  Ok(obj)
+}
+
+fn monoid_web_approval_payload(
+  id : String,
+  keys : core::VaultKeys,
+  request : json::JsonValue,
+  operation : core::LocalOperation,
+  req_kind : String,
+  req_name : String,
+  lease_obj : Option[json::JsonValue],
+) -> Result[Bytes, String] {
+  let mut entry_kind = ""
+  let mut entry_name = ""
+  let pairs : Array[(String, String)] = []
+  match operation {
+    .Status => pairs.push(("status", "Vault unlocked"))
+    .Add(_, _) => return Err("Remote mode does not support this command")
+    .MetadataList(query) => {
+      let data = approved_value(id, keys, request, .MetadataList(query))?
+      if data is .Array(parts) && parts.length() == 3 {
+        if parts[0] is .Text(rid) { pairs.push(("request_id", rid)) }
+        if parts[1] is .Unsigned(total) { pairs.push(("total", total.to_string())) }
+      }
+    }
+    .Metadata(target, by_id) => {
+      let item = selected_entry(id, keys, request, target, by_id)?
+      entry_kind = match item.auth_method { Some(m) => m; None => "" }
+      entry_name = item.name
+      if lease_obj.is_none() {
+        for f in item.fields {
+          if f.value is .Inline(txt) {
+            pairs.push((f.key, txt))
+          }
+        }
+      }
+    }
+    .Blob(target, fields) => {
+      let item = selected_entry(id, keys, request, target, true)?
+      entry_kind = match item.auth_method { Some(m) => m; None => "" }
+      entry_name = item.name
+      if lease_obj.is_none() {
+        let supplied = property(request, "blob_ciphertexts")
+        for key in fields {
+          let mut found = false
+          for f in item.fields {
+            if f.key == key {
+              match f.value {
+                .Inline(txt) => {
+                  pairs.push((key, txt))
+                  found = true
+                }
+                .BlobReference(bid) => {
+                  let ciphertext = text(supplied, bid)
+                  let plain = open_bytes(id, keys, .Blob, item.id, bid, ciphertext)?
+                  let txt = plain.to_string()
+                  core::zero_bytes(plain)
+                  pairs.push((key, txt))
+                  found = true
+                }
+              }
+              break
+            }
+          }
+          if !found { return Err("Requested field does not exist") }
+        }
+      }
+    }
+  }
+  let raw_kind = if req_kind != "" { req_kind } else { entry_kind }
+  let eff_kind = if raw_kind != "" { raw_kind } else { "secret" }
+  let eff_name = if req_name != "" { req_name } else { entry_name }
+  let body : json::JsonValue = match lease_obj {
+    Some(lobj) => .JObj([
+      json::field("kind", .JStr(eff_kind)),
+      json::field("name", .JStr(eff_name)),
+      json::field("lease", lobj),
+    ])
+    None => .JObj([
+      json::field("kind", .JStr(eff_kind)),
+      json::field("name", .JStr(eff_name)),
+      json::field("fields", .JObj(monoid_web_dedup_fields(pairs))),
+    ])
+  }
+  Ok(json::stringify(body).to_bytes())
+}
+
 fn web_approval(id : String, keys : core::VaultKeys, c : client::P4Client, request : json::JsonValue,
   remote : String, sub : String, user : p4::DerivedUserKeys,
 ) -> Result[json::JsonValue, String] {
@@ -577,13 +701,32 @@ fn web_approval(id : String, keys : core::VaultKeys, c : client::P4Client, reque
     now >= approval.created_at + approval.ttl_secs { return Err("Remote approval expired") }
   let caller = web_result(client::fetch_caller_remote(c, remote, approval.caller_id))?
   let signed = web_result(client::approval_dto_to_request(approval))?
-  if !caller.active || caller.registered_by != sub ||
+  if !caller.active ||
     !(signed.source is .DropPassCli || signed.source is .MonoidChat) ||
-    !p4::p4_verify_caller_credential(client::caller_dto_to_p4(caller), user.user_sign_pk, remote, approval.caller_id) ||
     !p4::p4_verify_approval_request_sig(signed, caller.caller_sign_pk) || p4::p4_validate_approval_request(signed) is Err(_) {
     return Err("Invalid caller")
   }
-  guard p4::p4_open_approval_request_envelope(req, remote, approval.caller_id, user.user_enc_key, approval.request_envelope) is Ok(plain) else { return Err("Invalid approval") }
+  let watermark_raw = text(request, "watermark")
+  if watermark_raw == "" { return Err("Sync before approving") }
+  let raw = open_bytes(id, keys, .Grant, "", remote, watermark_raw)?
+  let state = web_result(client::decode_watermark_state(raw))?
+  let latest = web_result(client::sync_vault(c, remote, state, sub, user.user_enc_key))?
+  client::zero_epoch_keys(latest.epoch_keys)
+  for record in latest.records { core::zero_bytes(record.payload) }
+  if latest.succession_seen { return Err("SuccessionDetected") }
+  guard p4::p4_verify_caller_against_manifest(
+    client::caller_dto_to_p4(caller), latest.manifest, latest.state.pins, remote, approval.caller_id,
+  ) is Ok(_) else {
+    return Err("Invalid caller")
+  }
+  guard p4::p4_open_approval_request_envelope_for_member(
+    req, remote, approval.caller_id, sub, user.user_enc_key, approval.request_envelope,
+  ) is Ok(plain) else { return Err("Invalid approval") }
+  let (req_kind, req_name) = if signed.source is .MonoidChat {
+    monoid_web_request_meta(plain)
+  } else {
+    ("", "")
+  }
   let decoded = decode_web_remote_request(signed.source, plain)
   core::zero_bytes(plain)
   guard decoded is Ok(local) else { return Err("Invalid approval request") }
@@ -599,25 +742,39 @@ fn web_approval(id : String, keys : core::VaultKeys, c : client::P4Client, reque
       json::field("expires",.JInt((approval.created_at + approval.ttl_secs) as Int64))]))
   }
   if text(request,"digest") != fingerprint { return Err("Approval changed") }
-  let raw = open_bytes(id, keys, .Grant, "", remote, text(request,"watermark"))?
-  let state = web_result(client::decode_watermark_state(raw))?
-  let latest = web_result(client::sync_vault(c, remote, state, sub, user.user_enc_key))?
-  client::zero_epoch_keys(latest.epoch_keys)
-  for record in latest.records { core::zero_bytes(record.payload) }
-  if latest.succession_seen { return Err("SuccessionDetected") }
   if latest.head.seq != state.watermark.max_seq { return Err("Sync before approving") }
   let allow = property(request,"allow") is .JBool(true)
   let mut leased = false
   let value = if allow {
-    let data = approved_value(id,keys,request,local.operation)?
-    let parts : Array[cbor::CborValue] = [.Text("ok"), data]
-    if browser_lease(id,keys,request,remote,caller.caller_sign_pk,local,data)? is Some(bundle) {
-      parts.push(.Bytes(bundle))
-      leased = true
+    if signed.source is .MonoidChat {
+      let data_res = approved_value(id, keys, request, local.operation)
+      let lease_obj : Option[json::JsonValue] = match data_res {
+        Ok(data) => match browser_lease(id, keys, request, remote, caller.caller_sign_pk, local, data)? {
+          Some(bundle) => {
+            leased = true
+            let obj = monoid_web_lease_json(c.base_url, bundle)
+            core::zero_bytes(bundle)
+            Some(obj?)
+          }
+          None => None
+        }
+        Err(_) => None
+      }
+      monoid_web_approval_payload(id, keys, request, local.operation, req_kind, req_name, lease_obj)
+    } else {
+      let data = approved_value(id,keys,request,local.operation)?
+      let parts : Array[cbor::CborValue] = [.Text("ok"), data]
+      if browser_lease(id,keys,request,remote,caller.caller_sign_pk,local,data)? is Some(bundle) {
+        parts.push(.Bytes(bundle))
+        leased = true
+      }
+      match core::local_wire_encode(.Array(parts)) {
+        Ok(b) => Ok(b)
+        Err(_) => Err("Invalid approval payload")
+      }
     }
-    core::local_wire_encode(.Array(parts))
-  } else { core::local_wire_encode(.Array([.Text("error"),.Text("Authorization denied")])) }
-  guard value is Ok(payload) else { return Err("Invalid approval payload") }
+  } else { Ok(Bytes::new(0)) }
+  let payload = value?
   let result = client::decide_approval_checked_remote(c, approval, caller, latest.head, latest.manifest, latest.state.pins,
     if allow { .Approved } else { .Denied }, sub, user.user_sign_sk, now, [], [], None, payload)
   core::zero_bytes(payload)
@@ -656,4 +813,79 @@ fn web_fork(id : String, keys : core::VaultKeys, c : client::P4Client, request :
   let result = seal_bytes(id, keys, .Metadata, copy, "", nonce, raw)
   core::zero_bytes(raw)
   Ok(.JObj([json::field("value", .JStr(result?)), json::field("blobs", .JArr(blobs))]))
+}
+
+test "W7-Fix-1 web: MonoidChat JSON response format (inline, blob, lease) and metadata precedence" {
+  let entry = core::SecretEntry::{
+    wire_tail: None, id: "item-w1", name: "GitHub Token", auth_method: Some("token"),
+    fields: [
+      core::Field::{ wire_tail: None, key: "user", label: "User", kind: "text", value: .Inline("lin"), preview: "lin" },
+      core::Field::{ wire_tail: None, key: "api_key", label: "Key", kind: "api_key", value: .BlobReference("blob-w1"), preview: "" },
+    ],
+    url: "", tags: [], favorite: false, trashed: false, created_at: 1L, updated_at: 1L,
+  }
+  guard core::import_vault_keys(Bytes::new(core::VAULT_KEY_BUNDLE_BYTES)) is Ok(keys) else { panic("keys") }
+  guard core::local_wire_encode(core::entry_value(entry)) is Ok(raw_entry) else { panic("entry encode") }
+  guard seal_bytes("v", keys, .Metadata, entry.id, "", Bytes::new(core::RECORD_NONCE_BYTES), raw_entry) is Ok(item_ct) else { panic("seal entry") }
+  guard seal_bytes("v", keys, .Blob, entry.id, "blob-w1", Bytes::new(core::RECORD_NONCE_BYTES), "ghp_fixture".to_bytes()) is Ok(blob_ct) else { panic("seal blob") }
+  let req_json : json::JsonValue = .JObj([
+    json::field("item_id", .JStr(entry.id)),
+    json::field("item_ciphertext", .JStr(item_ct)),
+    json::field("blob_ciphertexts", .JObj([json::field("blob-w1", .JStr(blob_ct))])),
+  ])
+  // Direct blob + inline mixed authorization.
+  guard monoid_web_approval_payload("v", keys, req_json, .Blob(entry.id, ["user", "api_key"]), "", "", None) is Ok(direct_blob) else {
+    panic("direct blob payload")
+  }
+  guard json::parse(direct_blob.to_string()) is Ok(.JObj(top_b)) else { panic("parse direct blob") }
+  debug_assert(top_b.length() == 3, "direct blob has 3 keys")
+  guard json::obj_get(.JObj(top_b), "kind") is Some(.JStr("token")) &&
+    json::obj_get(.JObj(top_b), "name") is Some(.JStr("GitHub Token")) &&
+    json::obj_get(.JObj(top_b), "fields") is Some(.JObj(fb)) &&
+    json::obj_get(.JObj(fb), "user") is Some(.JStr("lin")) &&
+    json::obj_get(.JObj(fb), "api_key") is Some(.JStr("ghp_fixture")) else {
+    panic("direct blob fields mismatch: " + direct_blob.to_string())
+  }
+  // Request JSON kind/name take precedence over entry metadata.
+  let (rk, rn) = monoid_web_request_meta("{\"kind\":\"oauth\",\"name\":\"custom-name\"}".to_bytes())
+  guard monoid_web_approval_payload("v", keys, req_json, .Metadata(entry.id, true), rk, rn, None) is Ok(direct_meta) else {
+    panic("direct meta payload")
+  }
+  guard json::parse(direct_meta.to_string()) is Ok(.JObj(top_m)) else { panic("parse direct meta") }
+  guard json::obj_get(.JObj(top_m), "kind") is Some(.JStr("oauth")) &&
+    json::obj_get(.JObj(top_m), "name") is Some(.JStr("custom-name")) &&
+    json::obj_get(.JObj(top_m), "fields") is Some(.JObj(fm)) &&
+    json::obj_get(.JObj(fm), "user") is Some(.JStr("lin")) else {
+    panic("direct meta mismatch: " + direct_meta.to_string())
+  }
+  // Lease JSON has strictly 3 top-level keys: kind, name, lease.
+  let bundle = core::RemoteLeaseBundle::{
+    lease_id: "22222222222222222222222222222222",
+    vault_id: "11111111111111111111111111111111",
+    agent: "agent-web",
+    access_scope: .Blob(entry.id, ["api_key"]),
+    expires_at: None,
+    k_cli: Bytes::new(32),
+    claim_token: Bytes::new(32),
+    nonce: Bytes::new(12),
+    ciphertext: "ct".to_bytes(),
+  }
+  guard core::encode_lease_bundle(bundle) is Ok(wire) else { panic("encode lease") }
+  guard monoid_web_lease_json("https://vault.example", wire) is Ok(lobj) else { panic("lease json") }
+  guard monoid_web_approval_payload("v", keys, req_json, .Blob(entry.id, ["api_key"]), "api_key", "gh", Some(lobj)) is Ok(lease_bytes) else {
+    panic("lease payload")
+  }
+  guard json::parse(lease_bytes.to_string()) is Ok(.JObj(top_l)) else { panic("parse lease") }
+  debug_assert(top_l.length() == 3, "lease json strictly 3 keys")
+  for pair in top_l {
+    debug_assert(pair.key == "kind" || pair.key == "name" || pair.key == "lease", "unexpected key: " + pair.key)
+  }
+  guard json::obj_get(.JObj(top_l), "lease") is Some(.JObj(lo)) &&
+    json::obj_get(.JObj(lo), "vault") is Some(.JStr("11111111111111111111111111111111")) &&
+    json::obj_get(.JObj(lo), "lease_id") is Some(.JStr("22222222222222222222222222222222")) &&
+    json::obj_get(.JObj(lo), "origin") is Some(.JStr("https://vault.example")) &&
+    json::obj_get(.JObj(lo), "claim_token") is Some(.JStr(_)) &&
+    json::obj_get(.JObj(lo), "expires_at") is Some(.JNull) else {
+    panic("lease object invalid: " + lease_bytes.to_string())
+  }
 }

@@ -1457,7 +1457,7 @@ pub fn handle_p4_worker_cmd(
               let previews : Array[ApprovalPreview] = []
               for d in valid {
                 dmap.set(d.req_id, d)
-                if decrypt_approval_preview(d, updated_session.user_enc_key, []) is Some(prev) {
+                if decrypt_approval_preview(d, updated_session.user_enc_key, [], my_sub=updated_session.sub) is Some(prev) {
                   previews.push(prev)
                 }
               }
@@ -1572,8 +1572,9 @@ pub fn handle_p4_worker_cmd(
       }
       if !caller_record.active ||
       !p4::p4_verify_approval_request_sig(req_p4, caller_record.caller_sign_pk) ||
-      caller_record.registered_by != session.sub ||
-      !p4::p4_verify_caller_credential(p4c::caller_dto_to_p4(caller_record), session.user_sign_pk, approval_dto.vault_id, approval_dto.caller_id) {
+      !(p4::p4_verify_caller_against_manifest(
+        p4c::caller_dto_to_p4(caller_record), manifest, session.sync_state.pins, approval_dto.vault_id, approval_dto.caller_id,
+      ) is Ok(_)) {
         emit(.DecideApprovalResult(req_id, decision_code, Err(worker_err_from_client(.InvalidSignature))))
         return
       }
@@ -1582,14 +1583,17 @@ pub fn handle_p4_worker_cmd(
       let (payload_plain, plugin_grant_opt) = if decision == .Approved {
         let local_entries = decode_entries_snapshot_cbor(entries_cbor)
         let local_blobs = decode_blobs_snapshot_cbor(blobs_cbor)
-        let local_req = match open_mobile_approval_request(approval_dto, session.user_enc_key) {
-          Ok(r) => r
+        let (local_req, raw_req_json) = match open_mobile_approval_request_with_raw(approval_dto, session.sub, session.user_enc_key) {
+          Ok(pair) => pair
           Err(err) => {
             emit(.DecideApprovalResult(req_id, decision_code, Err(worker_err_from_client(err))))
             return
           }
         }
-        let reply = match build_approval_reply_for_request(approval_dto.req_id, local_req, local_entries, local_blobs) {
+        let reply = match build_approval_reply_for_request(
+          approval_dto.req_id, local_req, local_entries, local_blobs,
+          source=approval_dto.source, raw_request_json=raw_req_json,
+        ) {
           Ok(p) => p
           Err(err) => {
             emit(.DecideApprovalResult(req_id, decision_code, Err(worker_err_from_client(err))))
@@ -2326,12 +2330,13 @@ pub fn decrypt_approval_preview(
   dto : p4c::ApprovalRecordDto,
   user_enc_key : mlkem768::X25519MlKem768ClientKey,
   entries : Array[core::SecretEntry],
+  my_sub~ : String = "",
 ) -> Option[ApprovalPreview] {
   if dto.request_envelope.length() == 0 {
     return None
   }
-  let plain = match p4::p4_open_approval_request_envelope(
-    dto.req_id, dto.vault_id, dto.caller_id, user_enc_key, dto.request_envelope,
+  let plain = match p4::p4_open_approval_request_envelope_for_member(
+    dto.req_id, dto.vault_id, dto.caller_id, my_sub, user_enc_key, dto.request_envelope,
   ) {
     Ok(b) => b
     Err(_) => return None
@@ -2497,25 +2502,36 @@ fn decode_blobs_snapshot_cbor(raw : ImmBytes) -> Map[String, Bytes] {
   out
 }
 
-fn open_mobile_approval_request(
+fn open_mobile_approval_request_with_raw(
   dto : p4c::ApprovalRecordDto,
+  my_sub : String,
   user_enc_key : mlkem768::X25519MlKem768ClientKey,
-) -> Result[core::LocalRequest, p4c::ClientError] {
+) -> Result[(core::LocalRequest, String), p4c::ClientError] {
   if dto.request_envelope.length() == 0 {
     return Err(.InvalidFormat("empty_request_envelope"))
   }
-  let plain = match p4::p4_open_approval_request_envelope(
-    dto.req_id, dto.vault_id, dto.caller_id, user_enc_key, dto.request_envelope,
+  let plain = match p4::p4_open_approval_request_envelope_for_member(
+    dto.req_id, dto.vault_id, dto.caller_id, my_sub, user_enc_key, dto.request_envelope,
   ) {
     Ok(b) => b
     Err(e) => return Err(p4c::map_p4_error(e))
   }
+  let raw_json = if dto.source == "monoid_chat" { plain.to_string().trim() } else { "" }
   let decoded = decode_mobile_remote_request(dto.source, dto.grant_kind, plain)
   p4::p4_zero_bytes(plain)
   match decoded {
-    Ok(req) => Ok(req)
+    Ok(req) => Ok((req, raw_json))
     Err(_) => Err(.InvalidFormat("invalid_local_request"))
   }
+}
+
+fn open_mobile_approval_request(
+  dto : p4c::ApprovalRecordDto,
+  user_enc_key : mlkem768::X25519MlKem768ClientKey,
+  my_sub~ : String = "",
+) -> Result[core::LocalRequest, p4c::ClientError] {
+  let (req, _) = open_mobile_approval_request_with_raw(dto, my_sub, user_enc_key)?
+  Ok(req)
 }
 
 fn should_create_standing_plugin_grant(_grant_kind : p4::GrantKindP4, duration_idx : Int) -> Bool {
@@ -2581,12 +2597,134 @@ fn maybe_create_standing_plugin_grant(
   Ok(Some(created))
 }
 
+fn mobile_monoid_dedup_fields(pairs : Array[(String, String)]) -> Array[json::JsonField] {
+  let seen : Array[String] = []
+  let out : Array[json::JsonField] = []
+  for pair in pairs {
+    if seen.contains(pair.0) { continue }
+    seen.push(pair.0)
+    out.push(json::field(pair.0, .JStr(pair.1)))
+  }
+  out
+}
+
+fn mobile_monoid_request_meta(raw_request_json : String) -> (String, String) {
+  let trimmed = raw_request_json.trim()
+  if trimmed == "" { return ("", "") }
+  if json::parse(trimmed) is Ok(doc) {
+    (
+      json_non_empty_str(doc, "kind").unwrap_or(""),
+      json_non_empty_str(doc, "name").unwrap_or(""),
+    )
+  } else {
+    ("", "")
+  }
+}
+
+fn build_monoid_chat_json_reply(
+  req_id : String,
+  req : core::LocalRequest,
+  entries : Array[core::SecretEntry],
+  blobs : Map[String, Bytes],
+  raw_request_json : String,
+) -> Result[Bytes, p4c::ClientError] {
+  let (req_kind, req_name) = mobile_monoid_request_meta(raw_request_json)
+  let mut entry_kind = ""
+  let mut entry_name = ""
+  let pairs : Array[(String, String)] = []
+  match req.operation {
+    .Status => pairs.push(("status", "ok"))
+    .MetadataList(q) => {
+      let mut count = 0
+      for e in entries {
+        if e.trashed { continue }
+        if q.search != "" && !ascii_lower(e.name + " " + e.url).contains(ascii_lower(q.search)) {
+          continue
+        }
+        count = count + 1
+      }
+      pairs.push(("request_id", req_id))
+      pairs.push(("total", count.to_string()))
+    }
+    .Add(_provider, _name) => return Err(.InvalidTransition)
+    .Metadata(item, by_id) => {
+      let mut found : Option[core::SecretEntry] = None
+      for e in entries {
+        if (by_id && e.id == item) || (!by_id && e.name == item) {
+          found = Some(e)
+          break
+        }
+      }
+      guard found is Some(e) else { return Err(.NotFound) }
+      entry_kind = match e.auth_method { Some(m) => m; None => "" }
+      entry_name = e.name
+      for f in e.fields {
+        if f.value is .Inline(txt) {
+          pairs.push((f.key, txt))
+        }
+      }
+    }
+    .Blob(item, field_names) => {
+      let mut found : Option[core::SecretEntry] = None
+      for e in entries {
+        if e.id == item || e.name == item {
+          found = Some(e)
+          break
+        }
+      }
+      guard found is Some(e) else { return Err(.NotFound) }
+      entry_kind = match e.auth_method { Some(m) => m; None => "" }
+      entry_name = e.name
+      for name in field_names {
+        let mut matched_txt : Option[String] = None
+        for f in e.fields {
+          if f.key == name {
+            matched_txt = match f.value {
+              .Inline(txt) => Some(txt)
+              .BlobReference(bid) => match blobs.get(bid) {
+                Some(b) => {
+                  let copy = Bytes::new(b.length())
+                  b.blit_to(copy, 0, 0, b.length())
+                  let s = copy.to_string()
+                  p4::p4_zero_bytes(copy)
+                  Some(s)
+                }
+                None => None
+              }
+              _ => None
+            }
+            break
+          }
+        }
+        match matched_txt {
+          Some(s) => pairs.push((name, s))
+          None => return Err(.NotFound)
+        }
+      }
+    }
+  }
+  let raw_kind = if req_kind != "" { req_kind } else { entry_kind }
+  let eff_kind = if raw_kind != "" { raw_kind } else { "secret" }
+  let eff_name = if req_name != "" { req_name } else { entry_name }
+  let doc : json::JsonValue = .JObj([
+    json::field("kind", .JStr(eff_kind)),
+    json::field("name", .JStr(eff_name)),
+    json::field("fields", .JObj(mobile_monoid_dedup_fields(pairs))),
+  ])
+  Ok(json::stringify(doc).to_bytes())
+}
+
 fn build_approval_reply_for_request(
   req_id : String,
   req : core::LocalRequest,
   entries : Array[core::SecretEntry],
   blobs : Map[String, Bytes],
+  source~ : String = "droppass_cli",
+  raw_request_json~ : String = "",
 ) -> Result[Bytes, p4c::ClientError] {
+  if source == "monoid_chat" {
+    return build_monoid_chat_json_reply(req_id, req, entries, blobs, raw_request_json)
+  }
   let inner : cbor::CborValue = match req.operation {
     .Status => .Array([.Text("status"), .Text("ok")])
     .MetadataList(q) => {
@@ -2662,9 +2800,10 @@ fn build_approval_reply_payload(
   user_enc_key : mlkem768::X25519MlKem768ClientKey,
   entries : Array[core::SecretEntry],
   blobs : Map[String, Bytes],
+  my_sub~ : String = "",
 ) -> Result[Bytes, p4c::ClientError] {
-  let req = open_mobile_approval_request(dto, user_enc_key)?
-  build_approval_reply_for_request(dto.req_id, req, entries, blobs)
+  let (req, raw_req_json) = open_mobile_approval_request_with_raw(dto, my_sub, user_enc_key)?
+  build_approval_reply_for_request(dto.req_id, req, entries, blobs, source=dto.source, raw_request_json=raw_req_json)
 }
 
 ///| Convert a `/v4/` `ApprovalRecordDto` into a mobile `PendingApproval`, enforcing 24h TTL ceiling.
@@ -3971,7 +4110,7 @@ fn MobileState::apply_pending_approval_dtos(self : MobileState, dtos : Array[p4c
     let preview_opt = match self.p4_approval_previews.v.get(dto.req_id) {
       Some(p) => Some(p)
       None => match self.p4_session.v {
-        Some(sess) => decrypt_approval_preview(dto, sess.user_enc_key, entries)
+        Some(sess) => decrypt_approval_preview(dto, sess.user_enc_key, entries, my_sub=sess.sub)
         None => None
       }
     }
@@ -4720,6 +4859,9 @@ pub fn MobileState::build_p4_approval_context(
   guard self.p4_session.v is Some(session) else {
     return Err("审批上下文由同步线程提供")
   }
+  guard session.manifest is Some(manifest) else {
+    return Err("尚未完成密钥库同步，暂无法校验审批")
+  }
   let caller_record = match p4c::fetch_caller_remote(session.client, dto.vault_id, dto.caller_id) {
     Ok(c) => c
     Err(err) => return Err(p4_user_error_message(err))
@@ -4730,16 +4872,20 @@ pub fn MobileState::build_p4_approval_context(
   }
   if !caller_record.active ||
   !p4::p4_verify_approval_request_sig(req_p4, caller_record.caller_sign_pk) ||
-  caller_record.registered_by != session.sub ||
-  !p4::p4_verify_caller_credential(p4c::caller_dto_to_p4(caller_record), session.user_sign_pk, dto.vault_id, dto.caller_id) {
+  !(p4::p4_verify_caller_against_manifest(
+    p4c::caller_dto_to_p4(caller_record), manifest, session.sync_state.pins, dto.vault_id, dto.caller_id,
+  ) is Ok(_)) {
     return Err("审批请求签名校验失败")
   }
   let (payload_plain, plugin_grant) = if decision == .Approved {
-    let local_req = match open_mobile_approval_request(dto, session.user_enc_key) {
-      Ok(r) => r
+    let (local_req, raw_req_json) = match open_mobile_approval_request_with_raw(dto, session.sub, session.user_enc_key) {
+      Ok(pair) => pair
       Err(err) => return Err(p4_user_error_message(err))
     }
-    let reply = match build_approval_reply_for_request(dto.req_id, local_req, self.entries.untracked(), self.p4_blobs.v) {
+    let reply = match build_approval_reply_for_request(
+      dto.req_id, local_req, self.entries.untracked(), self.p4_blobs.v,
+      source=dto.source, raw_request_json=raw_req_json,
+    ) {
       Ok(b) => b
       Err(err) => return Err(p4_user_error_message(err))
     }

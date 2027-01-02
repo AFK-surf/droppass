@@ -633,3 +633,109 @@ test "cross-seat keyset recovery signer transfer bridges cleanly into member key
   p4_zeroize_derived_keys(bob_u1); p4_zeroize_derived_keys(bob_u2); p4_zeroize_derived_keys(bob_u3)
   alice_enc.zeroize(); bob_dev.zeroize()
 }
+
+test "multi-recipient approval request envelope and manifest caller verification" {
+  let alice_enc = make_hybrid_key(701)
+  let bob_enc = make_hybrid_key(702)
+  let charlie_enc = make_hybrid_key(703)
+  let (alice_pk, alice_sk) = make_sign_pair(704)
+  let (alice_rec_pk, _) = make_sign_pair(705)
+  let (bob_pk, _) = make_sign_pair(706)
+  let (bob_rec_pk, _) = make_sign_pair(707)
+  let (charlie_pk, charlie_sk) = make_sign_pair(708)
+  let (caller_pk, _) = make_sign_pair(709)
+
+  let gen = crypto::sha256_hex("gen-multi".to_bytes()).slice(0, P4_ID_HEX_LEN)
+  let epoch_key = fill_bytes(32, 716)
+  guard p4_create_vault(
+    Some("org_team"), "alice", alice_enc.share, alice_pk, alice_rec_pk, gen, epoch_key,
+    fill_bytes(32, 717), fill_bytes(32, 718), fill_bytes(12, 719),
+  ) is Ok((m0, h0)) else { panic("create manifest") }
+  let pins0 = pin_member([], m0.members[0])
+  guard p4_auto_join_org_member(
+    m0, h0, pins0, "alice", epoch_key, [],
+    "bob", .Member, bob_enc.share, bob_pk, bob_rec_pk,
+    [fill_bytes(32, 720)], [fill_bytes(32, 721)], [fill_bytes(12, 722)],
+  ) is Ok((m1, _h1, pins1)) else { panic("add bob") }
+  let vid = h0.vault_id
+  let req_id = "req_multi_001"
+  let caller_id = "monoid_team_1"
+  let prompt = "{\"kind\":\"api_key\",\"name\":\"openai\",\"fields\":[\"token\"]}".to_bytes()
+
+  // 1. Single recipient is byte-for-byte identical to legacy p4_seal_approval_request_envelope.
+  let r1 = fill_bytes(32, 710)
+  let x1 = fill_bytes(32, 711)
+  let n1 = fill_bytes(12, 712)
+  guard p4_seal_approval_request_envelope(req_id, vid, caller_id, alice_enc.share, prompt, r1, x1, n1) is Ok(legacy_env) else { panic("legacy seal") }
+  guard p4_seal_approval_request_envelope_for_members(req_id, vid, caller_id, [("alice", alice_enc.share)], prompt, [r1], [x1], [n1]) is Ok(single_env) else { panic("single seal") }
+  debug_assert(single_env == legacy_env, "single-recipient envelope must be byte-for-byte identical")
+  guard p4_open_approval_request_envelope_for_member(req_id, vid, caller_id, "alice", alice_enc, legacy_env) is Ok(opened_legacy) && opened_legacy == prompt else {
+    panic("open legacy via for_member")
+  }
+
+  // 2. Multi-recipient envelope opens for both alice and bob, rejects charlie / wrong AAD / duplicates.
+  let r2 = fill_bytes(32, 713)
+  let x2 = fill_bytes(32, 714)
+  let n2 = fill_bytes(12, 715)
+  guard p4_seal_approval_request_envelope_for_members(
+    req_id, vid, caller_id, [("alice", alice_enc.share), ("bob", bob_enc.share)],
+    prompt, [r1, r2], [x1, x2], [n1, n2],
+  ) is Ok(multi_env) else { panic("multi seal") }
+  guard p4_open_approval_request_envelope_for_member(req_id, vid, caller_id, "alice", alice_enc, multi_env) is Ok(p_alice) && p_alice == prompt else {
+    panic("alice opens multi")
+  }
+  guard p4_open_approval_request_envelope_for_member(req_id, vid, caller_id, "bob", bob_enc, multi_env) is Ok(p_bob) && p_bob == prompt else {
+    panic("bob opens multi")
+  }
+  debug_assert(
+    p4_open_approval_request_envelope_for_member(req_id, vid, caller_id, "charlie", charlie_enc, multi_env) is Err(.MemberNotFound),
+    "unknown member rejected with MemberNotFound",
+  )
+  debug_assert(
+    p4_open_approval_request_envelope_for_member("req_wrong", vid, caller_id, "bob", bob_enc, multi_env) is Err(_),
+    "wrong req_id AAD rejected",
+  )
+  debug_assert(
+    p4_seal_approval_request_envelope_for_members(
+      req_id, vid, caller_id, [("alice", alice_enc.share), ("alice", bob_enc.share)],
+      prompt, [r1, r2], [x1, x2], [n1, n2],
+    ) is Err(.InvalidFormat),
+    "duplicate recipient rejected",
+  )
+
+  // 3. Cross-member caller verification against verified manifest + pins.
+  let disk_hash = p4_pk_hash(fill_bytes(32, 723))
+  guard p4_sign_caller_registration(vid, caller_id, disk_hash, caller_pk, "alice", alice_sk) is Ok(cred_alice) else { panic("cred alice") }
+  debug_assert(
+    p4_verify_caller_against_manifest(cred_alice, m1, pins1, vid, caller_id) is Ok(reg) && reg.sub == "alice",
+    "team member B verifies caller registered by active pinned member A",
+  )
+  // Unpinned registrar fails closed.
+  debug_assert(
+    p4_verify_caller_against_manifest(cred_alice, m1, [], vid, caller_id) is Err(.PinnedKeyMismatch("alice")),
+    "unpinned registrar fails closed",
+  )
+  // Non-member registrar fails closed.
+  guard p4_sign_caller_registration(vid, caller_id, disk_hash, caller_pk, "charlie", charlie_sk) is Ok(cred_charlie) else { panic("cred charlie") }
+  debug_assert(
+    p4_verify_caller_against_manifest(cred_charlie, m1, pins1, vid, caller_id) is Err(.Unauthorized),
+    "non-member registrar rejected",
+  )
+  // Removed member registrar fails closed.
+  let only_bob_m = VaultManifest::{ ..m1, members: [m1.members[1]] }
+  debug_assert(
+    p4_verify_caller_against_manifest(cred_alice, only_bob_m, pins1, vid, caller_id) is Err(.Unauthorized),
+    "removed member registrar rejected",
+  )
+  // Mismatched pin fails closed.
+  let bad_pins : Array[PinnedMemberKey] = [
+    PinnedMemberKey::{ ..pins1[0], sign_pk_hash: p4_pk_hash(bob_pk) },
+    pins1[1],
+  ]
+  debug_assert(
+    p4_verify_caller_against_manifest(cred_alice, m1, bad_pins, vid, caller_id) is Err(.PinnedKeyMismatch("alice")),
+    "mismatched pin fails closed",
+  )
+  p4_zero_bytes(alice_sk); p4_zero_bytes(charlie_sk); p4_zero_bytes(epoch_key)
+  alice_enc.zeroize(); bob_enc.zeroize(); charlie_enc.zeroize()
+}

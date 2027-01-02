@@ -267,6 +267,132 @@ pub fn p4_open_approval_request_envelope(
   p4_open_hybrid(approver_enc_key, aad, boxed)
 }
 
+// Seals the approval request envelope to one or more vault members.
+// When `recipients.length() == 1`, emits the standard single-recipient HybridBox
+// byte-for-byte identical to `p4_seal_approval_request_envelope`.
+// When `recipients.length() > 1`, emits CBOR `["multi", [[sub, HybridBox], ...]]`
+// where every member box uses the same AAD binding `(req_id, vault_id, caller_id)`.
+pub fn p4_seal_approval_request_envelope_for_members(
+  req_id : String,
+  vault_id : String,
+  caller_id : String,
+  recipients : Array[(String, Bytes)],
+  plaintext : Bytes,
+  mlkem_rands : Array[Bytes],
+  x25519_secrets : Array[Bytes],
+  nonces : Array[Bytes],
+) -> Result[Bytes, Profile4Error] {
+  if !p4_is_safe_ident(req_id) ||
+     !p4_is_lower_hex(vault_id, P4_ID_HEX_LEN) ||
+     !p4_is_safe_ident(caller_id) ||
+     recipients.length() == 0 ||
+     mlkem_rands.length() != recipients.length() ||
+     x25519_secrets.length() != recipients.length() ||
+     nonces.length() != recipients.length() {
+    return Err(.InvalidFormat)
+  }
+  if recipients.length() == 1 {
+    return p4_seal_approval_request_envelope(
+      req_id,
+      vault_id,
+      caller_id,
+      recipients[0].1,
+      plaintext,
+      mlkem_rands[0],
+      x25519_secrets[0],
+      nonces[0],
+    )
+  }
+  let aad = approval_req_env_aad(req_id, vault_id, caller_id)?
+  let entries : Array[cbor::CborValue] = []
+  let seen : Array[String] = []
+  for i in 0 ..< recipients.length() {
+    let sub = recipients[i].0
+    if !p4_is_safe_ident(sub) || p4k_str_in_list(seen, sub) {
+      return Err(.InvalidFormat)
+    }
+    seen.push(sub)
+    let boxed = p4_seal_hybrid(recipients[i].1, aad, plaintext, mlkem_rands[i], x25519_secrets[i], nonces[i])?
+    entries.push(.Array([.Text(sub), hybrid_box_value(boxed)]))
+  }
+  p4_cbor_encode(.Array([.Text("multi"), .Array(entries)]))
+}
+
+// Opens either a single-recipient HybridBox envelope or a multi-recipient
+// `["multi", [[sub, HybridBox], ...]]` envelope addressed to `my_sub`.
+pub fn p4_open_approval_request_envelope_for_member(
+  req_id : String,
+  vault_id : String,
+  caller_id : String,
+  my_sub : String,
+  approver_enc_key : mlkem768::X25519MlKem768ClientKey,
+  envelope : Bytes,
+) -> Result[Bytes, Profile4Error] {
+  let decoded = p4_cbor_decode(envelope)?
+  let aad = approval_req_env_aad(req_id, vault_id, caller_id)?
+  if decoded is .Array(parts) && parts.length() == 2 && parts[0] is .Text("multi") {
+    if !p4_is_safe_ident(my_sub) {
+      return Err(.InvalidFormat)
+    }
+    let entries = p4_expect_var_array(parts[1])?
+    let mut matched : Option[HybridBox] = None
+    let seen : Array[String] = []
+    for entry in entries {
+      let pair = p4_expect_array(entry, 2)?
+      let sub = p4_expect_text(pair[0])?
+      if !p4_is_safe_ident(sub) || p4k_str_in_list(seen, sub) {
+        return Err(.InvalidFormat)
+      }
+      seen.push(sub)
+      if sub == my_sub {
+        matched = Some(hybrid_box_from_value(pair[1])?)
+      }
+    }
+    match matched {
+      Some(boxed) => p4_open_hybrid(approver_enc_key, aad, boxed)
+      None => Err(.MemberNotFound)
+    }
+  } else {
+    let boxed = hybrid_box_from_value(decoded)?
+    p4_open_hybrid(approver_enc_key, aad, boxed)
+  }
+}
+
+// Verifies that `caller_cred.registered_by` is an active member in the verified
+// `manifest`, matches an existing pinned key in `pins` (fail-closed on unpinned
+// or mismatched keys), and verifies `caller_cred`'s ML-DSA-87 signature with
+// that registrar's `user_sign_pk`.
+pub fn p4_verify_caller_against_manifest(
+  caller_cred : CallerCredentialP4,
+  manifest : VaultManifest,
+  pins : Array[PinnedMemberKey],
+  expected_vault_id : String,
+  expected_caller_id : String,
+) -> Result[VaultMember, Profile4Error] {
+  if caller_cred.vault_id != expected_vault_id {
+    return Err(.InvalidFormat)
+  }
+  let registrar = match find_vault_member(manifest, caller_cred.registered_by) {
+    Some(m) => m
+    None => return Err(.Unauthorized)
+  }
+  let is_new_pin = p4_verify_member_pin(
+    pins,
+    registrar.sub,
+    registrar.user_enc_pk,
+    registrar.user_sign_pk,
+    registrar.pinned_recovery_hash,
+    registrar.key_version,
+  )?
+  if is_new_pin {
+    return Err(.PinnedKeyMismatch(registrar.sub))
+  }
+  if !p4_verify_caller_credential(caller_cred, registrar.user_sign_pk, expected_vault_id, expected_caller_id) {
+    return Err(.InvalidSignature)
+  }
+  Ok(registrar)
+}
+
 pub fn p4_approval_request_sign_body(req : ApprovalRequestP4) -> Result[Bytes, Profile4Error] {
   p4_cbor_encode(.Array([
     .Unsigned(PROFILE4_VERSION),

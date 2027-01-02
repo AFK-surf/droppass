@@ -105,6 +105,102 @@ fn remote_plugin_grant_spec(
   }
 }
 
+fn monoid_request_meta(plain : Bytes) -> (String, String) {
+  let text = plain.to_string().trim()
+  if json::parse(text) is Ok(obj) {
+    let kind = provider_json_string(obj, "kind").unwrap_or("").trim()
+    let name = provider_json_string(obj, "name").unwrap_or("").trim()
+    (kind, name)
+  } else {
+    ("", "")
+  }
+}
+
+fn monoid_json_fields_dedup(pairs : Array[(String, String)]) -> Array[json::JsonField] {
+  let seen : Array[String] = []
+  let out : Array[json::JsonField] = []
+  for pair in pairs {
+    if seen.contains(pair.0) { continue }
+    seen.push(pair.0)
+    out.push(json::field(pair.0, .JStr(pair.1)))
+  }
+  out
+}
+
+fn monoid_secret_fields_from_cbor(payload : ImmBytes) -> Result[(String, String, Array[json::JsonField]), String] {
+  let raw = payload.to_bytes()
+  let decoded = decode(raw)
+  core::zero_bytes(raw)
+  let value = decoded?
+  if core::entry_from_value(value) is Ok(entry) {
+    let entry_kind = match entry.auth_method { Some(m) => m; None => "" }
+    let pairs : Array[(String, String)] = []
+    for f in entry.fields {
+      if f.value is .Inline(txt) {
+        pairs.push((f.key, txt))
+      }
+    }
+    return Ok((entry_kind, entry.name, monoid_json_fields_dedup(pairs)))
+  }
+  match value {
+    .Array(items) => {
+      let pairs : Array[(String, String)] = []
+      for item in items {
+        if item is .Array(kv) && kv.length() == 2 && kv[0] is .Text(k) && kv[1] is .Bytes(v) {
+          let text = v.to_string()
+          core::zero_bytes(v)
+          pairs.push((k, text))
+        }
+      }
+      Ok(("", "", monoid_json_fields_dedup(pairs)))
+    }
+    .Text(status) => Ok(("", "", [json::field("status", .JStr(status))]))
+    _ => Err("Invalid Monoid approval payload"),
+  }
+}
+
+fn monoid_lease_json_from_wire(origin : String, wire : Bytes) -> Result[json::JsonValue, String] {
+  let bundle = match core::decode_lease_bundle(wire) {
+    Ok(b) => b
+    Err(_) => return Err("Invalid lease bundle"),
+  }
+  let obj : json::JsonValue = .JObj([
+    json::field("vault", .JStr(bundle.vault_id)),
+    json::field("lease_id", .JStr(bundle.lease_id)),
+    json::field("origin", .JStr(origin)),
+    json::field("claim_token", .JStr(p4c::b64url_encode(bundle.claim_token))),
+    json::field("k_cli", .JStr(p4c::b64url_encode(bundle.k_cli))),
+    json::field("nonce", .JStr(p4c::b64url_encode(bundle.nonce))),
+    json::field("ciphertext", .JStr(p4c::b64url_encode(bundle.ciphertext))),
+    json::field("agent", .JStr(bundle.agent)),
+    json::field("expires_at", match bundle.expires_at { Some(t) => .JInt(t); None => .JNull }),
+  ])
+  core::zero_lease_bundle(bundle)
+  Ok(obj)
+}
+
+fn encode_monoid_approval_json(
+  kind : String,
+  name : String,
+  fields : Array[json::JsonField],
+  lease : Option[json::JsonValue],
+) -> Result[Bytes, String] {
+  let eff_kind = if kind != "" { kind } else { "secret" }
+  let body : json::JsonValue = match lease {
+    Some(lease_obj) => .JObj([
+      json::field("kind", .JStr(eff_kind)),
+      json::field("name", .JStr(name)),
+      json::field("lease", lease_obj),
+    ])
+    None => .JObj([
+      json::field("kind", .JStr(eff_kind)),
+      json::field("name", .JStr(name)),
+      json::field("fields", .JObj(fields)),
+    ])
+  }
+  Ok(json::stringify(body).to_bytes())
+}
+
 fn p4_handle_remote(world : World, root : String, target : ActiveSync, id : String, state : Mutex[Session],
   answers : Mutex[vault_service::ApprovalInbox[DecisionMailbox]], events : AppEvents,
   sync_wake~ : Option[(Channel[Unit], Mutex[ActiveSyncStream])] = None,
@@ -132,10 +228,33 @@ fn p4_handle_remote(world : World, root : String, target : ActiveSync, id : Stri
   core::zero_bytes(account.root)
   guard derived is Ok(keys) else { return Err("Invalid account key") }
   let result = fn() -> Result[Unit, String] {
-    if caller.registered_by != account.sub || !p4::p4_verify_caller_credential(p4c::caller_dto_to_p4(caller),
-      keys.user_sign_pk, account.remote, approval.caller_id) { return Err("Untrusted caller") }
-    guard p4::p4_open_approval_request_envelope(id, account.remote, caller.caller_id, keys.user_enc_key,
-      approval.request_envelope) is Ok(plain) else { return Err("Invalid encrypted approval") }
+    let pre_remote = desktop_p4(p4_open_session(world, target.dir, account.remote, account.sub, account.server, account.bearer))?
+    let pre_sync = with_db(world, target.dir, fn(db : Database) -> Result[(p4::VaultManifest, Array[p4::PinnedMemberKey]), String] {
+      let synced = desktop_p4(p4_sync_vault_db(db, client, pre_remote, keys.user_enc_key, store=Some(P4LocalStore::{ world, vault, remote_vault_id: None })))?
+      p4_zero_records(synced.records)
+      Ok((synced.manifest, pre_remote.state.pins))
+    })
+    if pre_remote.security_alert is Some(alert) {
+      state.with_lock(fn(session : Session) {
+        if session.p4_session is Some(view) && view.bearer_token == account.bearer && session.runtime.generation == target.epoch {
+          session.p4_session = Some(P4SessionView::{ ..view, security_alert: Some(alert), alert_vault_id: Some(pre_remote.vault_id) })
+          events.emit(.SecurityAlert(Some(alert)))
+        }
+      })
+      return Err("Approval blocked by security alert")
+    }
+    let (pre_manifest, pre_pins) = pre_sync?
+    let caller_cred = p4c::caller_dto_to_p4(caller)
+    guard p4::p4_verify_caller_against_manifest(caller_cred, pre_manifest, pre_pins, account.remote, approval.caller_id) is Ok(_) else {
+      return Err("Untrusted caller")
+    }
+    guard p4::p4_open_approval_request_envelope_for_member(id, account.remote, caller.caller_id, account.sub,
+      keys.user_enc_key, approval.request_envelope) is Ok(plain) else { return Err("Invalid encrypted approval") }
+    let monoid_req : Option[(String, String)] = if request.source is .MonoidChat {
+      Some(monoid_request_meta(plain))
+    } else {
+      None
+    }
     let decoded = decode_remote_request_payload(request.source, request.grant_kind, plain)
     core::zero_bytes(plain)
     guard decoded is Ok(local_request) else { return Err("Invalid caller request") }
@@ -160,6 +279,9 @@ fn p4_handle_remote(world : World, root : String, target : ActiveSync, id : Stri
           session.runtime.generation == target.epoch && session.p4_session is Some(view) &&
             view.security_alert.is_none() && view.bearer_token == account.bearer
         }) { return Err("Approval session changed") }
+        guard p4::p4_verify_caller_against_manifest(caller_cred, synced.manifest, remote.state.pins, account.remote, approval.caller_id) is Ok(_) else {
+          return Err("Untrusted caller")
+        }
         let plugin_grant_opt : Option[p4c::PluginGrantDto] = match grant_id_opt {
           Some(gid) => {
             let created = desktop_p4(p4_create_plugin_grant_db(
@@ -169,9 +291,10 @@ fn p4_handle_remote(world : World, root : String, target : ActiveSync, id : Stri
           }
           None => None
         }
+        let decision_payload = if allow { payload } else { Bytes::new(0) }
         let (outcome, _) = desktop_p4(p4_decide_approval_checked_db(db, client, remote, approval, caller,
           synced.head, synced.manifest, if allow { .Approved } else { .Denied }, keys.user_sign_sk,
-          unsafe { unix_seconds() } as UInt64, [], [], plugin_grant_opt, payload))?
+          unsafe { unix_seconds() } as UInt64, [], [], plugin_grant_opt, decision_payload))?
         if !(outcome is .Resolved(_)) && plugin_grant_opt is Some(pg) {
           let _ = p4_revoke_plugin_grant(client, remote, pg.grant_id)
         }
@@ -204,7 +327,8 @@ fn p4_handle_remote(world : World, root : String, target : ActiveSync, id : Stri
       }
     }
     process_remote_approval(world, root, target, id, state, answers, events, sync_request, local_request,
-      core::agent_fingerprint(caller.caller_sign_pk), device_label, approval.created_at + approval.ttl_secs, true, decide, sync_wake=sync_wake)
+      core::agent_fingerprint(caller.caller_sign_pk), device_label, approval.created_at + approval.ttl_secs, true, decide,
+      sync_wake=sync_wake, monoid_req=monoid_req)
   }
   let done = result()
   p4::p4_zeroize_derived_keys(keys)
@@ -218,6 +342,7 @@ fn process_remote_approval(
   request : core::LocalRequest, agent : String, device_name : String, expires : UInt64, accepts_lease : Bool,
   decide : (Bytes, Bool, Bool) -> Result[Unit, SyncFailure],
   sync_wake~ : Option[(Channel[Unit], Mutex[ActiveSyncStream])] = None,
+  monoid_req~ : Option[(String, String)] = None,
 ) -> Result[Unit, String] {
   let initial = state.with_lock(fn(session : Session) -> Result[Result[RequestStage, String], String] {
     if session.runtime.generation != target.epoch || !remote_request_live(expires) { return Err("Remote approval is no longer current") }
@@ -246,13 +371,62 @@ fn process_remote_approval(
     }
   }
   let reply_plain = fn(with_lease : Bool) -> Result[Bytes, String] {
-    match staged {
-      Ok(stage) => {
-        let reply : Array[cbor::CborValue] = [.Text("ok"), decode(stage.payload.to_bytes())?]
-        if with_lease && bundle_wire is Some(bundle) { reply.push(.Bytes(bundle)) }
-        encode(.Array(reply))
+    match monoid_req {
+      Some((req_kind, req_name)) => match staged {
+        Ok(stage) => {
+          let mut entry_kind = ""
+          let mut entry_name = ""
+          let lookup_entry_meta = fn() -> (String, String) {
+            if stage.activity is Some((item_id, _)) {
+              state.with_lock(fn(session : Session) -> (String, String) {
+                match sync_epoch(session, target) {
+                  Ok(vault) => match get_item(world, target.dir, vault, item_id) {
+                    Ok(Some(item)) => (match item.auth_method { Some(m) => m; None => "" }, item.name)
+                    _ => ("", item_id)
+                  }
+                  Err(_) => ("", item_id)
+                }
+              })
+            } else { ("", "") }
+          }
+          if with_lease && bundle_wire is Some(bundle) {
+            let lease_obj = monoid_lease_json_from_wire(target.client.base, bundle)?
+            let (ek, en) = lookup_entry_meta()
+            entry_kind = ek
+            entry_name = en
+            encode_monoid_approval_json(
+              if req_kind != "" { req_kind } else { entry_kind },
+              if req_name != "" { req_name } else { entry_name },
+              [],
+              Some(lease_obj),
+            )
+          } else {
+            let (ek, en, fields) = monoid_secret_fields_from_cbor(stage.payload)?
+            entry_kind = ek
+            entry_name = en
+            if entry_kind == "" || entry_name == "" {
+              let (lk, ln) = lookup_entry_meta()
+              if entry_kind == "" { entry_kind = lk }
+              if entry_name == "" { entry_name = ln }
+            }
+            encode_monoid_approval_json(
+              if req_kind != "" { req_kind } else { entry_kind },
+              if req_name != "" { req_name } else { entry_name },
+              fields,
+              None,
+            )
+          }
+        }
+        Err(_) => Ok(Bytes::new(0)),
       }
-      Err(error) => encode(.Array([.Text("error"), .Text(error)])),
+      None => match staged {
+        Ok(stage) => {
+          let reply : Array[cbor::CborValue] = [.Text("ok"), decode(stage.payload.to_bytes())?]
+          if with_lease && bundle_wire is Some(bundle) { reply.push(.Bytes(bundle)) }
+          encode(.Array(reply))
+        }
+        Err(error) => encode(.Array([.Text("error"), .Text(error)])),
+      }
     }
   }
   let prepared_activity = state.with_lock(fn(session : Session) -> Result[Option[(String, String, ImmBytes)], String] {

@@ -1987,3 +1987,121 @@ test "P0-6 closed loop: org vault auto-bootstrap, auto-enroll, cross-member decr
     })
   })
 }
+
+test "W7-Fix-1: MonoidChat JSON response format and cross-member approval verification" {
+  // 1. Direct plaintext authorization JSON from inline entry metadata.
+  let entry = core::SecretEntry::{
+    wire_tail: None, id: "item-1", name: "OpenAI API", auth_method: Some("api_key"),
+    fields: [
+      core::Field::{ wire_tail: None, key: "endpoint", label: "Endpoint", kind: "text", value: .Inline("https://api.example.com"), preview: "https://api.example.com" },
+      core::Field::{ wire_tail: None, key: "secret", label: "Secret", kind: "api_key", value: .BlobReference("blob-1"), preview: "" },
+    ],
+    url: "", tags: [], favorite: false, trashed: false, created_at: 1L, updated_at: 1L,
+  }
+  let meta_cbor = match encode(core::entry_value(entry, include_extensions=false)) { Ok(b) => b.to_imm(); Err(e) => panic(e) }
+  let (ek, en, mfields) = match monoid_secret_fields_from_cbor(meta_cbor) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(ek == "api_key" && en == "OpenAI API", "entry meta extracted")
+  let direct_bytes = match encode_monoid_approval_json(ek, en, mfields, None) { Ok(b) => b; Err(e) => panic(e) }
+  guard json::parse(direct_bytes.to_string()) is Ok(.JObj(top_direct)) else { panic("direct json must parse") }
+  debug_assert(top_direct.length() == 3, "direct json has 3 keys: kind, name, fields")
+  guard json::obj_get(.JObj(top_direct), "kind") is Some(.JStr("api_key")) &&
+    json::obj_get(.JObj(top_direct), "name") is Some(.JStr("OpenAI API")) &&
+    json::obj_get(.JObj(top_direct), "fields") is Some(.JObj(f_entries)) &&
+    f_entries.length() == 1 &&
+    json::obj_get(.JObj(f_entries), "endpoint") is Some(.JStr("https://api.example.com")) else {
+    panic("direct json fields mismatch: " + direct_bytes.to_string())
+  }
+
+  // 2. Direct plaintext authorization JSON from blob pairs (deduped + zeroed).
+  let blob_cbor = match encode(.Array([
+    .Array([.Text("api_key"), .Bytes("sk-test-123".to_bytes())]),
+    .Array([.Text("api_key"), .Bytes("sk-dup".to_bytes())]),
+  ])) { Ok(b) => b.to_imm(); Err(e) => panic(e) }
+  let (_, _, bfields) = match monoid_secret_fields_from_cbor(blob_cbor) { Ok(v) => v; Err(e) => panic(e) }
+  let (rk, rn) = monoid_request_meta("{\"kind\":\"token\",\"name\":\"prod-openai\"}".to_bytes())
+  let blob_json = match encode_monoid_approval_json(rk, rn, bfields, None) { Ok(b) => b; Err(e) => panic(e) }
+  guard json::parse(blob_json.to_string()) is Ok(.JObj(top_blob)) else { panic("blob json must parse") }
+  guard json::obj_get(.JObj(top_blob), "kind") is Some(.JStr("token")) &&
+    json::obj_get(.JObj(top_blob), "name") is Some(.JStr("prod-openai")) &&
+    json::obj_get(.JObj(top_blob), "fields") is Some(.JObj(bf_entries)) &&
+    bf_entries.length() == 1 &&
+    json::obj_get(.JObj(bf_entries), "api_key") is Some(.JStr("sk-test-123")) else {
+    panic("blob json mismatch: " + blob_json.to_string())
+  }
+
+  // 3. Lease authorization JSON has strictly 3 top-level keys: kind, name, lease.
+  let vid = "11111111111111111111111111111111"
+  let lid = "22222222222222222222222222222222"
+  let bundle = core::RemoteLeaseBundle::{
+    lease_id: lid, vault_id: vid, agent: "agent-fp", access_scope: .Blob("item-1", ["api_key"]),
+    expires_at: Some(1799000000L), k_cli: bridge_pattern(32, 11), claim_token: bridge_pattern(32, 12),
+    nonce: bridge_pattern(12, 13), ciphertext: bridge_pattern(40, 14),
+  }
+  let wire = match core::encode_lease_bundle(bundle) { Ok(b) => b; Err(_) => panic("encode lease") }
+  let lease_obj = match monoid_lease_json_from_wire("https://vault.example", wire) { Ok(v) => v; Err(e) => panic(e) }
+  let lease_bytes = match encode_monoid_approval_json("api_key", "OpenAI API", [], Some(lease_obj)) { Ok(b) => b; Err(e) => panic(e) }
+  guard json::parse(lease_bytes.to_string()) is Ok(.JObj(top_lease)) else { panic("lease json must parse") }
+  debug_assert(top_lease.length() == 3, "lease json must have strictly 3 top-level keys")
+  for pair in top_lease {
+    debug_assert(pair.key == "kind" || pair.key == "name" || pair.key == "lease", "unexpected top-level key: " + pair.key)
+  }
+  guard json::obj_get(.JObj(top_lease), "lease") is Some(.JObj(lentries)) else { panic("lease must be object") }
+  guard json::obj_get(.JObj(lentries), "vault") is Some(.JStr(v)) && v == vid &&
+    json::obj_get(.JObj(lentries), "lease_id") is Some(.JStr(l)) && l == lid &&
+    json::obj_get(.JObj(lentries), "origin") is Some(.JStr("https://vault.example")) &&
+    json::obj_get(.JObj(lentries), "claim_token") is Some(.JStr(_)) &&
+    json::obj_get(.JObj(lentries), "expires_at") is Some(.JInt(1799000000L)) else {
+    panic("lease object missing required claim fields: " + lease_bytes.to_string())
+  }
+  core::zero_bytes(wire)
+  core::zero_bytes(lease_bytes)
+
+  // 4. Cross-member verification: Bob approves Alice-registered MonoidChat multi-recipient request.
+  let alice = bridge_p4_ok(p4::p4_derive_user_keys_from_root(bridge_pattern(32, 81)), "alice keys")
+  let bob = bridge_p4_ok(p4::p4_derive_user_keys_from_root(bridge_pattern(32, 82)), "bob keys")
+  let (alice_rec_pk, _) = bridge_p4_ok(p4::p4_derive_recovery_sign_key(bridge_pattern(32, 83)), "alice rec")
+  let (bob_rec_pk, _) = bridge_p4_ok(p4::p4_derive_recovery_sign_key(bridge_pattern(32, 84)), "bob rec")
+  let (caller_pk, _) = bridge_p4_ok(p4::p4_mldsa87_keygen(bridge_pattern(32, 85)), "caller key")
+  let ek = bridge_pattern(32, 86)
+  let gen_v = "11111111111111111111111111111111"
+  let (m0, h0) = bridge_p4_ok(p4::p4_create_vault(
+    Some("org_t"), "usr_alice", alice.user_enc_key.share, alice.user_sign_pk, alice_rec_pk, gen_v, ek,
+    bridge_pattern(32, 87), bridge_pattern(32, 88), bridge_pattern(12, 89),
+  ), "m0")
+  let vid = h0.vault_id
+  let p0 : Array[p4::PinnedMemberKey] = [p4::PinnedMemberKey::{
+    sub: "usr_alice",
+    enc_pk_hash: p4::p4_pk_hash(alice.user_enc_key.share),
+    sign_pk_hash: p4::p4_pk_hash(alice.user_sign_pk),
+    recovery_sign_pk_hash: p4::p4_pk_hash(alice_rec_pk),
+    key_version: 1UL,
+  }]
+  let (m1, _, p1) = bridge_p4_ok(p4::p4_auto_join_org_member(
+    m0, h0, p0, "usr_alice", ek, [], "usr_bob", .Member,
+    bob.user_enc_key.share, bob.user_sign_pk, bob_rec_pk,
+    [bridge_pattern(32, 90)], [bridge_pattern(32, 91)], [bridge_pattern(12, 92)],
+  ), "m1")
+  let cred = bridge_p4_ok(p4::p4_sign_caller_registration(
+    vid, "monoid-alice", p4::p4_pk_hash(bridge_pattern(32, 93)), caller_pk, "usr_alice", alice.user_sign_sk,
+  ), "cred")
+  let multi_env = bridge_p4_ok(p4::p4_seal_approval_request_envelope_for_members(
+    "req-team-1", vid, "monoid-alice",
+    [("usr_alice", alice.user_enc_key.share), ("usr_bob", bob.user_enc_key.share)],
+    "{\"kind\":\"api_key\",\"name\":\"openai\"}".to_bytes(),
+    [bridge_pattern(32, 94), bridge_pattern(32, 95)],
+    [bridge_pattern(32, 96), bridge_pattern(32, 97)],
+    [bridge_pattern(12, 98), bridge_pattern(12, 99)],
+  ), "multi env")
+  debug_assert(p4::p4_verify_caller_against_manifest(cred, m1, p1, vid, "monoid-alice") is Ok(_), "bob verifies alice caller")
+  debug_assert(
+    p4::p4_open_approval_request_envelope_for_member("req-team-1", vid, "monoid-alice", "usr_bob", bob.user_enc_key, multi_env) is Ok(_),
+    "bob opens multi-recipient envelope",
+  )
+  let without_alice = p4::VaultManifest::{ ..m1, members: [m1.members[1]] }
+  debug_assert(
+    p4::p4_verify_caller_against_manifest(cred, without_alice, p1, vid, "monoid-alice") is Err(.Unauthorized),
+    "removed alice registrar fails closed",
+  )
+  p4::p4_zeroize_derived_keys(alice)
+  p4::p4_zeroize_derived_keys(bob)
+}

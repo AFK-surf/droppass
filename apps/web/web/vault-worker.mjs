@@ -912,7 +912,13 @@ async function receiveApproval(db, id) {
   if (!currentSession()?.binding || alertForVault("")) return;
   const { id: vaultId, bearer } = currentSession();
   if (!await approvalInbox("can_fetch", { id })) return;
-  const incoming = await profile4("approval", { binding: currentSession().binding, request_id: id, now: now() }, useService);
+  const wmState = await readEncryptedRecord(db, [vaultId, "p4", "watermark"]);
+  const incoming = await profile4("approval", {
+    binding: currentSession().binding,
+    request_id: id,
+    now: now(),
+    watermark: wmState ? encodeBase64(wmState) : "",
+  }, useService);
   const wire = { request_id: id, expires: incoming.expires, digest: incoming.digest, accepts_lease: true };
   const signed = incoming.signed;
   const receiptPrefix = [vaultId, "approval-receipts"];

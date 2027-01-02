@@ -2528,3 +2528,106 @@ test "M24b: secondary team vault persists pins, surfaces PinnedKeyMismatch, and 
   }
   debug_assert(saw_bob_new && saw_alice_v1, "bob updated to new keys while alice pin preserved in team vault")
 }
+
+test "W7-Fix-1 mobile: MonoidChat JSON reply, DropPassCli CBOR preserved, and cross-member multi-recipient approval" {
+  let alice_enc = bridge_hybrid(991)
+  let bob_enc = bridge_hybrid(992)
+  let (alice_pk, alice_sk) = bridge_mldsa(993)
+  let (bob_pk, _) = bridge_mldsa(994)
+  let (alice_rec_pk, _) = bridge_mldsa(995)
+  let (bob_rec_pk, _) = bridge_mldsa(996)
+  let (caller_pk, caller_sk) = bridge_mldsa(997)
+  let ek = bridge_pattern(32, 998)
+  let gen_w7 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let (m0, h0) = match p4::p4_create_vault(
+    Some("org-w7"), "alice", alice_enc.share, alice_pk, alice_rec_pk, gen_w7, ek,
+    bridge_pattern(32, 1001), bridge_pattern(32, 1002), bridge_pattern(12, 1003),
+  ) { Ok(v) => v; Err(_) => panic("m0") }
+  let vid = h0.vault_id
+  let p0 : Array[p4::PinnedMemberKey] = [p4::PinnedMemberKey::{
+    sub: "alice",
+    enc_pk_hash: p4::p4_pk_hash(alice_enc.share),
+    sign_pk_hash: p4::p4_pk_hash(alice_pk),
+    recovery_sign_pk_hash: p4::p4_pk_hash(alice_rec_pk),
+    key_version: 1UL,
+  }]
+  let (m1, _, p1) = match p4::p4_auto_join_org_member(
+    m0, h0, p0, "alice", ek, [], "bob", .Member, bob_enc.share, bob_pk, bob_rec_pk,
+    [bridge_pattern(32, 1004)], [bridge_pattern(32, 1005)], [bridge_pattern(12, 1006)],
+  ) { Ok(v) => v; Err(_) => panic("m1") }
+  let cred = match p4::p4_sign_caller_registration(
+    vid, "monoid-alice", p4::p4_pk_hash(bridge_pattern(32, 1007)), caller_pk, "alice", alice_sk,
+  ) { Ok(c) => c; Err(_) => panic("cred") }
+  let req_json = "{\"kind\":\"api_key\",\"name\":\"openai-prod\",\"item\":\"OpenAI\",\"fields\":[\"url\",\"token\"],\"reason\":\"use api key\"}"
+  let multi_env = match p4::p4_seal_approval_request_envelope_for_members(
+    "req-mob-w7", vid, "monoid-alice",
+    [("alice", alice_enc.share), ("bob", bob_enc.share)],
+    req_json.to_bytes(),
+    [bridge_pattern(32, 1008), bridge_pattern(32, 1009)],
+    [bridge_pattern(32, 1010), bridge_pattern(32, 1011)],
+    [bridge_pattern(12, 1012), bridge_pattern(12, 1013)],
+  ) { Ok(b) => b; Err(_) => panic("multi env") }
+  let eph = bridge_hybrid(1014)
+  let req_unsigned = p4::ApprovalRequestP4::{
+    req_id: "req-mob-w7", vault_id: vid, caller_id: "monoid-alice",
+    source: .MonoidChat, grant_kind: .Once, request_envelope: multi_env,
+    created_at: 1700000000UL, ttl_secs: 300UL, req_eph_pk: eph.share,
+    eph_is_memory_only: true, caller_signature: Bytes::new(0),
+  }
+  let req_signed = match p4::p4_sign_approval_request(req_unsigned, caller_sk) { Ok(r) => r; Err(_) => panic("sign req") }
+  let dto = p4c::ApprovalRecordDto::{
+    req_id: req_signed.req_id, vault_id: vid, caller_id: "monoid-alice", source: "monoid_chat",
+    grant_kind: "once", request_envelope: multi_env, created_at: 1700000000UL, ttl_secs: 300UL,
+    req_eph_pk_hash: p4::p4_pk_hash(eph.share), req_eph_pk: eph.share, eph_is_memory_only: true,
+    caller_signature: req_signed.caller_signature, caller_sign_pk: caller_pk,
+    registered_by: "alice", registration_sig: cred.registration_sig, status: "pending",
+    decision: None, decided_by: None, decided_at: None, response_envelope: None,
+    approver_signature: None, blob_ref: None, plugin_grant_id: None,
+  }
+  let entry = core::SecretEntry::{
+    wire_tail: None, id: "e-openai", name: "OpenAI", auth_method: Some("secret"),
+    fields: [
+      core::Field::{ wire_tail: None, key: "url", label: "URL", kind: "text", value: .Inline("https://api.openai.com"), preview: "https://api.openai.com" },
+      core::Field::{ wire_tail: None, key: "token", label: "Token", kind: "api_key", value: .BlobReference("b-tok"), preview: "" },
+    ],
+    url: "", tags: [], favorite: false, trashed: false, created_at: 1L, updated_at: 1L,
+  }
+  let blobs : Map[String, Bytes] = Map::new()
+  blobs.set("b-tok", "sk-mob-fixture".to_bytes())
+
+  // Bob verifies Alice-registered caller and opens multi-recipient envelope.
+  debug_assert(p4::p4_verify_caller_against_manifest(cred, m1, p1, vid, "monoid-alice") is Ok(_), "bob verifies alice caller")
+  debug_assert(decrypt_approval_preview(dto, bob_enc, [entry], my_sub="bob").is_some(), "bob decrypts preview")
+  let monoid_reply = match build_approval_reply_payload(dto, bob_enc, [entry], blobs, my_sub="bob") {
+    Ok(b) => b
+    Err(e) => panic("monoid reply failed: " + p4c::client_error_message(e))
+  }
+  guard json::parse(monoid_reply.to_string()) is Ok(.JObj(top)) else { panic("monoid reply must be strict JSON") }
+  debug_assert(top.length() == 3, "monoid reply strictly 3 keys: kind, name, fields")
+  guard json::obj_get(.JObj(top), "kind") is Some(.JStr("api_key")) &&
+    json::obj_get(.JObj(top), "name") is Some(.JStr("openai-prod")) &&
+    json::obj_get(.JObj(top), "fields") is Some(.JObj(mf)) &&
+    json::obj_get(.JObj(mf), "url") is Some(.JStr("https://api.openai.com")) &&
+    json::obj_get(.JObj(mf), "token") is Some(.JStr("sk-mob-fixture")) else {
+    panic("monoid reply mismatch: " + monoid_reply.to_string())
+  }
+
+  // DropPassCli source stays CBOR ["ok", Bytes(inner)].
+  let cli_req = core::LocalRequest::{
+    agent_name: "cli", agent_description: "", reason: "test",
+    operation: .Blob("e-openai", ["token"]),
+  }
+  let cli_reply = match build_approval_reply_for_request("req-cli-w7", cli_req, [entry], blobs, source="droppass_cli") {
+    Ok(b) => b
+    Err(e) => panic("cli reply failed: " + p4c::client_error_message(e))
+  }
+  guard core::local_wire_decode(cli_reply) is Ok(.Array(cli_parts)) &&
+    cli_parts.length() == 2 && cli_parts[0] is .Text("ok") && cli_parts[1] is .Bytes(_) else {
+    panic("droppass_cli reply must remain CBOR [ok, Bytes]")
+  }
+
+  // Removed member registrar fails closed.
+  let without_alice = p4::VaultManifest::{ ..m1, members: [m1.members[1]] }
+  debug_assert(p4::p4_verify_caller_against_manifest(cred, without_alice, p1, vid, "monoid-alice") is Err(.Unauthorized), "removed registrar rejected")
+  alice_enc.zeroize(); bob_enc.zeroize(); eph.zeroize()
+}
