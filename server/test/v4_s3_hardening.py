@@ -226,9 +226,9 @@ def scenario(args, s3, bucket, stack, tmp):
         assert code == status, (method, path, code, data)
         return data
 
-    assert call("/v4/vaults") == {"vaults": []}
+    assert call("/v4/vaults") == {"vaults": [], "org_ids": []}
     head = call(root, "PUT", fixture["create"], 201)
-    assert call("/v4/vaults", port=peer)["vaults"] == [dict(vault_id=vid, role="owner", org_id="org_1")]
+    assert call("/v4/vaults", port=peer) == {"vaults": [dict(vault_id=vid, role="owner", org_id="org_1")], "org_ids": []}
     leases = root + "/leases"
     call(leases, token=bob, status=403)
     receive = connect(stack, peer, root, alice)
@@ -240,7 +240,7 @@ def scenario(args, s3, bucket, stack, tmp):
     assert receive() == dict(event="vault.committed", vault_id=vid, seq=1, manifest_rev=1, epoch=1)
     call(root+"/manifest", "PUT", fixture["update"])
     assert receive() == dict(event="manifest.updated", vault_id=vid, manifest_rev=2, epoch=1, succession=False)
-    assert call("/v4/vaults", token=bob)["vaults"] == [dict(vault_id=vid, role="admin", org_id="org_1")]
+    assert call("/v4/vaults", token=bob) == {"vaults": [dict(vault_id=vid, role="admin", org_id="org_1")], "org_ids": []}
     raw = secrets.token_bytes(32)
     claim = dict(claim_token=b64(raw))
     body = dict(verifier=b64(sha256(raw).digest()), share=b64(secrets.token_bytes(32)), expires=None)
