@@ -22,11 +22,15 @@ pub fn redis_supervised(
   config: redis_resp.Config,
 ) -> supervision.ChildSpecification(redis_resp.Client) {
   supervision.worker(fn() {
-    use client <- result.map(
+    use client <- result.try(
       redis_resp.start(config)
       |> result.map_error(actor.InitFailed),
     )
-    register_redis(client)
+    case register_redis(client) {
+      Ok(started) -> Ok(started)
+      Error(AlreadyStarted) ->
+        Error(actor.InitFailed("Redis client already registered"))
+    }
   })
 }
 
@@ -60,25 +64,40 @@ pub fn subscribe(
   case bus {
     Local -> subscribe_local(channel, handler)
     Redis ->
-      redis_resp.subscribe(
+      redis_resp.subscribe_events(
         redis_client(),
         bit_array.from_string(channel),
-        fn(bytes) {
-          case bit_array.byte_size(bytes) <= max_event_bytes {
-            False -> Nil
-            True ->
-              case bit_array.to_string(bytes) {
-                Ok(payload) -> handler(payload)
-                Error(_) -> Nil
-              }
+        fn(event) {
+          case event {
+            // Pub/Sub has no replay. Close the WebSocket so it resyncs from S3.
+            redis_resp.Disconnected -> handler("disconnect")
+            redis_resp.Resubscribed -> Nil
+            redis_resp.Message(bytes) -> deliver(bytes, handler)
           }
         },
       )
   }
 }
 
+fn deliver(bytes: BitArray, handler: fn(String) -> Nil) -> Nil {
+  case bit_array.byte_size(bytes) <= max_event_bytes {
+    False -> Nil
+    True ->
+      case bit_array.to_string(bytes) {
+        Ok(payload) -> handler(payload)
+        Error(_) -> Nil
+      }
+  }
+}
+
+type RegistrationError {
+  AlreadyStarted
+}
+
 @external(erlang, "droppass_bus_ffi", "register_redis")
-fn register_redis(client: redis_resp.Client) -> actor.Started(redis_resp.Client)
+fn register_redis(
+  client: redis_resp.Client,
+) -> Result(actor.Started(redis_resp.Client), RegistrationError)
 
 @external(erlang, "droppass_bus_ffi", "redis_client")
 fn redis_client() -> redis_resp.Client

@@ -5,13 +5,19 @@
 -export([start/0, subscribe/2, unsubscribe/1, publish/2, register_redis/1, redis_client/0]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, format_status/1]).
 
-%% redis_resp 0.1.0 returns a linked command/subscriber pair but has no
+%% redis_resp returns a linked command/subscriber pair but has no
 %% supervised constructor. Keep the OTP adapter here so the RestForOne
 %% supervisor tracks the command process and restarts use the current pair.
 register_redis({Command, Subscriber} = Client) ->
-    true = register(droppass_redis_command, Command),
-    true = register(droppass_redis_subscriber, Subscriber),
-    {started, Command, Client}.
+    try
+        true = register(droppass_redis_command, Command),
+        true = register(droppass_redis_subscriber, Subscriber),
+        {ok, {started, Command, Client}}
+    catch
+        error:badarg ->
+            redis_resp:stop(Client),
+            {error, already_started}
+    end.
 
 redis_client() ->
     {whereis(droppass_redis_command), whereis(droppass_redis_subscriber)}.
