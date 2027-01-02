@@ -1377,30 +1377,20 @@ fn p4_security_alert_banner(
             let _ = actions.row(view::Live::Is(true)).wraps(view::Live::Is(Some(desktop_tokens::sp_8))).gap(view::Live::Is(desktop_tokens::sp_8)).align_items(.Middle)
             match alert {
               .PinnedKeyMismatch(sub) => {
-                if native_approval_window {
-                  let _ = desktop_ui::Button(
-                    actions,
-                    label=fn() { "已确认是本人，恢复同步" },
-                    style=outline_button_style(),
-                    size=.S,
-                    on_press=fn() { on_trust_member(sub) },
-                  )
-                  let _ = desktop_ui::Button(
-                    actions,
-                    label=fn() { "重新检查" },
-                    style=outline_button_style(),
-                    size=.S,
-                    on_press=fn() { let _ = worker.send(.RecheckSecurityAlert) },
-                  )
-                } else {
-                  let _ = desktop_ui::Button(
-                    actions,
-                    label=fn() { "退出同步" },
-                    style=outline_button_style(),
-                    size=.S,
-                    on_press=fn() { let _ = worker.send(.SignOutAfkId) },
-                  )
-                }
+                let _ = desktop_ui::Button(
+                  actions,
+                  label=fn() { "已确认是本人，恢复同步" },
+                  style=outline_button_style(),
+                  size=.S,
+                  on_press=fn() { on_trust_member(sub) },
+                )
+                let _ = desktop_ui::Button(
+                  actions,
+                  label=fn() { "重新检查" },
+                  style=outline_button_style(),
+                  size=.S,
+                  on_press=fn() { let _ = worker.send(.RecheckSecurityAlert) },
+                )
               }
               .SuccessionDetected(_) => {
                 let _ = desktop_ui::Button(
@@ -1414,15 +1404,13 @@ fn p4_security_alert_banner(
                 )
               }
               .RollbackBlocked => {
-                if native_approval_window {
-                  let _ = desktop_ui::Button(
-                    actions,
-                    label=fn() { "重试同步" },
-                    style=outline_button_style(),
-                    size=.S,
-                    on_press=fn() { let _ = worker.send(.RecheckSecurityAlert) },
-                  )
-                }
+                let _ = desktop_ui::Button(
+                  actions,
+                  label=fn() { "重试同步" },
+                  style=outline_button_style(),
+                  size=.S,
+                  on_press=fn() { let _ = worker.send(.RecheckSecurityAlert) },
+                )
                 let _ = desktop_ui::Button(
                   actions,
                   label=fn() { "退出同步" },
@@ -1941,6 +1929,7 @@ pub fn build_view(
     let target_id = match decision {
       .Allow(id, _) => id
       .AllowFor(id, _, _) => id
+      .AllowWithPlugin(id, _, _, _) => id
       .Deny(id) => id
     }
     if prompt.untracked() is Some(cur) && cur.request_id == target_id {

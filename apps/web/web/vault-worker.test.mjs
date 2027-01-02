@@ -333,3 +333,192 @@ test("vault-worker one-time approval omits grant/lease and commits audit on CAS 
   assert.equal(output.grantPresent, false, "one-time approval must never store a grant");
   assert.equal(output.auditCount, 1, "one-time approval still commits its read audit");
 });
+
+test("security alerts preserve member sub across sign-out/reattach, trust-member clears only target pin, recheck never clears SuccessionDetected", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { attachVault, syncVault, normalizeSecurityAlert, trustMemberIdentity, recheckSecurityAlert, encodeBase64 } =
+    await import(pathToFileURL(join(webDir, "vault-sync.mjs")).href);
+  const workerSrc = readFileSync(join(webDir, "vault-worker.mjs"), "utf8");
+  const signOut = workerSrc.slice(
+    workerSrc.indexOf('case "sign-out": {'),
+    workerSrc.indexOf('case "lock":', workerSrc.indexOf('case "sign-out": {')),
+  );
+  assert.match(signOut, /key: \[id, "cloud"\], value: null/);
+  assert.match(signOut, /key: \[id, "p4", "binding"\], value: null/);
+  assert.doesNotMatch(signOut, /security_alert/);
+  assert.doesNotMatch(signOut, /"backup"/);
+
+  assert.equal(normalizeSecurityAlert("pinned_key_mismatch:usr_mallory"), "pinned_key_mismatch:usr_mallory");
+  assert.equal(normalizeSecurityAlert("Error: pinned_key_mismatch: usr_bob "), "pinned_key_mismatch:usr_bob");
+  assert.equal(normalizeSecurityAlert("rollback_detected"), "rollback_detected");
+  assert.equal(normalizeSecurityAlert("invalid_transition"), "SuccessionDetected");
+
+  const encode = s => new TextEncoder().encode(s);
+  const decode = b => new TextDecoder().decode(b);
+  const makeStore = () => ({
+    async readEncryptedRecord(db, k) { return db.get(JSON.stringify(k)) ?? null; },
+    async listEncryptedKeys() { return []; },
+    async listEncryptedRecords() { return []; },
+    async commitEncryptedRecords(db, changes) {
+      for (const { key, value } of changes) {
+        if (value === null) db.delete(JSON.stringify(key));
+        else db.set(JSON.stringify(key), value);
+      }
+    },
+  });
+
+  // Web review regression: sign-out and re-attachment keep security alerts blocking sync.
+  for (const saved of ["pinned_key_mismatch:usr_mallory", "rollback_detected"]) {
+    const db = new Map();
+    const store = makeStore();
+    const id = "a".repeat(32), remote = "b".repeat(32);
+    const alertKey = [id, "p4", "security_alert"];
+    await attachVault(db, id, encodeBase64(encode("first")), remote, store);
+    await store.commitEncryptedRecords(db, [{ key: alertKey, value: encode(saved) }]);
+    await store.commitEncryptedRecords(db, [{ key: [id, "cloud"], value: null }, { key: [id, "p4", "binding"], value: null }]);
+    const binding = encodeBase64(encode("second"));
+    await attachVault(db, id, binding, remote, store);
+    assert.deepEqual(await store.readEncryptedRecord(db, alertKey), encode(saved));
+    await assert.rejects(
+      syncVault(db, { id, binding, alert: "" }, null, null, store, () => { throw new Error("unexpected network call"); }),
+      /Security alert blocks sync/,
+    );
+  }
+
+  // trustMemberIdentity only clears the target member's pin and rejects wrong sub.
+  {
+    const db = new Map();
+    const store = makeStore();
+    const id = "c".repeat(32);
+    const alertKey = [id, "p4", "security_alert"];
+    const wmKey = [id, "p4", "watermark"];
+    await store.commitEncryptedRecords(db, [
+      { key: alertKey, value: encode("pinned_key_mismatch:usr_bob") },
+      { key: wmKey, value: encode("old-wm") },
+    ]);
+    const transport = { id, binding: "bind", alert: "pinned_key_mismatch:usr_bob" };
+    await assert.rejects(
+      trustMemberIdentity(db, transport, "usr_alice", null, store, () => { throw new Error("must not run"); }),
+      /cannot be acknowledged/,
+    );
+    let sawOp = null, sawSub = null;
+    await trustMemberIdentity(db, transport, "usr_bob", null, store, async (op, args) => {
+      sawOp = op; sawSub = args.sub;
+      return { watermark: encodeBase64(encode("new-wm")) };
+    });
+    assert.equal(sawOp, "trust-member");
+    assert.equal(sawSub, "usr_bob");
+    assert.equal(transport.alert, "");
+    assert.equal(await store.readEncryptedRecord(db, alertKey), null);
+    assert.equal(decode(await store.readEncryptedRecord(db, wmKey)), "new-wm");
+  }
+
+  // recheckSecurityAlert never auto-clears SuccessionDetected, clears rollback only after clean sync.
+  {
+    const db = new Map();
+    const store = makeStore();
+    const id = "d".repeat(32);
+    const alertKey = [id, "p4", "security_alert"];
+    await store.commitEncryptedRecords(db, [{ key: alertKey, value: encode("SuccessionDetected") }]);
+    const t1 = { id, binding: "bind", alert: "SuccessionDetected" };
+    await assert.rejects(recheckSecurityAlert(db, t1, null, async () => [], store, () => { throw new Error("no sync"); }), /SuccessionDetected/);
+    assert.equal(t1.alert, "SuccessionDetected");
+
+    await store.commitEncryptedRecords(db, [{ key: alertKey, value: encode("rollback_detected") }]);
+    const t2 = { id, binding: "bind", alert: "rollback_detected" };
+    await assert.rejects(recheckSecurityAlert(db, t2, null, async () => [], store, async () => { throw new Error("rollback_detected"); }), /rollback_detected/);
+    assert.equal(decode(await store.readEncryptedRecord(db, alertKey)), "rollback_detected");
+
+    await recheckSecurityAlert(db, t2, null, async () => [], store, async () => ({
+      watermark: encodeBase64(encode("verified-wm")), edits: [], succession: false,
+    }));
+    assert.equal(t2.alert, "");
+    assert.equal(await store.readEncryptedRecord(db, alertKey), null);
+  }
+});
+
+test("confirm-backup deletes persisted recovery backup and restore reads it back", async () => {
+  const output = await withStubbedWorker((workerUrl, dir) => runIsolated(`
+    const enc = new TextEncoder(), dec = new TextDecoder();
+    const vault = "e".repeat(32);
+    globalThis.__rows = new Map();
+    const put = (key, value) => __rows.set(JSON.stringify(key), { key, value });
+    put(["vault", "active"], enc.encode(vault));
+    put([vault, "bootstrap"], new Uint8Array([1]));
+    put([vault, "cloud"], new Uint8Array([1]));
+    put([vault, "p4", "binding"], enc.encode("bind"));
+    put([vault, "p4", "backup"], enc.encode("sealed-phrase"));
+    const memory = new WebAssembly.Memory({ initial: 64 });
+    let top = 1024;
+    const alloc = size => { const at = top; top += (size + 15) & ~7; return at; };
+    const wasm = { memory, pion_plugin_alloc: alloc, pion_plugin_free() {}, lock_vault() {}, discard_staged_vault() {} };
+    const answer = bytes => { const at = alloc(8 + bytes.length); const v = new DataView(memory.buffer, at, 8);
+      v.setInt32(0, 1, true); v.setInt32(4, bytes.length, true); new Uint8Array(memory.buffer, at + 8, bytes.length).set(bytes); return BigInt(at); };
+    const handlers = {
+      vault_browser_session: () => ({ id: vault, binding: "bind", bearer: "B", cloud: true, syncError: "" }),
+      vault_browser_catalog: () => ({ active: vault, catalog: { vaults: [{ id: vault, name: "V" }] }, settings: {} }),
+      change_record: () => ({ authorizations: [], ciphertext: null, leases: [] }),
+      vault_idle_timer: () => ({ kind: "ignore" }),
+      vault_notification_effect: () => ({ kind: "ignore" }),
+    };
+    for (const op of [...Object.keys(handlers), "profile4_step"]) wasm[op] = (ptr, size) => {
+      const body = JSON.parse(dec.decode(new Uint8Array(memory.buffer, Number(ptr), size).slice()));
+      if (op === "profile4_step") {
+        const phrase = body.backup ? "word1 word2" : "";
+        return answer(enc.encode(JSON.stringify({ result: { remote: "f".repeat(32), bearer: "B", phrase } })));
+      }
+      return answer(enc.encode(JSON.stringify(handlers[op](body))));
+    };
+    WebAssembly.instantiateStreaming = async () => ({ instance: { exports: wasm } });
+    globalThis.fetch = async () => new Response("{}");
+    globalThis.self = globalThis;
+    globalThis.location = { origin: "https://sync.example" };
+    Object.defineProperty(globalThis, "navigator", { value: { locks: { request: async (_, run) => run() } }, configurable: true });
+    const realInterval = globalThis.setInterval; globalThis.setInterval = (f, ms) => { const t = realInterval(f, ms); t.unref(); return t; };
+    await import(${JSON.stringify(workerUrl)});
+    const confirmReply = await new Promise(resolve => {
+      const port = { postMessage: m => { if (m.request === 1) resolve(m); }, close() {} };
+      self.onconnect({ ports: [port] });
+      port.onmessage({ data: { request: 1, kind: "confirm-backup" } });
+    });
+    console.log(JSON.stringify({
+      error: confirmReply.error ?? null,
+      phraseAfterConfirm: confirmReply.result?.phrase,
+      backupStillPresent: __rows.has(JSON.stringify([vault, "p4", "backup"])),
+    }));
+    process.exit(0);
+  `, dir));
+  assert.equal(output.error, null);
+  assert.equal(output.phraseAfterConfirm, "");
+  assert.equal(output.backupStillPresent, false);
+});
+
+test("watchVault invokes onOpen on connect so missed approvals are backfilled", async () => {
+  const { watchVault } = await import(pathToFileURL(join(webDir, "vault-sync.mjs")).href);
+  const origSelf = globalThis.self;
+  const origWS = globalThis.WebSocket;
+  const sent = [];
+  let opened = 0;
+  try {
+    globalThis.self = { location: { origin: "https://sync.example" } };
+    globalThis.WebSocket = class {
+      constructor() {
+        this.listeners = {};
+        queueMicrotask(() => {
+          for (const fn of this.listeners.open || []) fn();
+          for (const fn of this.listeners.close || []) fn();
+        });
+      }
+      addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+      send(msg) { sent.push(msg); }
+      close() {}
+    };
+    const ac = new AbortController();
+    await watchVault({ id: "a".repeat(32), bearer: "TOK" }, ac.signal, () => {}, { onOpen: () => { opened += 1; } });
+    assert.deepEqual(sent, ["TOK"]);
+    assert.equal(opened, 1);
+  } finally {
+    globalThis.self = origSelf;
+    globalThis.WebSocket = origWS;
+  }
+});

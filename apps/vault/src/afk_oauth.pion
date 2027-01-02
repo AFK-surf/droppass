@@ -80,12 +80,16 @@ fn afk_sign_in(world : World, device_id : String, stop : Int, configured_server 
   }
 }
 
+fn afk_account_vaults(client : p4c::P4Client) -> Result[Array[p4c::AccountVaultDto], p4c::ClientError] {
+  p4c::list_account_vaults(client)
+}
+
 // Only an owned, non-organization vault can be the personal vault.
 // Fail closed on ambiguous or malformed results so we never create a
 // duplicate or silently attach an unrelated team vault.
 fn afk_personal_vault(client : p4c::P4Client) -> Result[Option[String], p4c::ClientError] {
   let mut personal : Option[String] = None
-  for row in p4c::list_account_vaults(client)? {
+  for row in afk_account_vaults(client)? {
     if row.role == "owner" && row.org_id.is_none() {
       if personal.is_some() { return Err(.InvalidFormat("multiple personal vaults")) }
       personal = Some(row.vault_id)

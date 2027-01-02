@@ -163,6 +163,17 @@ pub type VaultDirectory {
   )
 }
 
+pub type PendingEnrollment {
+  PendingEnrollment(
+    sub: String,
+    role: String,
+    key_version: Int,
+    user_enc_pk: BitArray,
+    user_sign_pk: BitArray,
+    recovery_sign_pk: BitArray,
+  )
+}
+
 pub type DecodedManifest {
   DecodedManifest(
     vault_nonce: String,
@@ -1529,7 +1540,14 @@ pub fn rotation_proof_decoder() -> Decoder(RotationProofRecord) {
 }
 
 pub fn directory_json(dir: VaultDirectory) -> Json {
-  json.object([
+  directory_json_with_pending(dir, [])
+}
+
+pub fn directory_json_with_pending(
+  dir: VaultDirectory,
+  pending_enrollments: List(PendingEnrollment),
+) -> Json {
+  let base = [
     #("vault_id", json.string(dir.vault_id)),
     #("manifest_rev", json.int(dir.manifest_rev)),
     #("epoch", json.int(dir.epoch)),
@@ -1560,7 +1578,36 @@ pub fn directory_json(dir: VaultDirectory) -> Json {
       Some(p) -> rotation_proof_json(p)
       None -> json.null()
     }),
-  ])
+  ]
+  let fields = case pending_enrollments {
+    [] -> base
+    items ->
+      list.append(base, [
+        #(
+          "pending_enrollments",
+          json.array(items, fn(p) {
+            json.object([
+              #("sub", json.string(p.sub)),
+              #("role", json.string(p.role)),
+              #("key_version", json.int(p.key_version)),
+              #(
+                "user_enc_pk",
+                json.string(v4_afk_auth.b64url_encode(p.user_enc_pk)),
+              ),
+              #(
+                "user_sign_pk",
+                json.string(v4_afk_auth.b64url_encode(p.user_sign_pk)),
+              ),
+              #(
+                "recovery_sign_pk",
+                json.string(v4_afk_auth.b64url_encode(p.recovery_sign_pk)),
+              ),
+            ])
+          }),
+        ),
+      ])
+  }
+  json.object(fields)
 }
 
 fn member_decoder() -> Decoder(Member) {
@@ -2782,19 +2829,27 @@ fn key_versions_from_members(members: List(Member)) -> Dict(String, Int) {
 
 // --- Monotonic per-(org_id, sub) membership state & vault index ---
 
-fn encode_org_member_state(state: OrgMemberState) -> BitArray {
-  json.object([
+fn encode_org_member_state_with_sub(
+  state: OrgMemberState,
+  sub: Option(String),
+) -> BitArray {
+  let base = [
     #("status", json.string(state.status)),
     #("last_event_seq", json.int(state.last_event_seq)),
     #("pending_vaults", json.array(state.pending_vaults, json.string)),
-  ])
+  ]
+  let fields = case sub {
+    Some(value) -> [#("sub", json.string(value)), ..base]
+    None -> base
+  }
+  json.object(fields)
   |> json.to_string
   |> bit_array.from_string
 }
 
-fn decode_org_member_state(
+fn decode_org_member_record(
   raw: BitArray,
-) -> Result(OrgMemberState, StoreError) {
+) -> Result(#(OrgMemberState, Option(String)), StoreError) {
   use text <- result.try(
     bit_array.to_string(raw) |> result.replace_error(StorageUnavailable),
   )
@@ -2806,9 +2861,83 @@ fn decode_org_member_state(
       [],
       decode.list(decode.string),
     )
-    decode.success(OrgMemberState(status:, last_event_seq:, pending_vaults:))
+    use sub <- decode.optional_field(
+      "sub",
+      None,
+      decode.optional(decode.string),
+    )
+    decode.success(#(
+      OrgMemberState(status:, last_event_seq:, pending_vaults:),
+      sub,
+    ))
   }
   json.parse(text, decoder) |> result.replace_error(StorageUnavailable)
+}
+
+fn decode_org_member_state(
+  raw: BitArray,
+) -> Result(OrgMemberState, StoreError) {
+  decode_org_member_record(raw) |> result.map(fn(pair) { pair.0 })
+}
+
+/// Lists active org members with uploaded keysets who are not yet enrolled in
+/// `head.members` (and not removed / pending removal).
+pub fn read_pending_enrollments_at(
+  storage: Storage,
+  head: VaultHead,
+) -> List(PendingEnrollment) {
+  case head.org_id {
+    None -> []
+    Some(org_id) ->
+      case storage.list(org_members_path(org_id)) {
+        Error(_) -> []
+        Ok(entries) ->
+          list.filter_map(entries, fn(entry) {
+            case entry.is_dir {
+              True -> Error(Nil)
+              False -> {
+                use obj <- result.try(
+                  storage.read_object(entry.path)
+                  |> result.replace_error(Nil),
+                )
+                use #(state, sub_opt) <- result.try(
+                  decode_org_member_record(obj.bytes)
+                  |> result.replace_error(Nil),
+                )
+                case state.status, sub_opt {
+                  "active", Some(sub) ->
+                    case
+                      !member_has_sub(head.members, sub)
+                      && !list.contains(head.pending_removals, sub)
+                      && !list.contains(head.removed_members, sub)
+                    {
+                      False -> Error(Nil)
+                      True -> {
+                        use #(ks, _) <- result.try(
+                          read_keyset(storage, sub)
+                          |> result.replace_error(Nil),
+                        )
+                        use body <- result.map(
+                          decode_keyset_body(ks.body_cbor)
+                          |> result.replace_error(Nil),
+                        )
+                        PendingEnrollment(
+                          sub:,
+                          role: "member",
+                          key_version: ks.key_version,
+                          user_enc_pk: body.user_enc_pk,
+                          user_sign_pk: body.user_sign_pk,
+                          recovery_sign_pk: body.recovery_sign_pk,
+                        )
+                      }
+                    }
+                  _, _ -> Error(Nil)
+                }
+              }
+            }
+          })
+      }
+  }
 }
 
 pub fn read_org_member(
@@ -2849,6 +2978,7 @@ pub fn apply_org_member_event(
       apply_org_member_cas(
         storage,
         org_member_path(org_id, sub),
+        Some(sub),
         status,
         event_seq,
         max_index_cas_retries,
@@ -2859,6 +2989,7 @@ pub fn apply_org_member_event(
 fn apply_org_member_cas(
   storage: Storage,
   path: String,
+  sub: Option(String),
   status: String,
   event_seq: Int,
   attempts: Int,
@@ -2867,15 +2998,29 @@ fn apply_org_member_cas(
     Error(port.NotFound) -> {
       let next =
         OrgMemberState(status:, last_event_seq: event_seq, pending_vaults: [])
-      case storage.put_if_none_match(path, encode_org_member_state(next)) {
+      case
+        storage.put_if_none_match(
+          path,
+          encode_org_member_state_with_sub(next, sub),
+        )
+      {
         Ok(_) -> Ok(#(True, next))
         Error(port.PreconditionFailed) if attempts > 1 ->
-          apply_org_member_cas(storage, path, status, event_seq, attempts - 1)
+          apply_org_member_cas(
+            storage,
+            path,
+            sub,
+            status,
+            event_seq,
+            attempts - 1,
+          )
         Error(err) -> Error(map_put_error(err))
       }
     }
     Ok(obj) -> {
-      use current <- result.try(decode_org_member_state(obj.bytes))
+      use #(current, existing_sub) <- result.try(decode_org_member_record(
+        obj.bytes,
+      ))
       case event_seq <= current.last_event_seq {
         True -> Ok(#(False, current))
         False -> {
@@ -2885,14 +3030,23 @@ fn apply_org_member_cas(
               last_event_seq: event_seq,
               pending_vaults: current.pending_vaults,
             )
+          let saved_sub = case sub {
+            Some(_) -> sub
+            None -> existing_sub
+          }
           case
-            storage.put_if_match(path, obj.etag, encode_org_member_state(next))
+            storage.put_if_match(
+              path,
+              obj.etag,
+              encode_org_member_state_with_sub(next, saved_sub),
+            )
           {
             Ok(_) -> Ok(#(True, next))
             Error(port.PreconditionFailed) if attempts > 1 ->
               apply_org_member_cas(
                 storage,
                 path,
+                sub,
                 status,
                 event_seq,
                 attempts - 1,
@@ -2995,7 +3149,9 @@ fn begin_org_join_cas(
     Error(port.NotFound) -> Error(Forbidden)
     Error(err) -> Error(map_put_error(err))
     Ok(obj) -> {
-      use current <- result.try(decode_org_member_state(obj.bytes))
+      use #(current, existing_sub) <- result.try(decode_org_member_record(
+        obj.bytes,
+      ))
       case current.status == "active" {
         False -> Error(Forbidden)
         True -> {
@@ -3005,7 +3161,11 @@ fn begin_org_join_cas(
               ..current.pending_vaults
             ])
           case
-            storage.put_if_match(path, obj.etag, encode_org_member_state(next))
+            storage.put_if_match(
+              path,
+              obj.etag,
+              encode_org_member_state_with_sub(next, existing_sub),
+            )
           {
             Ok(_) -> Ok(current.last_event_seq)
             Error(port.PreconditionFailed) if attempts > 1 ->
@@ -3058,7 +3218,9 @@ fn finish_org_join_cas(
     Error(port.NotFound) -> Ok(None)
     Error(err) -> Error(map_put_error(err))
     Ok(obj) -> {
-      use current <- result.try(decode_org_member_state(obj.bytes))
+      use #(current, existing_sub) <- result.try(decode_org_member_record(
+        obj.bytes,
+      ))
       let next_pending =
         list.filter(current.pending_vaults, fn(v) {
           !list.contains(intent_entries, v)
@@ -3068,7 +3230,11 @@ fn finish_org_join_cas(
         False -> {
           let next = OrgMemberState(..current, pending_vaults: next_pending)
           case
-            storage.put_if_match(path, obj.etag, encode_org_member_state(next))
+            storage.put_if_match(
+              path,
+              obj.etag,
+              encode_org_member_state_with_sub(next, existing_sub),
+            )
           {
             Ok(_) -> Ok(Some(next))
             Error(port.PreconditionFailed) if attempts > 1 ->

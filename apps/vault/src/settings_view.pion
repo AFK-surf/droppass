@@ -293,16 +293,25 @@ fn modal_sheet_grabber(parent : view::View) -> Unit {
   })
 }
 
+fn is_sync_auth_expired_message(detail : String) -> Bool {
+  let lower = recovery_ascii_lower(detail)
+  detail.contains("登录状态已过期") || detail.contains("同步凭证已过期") ||
+    lower.contains("unauthorized") || lower.contains("session_expired") ||
+    lower.contains("session_revoked") || lower.contains("stale_epoch") ||
+    lower.contains("401")
+}
+
 // Standalone centered dialog (compact bottom sheet) displaying the one-time 24-word recovery phrase.
 #render_thread
 fn recovery_backup_modal(
   parent : view::View, recovery_words : signals::Signal[String],
   close~ : () -> Unit, on_confirm~ : () -> Unit,
-  on_save~ : (String, Bytes) -> Bool = default_save_recovery_kit,
+  on_save~ : Option[(String, Bytes) -> Bool] = None,
 ) -> Unit {
   let compact = fn() -> Bool { touch_layout(parent) }
   let copied = signals::signal(false)
-  let downloaded = signals::signal(false)
+  let save_state : signals::Signal[RecoveryKitSaveState] = signals::signal(.Idle)
+  let save_gen = signals::signal(0)
   desktop_modal(parent, "保存恢复词", close, compact, fn(overlay : view::View) -> Unit {
     let _ = desktop_ui::Surface(overlay, kind=.Dialog, lift=.Overlay, radius=.Keep, children=fn(shell : view::View) -> Unit {
       let _ = shell.gap(view::Live::Is(desktop_tokens::sp_16))
@@ -320,8 +329,9 @@ fn recovery_backup_modal(
         .says(view::Live::Is(Some(view::said(.Dialog, label="保存恢复词"))))
         .on_press(fn() {})
       shell.reacts(fn() { recovery_words.get() }, at_start=false, fn(_) {
+        save_gen.set(save_gen.untracked() + 1)
         copied.set(false)
-        downloaded.set(false)
+        save_state.set(.Idle)
       })
       <ui::Show in={shell} when={compact} children={modal_sheet_grabber} />
       let _ = shell.box(fn(head : view::View) -> Unit {
@@ -379,9 +389,19 @@ fn recovery_backup_modal(
       let download_kit = fn() -> Unit {
         let raw = recovery_words.untracked()
         if split_recovery_words(raw).is_empty() { return }
+        if save_state.untracked() == .Saving { return }
         let data = recovery_kit_text_bytes(raw)
-        if on_save(RECOVERY_KIT_FILENAME, data) {
-          downloaded.set(true)
+        let gen = save_gen.untracked() + 1
+        save_gen.set(gen)
+        match on_save {
+          Some(save_fn) => {
+            save_state.set(if save_fn(RECOVERY_KIT_FILENAME, data) { .Saved } else { .Failed })
+          }
+          None => default_save_recovery_kit_async(RECOVERY_KIT_FILENAME, data, fn(next : RecoveryKitSaveState) -> Unit {
+            if save_gen.untracked() == gen {
+              save_state.set(next)
+            }
+          }),
         }
       }
       let copy_words = fn() -> Unit {
@@ -389,6 +409,9 @@ fn recovery_backup_modal(
         if joined == "" { return }
         ui::clipboard_set_then(joined, fn(ok) { copied.set(ok) })
       }
+      <ui::Show in={shell} when=>{ save_state.get() == .Failed } children={fn(err_slot : view::View) -> Unit {
+        let _ = desktop_ui::Label(err_slot, text=fn() { "保存失败，请重试" }, style=.Footnote, ink=.Danger, lines=.Wrap)
+      }} />
       let _ = shell.box(fn(footer : view::View) -> Unit {
         footer.switch_by(compact, fn(bar : view::View, is_compact : Bool) -> Unit {
           if is_compact {
@@ -397,11 +420,14 @@ fn recovery_backup_modal(
               let _ = sec_row.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_8)).align_items(.Middle)
               let _ = sec_row.box(fn(dl_slot : view::View) -> Unit {
                 let _ = dl_slot.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
-                dl_slot.switch_by(fn() { downloaded.get() }, fn(btn : view::View, is_done : Bool) -> Unit {
+                dl_slot.switch_by(fn() { save_state.get() }, fn(btn : view::View, st : RecoveryKitSaveState) -> Unit {
+                  let is_done = st == .Saved
+                  let is_saving = st == .Saving
                   let _ = desktop_ui::Button(btn,
-                    label=fn() { if is_done { "已下载" } else { "下载文件" } },
+                    label=fn() { if is_done { "已下载" } else if is_saving { "保存中…" } else { "下载文件" } },
                     icon=if is_done { invar_icons::check() } else { invar_icons::download() },
                     style=outline_button_style(), size=.M, fill=true,
+                    disabled=fn() { is_saving },
                     on_press=download_kit)
                 })
               })
@@ -422,11 +448,14 @@ fn recovery_backup_modal(
           } else {
             let _ = bar.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_8)).align_items(.Middle)
             let _ = bar.box(fn(dl_slot : view::View) -> Unit {
-              dl_slot.switch_by(fn() { downloaded.get() }, fn(btn : view::View, is_done : Bool) -> Unit {
+              dl_slot.switch_by(fn() { save_state.get() }, fn(btn : view::View, st : RecoveryKitSaveState) -> Unit {
+                let is_done = st == .Saved
+                let is_saving = st == .Saving
                 let _ = desktop_ui::Button(btn,
-                  label=fn() { if is_done { "已下载" } else { "下载恢复文件" } },
+                  label=fn() { if is_done { "已下载" } else if is_saving { "保存中…" } else { "下载恢复文件" } },
                   icon=if is_done { invar_icons::check() } else { invar_icons::download() },
                   style=outline_button_style(), size=.S,
+                  disabled=fn() { is_saving },
                   on_press=download_kit)
               })
             })
@@ -1018,6 +1047,10 @@ fn settings_view(
               <ui::Show in={slot} when=>{ sync_status().0 != "LOCAL ONLY" } children={fn(actions : view::View) -> Unit {
                 let _ = desktop_ui::Button(actions, label=fn() { "退出同步" }, style=outline_button_style(), size=.S,
                   on_press=fn() { let _ = worker.send(.SignOutAfkId) })
+              }} />
+              <ui::Show in={slot} when=>{ sync_status().0 == "OFFLINE" && is_sync_auth_expired_message(sync_status().1) } children={fn(actions : view::View) -> Unit {
+                let _ = desktop_ui::Button(actions, label=fn() { "重新登录" }, style=outline_button_style(), size=.S,
+                  on_press=fn() { let _ = worker.send(.EnableSync) })
               }} />
               let label = fn() {
                 match sync_status().0 {

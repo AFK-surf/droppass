@@ -11,6 +11,7 @@ const monthDay = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeri
 host.env = (name) => {
   if (name === "droppass:confirm-delete") return globalThis.confirm("This will permanently delete this secret. This action cannot be undone.") ? "yes" : "no";
   if (name === "droppass:now-milliseconds") return String(Date.now());
+  if (name === "droppass:version") return globalThis.__DROPPASS_VERSION || readEnv(name) || "";
   const date = /^droppass:date:(-?\d+)(?::(year|month-day))?$/.exec(name);
   if (!date) return readEnv(name);
   const instant = new Date(Number(date[1]) * 1000);

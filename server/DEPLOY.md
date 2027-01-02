@@ -46,3 +46,27 @@ the same `DROPPASS_REDIS_URL`. Redis holds only expiring approvals and event
 notifications. Use `rediss://` when the broker requires TLS. Restarting the
 service drops in-memory approvals in single-instance mode. Clients reconnect
 and reconcile vault sync from the state committed in S3 or R2.
+
+## Production Environment Variables
+
+Configure AFK ID authentication and optional real-time membership events in
+production:
+
+- `DROPPASS_AFK_ID_JWKS`: JSON Web Key Set string used to verify AFK ID bearer
+  JWTs for `/v4` endpoints. If omitted, `/v4` auth rejects bearer tokens.
+- `DROPPASS_AFK_ID_ISSUER`: Expected JWT `iss` claim (default
+  `https://auth.afk.surf`).
+- `DROPPASS_AFK_ID_AUDIENCE`: Expected JWT `aud` claim (default
+  `https://sync.droppass.ai`).
+- `DROPPASS_AFK_ID_EVENTS_URL`: Optional AFK ID internal SSE endpoint
+  (`GET /internal/events/stream`) for real-time org membership and session
+  revocation events. When set, the server starts the background event dialer
+  with cursor replay and exponential backoff.
+- `DROPPASS_AFK_ID_EVENTS_TOKEN`: Bearer token sent to
+  `DROPPASS_AFK_ID_EVENTS_URL`.
+- `DROPPASS_WEB_ROOT`: Optional path to a separately built browser vault bundle
+  to serve on the same origin as the sync API.
+
+A background lease sweeper runs automatically every 60 seconds and physically
+deletes expired lease objects under `v4/vaults/*/leases/*.json` even when no
+client accesses them.

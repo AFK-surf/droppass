@@ -207,12 +207,28 @@ fn read_sync_event(
   Ok(None)
 }
 
+fn backfill_pending_approvals(
+  world : World, target : ActiveSync, approvals : Channel[(ActiveSync, String)],
+) -> Unit {
+  if p4_default_client(world, target.client.base) is Ok(raw_client) {
+    let client = p4_with_bearer(raw_client, target.client.bearer)
+    if p4c::list_pending_approvals_remote(client, target.client.vault) is Ok(pending) {
+      for item in pending {
+        if item.status == "pending" && valid_approval_id(item.req_id) {
+          let _ = approvals.send((target, item.req_id))
+        }
+      }
+    }
+  }
+}
+
 fn watch_sync_events(
   world : World, stream : SyncEventStream, decoder : ws::Decoder,
   state : Mutex[Session], target : ActiveSync, wake : Channel[Unit], approvals : Channel[(ActiveSync, String)], events : AppEvents,
   retry : LeaseRetry,
 ) -> Result[Unit, String] {
   let mut cursor = exchange_active_sync(world, state, target, events, retry)?
+  backfill_pending_approvals(world, target, approvals)
   let heartbeat = SyncHeartbeat::{ awaiting: false, deadline: clock_monotonic_us() + SYNC_WS_PING_MS.to_int64() * 1000L }
   while state.with_lock(fn(session : Session) { session.runtime.generation == target.epoch && session.p4_session is Some(view) && view.bearer_token == target.client.bearer && view.security_alert.is_none() }) {
     match wake.try_recv() {
@@ -233,7 +249,11 @@ fn watch_sync_events(
             return Err("Unexpected vault event")
           }
           match provider_json_string(notice, "event") {
-            Some("vault.connected") | Some("manifest.updated") => head = cursor + 1L
+            Some("vault.connected") => {
+              head = cursor + 1L
+              backfill_pending_approvals(world, target, approvals)
+            }
+            Some("manifest.updated") => head = cursor + 1L
             Some("vault.committed") => {
               if json::obj_get(notice, "seq") is Some(.JInt(seq)) && seq > head { head = seq }
             }

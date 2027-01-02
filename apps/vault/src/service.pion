@@ -275,6 +275,7 @@ pub fn import_review_status(
 pub enum Decision {
   Allow(String, ImmArray[String])
   AllowFor(String, ImmArray[String], Option[Int])
+  AllowWithPlugin(String, ImmArray[String], Option[Int], Bool)
   Deny(String)
 }
 
@@ -1241,6 +1242,7 @@ fn send_decision(world : World, pending : Mutex[vault_service::ApprovalInbox[Dec
   let id = match decision {
     .Allow(id, _) => id
     .AllowFor(id, _, _) => id
+    .AllowWithPlugin(id, _, _, _) => id
     .Deny(id) => id
   }
   pending.with_lock(fn(boxes : vault_service::ApprovalInbox[DecisionMailbox]) -> Bool {
@@ -1270,6 +1272,9 @@ fn wait_for_approval(
       complete_request(world, dir, session, approval, selected, events)
     })
     Some(.AllowFor(_, selected, minutes)) => state.with_lock(fn(session : Session) -> Result[ImmBytes, String] {
+      complete_request(world, dir, session, approval, selected, events, duration=Some(minutes))
+    })
+    Some(.AllowWithPlugin(_, selected, minutes, _)) => state.with_lock(fn(session : Session) -> Result[ImmBytes, String] {
       complete_request(world, dir, session, approval, selected, events, duration=Some(minutes))
     })
     _ => Err("Authorization denied")
