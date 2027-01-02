@@ -128,15 +128,15 @@ export async function flushLeaseOutbox(db, { id, remote = id, bearer }, { store 
   if (failure) throw failure;
 }
 
-export async function queueItem(db, { id, cloud }, item, changes, _service, live, { isCreate = false, store = indexedStore } = {}) {
+export async function queueItem(db, { id, cloud }, item, changes, _service, live, { isCreate = false, store = indexedStore, storagePrefix = [id], remoteKey = [id, "p4", "remote"], forcePending = false } = {}) {
   if (live && !isCreate) {
     const keep = new Set(live);
-    for (const key of await store.listEncryptedKeys(db, [id, "blobs", item])) {
-      if (!keep.has(key[3])) changes.push({ key, value: null });
+    for (const key of await store.listEncryptedKeys(db, [...storagePrefix, "blobs", item])) {
+      if (!keep.has(key[storagePrefix.length + 2])) changes.push({ key, value: null });
     }
   }
-  if (cloud || await store.readEncryptedRecord(db, [id, "p4", "remote"])) {
-    changes.push({ key: [id, "pending", item], value: crypto.getRandomValues(new Uint8Array(16)) });
+  if (forcePending || cloud || await store.readEncryptedRecord(db, remoteKey)) {
+    changes.push({ key: [...storagePrefix, "pending", item], value: crypto.getRandomValues(new Uint8Array(16)) });
   }
 }
 
@@ -200,23 +200,30 @@ export function normalizeSecurityAlert(message) {
   return raw.split(":")[0] || "rollback_detected";
 }
 
+function transportKeys(transport) {
+  const prefix = transport.storagePrefix ?? [transport.id];
+  const alertKey = transport.alertKey ?? [transport.id, "p4", "security_alert"];
+  const watermarkKey = transport.watermarkKey ?? [transport.id, "p4", "watermark"];
+  const remoteArg = transport.remoteOverride ? { remote: transport.remoteOverride } : {};
+  return { prefix, alertKey, watermarkKey, remoteArg };
+}
+
 export async function trustMemberIdentity(db, transport, sub, invoke, store = indexedStore, run = profile4) {
   const targetSub = String(sub ?? "").trim();
   const expectedText = "pinned_key_mismatch:" + targetSub;
   if (!targetSub || transport.alert !== expectedText) {
     throw new Error("Security alert cannot be acknowledged");
   }
-  const alertKey = [transport.id, "p4", "security_alert"];
+  const { alertKey, watermarkKey, remoteArg } = transportKeys(transport);
   const expected = utf8.encode(expectedText);
   const saved = await store.readEncryptedRecord(db, alertKey);
   if (!saved || !sameBytes(saved, expected)) {
     throw new Error("Security alert cannot be acknowledged");
   }
-  const watermarkKey = [transport.id, "p4", "watermark"];
   const state = await store.readEncryptedRecord(db, watermarkKey);
   const changes = [{ key: alertKey, value: null, expected, strict: true }];
   if (state) {
-    const next = await run("trust-member", { binding: transport.binding, sub: targetSub, watermark: encodeBase64(state) }, invoke);
+    const next = await run("trust-member", { binding: transport.binding, sub: targetSub, watermark: encodeBase64(state), ...remoteArg }, invoke);
     changes.push({ key: watermarkKey, value: decodeBase64(next.watermark) });
   }
   await store.commitEncryptedRecords(db, changes);
@@ -227,43 +234,42 @@ async function applySyncExchange(
   db, transport, pending, writes, completed, invoke, forget, store, run,
   { clearAlert = null } = {},
 ) {
-  const { id, binding } = transport;
-  const watermarkKey = [id, "p4", "watermark"];
-  const alertKey = [id, "p4", "security_alert"];
+  const { binding } = transport;
+  const { prefix, watermarkKey, alertKey, remoteArg } = transportKeys(transport);
   const state = await store.readEncryptedRecord(db, watermarkKey);
-  const { watermark, edits, succession } = await run("sync", { binding, writes, watermark: state ? encodeBase64(state) : "" }, invoke);
+  const { watermark, edits, succession } = await run("sync", { binding, writes, watermark: state ? encodeBase64(state) : "", ...remoteArg }, invoke);
   const changes = [{ key: watermarkKey, value: decodeBase64(watermark) }];
   const changed = new Set();
   for (const { item, blob, value } of edits) {
     if (pending.has(item)) {
       if (item === completed) continue;
-      const raw = await store.readEncryptedRecord(db, [id, "items", item]);
+      const raw = await store.readEncryptedRecord(db, [...prefix, "items", item]);
       if (raw) {
         const copy = randomHex(16);
-        const blobs = (await store.listEncryptedRecords(db, [id, "blobs", item])).map(([key, data]) =>
-          ({ old: key[3], next: randomHex(16), value: encodeBase64(data) }));
+        const blobs = (await store.listEncryptedRecords(db, [...prefix, "blobs", item])).map(([key, data]) =>
+          ({ old: key[prefix.length + 2], next: randomHex(16), value: encodeBase64(data) }));
         const fork = await run("fork", { item, copy, blobs, value: encodeBase64(raw) }, invoke);
-        changes.push({ key: [id, "items", copy], value: decodeBase64(fork.value) });
+        changes.push({ key: [...prefix, "items", copy], value: decodeBase64(fork.value) });
         for (const row of fork.blobs)
-          changes.push({ key: [id, "blobs", copy, row.blob], value: decodeBase64(row.value) });
+          changes.push({ key: [...prefix, "blobs", copy, row.blob], value: decodeBase64(row.value) });
         const marker = crypto.getRandomValues(new Uint8Array(16));
-        changes.push({ key: [id, "pending", copy], value: marker });
+        changes.push({ key: [...prefix, "pending", copy], value: marker });
         pending.set(copy, marker);
       }
-      changes.push({ key: [id, "pending", item], value: null, expected: pending.get(item), strict: true });
+      changes.push({ key: [...prefix, "pending", item], value: null, expected: pending.get(item), strict: true });
       pending.delete(item);
     }
-    const key = blob ? [id, "blobs", item, blob] : [id, "items", item];
+    const key = blob ? [...prefix, "blobs", item, blob] : [...prefix, "items", item];
     changes.push({ key, value: value === null ? null : decodeBase64(value) });
     if (!blob) changed.add(item);
     if (!blob && value === null) {
       for (const collection of ["activity", "blobs"]) {
-        for (const k of await store.listEncryptedKeys(db, [id, collection, item])) changes.push({ key: k, value: null });
+        for (const k of await store.listEncryptedKeys(db, [...prefix, collection, item])) changes.push({ key: k, value: null });
       }
     }
   }
   if (completed) {
-    const key = [id, "pending", completed];
+    const key = [...prefix, "pending", completed];
     const expected = pending.get(completed);
     const current = await store.readEncryptedRecord(db, key);
     if (current && sameBytes(current, expected)) changes.push({ key, value: null, expected });
@@ -284,43 +290,46 @@ export async function recheckSecurityAlert(db, transport, invoke, forget, store 
   if (transport.alert === "SuccessionDetected") {
     throw new Error("SuccessionDetected");
   }
-  const alertKey = [transport.id, "p4", "security_alert"];
+  const { prefix, alertKey } = transportKeys(transport);
   const saved = await store.readEncryptedRecord(db, alertKey);
   const previous = transport.alert;
-  const pending = new Map((await store.listEncryptedRecords(db, [transport.id, "pending"])).map(([k, v]) => [k[2], v]));
+  const pendingIdx = prefix.length + 1;
+  const pending = new Map((await store.listEncryptedRecords(db, [...prefix, "pending"])).map(([k, v]) => [k[pendingIdx], v]));
   await applySyncExchange(db, transport, pending, [], undefined, invoke, forget, store, run, { clearAlert: saved });
   if (previous) transport.alert = "";
 }
 
 export async function acknowledgeSuccession(db, transport, store = indexedStore) {
-  const key = [transport.id, "p4", "security_alert"];
+  const { alertKey } = transportKeys(transport);
   const expected = utf8.encode("SuccessionDetected");
-  const saved = await store.readEncryptedRecord(db, key);
+  const saved = await store.readEncryptedRecord(db, alertKey);
   if (transport.alert !== "SuccessionDetected" || !saved || !sameBytes(saved, expected))
     throw new Error("Security alert cannot be acknowledged");
-  await store.commitEncryptedRecords(db, [{ key, value: null, expected, strict: true }]);
+  await store.commitEncryptedRecords(db, [{ key: alertKey, value: null, expected, strict: true }]);
   transport.alert = "";
 }
 
 export async function syncVault(db, transport, invoke, forget, store = indexedStore, run = profile4) {
-  const { id } = transport;
-  if (transport.alert || await store.readEncryptedRecord(db, [id, "p4", "security_alert"]))
+  const { prefix, alertKey } = transportKeys(transport);
+  if (transport.alert || await store.readEncryptedRecord(db, alertKey))
     throw new Error("Security alert blocks sync");
-  const pending = new Map((await store.listEncryptedRecords(db, [id, "pending"])).map(([k,v]) => [k[2],v]));
+  const pendingIdx = prefix.length + 1;
+  const blobIdx = prefix.length + 2;
+  const pending = new Map((await store.listEncryptedRecords(db, [...prefix, "pending"])).map(([k, v]) => [k[pendingIdx], v]));
   await applySyncExchange(db, transport, pending, [], undefined, invoke, forget, store, run);
   for (const item of pending.keys()) {
-    const raw = await store.readEncryptedRecord(db, [id, "items", item]);
+    const raw = await store.readEncryptedRecord(db, [...prefix, "items", item]);
     const writes = [];
-    if (raw) for (const [key, data] of await store.listEncryptedRecords(db, [id, "blobs", item])) {
-      writes.push({ item, blob: key[3], value: encodeBase64(data) });
+    if (raw) for (const [key, data] of await store.listEncryptedRecords(db, [...prefix, "blobs", item])) {
+      writes.push({ item, blob: key[blobIdx], value: encodeBase64(data) });
     }
     writes.push({ item, value: raw ? encodeBase64(raw) : null });
     await applySyncExchange(db, transport, pending, writes, item, invoke, forget, store, run);
   }
 }
 
-export function fetchBlob(db, { id }, item, blob) {
-  return readEncryptedRecord(db, [id, "blobs", item, blob]);
+export function fetchBlob(db, { id }, item, blob, blobsPrefix = [id, "blobs"]) {
+  return readEncryptedRecord(db, [...blobsPrefix, item, blob]);
 }
 
 export function monitorPorts(discard, rejoin = () => {}) {

@@ -1,12 +1,27 @@
 const host = globalThis.__mbhost;
 const readEnv = host.env;
-const shortDate = new Intl.DateTimeFormat("en-US", {
-  month: "short", day: "numeric", hour: "numeric", minute: "2-digit",
+const shortDate = new Intl.DateTimeFormat("zh-CN", {
+  month: "short", day: "numeric", hour: "2-digit", minute: "2-digit",
 });
-const fullDate = new Intl.DateTimeFormat("en-US", {
-  year: "numeric", month: "short", day: "numeric", hour: "numeric", minute: "2-digit",
+const fullDate = new Intl.DateTimeFormat("zh-CN", {
+  year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit",
 });
-const monthDay = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric" });
+const monthDay = new Intl.DateTimeFormat("zh-CN", { month: "short", day: "numeric" });
+const DEFAULT_AFK_ISSUER = "https://auth.afk.surf";
+const WORKER_FAULT_MESSAGE = "无法启动本地密钥库后台进程，请检查浏览器存储或隐私模式权限后重试。";
+
+function readIssuer() {
+  const raw = globalThis.document?.querySelector?.('meta[name="droppass-afk-id-issuer"]')?.content?.trim() ?? "";
+  if (!raw) return DEFAULT_AFK_ISSUER;
+  const trimmed = raw.replace(/\/+$/, "");
+  if (trimmed.startsWith("https://") || trimmed.startsWith("http://127.0.0.1:") || trimmed.startsWith("http://localhost:")) {
+    try {
+      const parsed = new URL(trimmed);
+      if (!parsed.username && !parsed.password && !parsed.search && !parsed.hash) return trimmed;
+    } catch {}
+  }
+  return DEFAULT_AFK_ISSUER;
+}
 
 host.env = (name) => {
   if (name === "droppass:confirm-delete" || name.startsWith("droppass:confirm-delete:")) {
@@ -24,54 +39,71 @@ host.env = (name) => {
 };
 
 const postHost = host.post;
-const worker = new SharedWorker("./vault-worker.mjs", { type: "module" });
-const port = worker.port;
 const requests = new Set();
 let workerFault = null;
+let port = null;
+let worker = null;
+
 function reply(message) {
   requests.delete(message.request);
   postHost("droppass:reply", JSON.stringify(message));
 }
 
-port.onmessage = ({ data }) => {
-  if (data.event === "ping") { port.postMessage({ pong: true }); return; }
-  const download = data.result?.download;
-  if (download) {
-    const url = URL.createObjectURL(new Blob([download.data]));
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = download.name;
-    link.click();
-    URL.revokeObjectURL(url);
-    reply({ request: data.request, result: { ignored: true } });
-  } else {
-    reply(data);
-  }
-};
-worker.onerror = () => {
-  workerFault = "The vault worker could not start";
-  for (const request of requests) reply({ request, error: workerFault });
-};
+function failWorker(message = WORKER_FAULT_MESSAGE) {
+  workerFault = message;
+  for (const request of [...requests]) reply({ request, error: workerFault });
+}
+
+try {
+  worker = new SharedWorker("/vault-worker.mjs", { type: "module" });
+  port = worker.port;
+  port.onmessage = ({ data }) => {
+    if (data.event === "ping") { port.postMessage({ pong: true }); return; }
+    const download = data.result?.download;
+    if (download) {
+      const url = URL.createObjectURL(new Blob([download.data]));
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = download.name;
+      link.click();
+      URL.revokeObjectURL(url);
+      reply({ request: data.request, result: { ignored: true } });
+    } else {
+      reply(data);
+    }
+  };
+  port.onmessageerror = () => failWorker();
+  worker.onerror = () => failWorker();
+} catch {
+  failWorker();
+}
 
 host.post = (channel, json, bytes) => {
   if (channel !== "droppass:command") return postHost(channel, json, bytes);
   const command = JSON.parse(json);
-  if (workerFault) {
-    reply({ request: command.request, error: workerFault });
+  if (workerFault || !port) {
+    reply({ request: command.request, error: workerFault || WORKER_FAULT_MESSAGE });
     return;
   }
   requests.add(command.request);
   if (["enable-sync", "recover", "create-cloud"].includes(command.kind)) {
     authorizeAfk().then(jwt => port.postMessage({ ...command, jwt }),
       error => reply({ request: command.request, error: error.message }));
-  } else port.postMessage(command);
+  } else {
+    try { port.postMessage(command); }
+    catch { failWorker(); }
+  }
 };
 
 globalThis.addEventListener("pageshow", event => {
-  if (event.persisted) port.postMessage({ pong: true });
+  if (event.persisted && port) {
+    try { port.postMessage({ pong: true }); } catch {}
+  }
 });
 globalThis.addEventListener("pagehide", event => {
-  if (!event.persisted) port.postMessage({ disconnect: true });
+  if (!event.persisted && port) {
+    try { port.postMessage({ disconnect: true }); } catch {}
+  }
 });
 
 async function authorizeAfk() {
@@ -80,7 +112,7 @@ async function authorizeAfk() {
   const b64 = bytes => btoa(String.fromCharCode(...bytes)).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
   const random = () => b64(crypto.getRandomValues(new Uint8Array(32)));
   const state = random(), nonce = random(), verifier = random();
-  const issuer = "https://auth.afk.surf";
+  const issuer = readIssuer();
   const shared = { client_id: "droppass", redirect_uri: location.origin + "/auth/callback", resource: location.origin };
   try {
     const challenge = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));

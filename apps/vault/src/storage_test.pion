@@ -175,7 +175,7 @@ fn lease_storage_fixture(world : World, root : String) -> Result[Unit, String] {
   let other = save_item(world, root, vault, draft, None)?
   save_grants(world, root, vault, [lease_record(other.id, [], "00112233445566778899aabbccddeeff")])?
   with_db(world, root, fn(db : Database) {
-    p4_merge_records(db, P4LocalStore::{ world, vault }, [p4c::DecodedRecord::{ seq: 1UL, epoch: 1UL,
+    p4_merge_records(db, P4LocalStore::{ world, vault, remote_vault_id: None }, [p4c::DecodedRecord::{ seq: 1UL, epoch: 1UL,
       item_id: other.id, field_key: "__entry__", ver: 2UL, base_ver: 1UL, kind: .Tombstone,
       payload: Bytes::new(0), author_sub: "fixture" }])
   })?
@@ -239,7 +239,7 @@ test "queued lease erasures go out when the event stream is refused" (world : Wo
     pending_import: None, leases: Map::new(), lease_changes: false, p4_session: None })
   state.with_lock(fn(session : Session) {
     session.runtime.install(vault, clock_monotonic_us())
-    session.p4_session = Some(P4SessionView::{ vault_id: id, base_url: server, bearer_token: "fixture", security_alert: None, plugin_grants: [] })
+    session.p4_session = Some(P4SessionView::{ vault_id: id, base_url: server, bearer_token: "fixture", security_alert: None, alert_vault_id: None, plugin_grants: [] })
   })
   let (_worker, raw) : (ui::Worker[AppCommand, AppEvent], ui::WorkerCtx[AppCommand, AppEvent]) = ui::Worker::pair()
   let wake : Channel[Unit] = Channel::new()

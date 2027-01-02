@@ -59,6 +59,12 @@ fn parse_tag_text(text : String) -> ImmArray[String] {
   labels.to_imm()
 }
 
+fn begin_editor_save(saving : signals::Signal[Bool], name : String) -> Bool {
+  if saving.untracked() || name.trim() == "" { return false }
+  saving.set(true)
+  true
+}
+
 #render_thread
 fn editor(
   parent : view::View, worker : ui::Worker[AppCommand, AppEvent], editing : signals::Signal[Bool],
@@ -67,8 +73,16 @@ fn editor(
   start_import~ : Bool = false,
   requested~ : Option[(String, String, String)] = None,
   on_import_done~ : (String) -> Unit = fn(_) {},
+  on_create~ : () -> Unit = fn() {},
+  error_signal~ : Option[signals::Signal[String]] = None,
   runtime~ : VaultViewRuntime = desktop_view_runtime(),
 ) -> Unit {
+  let saving = signals::signal(false)
+  if error_signal is Some(err_sig) {
+    parent.reacts(fn() { err_sig.get() }, at_start=false, fn(msg : String) {
+      if msg != "" { saving.set(false) }
+    })
+  }
   let service = signals::signal(if item.is_some() { "编辑条目" } else if start_import { "导入密码" } else { "" })
   let template = signals::signal(if item.is_some() { "edit" } else if start_import { "1pux" } else { "" })
   let selected_method = signals::signal(match item { Some(current) => current.auth_method.unwrap_or(""); None => "" })
@@ -150,7 +164,7 @@ fn editor(
     choose_method(method)
   }
   let save = fn(_ : String) -> Unit {
-    if entry.text().trim() == "" { return }
+    if !begin_editor_save(saving, entry.text()) { return }
     let mut values : Array[FieldDraft] = []
     for id in field_ids.untracked() {
       let (key, kind, label, input, picked) = fields[id]
@@ -181,6 +195,7 @@ fn editor(
       let _ = worker.send(.SaveRequested(id, draft))
       return
     }
+    if item.is_none() { on_create() }
     let _ = worker.send(match item {
       Some(current) => .ModifyItem(current.id, if staged_credentials.untracked() { .EditWithCredentials(draft) } else { .Edit(draft) })
       None => .Save(draft)
@@ -191,6 +206,7 @@ fn editor(
   }
   let creating = item.is_none()
   let close = fn() -> Unit {
+    saving.set(false)
     if requested is Some((id, _, _)) { let _ = worker.send(.Decide(.Deny(id))) }
     if template.untracked() == "browser" || staged_credentials.untracked() { let _ = worker.send(.DiscardCapture) }
     if template.untracked() == "1pux" { let _ = worker.send(.DiscardImport) }
@@ -320,8 +336,8 @@ fn editor(
         <ui::Show when=>{ !inline() }>
           <DesktopText text=>{
             if provider_flow() {
-              match desktop_auth_method(Some(selected_method.get())) { Some(method) => method.name; None => service.get() }
-            } else if service.get() == "" { "新建条目" } else if service.get() == "Custom" { "自定义条目" } else { service.get() }
+              match desktop_auth_method(Some(selected_method.get())) { Some(method) => desktop_method_display_name(method.id, method.name); None => desktop_service_display_name(service.get()) }
+            } else if service.get() == "" { "新建条目" } else { desktop_service_display_name(service.get()) }
           } size={TYPE_TITLE} weight={600} wrap />
         </ui::Show>
         <ui::Show when={inline}>
@@ -348,7 +364,7 @@ fn editor(
       <ui::Show in={header} when=>{ editing_credentials.get() == "" && (!creating || (template.get() != "" && template.get() != "1pux" && !provider_flow())) }>
         <ui::Row gap={SPACE_2} ref_view={fn(actions : view::View) -> Unit {
           detail_toolbar_action(actions, "取消", close)
-          detail_toolbar_action(actions, "保存", fn() { save("") }, primary=true, disabled=fn() { entry.text().trim() == "" })
+          detail_toolbar_action(actions, "保存", fn() { save("") }, primary=true, disabled=fn() { saving.get() || entry.text().trim() == "" })
         }} />
       </ui::Show>
     }} />
@@ -505,12 +521,18 @@ fn editor(
             if stage.1 == "edit" {
               let current_label = fn() -> String {
                 match desktop_auth_method(Some(selected_method.get())) {
-                  Some(known) => known.name
+                  Some(known) => desktop_method_display_name(known.id, known.name)
                   None => "普通"
                 }
               }
               let current_service = fn() -> String {
-                match desktop_auth_method(Some(selected_method.get())) { Some(known) => known.service; None => "" }
+                match desktop_auth_method(Some(selected_method.get())) {
+                  Some(known) => {
+                    if known.id == "generic-manual" || known.id == "website-manual" { "" }
+                    else { desktop_service_display_name(known.service) }
+                  }
+                  None => ""
+                }
               }
               <ui::Col ref_view={fn(choice : view::View) -> Unit {
                 let _ = headless::button(choice, fn() { "切换登录方式" }, fn(_) {
@@ -572,8 +594,13 @@ fn editor(
                 None => desktop_service_for_url(signals::untracked(fn() { url.text() }))
               }
               let (label, origin) = match chosen {
-                Some(known) => (known.name, known.service)
-                None => if item is Some(current) && current.url == "" { ("自定义条目", "自定义") } else { ("普通", "") }
+                Some(known) => {
+                  let method_label = desktop_method_display_name(known.id, known.name)
+                  let service_label = if known.id == "generic-manual" || known.id == "website-manual" { "" }
+                    else { desktop_service_display_name(known.service) }
+                  (method_label, service_label)
+                }
+                None => if item is Some(current) && current.url == "" { ("自定义条目", "") } else { ("普通", "") }
               }
               desktop_icon(method, provider.icon, 16.0, fn() { desktop_service_color(provider, 255) })
               <DesktopText in={method} text={label} size={TYPE_BODY} weight={500} lines={1} />

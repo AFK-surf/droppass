@@ -391,12 +391,16 @@ fn p4_load_watermark_db(db : Database, vault_id : String) -> Result[Option[p4c::
 struct P4LocalStore {
   world : World
   vault : UnlockedVault
+  remote_vault_id : Option[String]
 }
 
 fn p4_save_watermark_db(db : Database, state : p4c::VaultSyncState,
   store~ : Option[P4LocalStore] = None, records~ : Array[p4c::DecodedRecord] = [], succession~ : Bool = false, pushed_item~ : Option[String] = None,
 ) -> Result[Unit, p4c::ClientError] {
   let vault_id = state.watermark.vault_id
+  if store is Some(local) && local.remote_vault_id is Some(rv) && rv != vault_id {
+    return Err(.InvalidInput("watermark_vault_mismatch"))
+  }
   let mut typed_err : Option[p4c::ClientError] = None
   let res = transaction(db, fn() -> Result[Unit, String] {
     match p4_load_watermark_db(db, vault_id) {
@@ -1442,7 +1446,15 @@ pub struct P4SessionView {
   pub base_url : String
   pub bearer_token : String
   pub security_alert : Option[P4SecurityAlert]
+  pub alert_vault_id : Option[String]
   pub plugin_grants : ImmArray[AgentSummary]
+}
+
+pub fn p4_effective_alert_vault_id(view : P4SessionView) -> String {
+  match view.alert_vault_id {
+    Some(vid) if vid != "" => vid
+    _ => view.vault_id
+  }
 }
 
 pub fn p4_session_view(session : P4VaultSession) -> P4SessionView {
@@ -1451,6 +1463,7 @@ pub fn p4_session_view(session : P4VaultSession) -> P4SessionView {
     base_url: session.base_url,
     bearer_token: session.bearer_token,
     security_alert: session.security_alert,
+    alert_vault_id: if session.security_alert.is_some() { Some(session.vault_id) } else { None },
     plugin_grants: p4_plugin_grants_as_agents(session.plugin_grants).to_imm(),
   }
 }

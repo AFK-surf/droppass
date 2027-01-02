@@ -1,61 +1,155 @@
 import "droppass_core" as core
 import "droppass_profile4_client" as p4c
 
+fn p4_store_entries_collection(local : P4LocalStore) -> String {
+  match local.remote_vault_id {
+    Some(rv) if rv != "" => "p4_entries:" + rv
+    _ => "entries"
+  }
+}
+
+fn p4_store_blobs_collection(local : P4LocalStore) -> String {
+  match local.remote_vault_id {
+    Some(rv) if rv != "" => "p4_blobs:" + rv
+    _ => "blobs"
+  }
+}
+
+fn p4_store_pending_collection(local : P4LocalStore) -> String {
+  match local.remote_vault_id {
+    Some(rv) if rv != "" => "p4_pending:" + rv
+    _ => "p4_pending"
+  }
+}
+
+fn p4_store_activity_collection(local : P4LocalStore, id : String) -> String {
+  match local.remote_vault_id {
+    Some(rv) if rv != "" => "p4_activity:" + rv + ":" + id
+    _ => "activity:" + id
+  }
+}
+
+fn p4_store_entry_aad(local : P4LocalStore, id : String) -> String {
+  match local.remote_vault_id {
+    Some(rv) if rv != "" => rv + ":" + id
+    _ => id
+  }
+}
+
+fn p4_store_blob_aad(local : P4LocalStore, id : String, blob : String) -> (String, String) {
+  (p4_store_entry_aad(local, id), blob)
+}
+
+fn p4_store_remove_blob(db : Database, local : P4LocalStore, blob : String) -> Result[Unit, String] {
+  if local.remote_vault_id.is_some() {
+    remove_record(db, p4_store_blobs_collection(local), blob)
+  } else {
+    remove_encrypted_blob(db, blob)
+  }
+}
+
+fn p4_store_decode_entry(local : P4LocalStore, id : String, raw : Bytes) -> Result[core::SecretEntry, String] {
+  let plain = open_envelope(local.vault, .Metadata, p4_store_entry_aad(local, id), "", raw)?
+  let decoded = decode(plain)
+  core::zero_bytes(plain)
+  guard decoded is Ok(value) && core::entry_from_value(value) is Ok(entry) && entry.id == id else {
+    return Err("Invalid vault entry")
+  }
+  Ok(entry)
+}
+
+fn p4_get_scoped_item(world : World, dir : String, vault : UnlockedVault, remote_vault_id : String, id : String) -> Result[Option[core::SecretEntry], String] {
+  let local = P4LocalStore::{ world, vault, remote_vault_id: Some(remote_vault_id) }
+  with_db(world, dir, fn(db : Database) -> Result[Option[core::SecretEntry], String] {
+    guard read_record(db, p4_store_entries_collection(local), id)? is Some(raw) else { return Ok(None) }
+    Ok(Some(p4_store_decode_entry(local, id, raw)?))
+  })
+}
+
+fn p4_list_scoped_items(world : World, dir : String, vault : UnlockedVault, remote_vault_id : String) -> Result[Array[core::SecretEntry], String] {
+  let local = P4LocalStore::{ world, vault, remote_vault_id: Some(remote_vault_id) }
+  with_db(world, dir, fn(db : Database) -> Result[Array[core::SecretEntry], String] {
+    let out : Array[core::SecretEntry] = []
+    for row in all_records(db, p4_store_entries_collection(local))? {
+      out.push(p4_store_decode_entry(local, row.0, row.1)?)
+    }
+    Ok(out)
+  })
+}
+
+fn p4_queue_scoped_local(world : World, db : Database, remote_vault_id : String, id : String) -> Result[Unit, String] {
+  replace_record(db, "p4_pending:" + remote_vault_id, id, random_bytes(world, ID_RANDOM_BYTES)?)
+}
+
+fn p4_save_scoped_item_db(world : World, db : Database, local : P4LocalStore, entry : core::SecretEntry) -> Result[Unit, String] {
+  let plain = encode(core::entry_value(entry))?
+  let encrypted = seal(world, local.vault, .Metadata, p4_store_entry_aad(local, entry.id), "", plain)
+  core::zero_bytes(plain)
+  replace_record(db, p4_store_entries_collection(local), entry.id, encode(core::envelope_value(encrypted?))?)
+}
+
 // The mobile client uses the same CBOR entry and __entry__ tombstone.
 // The local vault key never leaves this device. Apply records and advance
 // the watermark inside the same SQLite transaction, without echoing them.
 fn p4_merge_records(db : Database, local : P4LocalStore, records : Array[p4c::DecodedRecord], pushed_item~ : Option[String] = None) -> Result[Unit, String] {
   let world = local.world
   let vault = local.vault
+  let entries_col = p4_store_entries_collection(local)
+  let blobs_col = p4_store_blobs_collection(local)
+  let pending_col = p4_store_pending_collection(local)
+  let is_scoped = local.remote_vault_id.is_some()
   for record in records {
     let id = record.item_id
-    if read_record(db, "p4_pending", id)?.is_some() {
+    let entry_aad = p4_store_entry_aad(local, id)
+    if read_record(db, pending_col, id)?.is_some() {
       if pushed_item == Some(id) { continue }
-      if read_record(db, "entries", id)? is Some(raw) {
-        p4_fork_entry(db, local, decode_entry(vault, id, raw)?)?
+      if read_record(db, entries_col, id)? is Some(raw) {
+        p4_fork_entry(db, local, p4_store_decode_entry(local, id, raw)?)?
       }
-      remove_record(db, "p4_pending", id)?
+      remove_record(db, pending_col, id)?
     }
     if record.field_key == "__entry__" {
       if record.kind is .Tombstone {
-        let _ = forget_leases_in(world, db, vault, [id])?
-        if read_record(db, "entries", id)? is Some(raw) {
-          let old = decode_entry(vault, id, raw)?
+        if !is_scoped { let _ = forget_leases_in(world, db, vault, [id])? }
+        if read_record(db, entries_col, id)? is Some(raw) {
+          let old = p4_store_decode_entry(local, id, raw)?
           for field in old.fields {
-            if field.value is .BlobReference(blob) { remove_encrypted_blob(db, blob)? }
+            if field.value is .BlobReference(blob) { p4_store_remove_blob(db, local, blob)? }
           }
         }
-        for event in all_records(db, "activity:" + id)? { remove_record(db, "activity:" + id, event.0)? }
-        remove_record(db, "entries", id)?
+        let act_col = p4_store_activity_collection(local, id)
+        for event in all_records(db, act_col)? { remove_record(db, act_col, event.0)? }
+        remove_record(db, entries_col, id)?
       } else {
         guard core::entry_from_value(decode(record.payload)?) is Ok(entry) && entry.id == id else {
           return Err("Invalid Profile 4 entry")
         }
-        if read_record(db, "entries", id)? is Some(raw) {
-          let previous = open_envelope(vault, .Metadata, id, "", raw)?
+        if read_record(db, entries_col, id)? is Some(raw) {
+          let previous = open_envelope(vault, .Metadata, entry_aad, "", raw)?
           let unchanged = previous == record.payload
           core::zero_bytes(previous)
           if unchanged { continue }
-          let old = decode_entry(vault, id, raw)?
+          let old = p4_store_decode_entry(local, id, raw)?
           for field in old.fields {
             if field.value is .BlobReference(blob) {
               let mut keep = false
               for next in entry.fields { if next.value is .BlobReference(ref_id) && ref_id == blob { keep = true } }
-              if !keep { remove_encrypted_blob(db, blob)? }
+              if !keep { p4_store_remove_blob(db, local, blob)? }
             }
           }
-          let _ = forget_leases_in(world, db, vault, [id])?
+          if !is_scoped { let _ = forget_leases_in(world, db, vault, [id])? }
         }
-        let encrypted = seal(world, vault, .Metadata, id, "", record.payload)?
-        replace_record(db, "entries", id, encode(core::envelope_value(encrypted))?)?
+        let encrypted = seal(world, vault, .Metadata, entry_aad, "", record.payload)?
+        replace_record(db, entries_col, id, encode(core::envelope_value(encrypted))?)?
       }
     } else if record.field_key.starts_with("__blob___") {
       let blob = record.field_key.slice(9, record.field_key.length())
       if !valid_local_id(blob) { return Err("Invalid Profile 4 attachment") }
-      if record.kind is .Tombstone { remove_encrypted_blob(db, blob)? }
+      if record.kind is .Tombstone { p4_store_remove_blob(db, local, blob)? }
       else {
-        let encrypted = seal(world, vault, .Blob, id, blob, record.payload)?
-        replace_record(db, "blobs", blob, encode(core::envelope_value(encrypted))?)?
+        let (b_aad, b_key) = p4_store_blob_aad(local, id, blob)
+        let encrypted = seal(world, vault, .Blob, b_aad, b_key, record.payload)?
+        replace_record(db, blobs_col, blob, encode(core::envelope_value(encrypted))?)?
       }
     } else { return Err("Unsupported Profile 4 field") }
   }
@@ -66,15 +160,24 @@ fn p4_merge_records(db : Database, local : P4LocalStore, records : Array[p4c::De
 fn p4_fork_entry(db : Database, local : P4LocalStore, entry : core::SecretEntry) -> Result[Unit, String] {
   let world = local.world
   let vault = local.vault
+  let entries_col = p4_store_entries_collection(local)
+  let blobs_col = p4_store_blobs_collection(local)
   let id = random_id(world)?
   let fields : Array[core::Field] = []
   let blobs : Array[(String, Bytes)] = []
   for field in entry.fields {
     if field.value is .BlobReference(old) {
-      guard read_encrypted_blob(db, old)? is Some(raw) else { return Err("Missing conflict attachment") }
+      let raw_opt = if local.remote_vault_id.is_some() {
+        read_record(db, blobs_col, old)?
+      } else {
+        read_encrypted_blob(db, old)?
+      }
+      guard raw_opt is Some(raw) else { return Err("Missing conflict attachment") }
       let blob = random_id(world)?
-      let plain = open_envelope(vault, .Blob, entry.id, old, raw)?
-      let encrypted = seal(world, vault, .Blob, id, blob, plain)
+      let (old_aad, old_key) = p4_store_blob_aad(local, entry.id, old)
+      let plain = open_envelope(vault, .Blob, old_aad, old_key, raw)?
+      let (new_aad, new_key) = p4_store_blob_aad(local, id, blob)
+      let encrypted = seal(world, vault, .Blob, new_aad, new_key, plain)
       core::zero_bytes(plain)
       blobs.push((blob, encode(core::envelope_value(encrypted?))?))
       fields.push(core::Field::{ ..field, value: .BlobReference(blob) })
@@ -82,9 +185,16 @@ fn p4_fork_entry(db : Database, local : P4LocalStore, entry : core::SecretEntry)
   }
   let copy = core::SecretEntry::{ ..entry, id, fields, name: entry.name + "（冲突副本）" }
   let plain = encode(core::entry_value(copy))?
-  let encrypted = seal(world, vault, .Metadata, id, "", plain)
+  let encrypted = seal(world, vault, .Metadata, p4_store_entry_aad(local, id), "", plain)
   core::zero_bytes(plain)
-  let _ = store_prepared_item(world, db, vault, PreparedItem::{ entry: copy,
-    metadata: encode(core::envelope_value(encrypted?))?, blobs, replacing: false, retired: [] })?
+  if local.remote_vault_id.is_some() {
+    for row in blobs {
+      replace_record(db, blobs_col, row.0, row.1)?
+    }
+    replace_record(db, entries_col, id, encode(core::envelope_value(encrypted?))?)?
+  } else {
+    let _ = store_prepared_item(world, db, vault, PreparedItem::{ entry: copy,
+      metadata: encode(core::envelope_value(encrypted?))?, blobs, replacing: false, retired: [] })?
+  }
   Ok(())
 }

@@ -334,17 +334,37 @@ fn normalize_recovery_slot_word(raw : String) -> String {
   }
 }
 
+fn is_valid_bip39_word(word : String) -> Bool {
+  let probe = word + " abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon"
+  match p4c::mnemonic_24_to_entropy(probe) {
+    Ok(entropy) => {
+      for j in 0..<entropy.length() { entropy[j] = 0 as Byte }
+      true
+    }
+    Err(.InvalidInput("mnemonic_word")) => false
+    Err(_) => true
+  }
+}
+
 #derive(Eq)
 struct RecoveryValidation {
   filled : Int
   valid : Bool
   has_bad_chars : Bool
   bad_slots : ImmArray[Bool]
+  bad_indices : ImmArray[Int]
   checksum_failed : Bool
+}
+
+fn format_bad_slot_numbers(indices : ImmArray[Int]) -> String {
+  let parts : Array[String] = []
+  for idx in indices { parts.push(idx.to_string()) }
+  parts.join("、")
 }
 
 fn validate_recovery_slots(words : Array[String]) -> RecoveryValidation {
   let bad_slots : Array[Bool] = []
+  let bad_indices : Array[Int] = []
   let normalized : Array[String] = []
   let mut filled = 0
   let mut has_bad_chars = false
@@ -354,15 +374,25 @@ fn validate_recovery_slots(words : Array[String]) -> RecoveryValidation {
     normalized.push(lower)
     if lower != "" {
       filled += 1
-      let bad = !recovery_is_lower_alpha(lower)
+      let bad_chars = !recovery_is_lower_alpha(lower)
+      let bad_word = if bad_chars { false } else { !is_valid_bip39_word(lower) }
+      let bad = bad_chars || bad_word
       bad_slots.push(bad)
-      if bad { has_bad_chars = true }
+      if bad { bad_indices.push(i + 1) }
+      if bad_chars { has_bad_chars = true }
     } else {
       bad_slots.push(false)
     }
   }
-  if filled < 24 || has_bad_chars {
-    return RecoveryValidation::{ filled, valid: false, has_bad_chars, bad_slots: bad_slots.to_imm(), checksum_failed: false }
+  if filled < 24 || has_bad_chars || !bad_indices.is_empty() {
+    return RecoveryValidation::{
+      filled,
+      valid: false,
+      has_bad_chars,
+      bad_slots: bad_slots.to_imm(),
+      bad_indices: bad_indices.to_imm(),
+      checksum_failed: filled == 24 && !has_bad_chars && !bad_indices.is_empty(),
+    }
   }
   let phrase = normalized.join(" ")
   let ok = match p4c::mnemonic_24_to_entropy(phrase) {
@@ -373,7 +403,14 @@ fn validate_recovery_slots(words : Array[String]) -> RecoveryValidation {
     }
     Err(_) => false
   }
-  RecoveryValidation::{ filled, valid: ok, has_bad_chars: false, bad_slots: bad_slots.to_imm(), checksum_failed: !ok }
+  RecoveryValidation::{
+    filled,
+    valid: ok,
+    has_bad_chars: false,
+    bad_slots: bad_slots.to_imm(),
+    bad_indices: bad_indices.to_imm(),
+    checksum_failed: !ok,
+  }
 }
 
 #derive(Eq)

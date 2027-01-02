@@ -588,6 +588,8 @@ test("openVault open-saved preserves restored pending backup phrase in first rep
     planCatalog: async () => ({ active: selected, catalog: { vaults: [] }, settings: {} }),
     currentSession: () => ({ id: selected, cloud: true, phrase }),
     useService: async () => ({ source: "read-local", register: false, persist: false, id: selected, cloud: true, synchronize: true }),
+    activeOrgVaultId: () => "",
+    orgVaultDisplayName: row => `团队库 · ${row.org_id}`,
     readEncryptedRecord: async (_db, key) => key[0] === "vault" ? new TextEncoder().encode(selected) : new Uint8Array([1, 2, 3]),
     unlockBootstrap: async () => ({ id: selected }),
     sessionEffect: () => {},
@@ -640,6 +642,9 @@ test("loginProfile persists encrypted backup and keeps pending phrase when vault
     attachVault: async () => { attached = true; },
     restoreProfile: async () => { restored = true; },
     sessionEffect: () => {},
+    normalizeOrgVaults: () => [],
+    orgVaultsKey: vid => [vid, "p4", "org_vaults"],
+    utf8: new TextEncoder(),
   };
   const loginProfile = vm.runInNewContext(`${loginSrc}\nloginProfile`, ctx);
   await assert.rejects(
@@ -653,4 +658,220 @@ test("loginProfile persists encrypted backup and keeps pending phrase when vault
   assert.deepEqual(Array.from(writes[0].value), Array.from(backupBytes));
   assert.equal(ctx.connected.id, id);
   assert.equal(ctx.connected.phrase, phrase);
+});
+
+test("W6-Fix4: replaceSession commits active vault before restoreProfile and rolls back on failure", async () => {
+  const { readFileSync } = await import("node:fs");
+  const vm = await import("node:vm");
+  const workerSrc = readFileSync(join(webDir, "vault-worker.mjs"), "utf8");
+  const start = workerSrc.indexOf("async function replaceSession(");
+  const end = workerSrc.indexOf("function publish(", start);
+  assert.ok(start >= 0 && end > start);
+  const fnSrc = workerSrc.slice(start, end);
+
+  const id = "a".repeat(32);
+  const events = [];
+  let activeBound = false;
+  const ctx = {
+    connected: { id },
+    selectedOrgVaultId: "org1",
+    alertVaultId: "org1",
+    database: Promise.resolve({}),
+    wasmExports: { lock_vault: () => { activeBound = false; events.push("lock"); } },
+    useService: async () => ({}),
+    notificationEffect: async () => {},
+    approvalInbox: async () => [],
+    finishApproval: () => {},
+    sessionEffect: (kind, data) => {
+      events.push(`session:${kind}:${data.cloud}`);
+      if (kind === "commit") activeBound = true;
+    },
+    restoreProfile: async () => {
+      events.push(`restore:bound=${activeBound}`);
+      if (!activeBound) throw new Error("Unlock the vault first");
+    },
+    idleEffect: async () => {},
+  };
+  const replaceSession = vm.runInNewContext(`${fnSrc}\nreplaceSession`, ctx);
+  await replaceSession(true, id);
+  assert.deepEqual(events, ["session:commit:true", "restore:bound=true"]);
+  assert.equal(ctx.selectedOrgVaultId, "");
+  assert.equal(ctx.alertVaultId, "");
+
+  // Failure rollback clears connected and locks vault.
+  events.length = 0;
+  ctx.connected = { id };
+  ctx.restoreProfile = async () => { throw new Error("corrupt binding"); };
+  await assert.rejects(() => replaceSession(true, id), /corrupt binding/);
+  assert.equal(ctx.connected, null);
+  assert.ok(events.includes("lock"));
+});
+
+test("W6-Fix4: confirm-backup deletes p4/backup and clears phrase", async () => {
+  const output = await withStubbedWorker((workerUrl, dir) => runIsolated(`
+    const enc = new TextEncoder(), dec = new TextDecoder();
+    const vault = "a".repeat(32);
+    globalThis.__rows = new Map([
+      [JSON.stringify(["vault", "active"]), { key: ["vault", "active"], value: enc.encode(vault) }],
+      [JSON.stringify([vault, "bootstrap"]), { key: [vault, "bootstrap"], value: new Uint8Array([1]) }],
+      [JSON.stringify([vault, "cloud"]), { key: [vault, "cloud"], value: new Uint8Array([1]) }],
+      [JSON.stringify([vault, "p4", "backup"]), { key: [vault, "p4", "backup"], value: enc.encode("sealed-phrase") }],
+    ]);
+    const memory = new WebAssembly.Memory({ initial: 64 });
+    let top = 1024;
+    const alloc = size => { const at = top; top += (size + 15) & ~7; return at; };
+    const answer = bytes => { const at = alloc(8 + bytes.length); const v = new DataView(memory.buffer, at, 8);
+      v.setInt32(0, 1, true); v.setInt32(4, bytes.length, true); new Uint8Array(memory.buffer, at + 8, bytes.length).set(bytes); return BigInt(at); };
+    const wasm = {
+      memory, pion_plugin_alloc: alloc, pion_plugin_free() {}, lock_vault() {}, discard_staged_vault() {},
+      vault_browser_session: () => answer(enc.encode(JSON.stringify({ id: vault, cloud: true, syncError: "" }))),
+      vault_browser_catalog: () => answer(enc.encode(JSON.stringify({ active: vault, catalog: { vaults: [{ id: vault, name: "个人" }] }, settings: {} }))),
+      vault_command_effect: () => answer(enc.encode(JSON.stringify("load"))),
+      vault_idle_timer: () => answer(enc.encode(JSON.stringify({ kind: "ignore" }))),
+      vault_notification_effect: () => answer(enc.encode(JSON.stringify({ kind: "ignore" }))),
+      vault_approval_inbox: () => answer(enc.encode("[]")),
+      vault_one_password_import: () => answer(enc.encode("{}")),
+      change_record: () => answer(enc.encode(JSON.stringify({ authorizations: [] }))),
+      profile4_step: () => answer(enc.encode(JSON.stringify({ result: {} }))),
+    };
+    WebAssembly.instantiateStreaming = async () => ({ instance: { exports: wasm } });
+    globalThis.self = globalThis;
+    globalThis.location = { origin: "https://sync.example" };
+    Object.defineProperty(globalThis, "navigator", { value: { locks: { request: async (_, run) => run() } }, configurable: true });
+    const realInterval = globalThis.setInterval; globalThis.setInterval = (f, ms) => { const t = realInterval(f, ms); t.unref(); return t; };
+    await import(${JSON.stringify(workerUrl)});
+    const reply = await new Promise(resolve => {
+      const port = { postMessage: m => { if (m.request === 1) resolve(m); }, close() {} };
+      self.onconnect({ ports: [port] });
+      port.onmessage({ data: { request: 1, kind: "confirm-backup" } });
+    });
+    console.log(JSON.stringify({
+      error: reply.error ?? null,
+      phrase: reply.result?.phrase ?? null,
+      backupStillExists: __rows.has(JSON.stringify([vault, "p4", "backup"])),
+    }));
+    process.exit(0);
+  `, dir));
+  assert.equal(output.error, null);
+  assert.equal(output.phrase, "");
+  assert.equal(output.backupStillExists, false);
+});
+
+test("W6-Fix4: restricted storage SecurityError returns clean error instead of hanging", async () => {
+  const output = await withStubbedWorker((workerUrl, dir) => runIsolated(`
+    const enc = new TextEncoder(), dec = new TextDecoder();
+    const memory = new WebAssembly.Memory({ initial: 64 });
+    let top = 1024;
+    const alloc = size => { const at = top; top += (size + 15) & ~7; return at; };
+    const answer = bytes => { const at = alloc(8 + bytes.length); const v = new DataView(memory.buffer, at, 8);
+      v.setInt32(0, 1, true); v.setInt32(4, bytes.length, true); new Uint8Array(memory.buffer, at + 8, bytes.length).set(bytes); return BigInt(at); };
+    const wasm = {
+      memory, pion_plugin_alloc: alloc, pion_plugin_free() {}, lock_vault() {}, discard_staged_vault() {},
+      vault_browser_session: () => answer(enc.encode("null")),
+      vault_notification_effect: () => answer(enc.encode(JSON.stringify({ kind: "ignore" }))),
+    };
+    WebAssembly.instantiateStreaming = async () => ({ instance: { exports: wasm } });
+    globalThis.self = globalThis;
+    globalThis.location = { origin: "https://sync.example" };
+    Object.defineProperty(globalThis, "navigator", {
+      value: { locks: { request: async () => { throw new Error("SecurityError: Storage access denied"); } } },
+      configurable: true,
+    });
+    const realInterval = globalThis.setInterval; globalThis.setInterval = (f, ms) => { const t = realInterval(f, ms); t.unref(); return t; };
+    await import(${JSON.stringify(workerUrl)});
+    const reply = await new Promise(resolve => {
+      const port = { postMessage: m => { if (m.request === 1) resolve(m); }, close() {} };
+      self.onconnect({ ports: [port] });
+      port.onmessage({ data: { request: 1, kind: "load" } });
+    });
+    console.log(JSON.stringify({ error: reply.error ?? null }));
+    process.exit(0);
+  `, dir));
+  assert.match(output.error, /SecurityError/);
+});
+
+test("W6-Fix4: org team vault directory is exposed on status, switches without lock, and isolates records", async () => {
+  const output = await withStubbedWorker((workerUrl, dir) => runIsolated(`
+    const enc = new TextEncoder(), dec = new TextDecoder();
+    const vault = "a".repeat(32), orgVault = "d".repeat(32), personalItem = "1".repeat(32), orgItem = "2".repeat(32);
+    const orgList = [{ vault_id: orgVault, org_id: "org_acme", role: "member" }];
+    globalThis.__rows = new Map([
+      [JSON.stringify(["vault", "active"]), { key: ["vault", "active"], value: enc.encode(vault) }],
+      [JSON.stringify([vault, "bootstrap"]), { key: [vault, "bootstrap"], value: new Uint8Array([1]) }],
+      [JSON.stringify([vault, "cloud"]), { key: [vault, "cloud"], value: new Uint8Array([1]) }],
+      [JSON.stringify([vault, "p4", "org_vaults"]), { key: [vault, "p4", "org_vaults"], value: enc.encode(JSON.stringify(orgList)) }],
+      [JSON.stringify([vault, "p4", "binding"]), { key: [vault, "p4", "binding"], value: enc.encode("bind") }],
+      [JSON.stringify([vault, "items", personalItem]), { key: [vault, "items", personalItem], value: enc.encode("p-cipher") }],
+      [JSON.stringify([vault, "p4", "org", orgVault, "items", orgItem]), { key: [vault, "p4", "org", orgVault, "items", orgItem], value: enc.encode("o-cipher") }],
+    ]);
+    let lockCount = 0;
+    const memory = new WebAssembly.Memory({ initial: 64 });
+    let top = 1024;
+    const alloc = size => { const at = top; top += (size + 15) & ~7; return at; };
+    const answer = bytes => { const at = alloc(8 + bytes.length); const v = new DataView(memory.buffer, at, 8);
+      v.setInt32(0, 1, true); v.setInt32(4, bytes.length, true); new Uint8Array(memory.buffer, at + 8, bytes.length).set(bytes); return BigInt(at); };
+    const wasm = {
+      memory, pion_plugin_alloc: alloc, pion_plugin_free() {},
+      lock_vault() { lockCount += 1; },
+      discard_staged_vault() {},
+      unlock_vault: () => answer(enc.encode(vault)),
+      vault_setup_plan: () => answer(enc.encode(JSON.stringify({ source: "read-local", persist: false, id: vault, cloud: true, register: false, synchronize: false }))),
+      vault_browser_session: (ptr, size) => {
+        const body = JSON.parse(dec.decode(new Uint8Array(memory.buffer, Number(ptr), size).slice()));
+        if (body.kind === "transport") return answer(enc.encode(JSON.stringify({ id: vault, cloud: true })));
+        return answer(enc.encode(JSON.stringify({ id: vault, cloud: true, remote: vault, syncError: "" })));
+      },
+      vault_browser_catalog: () => answer(enc.encode(JSON.stringify({ active: vault, catalog: { vaults: [{ id: vault, name: "个人" }] }, settings: {} }))),
+      vault_command_effect: (ptr, size) => {
+        const body = JSON.parse(dec.decode(new Uint8Array(memory.buffer, Number(ptr), size).slice()));
+        if (body.kind === "open-saved") return answer(enc.encode(JSON.stringify("open-saved")));
+        if (body.kind === "switch") return answer(enc.encode(JSON.stringify("switch")));
+        return answer(enc.encode(JSON.stringify(body.kind)));
+      },
+      vault_idle_timer: () => answer(enc.encode(JSON.stringify({ kind: "ignore" }))),
+      vault_notification_effect: () => answer(enc.encode(JSON.stringify({ kind: "ignore" }))),
+      vault_approval_inbox: () => answer(enc.encode("[]")),
+      vault_one_password_import: () => answer(enc.encode("{}")),
+      change_record: (ptr, size) => {
+        const body = JSON.parse(dec.decode(new Uint8Array(memory.buffer, Number(ptr), size).slice()));
+        if (body.operation === "show") return answer(enc.encode(JSON.stringify({ id: body.id, name: body.id === orgItem ? "Org Secret" : "Personal Secret", fields: [] })));
+        return answer(enc.encode(JSON.stringify({ authorizations: [] })));
+      },
+      profile4_step: () => answer(enc.encode(JSON.stringify({ result: { remote: vault, bearer: "tok", phrase: "" } }))),
+    };
+    WebAssembly.instantiateStreaming = async () => ({ instance: { exports: wasm } });
+    globalThis.self = globalThis;
+    globalThis.location = { origin: "https://sync.example" };
+    Object.defineProperty(globalThis, "navigator", { value: { locks: { request: async (_, run) => run() } }, configurable: true });
+    const realInterval = globalThis.setInterval; globalThis.setInterval = (f, ms) => { const t = realInterval(f, ms); t.unref(); return t; };
+    await import(${JSON.stringify(workerUrl)});
+    const send = (port, data) => new Promise(resolve => {
+      port.postMessage = m => { if (m.request === data.request) resolve(m); };
+      port.onmessage({ data });
+    });
+    const port = { postMessage() {}, close() {} };
+    self.onconnect({ ports: [port] });
+    const unlocked = await send(port, { request: 1, kind: "open-saved", password: "pw" });
+    const switchedOrg = await send(port, { request: 2, kind: "switch", id: orgVault });
+    const switchedPersonal = await send(port, { request: 3, kind: "switch", id: vault });
+    console.log(JSON.stringify({
+      error: unlocked.error || switchedOrg.error || switchedPersonal.error || null,
+      lockCount,
+      vaultIds: unlocked.result?.vaults?.map(v => v.id),
+      personalItems: unlocked.result?.items?.map(i => i.name),
+      orgActiveId: switchedOrg.result?.id,
+      orgItems: switchedOrg.result?.items?.map(i => i.name),
+      backActiveId: switchedPersonal.result?.id,
+      backItems: switchedPersonal.result?.items?.map(i => i.name),
+    }));
+    process.exit(0);
+  `, dir));
+  assert.equal(output.error, null);
+  assert.equal(output.lockCount, 0);
+  assert.deepEqual(output.vaultIds, ["a".repeat(32), "d".repeat(32)]);
+  assert.deepEqual(output.personalItems, ["Personal Secret"]);
+  assert.equal(output.orgActiveId, "d".repeat(32));
+  assert.deepEqual(output.orgItems, ["Org Secret"]);
+  assert.equal(output.backActiveId, "a".repeat(32));
+  assert.deepEqual(output.backItems, ["Personal Secret"]);
 });

@@ -1,0 +1,148 @@
+import "signals"
+import "ui"
+import "view"
+
+test "W6-Fix4: editor save guard prevents duplicate submissions while saving" {
+  let saving = signals::signal(false)
+  debug_assert(!begin_editor_save(saving, "   "), "blank name must not enter saving state")
+  debug_assert(!saving.untracked(), "saving stays false on blank name")
+  debug_assert(begin_editor_save(saving, "GitHub"), "first valid save enters saving state")
+  debug_assert(saving.untracked(), "saving is true while in flight")
+  debug_assert(!begin_editor_save(saving, "GitHub"), "second click while saving must be rejected")
+  saving.set(false)
+  debug_assert(begin_editor_save(saving, "GitHub"), "after reset save is allowed again")
+}
+
+test "W6-Fix4: item_subtitle never leaks sensitive inline field values" {
+  let item = ItemSummary::{
+    id: "0123456789abcdef0123456789abcdef",
+    name: "Secret Note",
+    url: "",
+    auth_method: Some("generic-manual"),
+    tags: [],
+    favorite: false,
+    trashed: false,
+    created_at: 0L,
+    updated_at: 0L,
+    fields: [
+      DisplayField::{ key: "password", kind: "password", label: "密码", preview: "••••", value: Some("super-secret-pw") },
+      DisplayField::{ key: "api_key", kind: "api_key", label: "API Key", preview: "••••", value: Some("sk-live-999") },
+      DisplayField::{ key: "token", kind: "string", label: "Token", preview: "tok", value: Some("ghp_leakedtoken") },
+      DisplayField::{ key: "note_file", kind: "file", label: "cert.pem", preview: "cert.pem", value: Some("PRIVATE KEY") },
+    ],
+  }
+  let sub = item_subtitle(item)
+  debug_assert(!sub.contains("super-secret-pw"), "password must never leak into subtitle")
+  debug_assert(!sub.contains("sk-live-999"), "api key must never leak into subtitle")
+  debug_assert(!sub.contains("ghp_leakedtoken"), "token key must never leak into subtitle")
+  debug_assert(!sub.contains("PRIVATE KEY"), "file field must never leak into subtitle")
+  debug_assert(sub == "API 密钥", "falls back to generic kind label")
+}
+
+test "W6-Fix4: recovery validation marks only invalid word indices" {
+  let words : Array[String] = []
+  for i in 0..<24 {
+    if i == 2 { words.push("notawordxyz") }
+    else if i == 11 { words.push("bad2!") }
+    else { words.push("abandon") }
+  }
+  let res = validate_recovery_slots(words)
+  debug_assert(!res.valid, "invalid words must fail validation")
+  debug_assert(res.bad_indices.length() == 2 && res.bad_indices[0] == 3 && res.bad_indices[1] == 12,
+    "must report exact 1-based bad slot numbers")
+  debug_assert(res.bad_slots[2] && res.bad_slots[11] && !res.bad_slots[0] && !res.bad_slots[23],
+    "only invalid slots are flagged red")
+
+  // Valid BIP-39 words with wrong checksum: zero bad_slots, checksum_failed = true.
+  let wrong_sum : Array[String] = []
+  for _ in 0..<24 { wrong_sum.push("abandon") }
+  let res_sum = validate_recovery_slots(wrong_sum)
+  debug_assert(!res_sum.valid && res_sum.checksum_failed, "wrong checksum fails with checksum_failed")
+  debug_assert(res_sum.bad_indices.is_empty(), "valid words must not be flagged individually")
+  for flag in res_sum.bad_slots { debug_assert(!flag, "no slot should be flagged red for checksum mismatch") }
+}
+
+test "W6-Fix4: localized service labels and error mappings" {
+  debug_assert(desktop_service_display_name("Custom") == "自定义", "Custom localized")
+  debug_assert(desktop_service_display_name("Website") == "网站", "Website localized")
+  debug_assert(desktop_method_display_name("generic-manual", "Custom Secret") == "自定义凭据", "Custom Secret localized")
+  debug_assert(desktop_method_display_name("website-manual", "Website Secret") == "网站凭据", "Website Secret localized")
+  debug_assert(humanize_vault_error("Failed to fetch").contains("网络"), "Failed to fetch localized")
+  debug_assert(humanize_vault_error("SecurityError: IDB blocked").contains("本地存储"), "SecurityError localized")
+  debug_assert(humanize_vault_error("AFK ID authorization did not complete").contains("取消或超时"), "OAuth cancel localized")
+  debug_assert(humanize_vault_error("Could not bind the AFK ID callback").contains("回调端口"), "OAuth port bind localized")
+}
+
+test "W6-Fix4: web loading failure displays Chinese error and retry button" {
+  let sent : Array[AppCommand] = []
+  let worker : ui::Worker[AppCommand, AppEvent] = ui::Worker::inline(fn(cmd, emit) {
+    sent.push(cmd)
+    if sent.length() == 1 && cmd is .Load {
+      emit(.Error("SecurityError: IndexedDB denied"))
+    }
+  })
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+    build_view(root, worker, runtime=VaultViewRuntime::{
+      ..desktop_view_runtime(),
+      native_approval_window: false,
+      confirm_delete: Some(fn(_) { true }),
+    })
+  }, w=1024.0, h=720.0, dark=false, theme=fn() { legacy_theme(false) })
+  for _ in 0..<15 { t.frame(ms=16.0) }
+  debug_assert(t.find("重试").is_some(), "loading failure must show retry button")
+  debug_assert(t.find("正在打开密钥库…").is_none(), "loading spinner text must be replaced on error")
+  t.click(.Button, label="重试")
+  for _ in 0..<10 { t.frame(ms=16.0) }
+  debug_assert(sent.length() == 2 && sent[1] is .Load, "retry button must re-send Load")
+  t.dispose()
+}
+
+test "W6-Fix4: web backup confirm always sends ConfirmRecoveryBackup" {
+  let sent : Array[AppCommand] = []
+  let mut emit_fn : Option[(AppEvent) -> Unit] = None
+  let worker : ui::Worker[AppCommand, AppEvent] = ui::Worker::inline(fn(cmd, emit) {
+    sent.push(cmd)
+    emit_fn = Some(emit)
+    if cmd is .Load {
+      emit(.VaultOpened("v1", [("v1", "个人", true)], [], [], "SYNCED"))
+      emit(.RecoveryWords("abandon ability able about above absent absorb abstract absurd abuse access accident account accuse achieve acid acoustic acquire across act action actor actress actual"))
+    }
+  })
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+    build_view(root, worker, runtime=VaultViewRuntime::{
+      ..desktop_view_runtime(),
+      native_approval_window: false,
+      confirm_delete: Some(fn(_) { true }),
+    })
+  }, w=1200.0, h=860.0, dark=false, theme=fn() { legacy_theme(false) })
+  for _ in 0..<20 { t.frame(ms=16.0) }
+  debug_assert(t.find("我已保存").is_some(), "backup modal visible")
+  t.click(.Button, label="我已保存")
+  for _ in 0..<10 { t.frame(ms=16.0) }
+  let mut saw_confirm = false
+  for cmd in sent { if cmd is .ConfirmRecoveryBackup { saw_confirm = true } }
+  debug_assert(saw_confirm, "Web Confirm must send ConfirmRecoveryBackup to delete p4/backup")
+  let _ = emit_fn
+  t.dispose()
+}
+
+test "W6-Fix4: settings view renders unified security alert banner" {
+  let worker : ui::Worker[AppCommand, AppEvent] = ui::Worker::inline(fn(cmd, emit) {
+    if cmd is .Load {
+      emit(.VaultOpened("v1", [("v1", "个人", true)], [], [], "OFFLINE"))
+      emit(.SecurityAlert(Some(.PinnedKeyMismatch("lin@example.com"))))
+    }
+  })
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+    build_view(root, worker, runtime=VaultViewRuntime::{
+      ..desktop_view_runtime(),
+      native_approval_window: false,
+      confirm_delete: Some(fn(_) { true }),
+    })
+  }, w=1200.0, h=860.0, dark=false, theme=fn() { legacy_theme(false) })
+  for _ in 0..<20 { t.frame(ms=16.0) }
+  t.click(.Button, label="设置")
+  for _ in 0..<15 { t.frame(ms=16.0) }
+  debug_assert(t.find("需要核实成员身份").is_some(), "settings page must show pinned key mismatch alert")
+  t.dispose()
+}
