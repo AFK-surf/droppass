@@ -1,0 +1,237 @@
+import "droppass_profile4" as p4
+import "mlkem768"
+import "base64"
+import "crypto"
+import "droppass_profile4_client" as p4c
+import "json"
+import "url"
+
+pub struct AfkRequest {
+  pub issuer : String
+  pub origin : String
+  pub state : String
+  pub verifier : String
+  pub authorize_url : String
+}
+
+fn afk_form(fields : ImmArray[(String, String)]) -> String {
+  let params = url::QueryParams::parse("")
+  for field in fields { params.append(field.0, field.1) }
+  params.to_string()
+}
+
+fn afk_request(rng : p4c::RandomSource, issuer_url : String, server : String) -> Result[AfkRequest, p4c::ClientError] {
+  let issuer = p4c::normalize_origin(issuer_url)?
+  let origin = p4c::normalize_origin(server)?
+  if !issuer.starts_with("https://") || !origin.starts_with("https://") { return Err(.InvalidInput("origin")) }
+  let verifier = base64::url_encode_no_pad(p4c::next_random_bytes(rng, 32)?)
+  let state = p4c::next_random_hex(rng, 32)?
+  let nonce = p4c::next_random_hex(rng, 32)?
+  let challenge = base64::url_encode_no_pad(crypto::sha256(verifier.to_bytes()))
+  let query = afk_form([
+    ("response_type", "code"), ("client_id", "droppass"),
+    ("redirect_uri", "droppass://auth/callback"), ("scope", "openid profile email offline_access"),
+    ("code_challenge", challenge), ("code_challenge_method", "S256"),
+    ("state", state), ("nonce", nonce), ("resource", origin),
+  ])
+  Ok(AfkRequest::{ issuer, origin, state, verifier, authorize_url: issuer + "/oauth2/authorize?" + query })
+}
+
+fn afk_callback(request : AfkRequest, target : String) -> Option[String] {
+  let parts = target.split("?")
+  if parts.length() != 2 || parts[0] != "droppass://auth/callback" || target.contains("#") { return None }
+  let query = url::QueryParams::parse(parts[1])
+  let states = query.get_all("state")
+  let codes = query.get_all("code")
+  if states.length() != 1 || states[0] != request.state || query.has("error") || codes.length() != 1 || codes[0] == "" { return None }
+  if query.has("iss") && query.get_all("iss") != [request.issuer] { return None }
+  Some(codes[0])
+}
+
+fn afk_exchange(deps : MobileP4Deps, req : AfkRequest, code : String, device : String) -> Result[(p4c::SessionDto, p4c::P4Client), p4c::ClientError] {
+  let body = afk_form([
+    ("grant_type", "authorization_code"), ("client_id", "droppass"), ("code", code),
+    ("redirect_uri", "droppass://auth/callback"), ("code_verifier", req.verifier), ("resource", req.origin),
+  ])
+  let response = deps.transport.send(p4c::HttpRequest::{
+    method: "POST", url: req.issuer + "/oauth2/token",
+    headers: [p4c::HttpHeader::{ name: "Content-Type", value: "application/x-www-form-urlencoded" }],
+    body: body.to_bytes(), timeout_ms: p4c::P4_CLIENT_HTTP_TIMEOUT_MS,
+  })?
+  if response.status != 200 { return Err(.Unauthorized("afk_token")) }
+  let parsed = p4c::parse_json_body(response)?
+  guard json::obj_get(parsed, "access_token") is Some(.JStr(token)) else { return Err(.Unauthorized("afk_token")) }
+  let client = p4c::new_p4_client(req.origin, deps.transport, deps.rng)?
+  p4c::exchange_afk_token(client, token, device)
+}
+
+pub fn MobileState::start_afk_login(self : MobileState) -> Unit {
+  self.refresh_clock()
+  let is_relogin = self.p4_security_alert.untracked() == Some(.SessionExpired)
+  if !self.can_mutate_vault() || (self.p4_connected.untracked() && !is_relogin) || self.afk_busy.untracked() { return }
+  self.afk_pending.v = None
+  self.afk_busy.set(true)
+  let origin = if self.p4_server_url.v == "" { "https://sync.droppass.ai" } else { self.p4_server_url.v }
+  if !self.send_p4(.BeginLogin(self.afk_issuer, origin)) { self.afk_busy.set(false) }
+}
+
+pub fn MobileState::handle_oauth_callback_url(self : MobileState, target : String) -> Bool {
+  self.refresh_clock()
+  if !self.can_mutate_vault() || self.afk_wait_save.v { return false }
+  guard self.afk_pending.v is Some(req) else { return false }
+  guard afk_callback(req, target) is Some(code) else { return false }
+  self.afk_pending.v = None
+  self.afk_busy.set(true)
+  let seed = match self.device_seed.v { Some(b) => Some(b.to_imm()); None => None }
+  let sent = self.send_p4(.FinishLogin(req, code, seed, self.p4_sub.v, self.p4_vault_id.v, self.recovery_input.text()))
+  self.recovery_clear_cells()
+  if !sent { self.afk_busy.set(false) }
+  sent
+}
+
+fn personal_vault(client : p4c::P4Client, sub : String, root : Bytes, ks : p4::AccountKeyset, preferred : String) -> Result[String, p4c::ClientError] {
+  let vaults = p4c::list_account_vaults(client)?
+  if preferred != "" {
+    for row in vaults { if row.vault_id == preferred { return Ok(preferred) } }
+    return Err(.NotFound)
+  }
+  for row in vaults {
+    if row.org_id.is_none() && row.role == "owner" { return Ok(row.vault_id) }
+  }
+  let epoch = p4c::next_random_bytes(client.rng, 32)?
+  let keys = match p4::p4_derive_user_keys_from_root(root) {
+    Ok(k) => k
+    Err(e) => { p4::p4_zero_bytes(epoch); return Err(p4c::map_p4_error(e)) }
+  }
+  let created = p4c::create_vault_remote(client, None, sub, keys.user_enc_key.share, keys.user_sign_pk, keys.user_sign_sk,
+    ks.recovery_envelope.recovery_sign_pk, epoch, Some(ks.key_version))
+  p4::p4_zero_bytes(epoch)
+  p4::p4_zeroize_derived_keys(keys)
+  let (head, _, _, _) = created?
+  Ok(head.vault_id)
+}
+
+fn login_keyset(client : p4c::P4Client, sub : String, target : p4::DeviceTarget, key : mlkem768::X25519MlKem768ClientKey, words : String) -> Result[(p4::AccountKeyset, Bytes, String), p4c::ClientError] {
+  match p4c::fetch_keyset(client, sub) {
+    Ok((ks, _)) => {
+      if ks.sub != sub { return Err(.Unauthorized("sub")) }
+      for env in ks.device_envelopes {
+        if env.device_id == target.device_id {
+          return match p4::open_device_envelope(ks, target.device_id, key) {
+            Ok(root) => {
+              if !root_matches_keyset(root, ks) {
+                p4::p4_zero_bytes(root)
+                return Err(.InvalidTransition)
+              }
+              Ok((ks, root, ""))
+            }
+            Err(e) => Err(p4c::map_p4_error(e))
+          }
+        }
+      }
+      if words == "" { return Err(.InvalidInput("recovery_required")) }
+      let entropy = p4c::mnemonic_24_to_entropy(words)?
+      let (_, priv) = match p4::p4_derive_monoid_recovery_hybrid(entropy) {
+        Ok(pair) => pair
+        Err(e) => { p4::p4_zero_bytes(entropy); return Err(p4c::map_p4_error(e)) }
+      }
+      let (pk, sk) = match p4::p4_derive_recovery_sign_key(entropy) {
+        Ok(pair) => pair
+        Err(e) => { p4::p4_zero_bytes(priv); p4::p4_zero_bytes(entropy); return Err(p4c::map_p4_error(e)) }
+      }
+      p4::p4_zero_bytes(entropy)
+      let result = p4c::enroll_device_with_recovery(client, sub, priv, pk, Some(sk), target, [])
+      p4::p4_zero_bytes(priv)
+      p4::p4_zero_bytes(sk)
+      let (updated, _, root) = result?
+      Ok((updated, root, ""))
+    }
+    Err(.NotFound) => {
+      if words != "" { return Err(.InvalidInput("no_keyset")) }
+      let entropy = p4c::next_random_bytes(client.rng, 32)?
+      let backup = match p4c::entropy_to_mnemonic_24(entropy) {
+        Ok(value) => value
+        Err(err) => { p4::p4_zero_bytes(entropy); return Err(err) }
+      }
+      let (pubkey, priv) = match p4::p4_derive_monoid_recovery_hybrid(entropy) {
+        Ok(pair) => pair
+        Err(e) => { p4::p4_zero_bytes(entropy); return Err(p4c::map_p4_error(e)) }
+      }
+      p4::p4_zero_bytes(priv)
+      let (pk, sk) = match p4::p4_derive_recovery_sign_key(entropy) {
+        Ok(pair) => pair
+        Err(e) => { p4::p4_zero_bytes(entropy); return Err(p4c::map_p4_error(e)) }
+      }
+      p4::p4_zero_bytes(entropy)
+      let root = match p4c::next_random_bytes(client.rng, 32) {
+        Ok(value) => value
+        Err(err) => { p4::p4_zero_bytes(sk); return Err(err) }
+      }
+      let result = p4c::create_account_keyset_remote(client, sub, root, pubkey, pk, sk, [target], target.device_id)
+      p4::p4_zero_bytes(sk)
+      let (ks, _) = match result {
+        Ok(value) => value
+        Err(err) => { p4::p4_zero_bytes(root); return Err(err) }
+      }
+      Ok((ks, root, backup))
+    }
+    Err(err) => Err(err)
+  }
+}
+
+fn mobile_login(deps : MobileP4Deps, req : AfkRequest, code : String, saved_seed : Option[ImmBytes], expected : String, preferred : String, words : String, on_backup : (String) -> Unit) -> Result[(P4WorkerConnectPayload, ImmBytes), p4c::ClientError] {
+  let seed = match saved_seed { Some(raw) => raw.to_bytes(); None => p4c::next_random_bytes(deps.rng, 32)? }
+  let immutable_seed = seed.to_imm()
+  let derived = crypto::hkdf_sha256(Bytes::new(0), seed, "DropPass mobile device v1".to_bytes(), 96)
+  p4::p4_zero_bytes(seed)
+  let material = match derived {
+    Ok(bytes) => bytes
+    Err(_) => return Err(.InvalidInput("device"))
+  }
+  let kem = p4::p4_sub_bytes(material, 0, 64)
+  let x = p4::p4_sub_bytes(material, 64, 96)
+  let generated = mlkem768::x25519_mlkem768_client_keygen(kem, x)
+  p4::p4_zero_bytes(kem)
+  p4::p4_zero_bytes(x)
+  p4::p4_zero_bytes(material)
+  guard generated is Ok(key) else { return Err(.InvalidInput("device")) }
+  let id = crypto::bytes_to_hex(crypto::sha256(key.share)).slice(0, 32)
+  let (dto, client) = match afk_exchange(deps, req, code, id) {
+    Ok(pair) => pair
+    Err(e) => { key.zeroize(); return Err(e) }
+  }
+  if dto.device_id != id || (expected != "" && dto.sub != expected) { key.zeroize(); return Err(.Unauthorized("account_mismatch")) }
+  let result = login_keyset(client, dto.sub, p4::DeviceTarget::{ device_id: id, device_enc_pk: key.share }, key, words)
+  key.zeroize()
+  let (ks, root, backup) = result?
+  // The recovery envelope is committed before discovery. A discovery failure
+  // must not discard the only copy of the newly created recovery phrase.
+  if backup != "" { on_backup(backup) }
+  let vault = match personal_vault(client, dto.sub, root, ks, preferred) {
+    Ok(id) => id
+    Err(e) => { p4::p4_zero_bytes(root); return Err(e) }
+  }
+  let payload = P4WorkerConnectPayload::{
+    server_url: req.origin, auth: .SessionToken(dto.session_token, dto.expires_at), device_id: id,
+    vault_id: vault, expected_sub: dto.sub, key_material: .RootKey(root.to_imm()), watermark_cbor: None,
+    sync_blocked: false, alert_kind: "", alert_detail: "",
+  }
+  p4::p4_zero_bytes(root)
+  Ok((payload, immutable_seed))
+}
+
+fn MobileState::open_pending_login(self : MobileState) -> Unit {
+  self.afk_busy.set(false)
+  guard self.afk_pending.v is Some(req) else { return }
+  if !self.afk_open(req.authorize_url) {
+    self.afk_pending.v = None
+    self.notify(.Failure, "无法打开 AFK ID 登录页")
+  }
+}
+
+fn root_matches_keyset(root : Bytes, ks : p4::AccountKeyset) -> Bool {
+  guard p4::p4_derive_user_keys_from_root(root) is Ok(keys) else { return false }
+  let matches = p4::p4_ct_eq(keys.user_enc_key.share, ks.user_enc_pk) && p4::p4_ct_eq(keys.user_sign_pk, ks.user_sign_pk)
+  p4::p4_zeroize_derived_keys(keys)
+  matches
+}

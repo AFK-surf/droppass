@@ -79,10 +79,25 @@ fn shot_approvals(dark : Bool) -> (view::View) -> Unit {
   }
 }
 
-fn shot_account(dark : Bool) -> (view::View) -> Unit {
+let demo_backup_phrase : String = "abandon ability able about above absent absorb abstract absurd abuse access accident account accuse achieve acid acoustic acquire across act action actor actress actual"
+
+fn shot_account(dark : Bool, connected : Bool, backup : Bool) -> (view::View) -> Unit {
+  fn(root : view::View) -> Unit {
+    let state = make_shot_state(dark, 2)
+    state.p4_connected.set(connected)
+    mobile::mobile_app_view(root, state)
+    if backup {
+      state.backup_words.set(demo_backup_phrase)
+      state.backup_sheet.open(detent=.Large)
+    }
+  }
+}
+
+fn shot_account_recovery(dark : Bool) -> (view::View) -> Unit {
   fn(root : view::View) -> Unit {
     let state = make_shot_state(dark, 2)
     mobile::mobile_app_view(root, state)
+    state.recovery_sheet.open(detent=.Large)
   }
 }
 
@@ -201,7 +216,14 @@ fn main() -> Int {
     ("mobile-vault-dark", true, shot_vault(true)),
     ("mobile-item-detail-light", false, shot_item_detail(false)),
     ("mobile-approvals-tab-light", false, shot_approvals(false)),
-    ("mobile-account-tab-light", false, shot_account(false)),
+    ("mobile-account-tab-light", false, shot_account(false, false, false)),
+    ("mobile-account-tab-dark", true, shot_account(true, false, false)),
+    ("mobile-account-connected-light", false, shot_account(false, true, false)),
+    ("mobile-account-connected-dark", true, shot_account(true, true, false)),
+    ("mobile-account-backup-light", false, shot_account(false, true, true)),
+    ("mobile-account-backup-dark", true, shot_account(true, true, true)),
+    ("mobile-account-recovery-light", false, shot_account_recovery(false)),
+    ("mobile-account-recovery-dark", true, shot_account_recovery(true)),
     ("mobile-pinned-mismatch-light", false, shot_pinned_mismatch(false)),
     ("mobile-pinned-mismatch-dark", true, shot_pinned_mismatch(true)),
     ("mobile-emergency-succession-light", false, shot_emergency_succession(false)),

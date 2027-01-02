@@ -1,14 +1,31 @@
-///| `我` Tab (minimal single-card settings aligned with desktop R10; zero fake Profile 4 placeholders):
-///| - Auto-lock policy picker sheet (`5 分钟 / 15 分钟 / 1 小时 / 永不`, validated via `vault_service`)
-///| - Appearance picker (`跟随系统 / 深色 / 浅色`)
-///| - Sync & share honest local status (`仅本机`)
-///| - Persisted biometric unlock preference toggle (`Face ID 解锁` / `生物识别解锁`)
-///| - Bottom `锁定` action + quiet version footer (`DropPass v0.1.0`)
+///| `我` Tab (minimal native iOS 27 settings aligned with PR #77 and `fenjue/zanwei-ui.md`):
+///| - Group 1 (`设备偏好`): `自动锁定`, `外观`, `Face ID 解锁` / `生物识别解锁`
+///| - Group 2 (`同步与共享`): native clickable `ListRow` / `NavRow` / `Row` (switched cleanly via `switch_by`
+///|   so dividers are never doubled or dangling; zero stacked outline buttons)
+///| - Bottom single explicit `锁定` action + quiet version footer (`DropPass v0.1.0`)
+///| - Native bottom sheets:
+///|   - `backup_words_sheet`: 3×8 Swiss grid + `保存到相册` (PNG Recovery Kit w/ `tEXt`) + `复制` + `我已保存`
+///|   - `recovery_input_sheet`: Large sheet w/ `从相册导入` + `粘贴` + 3×8 plaintext editable grid (no `PasswordField`)
 
 import "invar_icons"
 import "mobile_tokens"
 import "mobile_ui"
+import "signals"
+import "ui"
 import "view"
+
+///| Invar's internal Backspace key code (`packages/ui/src/00_init_order.pion`: `key_backspace = 1`).
+let dp_key_backspace : Int = 1
+
+///| True when `s` contains any ASCII or full-width whitespace separator.
+fn has_ws_separator(s : String) -> Bool {
+  if s.contains("　") { return true }
+  for i in 0 ..< s.length() {
+    let b = s.code_unit_at(i)
+    if b == 32 || b == 9 || b == 10 || b == 13 { return true }
+  }
+  false
+}
 
 ///| Build the `我` tab's minimal scrollable settings and large-title NavBar inside `tab_root`.
 pub fn account_tab_content(tab_root : view::View, state : MobileState) -> Unit {
@@ -19,8 +36,8 @@ pub fn account_tab_content(tab_root : view::View, state : MobileState) -> Unit {
   let _ = mobile_ui::ScrollColumn(tab_root, scroll=sc, top~, foot~, children=fn(col : view::View) -> Unit {
     let _ = mobile_ui::Spacer(col, h=fn() { mobile_tokens::sp_8 })
 
-    // Single clean settings card: only real wired preferences and honest local vault status
-    let _ = mobile_ui::WellGroup(col, label=fn() { "设置" }, children=fn(g : view::View) -> Unit {
+    // Group 1: Device preferences (3 wired rows)
+    let _ = mobile_ui::WellGroup(col, label=fn() { "设备偏好" }, children=fn(g : view::View) -> Unit {
       let _ = mobile_ui::MenuRow(
         g,
         title=fn() { "自动锁定" },
@@ -43,21 +60,6 @@ pub fn account_tab_content(tab_root : view::View, state : MobileState) -> Unit {
         },
         density=mobile_ui::RowDensity::Well,
       )
-      let _ = mobile_ui::ListRow(
-        g,
-        title=fn() { "同步与共享" },
-        icon=invar_icons::users(),
-        density=mobile_ui::RowDensity::Well,
-        trailing=fn(e : view::View) -> Unit {
-          let _ = mobile_ui::Label(
-            e,
-            text=fn() { state.p4_sync_status_label() },
-            style=mobile_tokens::TextStyle::Subheadline,
-            ink=mobile_ui::Ink::Secondary,
-            lines=mobile_ui::Lines::Clip,
-          )
-        },
-      )
       let _ = mobile_ui::ToggleRow(
         g,
         title=fn() { state.biometric_setting_label() },
@@ -70,7 +72,93 @@ pub fn account_tab_content(tab_root : view::View, state : MobileState) -> Unit {
 
     let _ = mobile_ui::Spacer(col, h=fn() { mobile_tokens::sp_16 })
 
-    // Bottom explicit `锁定` action (outlined button, unmistakable on light and dark canvas)
+    // Group 2: Sync & share (Gestalt proximity, switched wholesale to guarantee zero double/dangling dividers)
+    col.switch_by(
+      fn() -> Int {
+        if !state.p4_connected.get() {
+          if state.afk_busy.get() { 1 } else { 0 }
+        } else if state.backup_words.get() != "" {
+          3
+        } else {
+          2
+        }
+      },
+      fn(slot : view::View, mode : Int) -> Unit {
+        let _ = mobile_ui::WellGroup(slot, label=fn() { "同步与共享" }, children=fn(g : view::View) -> Unit {
+          if mode == 0 || mode == 1 {
+            if mode == 0 {
+              let _ = mobile_ui::Row(
+                g,
+                title=fn() { "用 AFK ID 登录同步" },
+                leading=mobile_ui::Leading::Glyph(invar_icons::users(), mobile_ui::Ink::Primary),
+                trailing=mobile_ui::Trailing::Push,
+                density=mobile_ui::RowDensity::Well,
+                on_press=fn() { state.start_afk_login() },
+              )
+            } else {
+              let _ = mobile_ui::Row(
+                g,
+                title=fn() { "正在登录 AFK ID…" },
+                leading=mobile_ui::Leading::Glyph(invar_icons::users(), mobile_ui::Ink::Secondary),
+                trailing=mobile_ui::Trailing::Value(fn() { "登录中" }),
+                density=mobile_ui::RowDensity::Well,
+                disabled=fn() { true },
+              )
+            }
+            let _ = mobile_ui::NavRow(
+              g,
+              title=fn() { "用 24 词恢复" },
+              icon=invar_icons::key(),
+              density=mobile_ui::RowDensity::Well,
+              on_push=fn() {
+                state.recovery_clear_cells()
+                state.recovery_sheet.open(detent=.Large)
+              },
+            )
+          } else {
+            let _ = mobile_ui::Row(
+              g,
+              title=fn() { "立即同步" },
+              leading=mobile_ui::Leading::Glyph(invar_icons::refresh(), mobile_ui::Ink::Primary),
+              trailing=mobile_ui::Trailing::Value(fn() { state.p4_sync_status_label() }),
+              density=mobile_ui::RowDensity::Well,
+              on_press=fn() { state.dispatch_p4_sync() },
+            )
+            if mode == 3 {
+              let _ = mobile_ui::Row(
+                g,
+                title=fn() { "保存恢复词" },
+                leading=mobile_ui::Leading::Glyph(invar_icons::shield(), mobile_ui::Ink::WarningText),
+                trailing=mobile_ui::Trailing::PushCustom(fn(e : view::View) -> Unit {
+                  let _ = mobile_ui::Label(
+                    e,
+                    text=fn() { "待保存" },
+                    style=mobile_tokens::TextStyle::Subheadline,
+                    ink=mobile_ui::Ink::WarningText,
+                    lines=mobile_ui::Lines::Clip,
+                  )
+                }),
+                density=mobile_ui::RowDensity::Well,
+                on_press=fn() { state.backup_sheet.open(detent=.Large) },
+              )
+            }
+            let _ = mobile_ui::Row(
+              g,
+              title=fn() { "退出同步" },
+              leading=mobile_ui::Leading::Glyph(invar_icons::log_out(), mobile_ui::Ink::Danger),
+              ink=mobile_ui::Ink::Danger,
+              trailing=mobile_ui::Trailing::NoTrail,
+              density=mobile_ui::RowDensity::Well,
+              on_press=fn() { state.disconnect_p4_worker() },
+            )
+          }
+        })
+      },
+    )
+
+    let _ = mobile_ui::Spacer(col, h=fn() { mobile_tokens::sp_16 })
+
+    // Bottom single explicit `锁定` action (consistent with PR #77)
     let _ = mobile_ui::PageInset(col, side=mobile_ui::InsetSide::Chrome, children=fn(ins : view::View) -> Unit {
       let _ = dp_outline_button(
         ins,
@@ -173,6 +261,497 @@ pub fn account_picker_sheet(root : view::View, state : MobileState) -> Unit {
           }
         })
       })
+    },
+  )
+}
+
+///| Native iOS 27 bottom sheet showing the 24-word recovery phrase in a Swiss 3×8 grid inside one concentric well.
+///| Footer follows causal order: equal-width `保存到相册` + `复制` above the single solid `我已保存` CTA.
+pub fn backup_words_sheet(root : view::View, state : MobileState) -> Unit {
+  let _ = mobile_ui::Sheet(
+    root,
+    host=state.backup_sheet,
+    presence=state.sheet_presence,
+    detents=[mobile_ui::Detent::Large],
+    fit=fn() { true },
+    scroll=false,
+    grabber=true,
+    on_closed=fn() {
+      state.backup_copied.set(false)
+      state.backup_saved_photo.set(false)
+    },
+    head=fn(hd : view::View) -> Unit {
+      let _ = hd
+      .padding(view::Live::By(fn() {
+        let x = mobile_tokens::sheet_x(hd.window_w())
+        (x, mobile_tokens::sp_16, x, mobile_tokens::sp_8)
+      }))
+      .row(view::Live::Is(true))
+      .center()
+      let _ = mobile_ui::Label(
+        hd,
+        text=fn() { "保存恢复词" },
+        style=mobile_tokens::TextStyle::Headline,
+        centered=true,
+        lines=mobile_ui::Lines::One,
+      )
+    },
+    content=fn(body : view::View) -> Unit {
+      let _ = body.box(fn(col : view::View) -> Unit {
+        let _ = col
+        .padding(view::Live::By(fn() {
+          let x = mobile_tokens::sheet_x(col.window_w())
+          (x, mobile_tokens::sp_4, x, mobile_tokens::sp_4)
+        }))
+        .gap(view::Live::Is(mobile_tokens::sp_12))
+
+        let _ = mobile_ui::Label(
+          col,
+          text=fn() { "仅显示这一次，换设备时用于恢复密钥库，请妥善保存，切勿分享。" },
+          style=mobile_tokens::TextStyle::Footnote,
+          ink=mobile_ui::Ink::Secondary,
+          centered=true,
+          wrap=true,
+        )
+
+        let _ = mobile_ui::Surface(
+          col,
+          kind=mobile_ui::SurfaceKind::Well,
+          radius=mobile_ui::SurfaceRadius::Concentric(mobile_tokens::r_sheet, mobile_tokens::sp_16),
+          clips=true,
+          children=fn(card : view::View) -> Unit {
+            let _ = card
+            .padding(view::Live::Is((mobile_tokens::sp_16, mobile_tokens::sp_16, mobile_tokens::sp_16, mobile_tokens::sp_16)))
+            .gap(view::Live::Is(mobile_tokens::sp_12))
+            card.switch_by(fn() { state.backup_words.get() }, fn(grid : view::View, phrase : String) -> Unit {
+              let _ = grid.gap(view::Live::Is(mobile_tokens::sp_12))
+              let words = parse_recovery_text(phrase)
+              let mut row_idx = 0
+              while row_idx * 3 < words.length() {
+                let base = row_idx * 3
+                let _ = grid.box(fn(line : view::View) -> Unit {
+                  let _ = line.row(view::Live::Is(true)).gap(view::Live::Is(mobile_tokens::sp_8)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+                  for col_idx in 0 ..< 3 {
+                    let i = base + col_idx
+                    let _ = line.box(fn(cell : view::View) -> Unit {
+                      let _ = mobile_ui::gives_way(cell)
+                      .row(view::Live::Is(true))
+                      .gap(view::Live::Is(mobile_tokens::sp_4))
+                      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                      if i < words.length() {
+                        let num = i + 1
+                        let word = words[i]
+                        let _ = cell.box(fn(nc : view::View) -> Unit {
+                          let _ = nc
+                          .width(view::Live::Is(Some(18.0)))
+                          .shrink(view::Live::Is(0.0))
+                          .lines_up(view::Live::Is(Some(view::Along::End)))
+                          let _ = mobile_ui::Label(
+                            nc,
+                            text=fn() { "\{num}" },
+                            style=mobile_tokens::TextStyle::Caption1,
+                            ink=mobile_ui::Ink::Secondary,
+                            tabular=true,
+                            lines=mobile_ui::Lines::Clip,
+                          )
+                        })
+                        let _ = cell.box(fn(wc : view::View) -> Unit {
+                          let _ = mobile_ui::gives_way(wc)
+                          let _ = mobile_ui::Label(
+                            wc,
+                            text=fn() { word },
+                            style=mobile_tokens::TextStyle::Footnote,
+                            weight=mobile_tokens::w_medium,
+                            ink=mobile_ui::Ink::Primary,
+                            mono=true,
+                            lines=mobile_ui::Lines::One,
+                          )
+                        })
+                      }
+                    })
+                  }
+                })
+                row_idx = row_idx + 1
+              }
+            })
+          },
+        )
+      })
+    },
+    foot=fn(ft : view::View) -> Unit {
+      let _ = ft
+      .padding(view::Live::By(fn() {
+        let x = mobile_tokens::sheet_x(ft.window_w())
+        (x, mobile_tokens::sp_12, x, 0.0)
+      }))
+      .gap(view::Live::Is(mobile_tokens::sp_8))
+
+      // Top row: equal-width 44pt outlined `保存到相册` + `复制`
+      let _ = ft.box(fn(bar : view::View) -> Unit {
+        let _ = bar.row(view::Live::Is(true)).gap(view::Live::Is(mobile_tokens::sp_8)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+
+        let _ = bar.box(fn(save_slot : view::View) -> Unit {
+          let _ = mobile_ui::gives_way(save_slot)
+          save_slot.switch_by(fn() { state.backup_saved_photo.get() }, fn(slot : view::View, saved : Bool) -> Unit {
+            let _ = dp_outline_button(
+              slot,
+              label=fn() { if saved { "已存相册" } else { "保存到相册" } },
+              on_press=fn() { let _ = state.save_backup_photo() },
+              icon=if saved { invar_icons::check() } else { invar_icons::download() },
+              size=mobile_ui::ButtonSize::M,
+              fill=true,
+            )
+          })
+        })
+
+        let _ = bar.box(fn(copy_slot : view::View) -> Unit {
+          let _ = mobile_ui::gives_way(copy_slot)
+          copy_slot.switch_by(fn() { state.backup_copied.get() }, fn(slot : view::View, copied : Bool) -> Unit {
+            let _ = dp_outline_button(
+              slot,
+              label=fn() { if copied { "已复制" } else { "复制" } },
+              on_press=fn() {
+                let words = state.backup_words.untracked()
+                if words == "" { return }
+                ui::clipboard_secret_then(words, clear_ms=30000.0, fn(ok : Bool) -> Unit {
+                  if ok {
+                    state.backup_copied.set(true)
+                  } else {
+                    state.notify(.Failure, "无法复制恢复词")
+                  }
+                })
+              },
+              icon=if copied { invar_icons::check() } else { invar_icons::copy() },
+              size=mobile_ui::ButtonSize::M,
+              fill=true,
+            )
+          })
+        })
+      })
+
+      // Single full-width 50pt solid Ink primary CTA
+      let _ = mobile_ui::Button(
+        ft,
+        label=fn() { "我已保存" },
+        on_press=fn() {
+          state.backup_words.set("")
+          state.backup_copied.set(false)
+          state.backup_saved_photo.set(false)
+          state.backup_sheet.close()
+          state.notify(.Success, "已确认保存")
+        },
+        kind=mobile_ui::ButtonKind::Ink,
+        size=mobile_ui::ButtonSize::L,
+        fill=true,
+      )
+    },
+  )
+}
+
+///| Poll `state.recovery_poll_clipboard()` on a short timer strictly while waiting for one read.
+///| Zero idle frames are scheduled when `recovery_clip_waiting` is `false`.
+fn mount_clipboard_poller(owner : view::View, state : MobileState) -> Unit {
+  let cancel_ref : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+  let step_ref : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+  let step = fn() -> Unit {
+    (cancel_ref.v)()
+    cancel_ref.v = fn() { () }
+    if state.recovery_poll_clipboard() {
+      cancel_ref.v = ui::after(owner, 16.0, fn() { (step_ref.v)() })
+    }
+  }
+  step_ref.v = step
+  owner.reacts(fn() { state.recovery_clip_waiting.get() }, at_start=true, fn(waiting : Bool) -> Unit {
+    if waiting {
+      step()
+    } else {
+      (cancel_ref.v)()
+      cancel_ref.v = fn() { () }
+    }
+  })
+  let _ = owner.owns(fn() {
+    (cancel_ref.v)()
+    cancel_ref.v = fn() { () }
+    step_ref.v = fn() { () }
+  })
+}
+
+///| Native iOS 27 bottom sheet for restoring from 24 plaintext recovery words:
+///| - Quick action bar: `从相册导入` (reads PNG `tEXt` chunk) + `粘贴` + live `N / 24` / `已就绪`
+///| - Swiss 3×8 plaintext numbered input grid (zero `PasswordField` masking) with smart multi-word paste,
+///|   space/enter auto-advance, empty-cell backspace retreat, auto-lowercase, and live BIP-39 validation.
+pub fn recovery_input_sheet(root : view::View, state : MobileState) -> Unit {
+  let _ = mobile_ui::Sheet(
+    root,
+    host=state.recovery_sheet,
+    presence=state.sheet_presence,
+    detents=[mobile_ui::Detent::Large],
+    fit=fn() { true },
+    scroll=false,
+    grabber=true,
+    on_closed=fn() {
+      state.recovery_clip_read.v = None
+      state.recovery_clip_waiting.set(false)
+    },
+    head=fn(hd : view::View) -> Unit {
+      let _ = hd
+      .padding(view::Live::By(fn() {
+        let x = mobile_tokens::sheet_x(hd.window_w())
+        (x, mobile_tokens::sp_16, x, mobile_tokens::sp_8)
+      }))
+      .row(view::Live::Is(true))
+      .center()
+      let _ = mobile_ui::Label(
+        hd,
+        text=fn() { "用 24 词恢复" },
+        style=mobile_tokens::TextStyle::Headline,
+        centered=true,
+        lines=mobile_ui::Lines::One,
+      )
+    },
+    content=fn(body : view::View) -> Unit {
+      mount_clipboard_poller(body, state)
+      let _ = body.box(fn(col : view::View) -> Unit {
+        let _ = col
+        .padding(view::Live::By(fn() {
+          let x = mobile_tokens::sheet_x(col.window_w())
+          (x, mobile_tokens::sp_4, x, mobile_tokens::sp_4)
+        }))
+        .gap(view::Live::Is(mobile_tokens::sp_8))
+
+        // Quick action bar: `从相册导入` + `粘贴` + right-aligned `N / 24` / `已就绪`
+        let _ = col.box(fn(bar : view::View) -> Unit {
+          let _ = bar
+          .row(view::Live::Is(true))
+          .gap(view::Live::Is(mobile_tokens::sp_8))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          let _ = dp_outline_button(
+            bar,
+            label=fn() { "从相册导入" },
+            on_press=fn() { state.recovery_import_from_photos() },
+            icon=invar_icons::image(),
+            size=mobile_ui::ButtonSize::S,
+          )
+          let _ = dp_outline_button(
+            bar,
+            label=fn() { "粘贴" },
+            on_press=fn() { state.recovery_paste_from_clipboard() },
+            icon=invar_icons::clipboard(),
+            size=mobile_ui::ButtonSize::S,
+          )
+          let _ = bar.box(fn(sp : view::View) -> Unit { let _ = mobile_ui::gives_way(sp) })
+          let _ = mobile_ui::Label(
+            bar,
+            text=fn() {
+              if state.recovery_is_valid() {
+                "已就绪"
+              } else {
+                "\{state.recovery_filled_count()} / 24"
+              }
+            },
+            style=mobile_tokens::TextStyle::Footnote,
+            weight=mobile_tokens::w_semibold,
+            ink_by=fn() {
+              let th = mobile_tokens::theme(bar)
+              if state.recovery_is_valid() {
+                mobile_ui::ink_of(th, mobile_ui::Ink::PositiveText)
+              } else {
+                mobile_ui::ink_of(th, mobile_ui::Ink::Secondary)
+              }
+            },
+            tabular=true,
+            lines=mobile_ui::Lines::One,
+          )
+        })
+
+        // Validation error message (shown strictly when 24 words fail BIP-39 word/checksum check)
+        col.show(fn() { state.recovery_validation_error() != "" }, fn(err_row : view::View) -> Unit {
+          let _ = mobile_ui::Label(
+            err_row,
+            text=fn() { state.recovery_validation_error() },
+            style=mobile_tokens::TextStyle::Footnote,
+            ink=mobile_ui::Ink::Danger,
+            lines=mobile_ui::Lines::One,
+          )
+        }, at_once=true)
+
+        // Core 3×8 plaintext numbered input grid inside one concentric Well card
+        let _ = mobile_ui::Surface(
+          col,
+          kind=mobile_ui::SurfaceKind::Well,
+          radius=mobile_ui::SurfaceRadius::Concentric(mobile_tokens::r_sheet, mobile_tokens::sp_16),
+          clips=true,
+          children=fn(card : view::View) -> Unit {
+            let _ = card
+            .padding(view::Live::Is((mobile_tokens::sp_12, mobile_tokens::sp_12, mobile_tokens::sp_12, mobile_tokens::sp_12)))
+            .gap(view::Live::Is(mobile_tokens::sp_6))
+
+            let cell_h = mobile_tokens::hit(state.platform)
+            for row_idx in 0 ..< 8 {
+              let base = row_idx * 3
+              let _ = card.box(fn(line : view::View) -> Unit {
+                let _ = line
+                .row(view::Live::Is(true))
+                .gap(view::Live::Is(mobile_tokens::sp_6))
+                .lines_up(view::Live::Is(Some(view::Along::Middle)))
+
+                for col_idx in 0 ..< 3 {
+                  let idx = base + col_idx
+                  let fld = state.recovery_cells[idx]
+                  let _ = line.box(fn(cell : view::View) -> Unit {
+                    let _ = mobile_ui::gives_way(cell)
+                    .height(view::Live::Is(Some(cell_h)))
+                    .row(view::Live::Is(true))
+                    .padding(view::Live::Is((mobile_tokens::sp_8, 0.0, mobile_tokens::sp_6, 0.0)))
+                    .gap(view::Live::Is(mobile_tokens::sp_4))
+                    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                    .radius(view::Live::Is(mobile_tokens::r_xs))
+                    .ground(view::Live::By(fn() { mobile_tokens::theme(cell).sheet }))
+                    ui::field_backdrop(cell, fld)
+                    let _ = cell.on_key(fn(k : view::Key) -> Bool {
+                      if k.code == dp_key_backspace && fld.text() == "" && idx > 0 {
+                        state.recovery_cells[idx - 1].focus()
+                        true
+                      } else {
+                        false
+                      }
+                    })
+
+                    // Muted right-aligned index `1`..`24`
+                    let _ = cell.box(fn(nc : view::View) -> Unit {
+                      let _ = nc
+                      .width(view::Live::Is(Some(16.0)))
+                      .shrink(view::Live::Is(0.0))
+                      .lines_up(view::Live::Is(Some(view::Along::End)))
+                      .points(view::Live::Is(false))
+                      let _ = mobile_ui::Label(
+                        nc,
+                        text=fn() { "\{idx + 1}" },
+                        style=mobile_tokens::TextStyle::Caption1,
+                        ink=mobile_ui::Ink::Secondary,
+                        tabular=true,
+                        lines=mobile_ui::Lines::Clip,
+                      )
+                    })
+
+                    // Plaintext mono word input (never masked with PasswordField)
+                    let input_v = ui::field(
+                      cell,
+                      fld,
+                      secret=false,
+                      mono=true,
+                      min_lines=1,
+                      max_lines=1,
+                      enter_sends=true,
+                      size_by=fn() { 13.0 },
+                      line_by=fn() { 18.0 },
+                      label_by=fn() { "第 \{idx + 1} 个恢复词" },
+                      placeholder_by=fn() { "" },
+                      colors_by=fn() {
+                        let th = mobile_tokens::theme(cell)
+                        (
+                          mobile_ui::ink_of(th, mobile_ui::Ink::Primary),
+                          mobile_ui::ink_of(th, mobile_ui::Ink::Tertiary),
+                          mobile_ui::ink_of(th, mobile_ui::Ink::Accent),
+                        )
+                      },
+                      on_paste=fn(raw : String) -> String {
+                        let parsed = parse_recovery_text(raw)
+                        if parsed.length() == 0 {
+                          ""
+                        } else if parsed.length() == 1 {
+                          ui::after_frame(fn() {
+                            state.recovery_sync_input()
+                            state.recovery_bump()
+                          })
+                          parsed[0]
+                        } else {
+                          let fill_base = if parsed.length() >= 24 { 0 } else { idx }
+                          let keep = if idx >= fill_base && idx - fill_base < parsed.length() {
+                            parsed[idx - fill_base]
+                          } else {
+                            fld.text()
+                          }
+                          ui::after_frame(fn() {
+                            let _ = state.recovery_fill_words(parsed, start=fill_base)
+                            let next = (fill_base + parsed.length()).min(23)
+                            state.recovery_cells[next].focus()
+                          })
+                          keep
+                        }
+                      },
+                      edited=fn(text : String) -> Unit {
+                        if has_ws_separator(text) {
+                          let parsed = parse_recovery_text(text)
+                          if parsed.length() == 0 {
+                            fld.set("")
+                            state.recovery_sync_input()
+                            state.recovery_bump()
+                          } else {
+                            let fill_base = if parsed.length() >= 24 { 0 } else { idx }
+                            let _ = state.recovery_fill_words(parsed, start=fill_base)
+                            let next = (fill_base + parsed.length()).min(23)
+                            if next != idx {
+                              state.recovery_cells[next].focus()
+                            }
+                          }
+                        } else {
+                          let lower = ascii_lower_str(text)
+                          if lower != text {
+                            fld.set(lower)
+                          }
+                          state.recovery_sync_input()
+                          state.recovery_bump()
+                        }
+                      },
+                      submitted=fn(_text : String) -> Unit {
+                        if idx < 23 {
+                          state.recovery_cells[idx + 1].focus()
+                        } else {
+                          fld.let_go()
+                        }
+                      },
+                    )
+                    let _ = mobile_ui::gives_way(input_v)
+                  })
+                }
+              })
+            }
+          },
+        )
+      })
+    },
+    foot=fn(ft : view::View) -> Unit {
+      let _ = ft
+      .padding(view::Live::By(fn() {
+        let x = mobile_tokens::sheet_x(ft.window_w())
+        (x, mobile_tokens::sp_12, x, 0.0)
+      }))
+      .gap(view::Live::Is(mobile_tokens::sp_8))
+      let _ = mobile_ui::Button(
+        ft,
+        label=fn() { "登录并恢复" },
+        on_press=fn() {
+          if !state.recovery_is_valid() { return }
+          state.recovery_sync_input()
+          state.recovery_sheet.close()
+          state.start_afk_login()
+        },
+        kind=mobile_ui::ButtonKind::Ink,
+        size=mobile_ui::ButtonSize::L,
+        disabled=fn() { !state.recovery_is_valid() },
+        fill=true,
+      )
+      let _ = dp_outline_button(
+        ft,
+        label=fn() { "取消" },
+        on_press=fn() {
+          state.recovery_clear_cells()
+          state.recovery_sheet.close()
+        },
+        size=mobile_ui::ButtonSize::L,
+        fill=true,
+      )
     },
   )
 }

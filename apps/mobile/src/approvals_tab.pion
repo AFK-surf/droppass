@@ -23,6 +23,9 @@ pub fn approvals_tab_content(tab_root : view::View, state : MobileState) -> Unit
       for p in state.pending.get() { s = s + p.id + "," }
       s = s + "|g:"
       for g in state.grants.get() { s = s + g.id + "," }
+      for lease in state.p4_leases.get() {
+        s = s + "|lease:" + lease.lease_id + match lease.expires { Some(t) => t.to_string(); None => "" }
+      }
       s = s + "|pg:"
       for pg in state.p4_plugin_grants.get() {
         if !pg.revoked { s = s + pg.grant_id + "," }
@@ -74,9 +77,9 @@ pub fn approvals_tab_content(tab_root : view::View, state : MobileState) -> Unit
                       let _ = mobile_ui::Label(meta, text=fn() { req.item_name }, style=mobile_tokens::TextStyle::Headline, lines=mobile_ui::Lines::One)
                       let _ = mobile_ui::Label(meta, text=fn() { req.requester_name + " " + req.requester_detail }, style=mobile_tokens::TextStyle::Subheadline, ink=mobile_ui::Ink::Secondary, lines=mobile_ui::Lines::One)
                       let subtitle_detail = if req.remote {
-                        "远端请求"
+                        "远程请求"
                       } else {
-                        req.device_name + "（" + req.default_minutes.to_string() + " 分钟代签）"
+                        req.device_name + "（" + req.default_minutes.to_string() + " 分钟有效）"
                       }
                       let _ = mobile_ui::Label(meta, text=fn() { subtitle_detail }, style=mobile_tokens::TextStyle::Footnote, ink=mobile_ui::Ink::Secondary, lines=mobile_ui::Lines::One)
                     })
@@ -137,12 +140,36 @@ pub fn approvals_tab_content(tab_root : view::View, state : MobileState) -> Unit
           }
           out
         }
-        if active_grants.length() == 0 && active_plugins.length() == 0 {
+        let leases = []
+        for lease in state.p4_leases.untracked() {
+          if lease.expires is Some(t) && t <= now.to_uint64() { continue }
+          let mut known = false
+          for gr in active_grants { if gr.lease_id == Some(lease.lease_id) { known = true } }
+          if !known { leases.push(lease) }
+        }
+        if active_grants.length() == 0 && active_plugins.length() == 0 && leases.length() == 0 {
           let _ = mobile_ui::PageInset(wrap, side=mobile_ui::InsetSide::WellInset, children=fn(i : view::View) -> Unit {
             let _ = mobile_ui::InlineEmpty(i, text=fn() { "当前没有生效中的授权" })
           })
         } else {
           let _ = mobile_ui::WellGroup(wrap, label=fn() { "已授权" }, children=fn(g : view::View) -> Unit {
+            for lease in leases {
+              let id = lease.lease_id
+              let title = if lease.label == "" { "远程授权" } else { lease.label }
+              let term = match lease.expires { Some(t) => p4_ttl_label(t - now.to_uint64()); None => "始终允许" }
+              let _ = mobile_ui::ListRow(
+                g, title=fn() { title }, subtitle=fn() { term }, icon=invar_icons::key(),
+                density=mobile_ui::RowDensity::Well,
+                trailing=fn(e : view::View) -> Unit {
+                  let _ = text_danger_button(e, label="撤销", on_press=fn() {
+                    state.refresh_clock()
+                    if state.can_mutate_vault() && state.p4_connected.untracked() && !state.p4_sync_blocked.untracked() {
+                      let _ = state.send_p4(.EditLease("", id, None))
+                    }
+                  }, said_by=fn() { "撤销 " + title })
+                },
+              )
+            }
             for gr in active_grants {
               let gid = gr.id
               let gname = gr.name
@@ -245,7 +272,7 @@ pub fn approvals_tab_content(tab_root : view::View, state : MobileState) -> Unit
         let _ = mobile_ui::IconButton(
           slot,
           icon=invar_icons::refresh(),
-          label=fn() { "刷新远端授权" },
+          label=fn() { "刷新远程授权" },
           on_press=fn() { state.dispatch_p4_refresh_remote() },
           kind=mobile_ui::IconButtonKind::Floating,
         )

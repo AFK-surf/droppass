@@ -26,7 +26,7 @@ fn load_state_overlay(parent : view::View, state : MobileState) -> Unit {
           let _ = icon_tile(slot, invar_icons::lock(), size=56.0, glyph_size=26.0)
           let _ = mobile_ui::Label(
             slot,
-            text=fn() { "正在打开保险库" },
+            text=fn() { "正在打开密钥库" },
             style=mobile_tokens::TextStyle::Title3,
             weight=mobile_tokens::w_semibold,
             centered=true,
@@ -36,7 +36,7 @@ fn load_state_overlay(parent : view::View, state : MobileState) -> Unit {
           let _ = icon_tile(slot, invar_icons::info(), size=56.0, glyph_size=26.0, ink=mobile_ui::Ink::Danger)
           let _ = mobile_ui::Label(
             slot,
-            text=fn() { "无法打开保险库" },
+            text=fn() { "无法打开密钥库" },
             style=mobile_tokens::TextStyle::Title3,
             weight=mobile_tokens::w_semibold,
             centered=true,
@@ -56,6 +56,17 @@ fn load_state_overlay(parent : view::View, state : MobileState) -> Unit {
             ink=mobile_ui::Ink::Secondary,
             centered=true,
           )
+          let _ = slot.box(fn(btn_slot : view::View) -> Unit {
+            let _ = btn_slot.width(view::Live::Is(Some(200.0))).padding(view::Live::Is((0.0, mobile_tokens::sp_4, 0.0, 0.0)))
+            let _ = mobile_ui::Button(
+              btn_slot,
+              label=fn() { "重试" },
+              on_press=fn() { let _ = state.unlock_vault() },
+              kind=mobile_ui::ButtonKind::Ink,
+              size=mobile_ui::ButtonSize::L,
+              fill=true,
+            )
+          })
         }
         .Ready => ()
       }
@@ -194,6 +205,8 @@ pub fn mobile_app_view(root : view::View, state : MobileState) -> Unit {
     approval_bottom_sheet(p, state)
     item_editor_sheet(p, state)
     account_picker_sheet(p, state)
+    backup_words_sheet(p, state)
+    recovery_input_sheet(p, state)
     let _ = mobile_ui::ContextMenu(p, host=state.detail_menu)
     let _ = mobile_ui::Alert(p, host=state.alert_host)
     let _ = mobile_ui::ToastOverlay(p, host=state.toast_host, place=.Top)
@@ -215,8 +228,11 @@ pub fn run_mobile(
   world : World,
   storage_path : String,
   key_bundle : ImmBytes,
+  bind_oauth_callback~ : ((String) -> Bool) -> Unit = fn(_) { () },
+  afk_issuer~ : String = "https://auth.afk.surf",
+  afk_open~ : (String) -> Bool = fn(target) { ui::open_url(target) },
   auth_check~ : () -> Bool = fn() { false },
-  unlock_key_provider~ : () -> Result[ImmBytes, String] = fn() { Err("原生密钥库认证桥接尚未接入") },
+  unlock_key_provider~ : () -> Result[ImmBytes, String] = fn() { Err("当前设备暂不支持面容或指纹解锁，请在系统设置开启后重试") },
 ) -> Int {
   if key_bundle.length() != core::VAULT_KEY_BUNDLE_BYTES {
     return 1
@@ -232,10 +248,12 @@ pub fn run_mobile(
       system_dark=dark,
       show_system_bars=false,
       clock_sec=real_unix_seconds,
+      afk_issuer~, afk_open~,
       auth_check~,
       unlock_key_provider~,
       p4_worker~,
     )
+    bind_oauth_callback(fn(target) { state.handle_oauth_callback_url(target) })
     let _ = state.worker.send(.Load(key_bundle))
     ui::run(
       "DropPass",

@@ -68,6 +68,25 @@ pub enum PickerKind {
   Appearance
 }
 
+///| Default native photo save: writes PNG to system Photos album (`KeepWay::Photos`),
+///| falling back to `hostapi::save_file` when the host does not support `keep`.
+pub fn default_save_photo(name : String, data : Bytes) -> Bool {
+  match hostapi::keep_begin(name, "image/png", way=hostapi::KeepWay::Photos) {
+    Some(k) => {
+      if !k.append(data) {
+        k.end()
+        return hostapi::save_file(name, data)
+      }
+      k.finish()
+      match k.kept() {
+        hostapi::Kept::CalledOff | hostapi::Kept::Failed => hostapi::save_file(name, data)
+        _ => true
+      }
+    }
+    None => hostapi::save_file(name, data)
+  }
+}
+
 ///| Real UTC Unix epoch seconds via Invar's `hostapi::wall_ms()` (0 if no host is installed).
 pub fn real_unix_seconds() -> Int64 {
   let ms = hostapi::wall_ms()
@@ -142,12 +161,30 @@ pub struct MobileState {
   pub editor_subtitle : ui::Field
   pub editor_url : ui::Field
   pub editor_username : ui::Field
+  pub afk_pending : signals::Ref[Option[AfkRequest]]
+  pub afk_wait_save : signals::Ref[Bool]
+  pub afk_busy : signals::Signal[Bool]
+  pub afk_issuer : String
+  pub afk_open : (String) -> Bool
+  pub recovery_input : ui::Field
+  pub recovery_cells : Array[ui::Field]
+  pub recovery_rev : signals::Signal[Int]
+  pub recovery_clip_read : signals::Ref[Option[ui::ClipboardRead]]
+  pub recovery_clip_waiting : signals::Signal[Bool]
+  pub recovery_sheet : mobile_ui::SheetHost
+  pub backup_words : signals::Signal[String]
+  pub backup_sheet : mobile_ui::SheetHost
+  pub backup_copied : signals::Signal[Bool]
+  pub backup_saved_photo : signals::Signal[Bool]
+  pub save_photo_fn : signals::Ref[(String, Bytes) -> Bool]
+  pub device_seed : signals::Ref[Option[Bytes]]
   pub editor_secret : ui::Field
   pub editor_totp : ui::Field
   pub editor_note : ui::Field
   pub editor_error : signals::Signal[String]
 
   // Profile 4 `/v4/` client sync, security alert, mutual approval CAS & plugin grants
+  pub session_gen : signals::Ref[UInt64]
   pub p4_worker : ui::Worker[P4WorkerCmd, P4WorkerEvent]
   pub p4_session : signals::Ref[Option[MobileP4Session]]
   pub p4_connected : signals::Signal[Bool]
@@ -160,6 +197,7 @@ pub struct MobileState {
   pub p4_sync_blocked : signals::Signal[Bool]
   pub p4_pending_succession : signals::Ref[Option[p4c::SyncOutcome]]
   pub p4_pending_dtos : signals::Ref[Map[String, p4c::ApprovalRecordDto]]
+  pub p4_leases : RevBox[Array[p4c::LeaseSummaryDto]]
   pub p4_plugin_grants : RevBox[Array[p4c::PluginGrantDto]]
   pub p4_approval_ctx_provider : signals::Ref[Option[(p4c::ApprovalRecordDto, p4::ApprovalDecisionP4, Int) -> Result[P4ApprovalContext, String]]]
 
@@ -181,7 +219,9 @@ pub fn MobileState::new(
   show_system_bars~ : Bool = false,
   clock_sec~ : () -> Int64 = real_unix_seconds,
   auth_check~ : () -> Bool = fn() { false },
-  unlock_key_provider~ : () -> Result[ImmBytes, String] = fn() { Err("原生密钥库认证桥接尚未接入") },
+  unlock_key_provider~ : () -> Result[ImmBytes, String] = fn() { Err("当前设备暂不支持面容或指纹解锁，请在系统设置开启后重试") },
+  afk_issuer~ : String = "https://auth.afk.surf",
+  afk_open~ : (String) -> Bool = fn(_) { false },
   p4_worker? : ui::Worker[P4WorkerCmd, P4WorkerEvent],
 ) -> MobileState {
   let start_now = clock_sec()
@@ -248,10 +288,26 @@ pub fn MobileState::new(
     editor_subtitle: ui::Field::new(),
     editor_url: ui::Field::new(),
     editor_username: ui::Field::new(),
+    afk_wait_save: signals::ref_new(false), afk_pending: signals::ref_new(None), afk_busy: signals::signal(false),
+    afk_issuer, afk_open, recovery_input: ui::Field::new(),
+    recovery_cells: {
+      let cs : Array[ui::Field] = []
+      for _ in 0 ..< 24 { cs.push(ui::Field::new()) }
+      cs
+    },
+    recovery_rev: signals::signal(0),
+    recovery_clip_read: signals::ref_new(None),
+    recovery_clip_waiting: signals::signal(false),
+    recovery_sheet: mobile_ui::SheetHost::new(), backup_words: signals::signal(""),
+    backup_sheet: mobile_ui::SheetHost::new(), backup_copied: signals::signal(false),
+    backup_saved_photo: signals::signal(false),
+    save_photo_fn: signals::ref_new(default_save_photo),
+    device_seed: signals::ref_new(None),
     editor_secret: ui::Field::new(),
     editor_totp: ui::Field::new(),
     editor_note: ui::Field::new(),
     editor_error: signals::signal(""),
+    session_gen: signals::ref_new(0UL),
     p4_worker: net_worker,
     p4_session: p4_session_ref,
     p4_connected: signals::signal(false),
@@ -264,6 +320,7 @@ pub fn MobileState::new(
     p4_sync_blocked: signals::signal(false),
     p4_pending_succession: p4_pending_succ_ref,
     p4_pending_dtos: p4_pending_dtos_ref,
+    p4_leases: RevBox::new([]),
     p4_plugin_grants: RevBox::new([]),
     p4_approval_ctx_provider: signals::ref_new(None),
     sheet_presence: mobile_ui::SheetPresence::new(),
@@ -543,6 +600,7 @@ pub fn MobileState::snapshot(self : MobileState) -> MobileSnapshot {
     p4_sub: self.p4_sub.v,
     p4_server_url: self.p4_server_url.v,
     p4_alert_kind: alert_kind,
+    device_seed: self.device_seed.v,
     p4_alert_detail: alert_detail,
   }
 }
@@ -603,8 +661,8 @@ fn MobileState::persist_with_notice(
     self.sync_notice_count()
     if seq > self.last_failed_seq.v { self.last_failed_seq.v = seq }
     self.has_unsaved_changes.set(true)
-    self.last_save_error.set("后台存储未就绪")
-    self.notify_save_failure("保存失败：后台存储未就绪")
+    self.last_save_error.set("本地存储尚未就绪")
+    self.notify_save_failure("保存失败：本地存储尚未就绪")
     return false
   }
   true
@@ -650,7 +708,14 @@ pub fn MobileState::apply_event(self : MobileState, ev : MobileEvent) -> Unit {
               self.grants.set(snap.grants)
               self.logs.set(cap_access_logs(snap.logs))
               self.prefs.set(snap.prefs)
+              self.device_seed.v = snap.device_seed
               self.p4_watermark_cbor.v = snap.p4_watermark_cbor
+              self.p4_applied_vers.v = Map::new()
+              if snap.p4_watermark_cbor is Some(raw) && p4c::decode_watermark_state(raw) is Ok(watermark) {
+                for row in watermark.versions {
+                  self.p4_applied_vers.v.set(record_ver_map_key(row.item_id, row.field_key), row.ver)
+                }
+              }
               self.p4_vault_id.v = snap.p4_vault_id
               self.p4_sub.v = snap.p4_sub
               self.p4_server_url.v = snap.p4_server_url
@@ -658,12 +723,12 @@ pub fn MobileState::apply_event(self : MobileState, ev : MobileEvent) -> Unit {
                 Ok(alert_opt) => {
                   self.p4_security_alert.set(alert_opt)
                   self.p4_sync_blocked.set(alert_opt.is_some())
-                  let _ = self.p4_worker.send(.SetBlocked(alert_opt.is_some(), snap.p4_alert_kind, snap.p4_alert_detail))
+                  let _ = self.send_p4(.SetBlocked(alert_opt.is_some(), snap.p4_alert_kind, snap.p4_alert_detail))
                 }
                 Err(_) => {
                   self.p4_security_alert.set(None)
                   self.p4_sync_blocked.set(false)
-                  let _ = self.p4_worker.send(.SetBlocked(false, "", ""))
+                  let _ = self.send_p4(.SetBlocked(false, "", ""))
                 }
               }
               // Never resurrect dismissed/fixture pending requests on restore.
@@ -682,7 +747,7 @@ pub fn MobileState::apply_event(self : MobileState, ev : MobileEvent) -> Unit {
             Err(err) => {
               self.load_state.set(LoadState::LoadFailed(err))
               self.is_locked.set(true)
-              self.notify(.Failure, "无法打开保险库：" + err)
+              self.notify(.Failure, "无法打开密钥库：" + err)
             }
           }
         }
@@ -705,7 +770,7 @@ pub fn MobileState::apply_event(self : MobileState, ev : MobileEvent) -> Unit {
         Err(err) => {
           self.load_state.set(LoadState::LoadFailed(err))
           self.is_locked.set(true)
-          self.notify(.Failure, "无法打开保险库：" + err)
+          self.notify(.Failure, "无法打开密钥库：" + err)
         }
       }
     }
@@ -745,6 +810,10 @@ pub fn MobileState::apply_event(self : MobileState, ev : MobileEvent) -> Unit {
           } else {
             if seq >= self.last_dispatched_seq.v && !self.save_dirty.v && self.save_in_flight_count.v == 0 && self.last_save_error.untracked() == "" {
               self.has_unsaved_changes.set(false)
+              if self.afk_wait_save.v && self.can_mutate_vault() {
+                self.afk_wait_save.v = false
+                self.open_pending_login()
+              }
             }
             if notice is Some((kind, msg)) {
               self.notify(kind, msg)
@@ -752,6 +821,11 @@ pub fn MobileState::apply_event(self : MobileState, ev : MobileEvent) -> Unit {
           }
         }
         Err(err) => {
+          if self.afk_wait_save.v {
+            self.afk_wait_save.v = false
+            self.afk_pending.v = None
+            self.afk_busy.set(false)
+          }
           if seq > self.last_failed_seq.v {
             self.last_failed_seq.v = seq
           }
@@ -910,7 +984,7 @@ pub fn MobileState::open_edit_sheet(self : MobileState, entry : core::SecretEntr
 pub fn MobileState::save_editor_item(self : MobileState) -> Bool {
   self.refresh_clock()
   if !self.can_mutate_vault() {
-    self.editor_error.set("保险库未就绪或已锁定")
+    self.editor_error.set("密钥库未就绪或已锁定")
     return false
   }
   let kind = item_kind_from_index(self.editor_kind_idx.untracked())
@@ -971,7 +1045,21 @@ pub fn MobileState::save_editor_item(self : MobileState) -> Bool {
   self.editor_sheet.close()
   self.prepend_log(saved_id, "本机", if is_edit { "编辑条目" } else { "新建条目" }, "刚刚")
   let ok_msg = if is_edit { "已更新条目" } else { "已保存密钥" }
-  self.persist_with_notice(Some((mobile_ui::ToastKind::Success, ok_msg)))
+  let saved = self.persist_with_notice(Some((mobile_ui::ToastKind::Success, ok_msg)))
+  if saved && self.p4_connected.untracked() && !self.p4_sync_blocked.untracked() {
+    for entry in next {
+      if entry.id == saved_id {
+        match core::local_wire_encode(core::entry_value(entry)) {
+          Ok(raw) => {
+            if !self.send_p4(.WriteEntry(saved_id, raw.to_imm(), self.entry_base_ver(saved_id))) { self.notify(.Failure, "已保存在本机，恢复同步后将自动上传") }
+          }
+          Err(_) => self.notify(.Failure, "条目编码失败")
+        }
+        break
+      }
+    }
+  }
+  saved
 }
 
 ///| Delete the single exact entry matching `item_id`, removing its grants and popping detail route.
@@ -1000,7 +1088,10 @@ pub fn MobileState::delete_item(self : MobileState, item_id : String) -> Unit {
   if self.vault_nav.current() is Some(cur_entry) && cur_entry.route == VaultRoute::Detail(item_id) {
     let _ = self.vault_nav.pop()
   }
-  let _ = self.persist_with_notice(Some((mobile_ui::ToastKind::Note, "已删除条目")))
+  let saved = self.persist_with_notice(Some((mobile_ui::ToastKind::Note, "已删除条目")))
+  if saved && self.p4_connected.untracked() && !self.p4_sync_blocked.untracked() {
+    if !self.send_p4(.DeleteEntry(item_id, self.entry_base_ver(item_id))) { self.notify(.Failure, "已保存在本机，恢复同步后将自动上传") }
+  }
 }
 
 ///| Open the push-to-approve bottom sheet for a specific pending request.
@@ -1024,17 +1115,17 @@ pub fn MobileState::approve_request(self : MobileState, req_id : String, duratio
   }
   if self.p4_pending_dtos.v.get(req_id) is Some(dto) {
     if self.p4_sync_blocked.untracked() {
-      self.notify(.Failure, "同步已阻断，暂不可提交审批")
+      self.notify(.Failure, "同步已暂停，暂无法提交审批")
       return false
     }
     self.touch_activity()
     let now = self.now_sec.untracked()
     if now <= 0L {
-      self.notify(.Failure, "系统时钟无效，已拒绝提交远端审批")
+      self.notify(.Failure, "手机时间有误，请在系统设置开启「自动设置时间」后重试")
       return false
     }
     guard self.p4_approval_ctx_provider.v is Some(provider) else {
-      self.notify(.Failure, "缺少审批上下文，未提交远端决定")
+      self.notify(.Failure, "该审批请求已失效，请刷新后重试")
       return false
     }
     let ctx = match provider(dto, .Approved, duration_idx) {
@@ -1109,17 +1200,17 @@ pub fn MobileState::deny_request(self : MobileState, req_id : String) -> Bool {
   if !self.can_mutate_vault() { return false }
   if self.p4_pending_dtos.v.get(req_id) is Some(dto) {
     if self.p4_sync_blocked.untracked() {
-      self.notify(.Failure, "同步已阻断，暂不可提交审批")
+      self.notify(.Failure, "同步已暂停，暂无法提交审批")
       return false
     }
     self.touch_activity()
     let now = self.now_sec.untracked()
     if now <= 0L {
-      self.notify(.Failure, "系统时钟无效，已拒绝提交远端审批")
+      self.notify(.Failure, "手机时间有误，请在系统设置开启「自动设置时间」后重试")
       return false
     }
     guard self.p4_approval_ctx_provider.v is Some(provider) else {
-      self.notify(.Failure, "缺少审批上下文，未提交远端决定")
+      self.notify(.Failure, "该审批请求已失效，请刷新后重试")
       return false
     }
     let ctx = match provider(dto, .Denied, 0) {
@@ -1152,7 +1243,32 @@ pub fn MobileState::revoke_grant(self : MobileState, grant_id : String) -> Unit 
   self.refresh_clock()
   if !self.can_mutate_vault() { return }
   self.touch_activity()
+  self.dispatch_grant_edit(grant_id, None)
+}
+
+pub fn MobileState::dispatch_grant_edit(self : MobileState, grant_id : String, edit : Option[Option[Int64]]) -> Unit {
+  if !self.can_mutate_vault() { return }
+  for g in self.grants.untracked() {
+    if g.id == grant_id {
+      if g.lease_id is Some(lease) {
+        if !self.p4_connected.untracked() || self.p4_sync_blocked.untracked() || !self.send_p4(.EditLease(grant_id, lease, edit)) {
+          self.notify(.Failure, "同步已暂停，请先在「密钥」页处理安全提示后再修改")
+        }
+      } else {
+        self.apply_grant_edit(grant_id, edit)
+      }
+      return
+    }
+  }
+}
+
+fn MobileState::apply_grant_edit(self : MobileState, grant_id : String, edit : Option[Option[Int64]]) -> Unit {
   let before = self.grants.untracked()
+  if edit is Some(deadline) {
+    self.grants.set(vault_service::edit_grants(before, .SetExpiry(grant_id, deadline)))
+    let _ = self.persist_with_notice(Some((mobile_ui::ToastKind::Note, "已更新授权时间")))
+    return
+  }
   let mut revoked_name = ""
   let mut revoked_item = ""
   for g in before {
@@ -1194,7 +1310,7 @@ pub fn MobileState::lock_vault(self : MobileState) -> Unit {
           self.save_in_flight_count.v = (self.save_in_flight_count.v - 1).max(0)
           self.save_in_flight.v = self.save_in_flight_count.v > 0
           if final_seq > self.last_failed_seq.v { self.last_failed_seq.v = final_seq }
-          self.last_save_error.set("锁定前保存未能送达后台存储")
+          self.last_save_error.set("锁定前有改动未能保存")
         }
       }
       Err(err) => {
@@ -1235,6 +1351,20 @@ pub fn MobileState::lock_vault(self : MobileState) -> Unit {
   }
   self.p4_session.v = None
   self.p4_connected.set(false)
+  self.afk_pending.v = None
+  self.afk_wait_save.v = false
+  self.afk_busy.set(false)
+  self.recovery_sheet.close()
+  self.recovery_clear_cells()
+  self.backup_sheet.close()
+  self.backup_words.set("")
+  if self.backup_copied.untracked() {
+    hostapi::clipboard_set("")
+  }
+  self.backup_copied.set(false)
+  self.backup_saved_photo.set(false)
+  if self.device_seed.v is Some(seed) { p4::p4_zero_bytes(seed) }
+  self.device_seed.v = None
   self.p4_watermark_cbor.v = None
   self.p4_vault_id.v = ""
   self.p4_sub.v = ""
@@ -1244,8 +1374,10 @@ pub fn MobileState::lock_vault(self : MobileState) -> Unit {
   self.p4_sync_blocked.set(false)
   self.p4_pending_succession.v = None
   self.p4_pending_dtos.v = Map::new()
+  self.p4_leases.set([])
   self.p4_plugin_grants.set([])
-  let _ = self.p4_worker.send(.Lock)
+  self.session_gen.v = self.session_gen.v + 1UL
+  let _ = self.send_p4(.Lock)
   self.in_flight_notice.v = None
   self.dirty_notice.v = None
   self.sync_notice_count()
@@ -1256,17 +1388,13 @@ pub fn MobileState::lock_vault(self : MobileState) -> Unit {
   let _ = self.worker.send(.Lock)
 }
 
-///| Request vault unlock via the injected key provider + Worker decrypt-and-reload.
-///| Fails closed honestly if native Keychain/biometric bridge is not connected.
+///| Request vault unlock (or retry after `LoadFailed`) via the injected key provider + Worker decrypt-and-reload.
+///| Fails closed honestly if native Keychain/biometric bridge is not connected; never overwrites disk on failure.
 pub fn MobileState::unlock_vault(self : MobileState) -> Bool {
-  if self.load_state.untracked() is LoadState::LoadFailed(err) {
-    self.notify(.Failure, "无法解锁：" + err)
-    return false
-  }
   let key_bundle = match (self.unlock_key_provider)() {
     Ok(bytes) if bytes.length() == core::VAULT_KEY_BUNDLE_BYTES => bytes
     Ok(_) => {
-      self.notify(.Failure, "设备密钥格式无效")
+      self.notify(.Failure, "本机解锁凭证异常，请重启应用，或退出后用 24 词恢复")
       return false
     }
     Err(err) => {
@@ -1277,8 +1405,8 @@ pub fn MobileState::unlock_vault(self : MobileState) -> Bool {
   self.load_state.set(.Loading)
   let sent = self.worker.send(.Unlock(key_bundle))
   if !sent {
-    self.load_state.set(LoadState::LoadFailed("后台存储未就绪"))
-    self.notify(.Failure, "解锁失败：后台存储未就绪")
+    self.load_state.set(LoadState::LoadFailed("本地存储尚未就绪"))
+    self.notify(.Failure, "解锁失败：本地存储尚未就绪")
     return false
   }
   true
@@ -1331,4 +1459,199 @@ pub fn MobileState::confirm_delete_item(self : MobileState, entry : core::Secret
       ]
     },
   )
+}
+
+// --- Recovery Kit PNG photo backup & 24-cell plaintext recovery helpers ---
+
+///| Bump reactive revision counter for the 24-cell recovery phrase grid.
+pub fn MobileState::recovery_bump(self : MobileState) -> Unit {
+  self.recovery_rev.set(self.recovery_rev.untracked() + 1)
+}
+
+///| Clear all 24 recovery cells, the hidden OAuth recovery buffer, and any pending clipboard read.
+pub fn MobileState::recovery_clear_cells(self : MobileState) -> Unit {
+  for cell in self.recovery_cells {
+    cell.set("")
+  }
+  self.recovery_input.set("")
+  self.recovery_clip_read.v = None
+  self.recovery_clip_waiting.set(false)
+  self.recovery_bump()
+}
+
+///| Fill the 24-cell grid sequentially from `words` starting at `start` (or 0 for full 24+ word pastes).
+pub fn MobileState::recovery_fill_words(self : MobileState, words : Array[String], start~ : Int = 0) -> Int {
+  let base = if words.length() >= 24 || start < 0 || start >= 24 { 0 } else { start }
+  let mut filled = 0
+  let mut idx = base
+  for raw in words {
+    if idx >= 24 { break }
+    let w = ascii_lower_str(raw.trim())
+    if w != "" {
+      self.recovery_cells[idx].set(w)
+      idx = idx + 1
+      filled = filled + 1
+    }
+  }
+  self.recovery_sync_input()
+  self.recovery_bump()
+  filled
+}
+
+///| Count non-empty words currently entered across the 24 recovery cells (reactive).
+pub fn MobileState::recovery_filled_count(self : MobileState) -> Int {
+  let _ = self.recovery_rev.get()
+  let mut count = 0
+  for cell in self.recovery_cells {
+    if cell.text().trim() != "" {
+      count = count + 1
+    }
+  }
+  count
+}
+
+///| Join all non-empty recovery cell words with single ASCII spaces (untracked).
+pub fn MobileState::recovery_words_joined(self : MobileState) -> String {
+  let parts : Array[String] = []
+  for cell in self.recovery_cells {
+    let w = ascii_lower_str(cell.text().trim())
+    if w != "" {
+      parts.push(w)
+    }
+  }
+  parts.join(" ")
+}
+
+///| Sync the joined 24-word phrase into `recovery_input` for `afk_login.pion`.
+pub fn MobileState::recovery_sync_input(self : MobileState) -> Unit {
+  self.recovery_input.set(self.recovery_words_joined())
+}
+
+///| Reactive validation error string for the 24-cell recovery grid ("" when empty, incomplete, or valid).
+pub fn MobileState::recovery_validation_error(self : MobileState) -> String {
+  let _ = self.recovery_rev.get()
+  let mut count = 0
+  let parts : Array[String] = []
+  for cell in self.recovery_cells {
+    let w = ascii_lower_str(cell.text().trim())
+    if w != "" {
+      count = count + 1
+      parts.push(w)
+    }
+  }
+  if count < 24 {
+    return ""
+  }
+  match p4c::mnemonic_24_to_entropy(parts.join(" ")) {
+    Ok(ent) => {
+      p4::p4_zero_bytes(ent)
+      ""
+    }
+    Err(.InvalidInput("mnemonic_word")) => "有拼错的单词，请核对拼写"
+    Err(_) => "恢复词有误，请检查拼写和顺序"
+  }
+}
+
+///| True iff all 24 cells are filled and pass BIP-39 word + checksum verification (reactive).
+pub fn MobileState::recovery_is_valid(self : MobileState) -> Bool {
+  let _ = self.recovery_rev.get()
+  let parts : Array[String] = []
+  for cell in self.recovery_cells {
+    let w = ascii_lower_str(cell.text().trim())
+    if w == "" { return false }
+    parts.push(w)
+  }
+  match p4c::mnemonic_24_to_entropy(parts.join(" ")) {
+    Ok(ent) => {
+      p4::p4_zero_bytes(ent)
+      true
+    }
+    Err(_) => false
+  }
+}
+
+///| Render the current backup phrase as a crisp 960×1280 PNG card with embedded `tEXt` metadata
+///| and save it via `save_photo_fn` (`hostapi::keep(..., Photos)` by default).
+pub fn MobileState::save_backup_photo(self : MobileState) -> Bool {
+  let words = self.backup_words.untracked()
+  if words == "" { return false }
+  let png = render_recovery_card_png(words)
+  let ok = (self.save_photo_fn.v)("droppass-recovery-kit.png", png)
+  if ok {
+    self.backup_saved_photo.set(true)
+    self.notify(.Success, "已保存恢复卡片到相册")
+  } else {
+    self.notify(.Failure, "无法保存恢复卡片到相册")
+  }
+  ok
+}
+
+///| Import a DropPass Recovery Kit PNG (or text fallback) from the system Photos picker.
+pub fn MobileState::recovery_import_from_photos(self : MobileState) -> Unit {
+  let _ = ui::pick(
+    hostapi::PickKind::Photos,
+    single=true,
+    images_only=true,
+    on_got=fn(files : Array[hostapi::Picked]) -> Unit {
+      if files.length() == 0 { return }
+      let words = parse_recovery_kit_bytes(files[0].bytes)
+      if words.length() == 0 {
+        self.notify(.Failure, "未在所选图片中找到恢复词")
+        return
+      }
+      self.recovery_clear_cells()
+      let n = self.recovery_fill_words(words, start=0)
+      if n >= 24 && self.recovery_is_valid() {
+        self.notify(.Success, "已从相册导入 24 个恢复词")
+      } else {
+        self.notify(.Note, "已导入 \{n} 个词，请检查其余位置")
+      }
+    },
+  )
+}
+
+///| Request an async clipboard read to populate the 24-cell recovery grid.
+pub fn MobileState::recovery_paste_from_clipboard(self : MobileState) -> Unit {
+  match ui::clipboard_read() {
+    Some(r) => {
+      self.recovery_clip_read.v = Some(r)
+      self.recovery_clip_waiting.set(true)
+      let _ = self.recovery_poll_clipboard()
+    }
+    None => self.notify(.Failure, "无法读取剪贴板")
+  }
+}
+
+///| Consume a completed clipboard read if ready; returns `true` when still waiting.
+pub fn MobileState::recovery_poll_clipboard(self : MobileState) -> Bool {
+  match self.recovery_clip_read.v {
+    None => {
+      if self.recovery_clip_waiting.untracked() {
+        self.recovery_clip_waiting.set(false)
+      }
+      false
+    }
+    Some(r) => {
+      match r.got() {
+        None => true
+        Some(clip) => {
+          self.recovery_clip_read.v = None
+          self.recovery_clip_waiting.set(false)
+          let words = parse_recovery_text(clip.text)
+          if words.length() == 0 {
+            self.notify(.Note, "剪贴板中没有可用的恢复词")
+          } else {
+            self.recovery_clear_cells()
+            let n = self.recovery_fill_words(words, start=0)
+            if n >= 24 && self.recovery_is_valid() {
+              self.notify(.Success, "已粘贴 24 个恢复词")
+            } else {
+              self.notify(.Note, "已填入 \{n} 个词")
+            }
+          }
+          false
+        }
+      }
+    }
+  }
 }
