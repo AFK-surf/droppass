@@ -39,7 +39,7 @@ echo "  minSdk / ABI  : $API_LEVEL / arm64-v8a"
 echo "  compileSdk    : $COMPILE_SDK"
 echo "  Manifest      : $SCRIPT_DIR/AndroidManifest.xml"
 
-for needle in 'dev.invar.edge' 'android.permission.ACCESS_NETWORK_STATE' 'android.permission.USE_BIOMETRIC' 'android.permission.POST_NOTIFICATIONS' 'enableOnBackInvokedCallback="true"' 'glEsVersion="0x00030000"' 'ai.droppass.mobile.MainActivity' 'droppass' 'auth' '/callback'; do
+for needle in 'dev.invar.edge' 'android.permission.ACCESS_NETWORK_STATE' 'android.permission.USE_BIOMETRIC' 'android.permission.POST_NOTIFICATIONS' 'enableOnBackInvokedCallback="true"' 'glEsVersion="0x00030000"' 'ai.droppass.mobile.MainActivity' 'android:launchMode="singleTask"' 'android:documentLaunchMode="never"' 'droppass' 'auth' '/callback'; do
   grep -q "$needle" "$SCRIPT_DIR/AndroidManifest.xml" || {
     echo "ERROR: AndroidManifest.xml missing $needle" >&2
     exit 1
