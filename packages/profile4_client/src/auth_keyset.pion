@@ -57,6 +57,13 @@ pub fn fetch_keyset(
   client : P4Client,
   sub : String,
 ) -> Result[(p4::AccountKeyset, String), ClientError] {
+  let (ks, etag, _) = fetch_keyset_with_device_pks(client, sub)?
+  Ok((ks, etag))
+}
+
+pub fn fetch_keyset_with_device_pks(
+  client : P4Client, sub : String,
+) -> Result[(p4::AccountKeyset, String, Map[String, Bytes]), ClientError] {
   ensure_safe_ident(sub, "sub")?
   let resp = http_json_request(client, "GET", "/v4/accounts/" + sub + "/keyset", [], None, true)?
   if resp.status != 200 {
@@ -66,12 +73,30 @@ pub fn fetch_keyset(
     Some(v) if v != "" => v
     _ => return Err(.InvalidFormat("missing_etag"))
   }
-  let summary = decode_keyset_summary_dto(parse_json_body(resp)?)?
+  let obj = parse_json_body(resp)?
+  let summary = decode_keyset_summary_dto(obj)?
   let ks = decode_account_keyset_from_summary(summary)?
   if ks.sub != sub {
     return Err(.InvalidFormat("keyset_sub_mismatch"))
   }
-  Ok((ks, etag))
+  let keys : Map[String, Bytes] = Map::new()
+  match json::obj_get(obj, "device_public_keys") {
+    None => ()
+    Some(.JObj(fields)) => {
+      for field in fields {
+        if keys.get(field.key) is Some(_) {
+          return Err(.InvalidFormat("duplicate_device"))
+        }
+        let pk = json_req_b64url(.JObj([field]), field.key)?
+        if pk.length() != 1216 {
+          return Err(.InvalidFormat("device_public_key"))
+        }
+        keys.set(field.key, pk)
+      }
+    }
+    _ => return Err(.InvalidFormat("device_public_keys"))
+  }
+  Ok((ks, etag, keys))
 }
 
 pub fn fetch_keyset_version(
@@ -144,6 +169,7 @@ fn verify_saved_keyset_matches(
 
 pub fn put_keyset_create(
   client : P4Client,
+  targets : Array[p4::DeviceTarget],
   ks : p4::AccountKeyset,
 ) -> Result[(p4::AccountKeyset, String), ClientError] {
   ensure_safe_ident(ks.sub, "sub")?
@@ -151,7 +177,7 @@ pub fn put_keyset_create(
     Ok(()) => ()
     Err(e) => return Err(map_p4_error(e))
   }
-  let body = encode_keyset_put_json(ks)?
+  let body = encode_keyset_put_json(ks, targets)?
   let headers = [HttpHeader::{ name: "If-None-Match", value: "*" }]
   let resp = http_json_request(client, "PUT", "/v4/accounts/" + ks.sub + "/keyset", headers, Some(body), true)?
   if resp.status != 201 && resp.status != 200 {
@@ -170,6 +196,7 @@ pub fn put_keyset_create(
 pub fn put_keyset_update(
   client : P4Client,
   expected_etag : String,
+  targets : Array[p4::DeviceTarget],
   ks : p4::AccountKeyset,
 ) -> Result[(p4::AccountKeyset, String), ClientError] {
   ensure_safe_ident(ks.sub, "sub")?
@@ -180,7 +207,7 @@ pub fn put_keyset_update(
     Ok(()) => ()
     Err(e) => return Err(map_p4_error(e))
   }
-  let body = encode_keyset_put_json(ks)?
+  let body = encode_keyset_put_json(ks, targets)?
   let headers = [HttpHeader::{ name: "If-Match", value: expected_etag }]
   let resp = http_json_request(client, "PUT", "/v4/accounts/" + ks.sub + "/keyset", headers, Some(body), true)?
   if resp.status != 200 {
@@ -289,29 +316,34 @@ pub fn create_account_keyset_remote(
     Ok(v) => v
     Err(e) => return Err(map_p4_error(e))
   }
-  put_keyset_create(client, ks)
+  put_keyset_create(client, devices, ks)
 }
 
-fn merge_device_target(
-  existing_targets : Array[p4::DeviceTarget],
-  new_device : p4::DeviceTarget,
+// Only signed envelopes determine membership. Never re-add stale local targets.
+fn verified_device_targets(
+  ks : p4::AccountKeyset, keys : Map[String, Bytes], explicit : Array[p4::DeviceTarget],
 ) -> Result[Array[p4::DeviceTarget], ClientError] {
   let out : Array[p4::DeviceTarget] = []
-  let mut replaced = false
-  let new_hash = p4::p4_pk_hash(new_device.device_enc_pk)
-  for d in existing_targets {
-    if d.device_id == new_device.device_id {
-      if p4::p4_pk_hash(d.device_enc_pk) != new_hash {
-        return Err(.PinnedKeyMismatch(new_device.device_id))
+  for env in ks.device_envelopes {
+    let mut candidate = keys.get(env.device_id)
+    for t in explicit {
+      if t.device_id == env.device_id {
+        if p4::p4_pk_hash(t.device_enc_pk) != env.device_enc_pk_hash {
+          return Err(.PinnedKeyMismatch(env.device_id))
+        }
+        if candidate.is_none() {
+          candidate = Some(t.device_enc_pk)
+        }
       }
-      out.push(new_device)
-      replaced = true
-    } else {
-      out.push(d)
     }
-  }
-  if !replaced {
-    out.push(new_device)
+    let pk = match candidate {
+      Some(k) => k
+      None => return Err(.PinnedKeyMismatch(env.device_id))
+    }
+    if pk.length() != 1216 || p4::p4_pk_hash(pk) != env.device_enc_pk_hash {
+      return Err(.PinnedKeyMismatch(env.device_id))
+    }
+    out.push(p4::DeviceTarget::{ device_id: env.device_id, device_enc_pk: pk })
   }
   Ok(out)
 }
@@ -355,12 +387,23 @@ pub fn enroll_device_with_recovery(
 ) -> Result[(p4::AccountKeyset, String, Bytes), ClientError] {
   ensure_safe_ident(sub, "sub")?
   ensure_safe_ident(new_device.device_id, "device_id")?
-  let targets = merge_device_target(existing_device_targets, new_device)?
-  let (initial_ks, initial_etag) = fetch_keyset(client, sub)?
+  let (initial_ks, initial_etag, initial_keys) = fetch_keyset_with_device_pks(client, sub)?
+  let mut keys = initial_keys
   let mut current = initial_ks
   let mut etag = initial_etag
   let mut attempt = 0
   while attempt < P4_CLIENT_MAX_CAS_RETRIES {
+    let targets = verified_device_targets(current, keys, existing_device_targets)?
+    let mut enrolled = false
+    for t in targets {
+      if t.device_id == new_device.device_id {
+        if t.device_enc_pk != new_device.device_enc_pk {
+          return Err(.PinnedKeyMismatch(t.device_id))
+        }
+        enrolled = true
+      }
+    }
+    if !enrolled { targets.push(new_device) }
     let root_key = match p4::open_recovery_envelope(current, recovery_priv_key, expected_recovery_sign_pk) {
       Ok(r) => r
       Err(e) => return Err(map_p4_error(e))
@@ -415,11 +458,12 @@ pub fn enroll_device_with_recovery(
         return Err(map_p4_error(e))
       }
     }
-    match put_keyset_update(client, etag, candidate) {
+    match put_keyset_update(client, etag, targets, candidate) {
       Ok((saved, next_etag)) => return Ok((saved, next_etag, root_key))
       Err(.VersionConflict(_)) => {
         p4::p4_zero_bytes(root_key)
-        let (latest, latest_etag) = fetch_keyset(client, sub)?
+        let (latest, latest_etag, latest_keys) = fetch_keyset_with_device_pks(client, sub)?
+        keys = latest_keys
         verify_chain_advance(client, sub, current, latest)?
         for env in latest.device_envelopes {
           let mut known = false
@@ -500,7 +544,7 @@ pub fn rotate_root_for_lost_device_remote(
       Ok(k) => k
       Err(e) => return Err(map_p4_error(e))
     }
-    match put_keyset_update(client, etag, candidate) {
+    match put_keyset_update(client, etag, remaining_devices, candidate) {
       Ok(pair) => return Ok(pair)
       Err(.VersionConflict(_)) => {
         let (latest, latest_etag) = fetch_keyset(client, sub)?

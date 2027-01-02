@@ -1,0 +1,90 @@
+import "crypto"
+import "json"
+
+test "lease halves, identity binding and zeroization" {
+  let vid = "0123456789abcdef0123456789abcdef"
+  let id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let (b, verifier, share) = req_ok(seal_lease_bundle(det_rng(71), vid, id, "i", "f", "payload".to_bytes()), "seal")
+  debug_assert(verifier == crypto::sha256(b.claim_token), "token verifier")
+  debug_assert(req_ok(open_lease_bundle(b, share), "open").to_string() == "payload", "plaintext")
+  debug_assert(open_lease_bundle(LeaseBundle::{ ..b, lease_id: vid }, share) is Err(.CryptoFailed), "lease binding")
+  debug_assert(open_lease_bundle(LeaseBundle::{ ..b, vault_id: id }, share) is Err(.CryptoFailed), "vault binding")
+  debug_assert(open_lease_bundle(LeaseBundle::{ ..b, local_half: share }, share) is Err(.CryptoFailed), "local half")
+  debug_assert(open_lease_bundle(b, b.local_half) is Err(.CryptoFailed), "server half")
+  b.ciphertext[0] = b.ciphertext[0] ^ 1.to_byte()
+  debug_assert(open_lease_bundle(b, share) is Err(.CryptoFailed), "ciphertext")
+  zero_lease_bundle(b)
+  debug_assert(b.local_half == Bytes::new(32) && b.claim_token == Bytes::new(32), "wipe")
+}
+
+test "leases HTTP lifecycle, bearer separation and account discovery" {
+  let vid = "0123456789abcdef0123456789abcdef"
+  let id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let path = "/v4/vaults/" + vid + "/leases"
+  let row : json::JsonValue = .JObj([
+    json::field("lease_id", .JStr(id)), json::field("expires", .JNull),
+    json::field("label", .JStr("test")), json::field("created_by", .JStr("member")),
+    json::field("created_at", .JInt(1L)),
+  ])
+  let stored : Array[Bytes] = []
+  let transport = HttpTransport::{
+    send: fn(req : HttpRequest) -> Result[HttpResponse, ClientError] {
+      let route = url_path(req.url)
+      let auth = header_get(req.headers, "Authorization")
+      if req.method == "POST" {
+        debug_assert(auth.is_none() && route == path + "/" + id + "/claim", "anonymous claim")
+        let token = req_json_b64(req_json_obj(req.body, "claim"), "claim_token")
+        if stored.length() == 0 {
+          return Ok(json_resp(410, [], .JNull))
+        }
+        debug_assert(crypto::sha256(token) == stored[0], "claim verifier")
+        return Ok(json_resp(200, [], .JObj([
+          json::field("share", .JStr(b64url_encode(stored[1]))), json::field("expires", .JNull),
+        ])))
+      }
+      debug_assert(auth == Some("Bearer session"), "session required")
+      if req.method == "GET" {
+        if route == "/v4/vaults" {
+          return Ok(json_resp(200, [], .JObj([json::field("vaults", .JArr([.JObj([
+            json::field("vault_id", .JStr(vid)), json::field("role", .JStr("owner")), json::field("org_id", .JNull),
+          ])]))])))
+        }
+        debug_assert(route == path, "list")
+        return Ok(json_resp(200, [], .JObj([json::field("leases", .JArr([row]))])))
+      }
+      debug_assert(route == path + "/" + id, "lease path")
+      if req.method == "PUT" {
+        if stored.length() > 0 {
+          return Ok(json_resp(409, [], .JNull))
+        }
+        let obj = req_json_obj(req.body, "put")
+        stored.push(req_json_b64(obj, "verifier"))
+        stored.push(req_json_b64(obj, "share"))
+        return Ok(json_resp(201, [], row))
+      }
+      if req.method == "PATCH" {
+        if stored.length() == 0 {
+          return Ok(json_resp(410, [], .JNull))
+        }
+        if lease_expiry(req_json_obj(req.body, "patch"))? is Some(_) {
+          return Ok(json_resp(204, [], .JNull))
+        }
+        return Ok(json_resp(200, [], row))
+      }
+      debug_assert(req.method == "DELETE", "revoke")
+      Ok(json_resp(204, [], .JNull))
+    },
+  }
+  let c = with_bearer(req_ok(new_p4_client("https://sync.example.com", transport, det_rng(83)), "client"), "session")
+  debug_assert(req_ok(list_account_vaults(c), "discover")[0].vault_id == vid, "account")
+  debug_assert(claim_lease_remote(c, vid, id, Bytes::new(32)) is Err(.RequestExpired), "claim expired")
+  debug_assert(update_lease_expiry_remote(c, vid, id, None) is Err(.RequestExpired), "patch expired")
+  let b = req_ok(issue_lease_for_secret_remote(c, vid, id, "i", "f", "secret".to_bytes(), None, "test"), "issue")
+  debug_assert(create_lease_remote(c, vid, id, stored[0], stored[1], None, "test") is Err(.VersionConflict(_)), "duplicate")
+  debug_assert(req_ok(list_leases_remote(c, vid), "list")[0].lease_id == id, "id")
+  debug_assert(req_ok(claim_and_open_lease_remote(c, b), "claim").to_string() == "secret", "open")
+  debug_assert(update_lease_expiry_remote(c, vid, id, None) is Ok(Some(_)), "permanent")
+  debug_assert(update_lease_expiry_remote(c, vid, id, Some(1UL)) is Ok(None), "deleted")
+  req_ok(revoke_lease_remote(c, vid, id), "revoke")
+  zero_lease_bundle(b)
+}

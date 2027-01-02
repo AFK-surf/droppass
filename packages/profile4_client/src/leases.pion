@@ -1,0 +1,237 @@
+import "crypto"
+import "droppass_profile4" as p4
+import "json"
+
+pub struct LeaseBundle {
+  pub lease_id : String
+  pub vault_id : String
+  pub item_id : String
+  pub field_key : String
+  pub local_half : Bytes
+  pub claim_token : Bytes
+  pub nonce : Bytes
+  pub ciphertext : Bytes
+}
+
+pub fn zero_lease_bundle(bundle : LeaseBundle) -> Unit {
+  p4::p4_zero_bytes(bundle.local_half)
+  p4::p4_zero_bytes(bundle.claim_token)
+}
+
+fn lease_path(vault_id : String, lease_id : String) -> Result[String, ClientError] {
+  ensure_lower_hex(vault_id, p4::P4_ID_HEX_LEN, "vault_id")?
+  ensure_lower_hex(lease_id, p4::P4_ID_HEX_LEN, "lease_id")?
+  Ok("/v4/vaults/" + vault_id + "/leases/" + lease_id)
+}
+
+fn lease_crypt(b : LeaseBundle, share : Bytes, input : Bytes, seal : Bool) -> Result[Bytes, ClientError] {
+  let _ = lease_path(b.vault_id, b.lease_id)?
+  if b.local_half.length() != 32 || share.length() != 32 || b.nonce.length() != 12 {
+    return Err(.InvalidInput("lease_material"))
+  }
+  let aad = ("droppass/v4-lease/v1:" + b.vault_id + ":" + b.lease_id).to_bytes()
+  let halves = Bytes::new(64)
+  for i in 0 ..< 32 {
+    halves[i] = b.local_half[i]
+    halves[32 + i] = share[i]
+  }
+  let derived = crypto::hkdf_sha256(b.vault_id.to_bytes(), halves, ("droppass/v4-lease/v1:" + b.lease_id).to_bytes(), 32)
+  p4::p4_zero_bytes(halves)
+  let key = match derived {
+    Ok(k) => k
+    Err(_) => return Err(.CryptoFailed)
+  }
+  let result = if seal {
+    crypto::aes256_gcm_seal(key, b.nonce, aad, input)
+  } else {
+    crypto::aes256_gcm_open(key, b.nonce, aad, input)
+  }
+  p4::p4_zero_bytes(key)
+  match result {
+    Ok(bytes) => Ok(bytes)
+    Err(_) => Err(.CryptoFailed)
+  }
+}
+
+pub fn open_lease_bundle(bundle : LeaseBundle, server_half : Bytes) -> Result[Bytes, ClientError] {
+  lease_crypt(bundle, server_half, bundle.ciphertext, false)
+}
+
+pub fn seal_lease_bundle(
+  rng : RandomSource, vault_id : String, lease_id : String, item_id : String,
+  field_key : String, plaintext : Bytes,
+) -> Result[(LeaseBundle, Bytes, Bytes), ClientError] {
+  let random = next_random_bytes(rng, 108)?
+  let local_half = Bytes::new(32)
+  let share = Bytes::new(32)
+  let claim_token = Bytes::new(32)
+  let nonce = Bytes::new(12)
+  for i in 0 ..< 32 {
+    local_half[i] = random[i]
+    share[i] = random[32 + i]
+    claim_token[i] = random[64 + i]
+  }
+  for i in 0 ..< 12 {
+    nonce[i] = random[96 + i]
+  }
+  p4::p4_zero_bytes(random)
+  let b = LeaseBundle::{
+    vault_id, lease_id, item_id, field_key, local_half, claim_token, nonce, ciphertext: Bytes::new(0),
+  }
+  match lease_crypt(b, share, plaintext, true) {
+    Ok(ciphertext) => Ok((LeaseBundle::{ ..b, ciphertext }, crypto::sha256(claim_token), share))
+    Err(e) => {
+      zero_lease_bundle(b)
+      p4::p4_zero_bytes(share)
+      Err(e)
+    }
+  }
+}
+
+pub struct LeaseSummaryDto {
+  pub lease_id : String
+  pub expires : Option[UInt64]
+  pub label : String
+  pub created_by : String
+  pub created_at : UInt64
+}
+
+pub struct LeaseClaimResult {
+  pub share : Bytes
+  pub expires : Option[UInt64]
+}
+
+fn lease_expiry(v : json::JsonValue) -> Result[Option[UInt64], ClientError] {
+  match json::obj_get(v, "expires") {
+    Some(.JNull) => Ok(None)
+    _ => Ok(Some(json_req_u64(v, "expires")?))
+  }
+}
+
+fn expiry_json(expires : Option[UInt64]) -> Result[json::JsonValue, ClientError] {
+  match expires {
+    None => Ok(.JNull)
+    Some(t) if (t as Int64) >= 0L => Ok(.JInt(t as Int64))
+    _ => Err(.InvalidInput("expires"))
+  }
+}
+
+fn lease_summary(v : json::JsonValue) -> Result[LeaseSummaryDto, ClientError] {
+  let lease_id = json_req_str(v, "lease_id")?
+  ensure_lower_hex(lease_id, p4::P4_ID_HEX_LEN, "lease_id")?
+  Ok(LeaseSummaryDto::{
+    lease_id, expires: lease_expiry(v)?, label: json_req_str(v, "label")?,
+    created_by: json_req_str(v, "created_by")?, created_at: json_req_u64(v, "created_at")?,
+  })
+}
+
+fn lease_response(resp : HttpResponse, id : String, expires : Option[UInt64]) -> Result[LeaseSummaryDto, ClientError] {
+  let summary = lease_summary(parse_json_body(resp)?)?
+  if summary.lease_id != id || summary.expires != expires {
+    return Err(.InvalidFormat("lease_mismatch"))
+  }
+  Ok(summary)
+}
+
+pub fn create_lease_remote(
+  client : P4Client, vault_id : String, lease_id : String, verifier : Bytes, share : Bytes,
+  expires : Option[UInt64], label : String,
+) -> Result[LeaseSummaryDto, ClientError] {
+  let path = lease_path(vault_id, lease_id)?
+  if verifier.length() != 32 || share.length() != 32 {
+    return Err(.InvalidInput("lease_material"))
+  }
+  let body : json::JsonValue = .JObj([
+    json::field("verifier", .JStr(b64url_encode(verifier))),
+    json::field("share", .JStr(b64url_encode(share))),
+    json::field("expires", expiry_json(expires)?),
+    json::field("label", .JStr(label)),
+  ])
+  let resp = http_json_request(client, "PUT", path, [], Some(body), true)?
+  if resp.status != 201 {
+    return Err(status_to_error(resp))
+  }
+  lease_response(resp, lease_id, expires)
+}
+
+pub fn list_leases_remote(client : P4Client, vault_id : String) -> Result[Array[LeaseSummaryDto], ClientError] {
+  ensure_lower_hex(vault_id, p4::P4_ID_HEX_LEN, "vault_id")?
+  let resp = http_json_request(client, "GET", "/v4/vaults/" + vault_id + "/leases", [], None, true)?
+  if resp.status != 200 {
+    return Err(status_to_error(resp))
+  }
+  let rows : Array[LeaseSummaryDto] = []
+  for v in json_req_arr(parse_json_body(resp)?, "leases")? {
+    rows.push(lease_summary(v)?)
+  }
+  Ok(rows)
+}
+
+pub fn update_lease_expiry_remote(
+  client : P4Client, vault_id : String, lease_id : String, expires : Option[UInt64],
+) -> Result[Option[LeaseSummaryDto], ClientError] {
+  let path = lease_path(vault_id, lease_id)?
+  let body : json::JsonValue = .JObj([json::field("expires", expiry_json(expires)?)])
+  let resp = http_json_request(client, "PATCH", path, [], Some(body), true)?
+  if resp.status == 204 {
+    return Ok(None)
+  }
+  if resp.status != 200 {
+    return Err(status_to_error(resp))
+  }
+  Ok(Some(lease_response(resp, lease_id, expires)?))
+}
+
+pub fn revoke_lease_remote(client : P4Client, vault_id : String, lease_id : String) -> Result[Unit, ClientError] {
+  let path = lease_path(vault_id, lease_id)?
+  let resp = http_json_request(client, "DELETE", path, [], None, true)?
+  if resp.status != 204 {
+    return Err(status_to_error(resp))
+  }
+  Ok(())
+}
+
+pub fn claim_lease_remote(
+  client : P4Client, vault_id : String, lease_id : String, claim_token : Bytes,
+) -> Result[LeaseClaimResult, ClientError] {
+  let path = lease_path(vault_id, lease_id)?
+  if claim_token.length() != 32 {
+    return Err(.InvalidInput("claim_token"))
+  }
+  let body : json::JsonValue = .JObj([json::field("claim_token", .JStr(b64url_encode(claim_token)))])
+  let resp = http_json_request(client, "POST", path + "/claim", [], Some(body), false)?
+  if resp.status != 200 {
+    return Err(status_to_error(resp))
+  }
+  let v = parse_json_body(resp)?
+  let expires = lease_expiry(v)?
+  let share = json_req_b64url(v, "share")?
+  if share.length() != 32 {
+    p4::p4_zero_bytes(share)
+    return Err(.InvalidFormat("share"))
+  }
+  Ok(LeaseClaimResult::{ share, expires })
+}
+
+pub fn issue_lease_for_secret_remote(
+  client : P4Client, vault_id : String, lease_id : String, item_id : String,
+  field_key : String, plaintext : Bytes, expires : Option[UInt64], label : String,
+) -> Result[LeaseBundle, ClientError] {
+  let (b, verifier, share) = seal_lease_bundle(client.rng, vault_id, lease_id, item_id, field_key, plaintext)?
+  let result = create_lease_remote(client, vault_id, lease_id, verifier, share, expires, label)
+  p4::p4_zero_bytes(share)
+  match result {
+    Ok(_) => Ok(b)
+    Err(e) => {
+      zero_lease_bundle(b)
+      Err(e)
+    }
+  }
+}
+
+pub fn claim_and_open_lease_remote(client : P4Client, bundle : LeaseBundle) -> Result[Bytes, ClientError] {
+  let claim = claim_lease_remote(client, bundle.vault_id, bundle.lease_id, bundle.claim_token)?
+  let result = open_lease_bundle(bundle, claim.share)
+  p4::p4_zero_bytes(claim.share)
+  result
+}

@@ -1,0 +1,28 @@
+// https://github.com/trezor/python-mnemonic/blob/master/vectors.json
+test "BIP39 English 256-bit official vectors" {
+  let e0 = Bytes::new(32)
+  for i in 0 ..< 32 { e0[i] = 0 as Byte }
+  let m0 = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art"
+  debug_assert(req_ok(entropy_to_mnemonic_24(e0), "encode") == m0, "words")
+  debug_assert(req_ok(mnemonic_24_to_entropy(m0), "decode") == e0, "entropy")
+  let e127 = Bytes::new(32)
+  for i in 0 ..< 32 { e127[i] = 127 as Byte }
+  let m127 = "legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth title"
+  debug_assert(req_ok(entropy_to_mnemonic_24(e127), "encode") == m127, "words")
+  debug_assert(req_ok(mnemonic_24_to_entropy(m127), "decode") == e127, "entropy")
+  let e128 = Bytes::new(32)
+  for i in 0 ..< 32 { e128[i] = 128 as Byte }
+  let m128 = "letter advice cage absurd amount doctor acoustic avoid letter advice cage absurd amount doctor acoustic avoid letter advice cage absurd amount doctor acoustic bless"
+  debug_assert(req_ok(entropy_to_mnemonic_24(e128), "encode") == m128, "words")
+  debug_assert(req_ok(mnemonic_24_to_entropy(m128), "decode") == e128, "entropy")
+  let e255 = Bytes::new(32)
+  for i in 0 ..< 32 { e255[i] = 255 as Byte }
+  let m255 = "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo vote"
+  debug_assert(req_ok(entropy_to_mnemonic_24(e255), "encode") == m255, "words")
+  debug_assert(req_ok(mnemonic_24_to_entropy(m255), "decode") == e255, "entropy")
+  debug_assert(req_ok(mnemonic_24_to_entropy("  " + m0.replace("abandon ", "ABANDON\t \n")), "normalize") == e0, "spacing")
+  debug_assert(mnemonic_24_to_entropy(m0.replace("art", "abandon")) is Err(_), "checksum")
+  debug_assert(mnemonic_24_to_entropy(m0.replace("art", "nonsenseword")) is Err(_), "unknown word")
+  debug_assert(mnemonic_24_to_entropy(m0 + " art") is Err(_), "extra word")
+  debug_assert(entropy_to_mnemonic_24(Bytes::new(31)) is Err(_), "wrong length")
+}
