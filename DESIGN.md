@@ -189,3 +189,15 @@ Each feature PR includes its shortest useful end-to-end check. Iterate with affe
 ## Constants
 
 A constant or limit must have a concrete reason to exist. Start by asking whether removing it preserves correct behavior. Review legacy limits independently, including rate limiting. Avoid default item limits, field-size restrictions, arbitrary retry caps and quotas. Record each retained hardcoded constant or limit in [CONSTANTS.md](CONSTANTS.md) with value, file and line, necessity, why that value, and source. List them in the introducing or modifying PR description. Protocol sizes and choices are reviewed there along with user-visible defaults and operational timeouts.
+
+### Profile 4 lease client
+
+The bearer-authenticated owner uploads a random server half and SHA-256 claim verifier. A claimant presents the token without a session and combines the returned half with the local bundle. Each lease has independent random material. The service controls expiry and revocation. Revocation cannot erase previously obtained plaintext or a cached server half.
+
+The authenticated context covers vault and lease IDs. Include the item and field in the encrypted payload and check them before use. Outer item and field hints are unauthenticated. High-level helpers wipe temporary server halves. Low-level callers own the returned share and must wipe it after use, and call `zero_lease_bundle` when finished. A successful expiry update returns the active summary even for a null deadline. Only deletion returns no summary.
+
+A write that observes emergency succession during initial sync or conflict retry stops with `InvalidTransition`. Sync separately and confirm the resulting state before submitting another write.
+
+### Profile 4 recovery
+
+The English BIP-39 codec maps 32 bytes plus the first SHA-256 byte to 24 words. It performs no seed stretching. The keyset's signed device envelopes define membership. The adjacent `device_public_keys` dictionary supplies public keys for resealing. Recovery checks each key against its signed hash before use, including after a conflict. An explicit local key may supply a missing entry. A conflicting server value always fails.

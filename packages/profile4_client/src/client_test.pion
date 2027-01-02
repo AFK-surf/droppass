@@ -96,6 +96,9 @@ struct MockServerState {
   mut last_manifest_kind : String
   mut last_manifest_staged : Bool
   mut last_manifest_succession : Bool
+  mut device_pks : json::JsonValue
+  mut bad_genesis : Bool
+  mut missing_log : Bool
   mut create_vault_staged : Bool
   mut next_manifest_author : String
   mut tamper_manifest_resp_hash : Bool
@@ -131,6 +134,9 @@ fn new_mock_state() -> MockServerState {
     last_manifest_kind: "",
     last_manifest_staged: false,
     last_manifest_succession: false,
+    device_pks: .JObj([]),
+    bad_genesis: false,
+    missing_log: false,
     create_vault_staged: false,
     next_manifest_author: "",
     tamper_manifest_resp_hash: false,
@@ -377,6 +383,7 @@ fn mock_transport(st : MockServerState) -> HttpTransport {
           }
           st.keyset_etag_seq = st.keyset_etag_seq + 1
           let etag = "etag-" + st.keyset_etag_seq.to_string()
+          st.device_pks = req_some(json::obj_get(parsed, "device_public_keys"), "public keys")
           st.keysets.push(MockKeysetEntry::{ ver: ks.key_version, ks, etag })
           let resp_ks = if st.tamper_put_keyset_resp && st.keysets.length() > 0 {
             p4::AccountKeyset::{ ..ks, key_version: ks.key_version + 1UL }
@@ -404,6 +411,7 @@ fn mock_transport(st : MockServerState) -> HttpTransport {
             }
             st.keyset_etag_seq = st.keyset_etag_seq + 1
             let new_etag = "etag-" + st.keyset_etag_seq.to_string()
+            st.device_pks = req_some(json::obj_get(parsed, "device_public_keys"), "public keys")
             st.keysets.push(MockKeysetEntry::{ ver: ks.key_version, ks, etag: new_etag })
             let resp_ks = if st.tamper_put_keyset_resp { last.ks } else { ks }
             return Ok(json_resp(200, [HttpHeader::{ name: "etag", value: new_etag }], make_keyset_json(resp_ks)))
@@ -414,7 +422,9 @@ fn mock_transport(st : MockServerState) -> HttpTransport {
       if req.method == "GET" && path.ends_with("/keyset") && path.starts_with("/v4/accounts/") {
         if st.keysets.length() == 0 { return Ok(raw_resp(404, [], Bytes::new(0))) }
         let last = st.keysets[st.keysets.length() - 1]
-        return Ok(json_resp(200, [HttpHeader::{ name: "etag", value: last.etag }], make_keyset_json(last.ks)))
+        guard make_keyset_json(last.ks) is .JObj(fields) else { panic("keyset") }
+        fields.push(json::field("device_public_keys", st.device_pks))
+        return Ok(json_resp(200, [HttpHeader::{ name: "etag", value: last.etag }], .JObj(fields)))
       }
       if req.method == "GET" && path.contains("/keysets/") {
         let idx = find_char(path, 47, 13)
@@ -457,7 +467,7 @@ fn mock_transport(st : MockServerState) -> HttpTransport {
         }
         let m = req_p4_ok(p4::decode_manifest(mcbor), "bad genesis manifest")
         st.vault_id = vid
-        let h = head_from_manifest(vid, 0UL, m, gen, [])
+        let h = head_from_manifest(vid, if st.bad_genesis { 1UL } else { 0UL }, m, gen, [])
         st.vault_head = Some(h)
         st.manifests.set(1UL, (mcbor, m.creator_sub, sig, false, None))
         return Ok(json_resp(201, [HttpHeader::{ name: "etag", value: "v-etag-1" }], make_head_json(h)))
@@ -631,6 +641,9 @@ fn mock_transport(st : MockServerState) -> HttpTransport {
         let mut slash = path.length() - 1
         while slash > 0 && path.to_bytes()[slash].to_int() != 47 { slash = slash - 1 }
         let seq = req_ok(parse_u64_decimal(path.slice(slash + 1, path.length())), "log seq")
+        if st.missing_log {
+          return Ok(raw_resp(404, [], Bytes::new(0)))
+        }
         return match st.logs.get(seq) {
           Some(b) => Ok(raw_resp(200, [HttpHeader::{ name: "content-type", value: "application/json" }], b))
           None => Ok(raw_resp(404, [], Bytes::new(0)))
@@ -800,11 +813,24 @@ test "auth session, AccountKeyset recovery enrollment with CAS retry, chain veri
   ), "create keyset")
   debug_assert(ks1.key_version == 1UL && etag1 == "etag-1", "keyset v1 created")
 
+  let saved_pks = st.device_pks
+  st.device_pks = .JObj([])
+  debug_assert(enroll_device_with_recovery(
+    client, "usr_alice", rec_priv, rec_sign_pk, None, target_b, [],
+  ) is Err(.PinnedKeyMismatch("dev_a")), "missing key blocks recovery")
+  st.device_pks = .JObj([json::field("dev_a", .JStr(b64url_encode(dev_c.share)))])
+  debug_assert(enroll_device_with_recovery(
+    client, "usr_alice", rec_priv, rec_sign_pk, None, target_b, [target_a],
+  ) is Err(.PinnedKeyMismatch("dev_a")), "explicit target cannot mask server substitution")
+  debug_assert(st.keysets.length() == 1, "failed recovery never writes")
+  st.device_pks = saved_pks
   // Inject one 409 conflict to verify CAS retry + keyset chain verification.
   st.inject_keyset_conflict_once = true
   let (ks2, etag2, unlocked_root) = req_ok(enroll_device_with_recovery(
-    client, "usr_alice", rec_priv, rec_sign_pk, None, target_b, [target_a],
+    client, "usr_alice", rec_priv, rec_sign_pk, None, target_b, [],
   ), "enroll dev_b")
+  let (_, _, saved_keys) = req_ok(fetch_keyset_with_device_pks(client, "usr_alice"), "device keys")
+  debug_assert(ks2.device_envelopes.length() == 2 && saved_keys.get("dev_a") == Some(dev_a.share) && saved_keys.get("dev_b") == Some(dev_b.share), "recovery retains both devices")
   debug_assert(ks2.key_version == 2UL && etag2 == "etag-2" && unlocked_root == root1, "enrolled dev_b on retry")
 
   let chained = req_ok(fetch_and_verify_keyset_chain(client, "usr_alice", 1UL, 2UL, None), "chain")
@@ -970,6 +996,13 @@ test "R2 P0-1/P0-2/P0-3: manifest pin fail-closed, marker binding, old rev repla
   let ek2 = pattern_bytes(32, 305)
   let ek3 = pattern_bytes(32, 306)
 
+  st.bad_genesis = true
+  let bad_create = create_vault_remote(
+    client, Some("org_p0"), "usr_alice", alice_keys.user_enc_key.share,
+    alice_keys.user_sign_pk, alice_keys.user_sign_sk, alice_rec_pk, ek1, Some(1UL),
+  )
+  debug_assert(bad_create is Err(.InvalidSignature), "reject nonzero genesis sequence")
+  st.bad_genesis = false
   let (head0, man1, _, state0) = req_ok(create_vault_remote(
     client, Some("org_p0"), "usr_alice", alice_keys.user_enc_key.share,
     alice_keys.user_sign_pk, alice_keys.user_sign_sk, alice_rec_pk, ek1, Some(1UL),
@@ -1001,6 +1034,15 @@ test "R2 P0-1/P0-2/P0-3: manifest pin fail-closed, marker binding, old rev repla
     client, join_res.head, join_res.manifest, join_res.next_pins,
     "usr_alice", alice_keys.user_sign_sk, ["usr_bob"], None, ek2, None, None,
   ), "remove bob")
+  let keys = req_ok(open_all_epoch_keys(vid, rem_res.manifest, "usr_alice", alice_keys.user_enc_key), "both epochs")
+  let first = req_some(keys.get(1UL), "first epoch")
+  let second = req_some(keys.get(2UL), "second epoch")
+  zero_epoch_keys(keys)
+  debug_assert(first == Bytes::new(32) && second == Bytes::new(32), "wipe every epoch in place")
+  debug_assert(open_all_epoch_keys(vid, rem_res.manifest, "usr_bob", bob_keys.user_enc_key) is Err(_), "removed member")
+  st.missing_log = true
+  debug_assert(sync_vault(client, vid, state0, "usr_alice", alice_keys.user_enc_key) is Err(.NotFound), "failed log fetch")
+  st.missing_log = false
   let saved_seq3 = req_some(st.logs.get(3UL), "marker seq 3")
 
   // P0-2: tampered ManifestMarker hash -> InvalidSignature.
@@ -1248,12 +1290,16 @@ test "R2 P1-1/P1-2/P1-3/P1-4/P1-5: succession replay, head checks, CommitOutcome
   )
   debug_assert(ahead_err is Err(.RollbackDetected), "P1-3 regressed next_synced head rejected")
 
-  // P1-3: CommitOutcome preserves concurrent remote records + succession_seen.
-  let out_succ = req_ok(write_field(
+  let blocked = write_field(
     client, vid, new_vault_sync_state(vid), "usr_admin", admin_keys.user_enc_key, admin_keys.user_sign_sk,
     "i1", "f2", "world".to_bytes(),
-  ), "commit from fresh state")
-  debug_assert(out_succ.succession_seen && out_succ.records.length() == 2, "P1-3 CommitOutcome preserved records & succession_seen")
+  )
+  debug_assert(blocked is Err(.InvalidTransition), "unacknowledged succession blocks writes")
+  let out_succ = req_ok(write_field(
+    client, vid, peer_succ_sync.state, "usr_admin", admin_keys.user_enc_key, admin_keys.user_sign_sk,
+    "i1", "f2", "world".to_bytes(),
+  ), "commit after accepting succession")
+  debug_assert(!out_succ.succession_seen && out_succ.records.length() == 2, "P1-3 CommitOutcome preserved records & succession_seen")
 
   // P1-5: scan_min_live_epoch counts tombstones; min_live_epoch_from_state reads seen_epochs & epoch_live_counts.
   let recs_p15 : Array[DecodedRecord] = [

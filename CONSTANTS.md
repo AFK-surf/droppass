@@ -104,6 +104,7 @@ The local slice introduces no item-count quota or field-size preference. CBOR de
 | Name | Choice and source |
 | --- | --- |
 | Domain separation | `droppass/lease-key/v1` (HKDF-SHA256 data key from `k_cli \|\| k_srv`, salted with the lease ID), `droppass/lease-payload/v1` (AES-256-GCM associated data binding vault, lease, agent fingerprint, scope and the deadline at issue), `droppass/lease-bundle/v1`, `droppass/cli-lease-wrap/v1` (CLI wrapping key from `identity.seed`, sealing the scope, `k_cli` and claim token) and `droppass/cli-lease/v1` (stored file header: lease, vault, agent and deadline at issue only). Fresh labels keep lease keys apart from every record, sync and approval context. |
+| Profile 4 lease | [Client](packages/profile4_client/src/leases.pion) uses the same 108-byte layout. HKDF-SHA256 takes the local and server halves in order, UTF-8 vault ID as salt and `droppass/v4-lease/v1:<lease_id>` as info. AES-256-GCM authenticates UTF-8 `droppass/v4-lease/v1:<vault_id>:<lease_id>`. Both IDs are 32 lowercase hex digits. |
 | Lease random input | 108 host CSPRNG bytes per lease: 32-byte `k_cli`, 32-byte `k_srv`, 32-byte claim token and 12-byte nonce. AES-256 keys and the 256-bit token match the existing key and collection token widths. |
 | Claim verifier | 32-byte SHA-256 of the claim token, derived and not random. Storage holds only the verifier; the service sees the token only while checking a claim. |
 | Lease ID | 16 random bytes as 32 lowercase hex characters, matching record and request identifiers. |

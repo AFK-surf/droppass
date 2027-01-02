@@ -323,6 +323,10 @@ pub fn create_vault_remote(
   if dto.vault_id != head_summary.vault_id || dto.manifest_hash != head_summary.manifest_hash {
     return Err(.InvalidSignature)
   }
+  if dto.seq != 0UL || dto.manifest_rev != 1UL || dto.generation != generation {
+    return Err(.InvalidSignature)
+  }
+  validate_head_against_manifest(dto, manifest, p4::new_client_watermark(dto.vault_id))?
   let manifest_refs : Map[UInt64, String] = Map::new()
   manifest_refs.set(1UL, dto.manifest_hash)
   let read_head = p4::VaultReadHeadP4::{
@@ -660,12 +664,16 @@ pub fn open_all_epoch_keys(
     if wk.sub == my_sub {
       let ek = match p4::open_epoch_key_for_epoch(vault_id, manifest, my_sub, wk.epoch, my_enc_key) {
         Ok(k) => k
-        Err(e) => return Err(map_p4_error(e)),
+        Err(e) => {
+          zero_epoch_keys(keys)
+          return Err(map_p4_error(e))
+        }
       }
       keys.set(wk.epoch, ek)
     }
   }
   if keys.get(manifest.key_epoch).is_none() {
+    zero_epoch_keys(keys)
     return Err(.MemberNotFound)
   }
   Ok(keys)
@@ -945,7 +953,13 @@ pub fn sync_vault(
   let fetched_logs : Array[(UInt64, Bytes)] = []
   let mut seq = wm0.max_seq + 1UL
   while seq <= head.seq {
-    let raw = fetch_log_raw(client, vault_id, seq)?
+    let raw = match fetch_log_raw(client, vault_id, seq) {
+      Ok(b) => b
+      Err(e) => {
+        zero_epoch_keys(epoch_keys)
+        return Err(e)
+      }
+    }
     next_log_refs.set(seq, p4::p4_sha256_hex(raw))
     fetched_logs.push((seq, raw))
     seq = seq + 1UL
@@ -1251,13 +1265,13 @@ pub fn commit_records_with_retry(
 ) -> Result[CommitOutcome, ClientError] {
   let mut cur_state = state
   let mut seen_records : Array[DecodedRecord] = []
-  let mut succession_seen = false
   let mut attempt = 0
   while attempt < P4_CLIENT_MAX_CAS_RETRIES {
     let synced = sync_vault(client, vault_id, cur_state, my_sub, my_enc_key)?
     cur_state = synced.state
     if synced.succession_seen {
-      succession_seen = true
+      zero_epoch_keys(synced.epoch_keys)
+      return Err(.InvalidTransition)
     }
     for r in synced.records {
       seen_records.push(r)
@@ -1313,9 +1327,6 @@ pub fn commit_records_with_retry(
       if next_synced.head.seq < post_head.seq {
         return Err(.RollbackDetected)
       }
-      if next_synced.succession_seen {
-        succession_seen = true
-      }
       for r in next_synced.records {
         seen_records.push(r)
       }
@@ -1324,7 +1335,7 @@ pub fn commit_records_with_retry(
         etag: next_synced.head_etag,
         state: next_synced.state,
         records: seen_records,
-        succession_seen,
+        succession_seen: next_synced.succession_seen,
       })
     }
     match status_to_error(resp) {

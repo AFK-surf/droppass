@@ -428,12 +428,17 @@ pub fn decode_account_keyset_from_summary(dto : KeysetSummaryDto) -> Result[p4::
   Ok(ks)
 }
 
-pub fn encode_keyset_put_json(ks : p4::AccountKeyset) -> Result[json::JsonValue, ClientError] {
+pub fn encode_keyset_put_json(ks : p4::AccountKeyset, targets : Array[p4::DeviceTarget]) -> Result[json::JsonValue, ClientError] {
+  let fields : Array[json::JsonField] = []
+  for t in verified_device_targets(ks, Map::new(), targets)? {
+    fields.push(json::field(t.device_id, .JStr(b64url_encode(t.device_enc_pk))))
+  }
   let body_cbor = match p4::p4_keyset_body_bytes(ks) {
     Ok(b) => b
     Err(e) => return Err(map_p4_error(e))
   }
   Ok(.JObj([
+    json::field("device_public_keys", .JObj(fields)),
     json::field("key_version", .JInt(ks.key_version as Int64)),
     json::field("user_sign_pk", .JStr(b64url_encode(ks.user_sign_pk))),
     json::field("recovery_pub", .JStr(ks.recovery_envelope.recovery_pub)),

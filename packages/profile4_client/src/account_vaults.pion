@@ -1,0 +1,25 @@
+import "droppass_profile4" as p4
+
+pub struct AccountVaultDto {
+  pub vault_id : String
+  pub role : String
+  pub org_id : Option[String]
+}
+
+pub fn list_account_vaults(client : P4Client) -> Result[Array[AccountVaultDto], ClientError] {
+  let resp = http_json_request(client, "GET", "/v4/vaults", [], None, true)?
+  if resp.status != 200 {
+    return Err(status_to_error(resp))
+  }
+  let rows : Array[AccountVaultDto] = []
+  for v in json_req_arr(parse_json_body(resp)?, "vaults")? {
+    let vault_id = json_req_str(v, "vault_id")?
+    ensure_lower_hex(vault_id, p4::P4_ID_HEX_LEN, "vault_id")?
+    let role = json_req_str(v, "role")?
+    if role != "owner" && role != "admin" && role != "member" {
+      return Err(.InvalidFormat("role"))
+    }
+    rows.push(AccountVaultDto::{ vault_id, role, org_id: json_opt_str(v, "org_id")? })
+  }
+  Ok(rows)
+}
