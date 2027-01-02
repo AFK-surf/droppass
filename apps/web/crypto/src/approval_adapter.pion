@@ -1,4 +1,5 @@
 import "droppass_core" as core
+import "droppass_profile4" as p4
 import "droppass_vault_service" as service
 import "json"
 
@@ -58,7 +59,7 @@ fn approval_inbox_reply(
       }
       Ok(.JArr(events))
     }
-    "can_fetch" => Ok(.JBool(service::valid_sync_id(id) && !inbox.contains(id)))
+    "can_fetch" => Ok(.JBool(p4::p4_is_safe_ident(id) && !inbox.contains(id)))
     "expired_receipts" => {
       let now = service::sync_int(property(request, "now"))?
       let expired : Array[json::JsonValue] = []
@@ -164,7 +165,7 @@ fn browser_approval_dispatch(vault : String, keys : core::VaultKeys, request : j
   let now = service::sync_int(property(request, "now"))?
   let wire = property(request, "wire")
   let expires = service::sync_int(property(wire, "expires"))?
-  if !service::valid_sync_id(id) || !service::remote_approval_live(expires as UInt64, now) { return Ok(.JNull) }
+  if !p4::p4_is_safe_ident(id) || !service::remote_approval_live(expires as UInt64, now) { return Ok(.JNull) }
   let signed = property(request, "signed")
   let plan = browser_approval_plan(vault, keys, request)?
   let item = property(plan, "item")

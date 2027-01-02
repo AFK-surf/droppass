@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { acknowledgeSuccession, changedItems, fieldReadReply, submitApprovalResponse, decodeBase64, encodeBase64, flushLeaseOutbox, leaseChangeSettled, monitorPorts, syncVault, profile4, queueItem, watchVault } from "./vault-sync.mjs";
+import { acknowledgeSuccession, changedItems, fieldReadReply, recheckSecurityAlert, requestVault, submitApprovalResponse, decodeBase64, encodeBase64, flushLeaseOutbox, leaseChangeSettled, monitorPorts, syncVault, profile4, queueItem, watchVault } from "./vault-sync.mjs";
 
 test("large uneven byte arrays round trip across chunk boundaries", () => {
   const bytes = Uint8Array.from({ length: 1048579 }, (_, i) => i);
@@ -296,4 +296,70 @@ test("entropy refill keeps replay deterministic beyond 64 KiB", async () => {
     assert.ok(data.length > 65536);
     return { result: {} };
   }, "https://sync.example.com");
+});
+
+test("requestVault scopes approval listing to vault ID while keeping /v4/approvals/:id", async t => {
+  const vault = "a".repeat(32);
+  const hex = "1".repeat(32);
+  const card = "r_01JXYZ0123456789ABCDEFGHJK";
+  const seen = [];
+  t.mock.method(globalThis, "fetch", async (path, init) => {
+    seen.push(`${init.method} ${path}`);
+    return Response.json({});
+  });
+  await requestVault(vault, "/approvals", { bearer: "tok" });
+  await requestVault(vault, "/approvals/" + hex, { bearer: "tok" });
+  await requestVault(vault, "/approvals/" + card, { bearer: "tok" });
+  assert.deepEqual(seen, [
+    `GET /v4/vaults/${vault}/approvals`,
+    `GET /v4/approvals/${hex}`,
+    `GET /v4/approvals/${card}`,
+  ]);
+});
+
+test("recheckSecurityAlert preserves local pending edits on conflict and keeps alert on offline or succession", async () => {
+  const id = "a".repeat(32), item = "b".repeat(32), wm = [id, "p4", "watermark"], alertKey = [id, "p4", "security_alert"];
+  const store = memoryStore([
+    [alertKey, bytes("rollback_detected")],
+    [wm, bytes("before")],
+    [[id, "items", item], bytes("local-unpushed")],
+    [[id, "pending", item], bytes("local-marker")],
+  ]);
+  const transport = { id, binding: "synthetic", alert: "rollback_detected" };
+  await assert.rejects(
+    recheckSecurityAlert(null, transport, null, async () => [], store, async () => { throw new Error("offline"); }),
+    /offline/,
+  );
+  assert.equal(transport.alert, "rollback_detected");
+  assert.deepEqual(await store.readEncryptedRecord(null, alertKey), bytes("rollback_detected"));
+
+  let first = true;
+  const writes = [];
+  const run = async (op, args) => {
+    if (op === "fork") return { value: args.value, blobs: [] };
+    assert.equal(op, "sync");
+    writes.push(...args.writes.map(w => Buffer.from(w.value, "base64").toString()));
+    const edits = first ? [{ item, blob: "", value: encodeBase64(bytes("remote-newer")) }] : [];
+    first = false;
+    return { watermark: encodeBase64(bytes("after")), edits, succession: false };
+  };
+  await recheckSecurityAlert(null, transport, null, async () => [], store, run);
+  assert.equal(transport.alert, "");
+  assert.equal(await store.readEncryptedRecord(null, alertKey), null);
+  await syncVault(null, transport, null, async () => [], store, run);
+  const local = (await store.listEncryptedRecords(null, [id, "items"])).map(([, v]) => new TextDecoder().decode(v)).sort();
+  assert.deepEqual(local, ["local-unpushed", "remote-newer"]);
+  assert.deepEqual(writes, ["local-unpushed"]);
+  assert.equal((await store.listEncryptedRecords(null, [id, "pending"])).length, 0);
+
+  const succStore = memoryStore([[alertKey, bytes("rollback_detected")], [wm, bytes("before")]]);
+  const succTransport = { id, binding: "synthetic", alert: "rollback_detected" };
+  await assert.rejects(
+    recheckSecurityAlert(null, succTransport, null, async () => [], succStore, async () => ({
+      watermark: encodeBase64(bytes("after")), edits: [], succession: true,
+    })),
+    /SuccessionDetected/,
+  );
+  assert.equal(succTransport.alert, "SuccessionDetected");
+  assert.deepEqual(await succStore.readEncryptedRecord(null, alertKey), bytes("SuccessionDetected"));
 });

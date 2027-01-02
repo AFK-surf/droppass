@@ -564,7 +564,7 @@ async function backfillApprovals(db) {
     const res = await requestVault(transport.remote, "/approvals", { bearer: transport.bearer });
     const list = Array.isArray(res) ? res : Array.isArray(res?.approvals) ? res.approvals : [];
     for (const item of list) {
-      if (item?.status === "pending" && typeof item.req_id === "string" && /^[0-9a-f]{32}$/.test(item.req_id)) {
+      if (item?.status === "pending" && typeof item.req_id === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(item.req_id)) {
         await receiveApproval(db, item.req_id);
       }
     }
@@ -612,7 +612,7 @@ async function notificationEffect(event) {
           publish({ event: "sync-status", status: "OFFLINE", detail: "Vault access revoked" });
           return;
         }
-        if (event.event === "approval.created") await receiveApproval(db, event.req_id);
+        if (event.event === "approval.created" && typeof event.req_id === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(event.req_id)) await receiveApproval(db, event.req_id);
         else if (event.event === "vault.connected") {
           await backfillApprovals(db);
           await synchronize(db);
@@ -828,7 +828,8 @@ async function openVault(db, command, readActive) {
   }
   const phrase = plan.register ? await loginProfile(db, vault.id, command) : "";
   if (plan.synchronize || plan.register) await synchronize(db);
-  return { ...await openedVaultState(db, await status(db)), phrase };
+  const state = await openedVaultState(db, await status(db));
+  return plan.register ? { ...state, phrase } : state;
 }
 
 async function handle(command, onProgress) {

@@ -522,3 +522,82 @@ test("watchVault invokes onOpen on connect so missed approvals are backfilled", 
     globalThis.WebSocket = origWS;
   }
 });
+
+test("backfillApprovals lists /v4/vaults/:id/approvals and forwards hex and r_<ULID> IDs while rejecting unsafe IDs", async t => {
+  const { readFileSync } = await import("node:fs");
+  const vm = await import("node:vm");
+  const { requestVault } = await import(pathToFileURL(join(webDir, "vault-sync.mjs")).href);
+  const workerSrc = readFileSync(join(webDir, "vault-worker.mjs"), "utf8");
+  const start = workerSrc.indexOf("async function backfillApprovals(");
+  const end = workerSrc.indexOf("async function notificationEffect(", start);
+  assert.ok(start >= 0 && end > start);
+  const backfillSource = workerSrc.slice(start, end).trim();
+
+  const vault = "a".repeat(32);
+  const hex = "1".repeat(32);
+  const card = "r_01JXYZ0123456789ABCDEFGHJK";
+  const expectedPath = `/v4/vaults/${vault}/approvals`;
+  const requests = [];
+  const opened = [];
+  t.mock.method(globalThis, "fetch", async (path, init) => {
+    requests.push(`${init.method} ${path}`);
+    if (path !== expectedPath) return Response.json({ error: "not_found" }, { status: 404 });
+    return Response.json({
+      approvals: [
+        { status: "pending", req_id: hex },
+        { status: "pending", req_id: card },
+        { status: "resolved", req_id: "r_01RESOLVED00000000000000" },
+        { status: "pending", req_id: "" },
+        { status: "pending", req_id: "../escape" },
+        { status: "pending", req_id: "a/b" },
+        { status: "pending", req_id: "bad id" },
+        { status: "pending", req_id: "x".repeat(129) },
+      ],
+    });
+  });
+  const backfillApprovals = vm.runInNewContext(`${backfillSource}\nbackfillApprovals`, {
+    currentTransport: () => ({ remote: vault, bearer: "placeholder" }),
+    requestVault,
+    receiveApproval: async (_db, id) => opened.push(id),
+  });
+  await backfillApprovals({});
+  assert.deepEqual(requests, [`GET ${expectedPath}`]);
+  assert.deepEqual(opened, [hex, card]);
+
+  const notificationSrc = workerSrc.slice(end, workerSrc.indexOf("async function manageAuthorizations(", end));
+  assert.match(notificationSrc, /event\.event === "approval\.created" && typeof event\.req_id === "string" && \/\^\[A-Za-z0-9_-\]\{1,128\}\$\/\.test\(event\.req_id\)/);
+});
+
+test("openVault open-saved preserves restored pending backup phrase in first reply", async () => {
+  const { readFileSync } = await import("node:fs");
+  const vm = await import("node:vm");
+  const workerSrc = readFileSync(join(webDir, "vault-worker.mjs"), "utf8");
+  const take = (name, next) => {
+    const a = workerSrc.indexOf(`async function ${name}(`);
+    const b = workerSrc.indexOf(`async function ${next}(`, a);
+    assert.ok(a >= 0 && b > a);
+    return workerSrc.slice(a, b);
+  };
+  const selected = "a".repeat(32);
+  const phrase = "synthetic-pending";
+  const block = [take("status", "planCatalog"), take("openedVaultState", "handle"), "({openVault,status})"].join("\n");
+  const api = vm.runInNewContext(block, {
+    text: new TextDecoder(),
+    activeKey: ["vault", "active"],
+    self: { location: { origin: "https://sync.example.org" } },
+    planCatalog: async () => ({ active: selected, catalog: { vaults: [] }, settings: {} }),
+    currentSession: () => ({ id: selected, cloud: true, phrase }),
+    useService: async () => ({ source: "read-local", register: false, persist: false, id: selected, cloud: true, synchronize: true }),
+    readEncryptedRecord: async (_db, key) => key[0] === "vault" ? new TextEncoder().encode(selected) : new Uint8Array([1, 2, 3]),
+    unlockBootstrap: async () => ({ id: selected }),
+    sessionEffect: () => {},
+    replaceSession: async () => {},
+    synchronize: async () => {},
+    listItems: async () => [],
+    manageAuthorizations: async () => ({}),
+  });
+  const reply = await api.openVault({}, { kind: "open-saved" }, true);
+  assert.equal(reply.unlocked, true);
+  assert.equal(reply.phrase, phrase);
+  assert.equal((await api.status({})).phrase, phrase);
+});
