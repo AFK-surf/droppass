@@ -128,7 +128,7 @@ fn p4_exchange_local(db : Database, local : P4LocalStore, client : p4c::P4Client
   }
   p4_zero_records(pulled.records)
   if pulled.manifest.org_id.is_some() && p4_is_manifest_admin(pulled.manifest, session.my_sub) {
-    if p4_fetch_pending_enrollments(local.world, client.base_url, client.bearer_token.unwrap_or(""), session.vault_id) is Ok(pending) && !pending.is_empty() {
+    if p4_fetch_pending_enrollments(client, session.vault_id) is Ok(pending) && !pending.is_empty() {
       let enrolled = desktop_p4(p4_auto_enroll_org_members_db(
         db, client, session, keys.user_enc_key, keys.user_sign_sk,
         pulled.head, pulled.manifest, epoch_keys, pending,
@@ -147,33 +147,89 @@ fn p4_exchange_local(db : Database, local : P4LocalStore, client : p4c::P4Client
   Ok(session.state.watermark.max_seq as Int64)
 }
 
-// Discovers all visible org shared vaults for the signed-in user and
-// auto-enrolls pending active org members when the user is Owner/Admin.
-fn p4_sync_org_enrollments(
-  world : World, dir : String, client : p4c::P4Client, active_vault_id : String,
-  sub : String, server : String, bearer : String, keys : p4::DerivedUserKeys,
-) -> Unit {
-  guard afk_account_vaults(client) is Ok(vaults) else { return }
+// Discovers all visible org shared vaults (bootstrapping the first team vault
+// for any newly joined org_id that lacks one), syncs their records into the
+// local store without dropping entries, auto-enrolls pending active org members
+// when the user is Owner/Admin, and surfaces single-vault errors/alerts.
+fn p4_sync_org_vaults(
+  world : World, dir : String, local : P4LocalStore, client : p4c::P4Client, active_vault_id : String,
+  sub : String, server : String, bearer : String, root_key : Bytes, keys : p4::DerivedUserKeys,
+) -> Result[Option[P4SecurityAlert], String] {
+  let directory = desktop_p4(afk_account_directory(client))?
+  let mut missing_org = false
+  for org_id in directory.org_ids {
+    let mut found = false
+    for row in directory.vaults {
+      if row.org_id == Some(org_id) { found = true; break }
+    }
+    if !found { missing_org = true; break }
+  }
+  let vaults = if missing_org {
+    let (ks, _) = desktop_p4(p4c::fetch_keyset(client, sub))?
+    desktop_p4(p4c::ensure_org_vaults_remote(client, sub, ks, root_key, directory))?
+  } else {
+    directory.vaults
+  }
+  let mut first_alert : Option[P4SecurityAlert] = None
   for row in vaults {
-    if row.vault_id == active_vault_id || row.org_id.is_none() || (row.role != "owner" && row.role != "admin") {
+    if row.vault_id == active_vault_id || row.org_id.is_none() {
       continue
     }
-    guard p4_fetch_pending_enrollments(world, server, bearer, row.vault_id) is Ok(pending) && !pending.is_empty() else {
-      continue
-    }
-    let _ = with_db(world, dir, fn(db : Database) -> Result[Unit, String] {
+    let mut row_alert : Option[P4SecurityAlert] = None
+    let synced_res = with_db(world, dir, fn(db : Database) -> Result[Unit, String] {
       let org_session = desktop_p4(p4_open_session_db(db, row.vault_id, sub, server, bearer))?
-      let (synced, epoch_keys) = desktop_p4(p4_sync_vault_with_keys_db(db, client, org_session, keys.user_enc_key))?
+      if org_session.security_alert is Some(existing_alert) {
+        row_alert = Some(existing_alert)
+        return Err(p4_alert_message(existing_alert))
+      }
+      let (synced, epoch_keys) = match p4_sync_vault_with_keys_db(db, client, org_session, keys.user_enc_key, store=Some(local)) {
+        Ok(pair) => pair
+        Err(err) => {
+          row_alert = org_session.security_alert
+          return Err(humanize_p4_client_error(err))
+        }
+      }
       p4_zero_records(synced.records)
-      let enrolled = p4_auto_enroll_org_members_db(
-        db, client, org_session, keys.user_enc_key, keys.user_sign_sk,
-        synced.head, synced.manifest, epoch_keys, pending,
-      )
-      p4c::zero_epoch_keys(epoch_keys)
-      let _ = desktop_p4(enrolled)?
+      if synced.security_alert is Some(alert) {
+        p4c::zero_epoch_keys(epoch_keys)
+        row_alert = Some(alert)
+        return Err(p4_alert_message(alert))
+      }
+      if row.role == "owner" || row.role == "admin" {
+        let pending_res = p4_fetch_pending_enrollments(client, row.vault_id)
+        match pending_res {
+          Ok(pending) if !pending.is_empty() => {
+            let enrolled = p4_auto_enroll_org_members_db(
+              db, client, org_session, keys.user_enc_key, keys.user_sign_sk,
+              synced.head, synced.manifest, epoch_keys, pending,
+            )
+            p4c::zero_epoch_keys(epoch_keys)
+            match enrolled {
+              Ok(_) => ()
+              Err(err) => {
+                row_alert = org_session.security_alert
+                return Err(humanize_p4_client_error(err))
+              }
+            }
+          }
+          Ok(_) => p4c::zero_epoch_keys(epoch_keys)
+          Err(err) => {
+            p4c::zero_epoch_keys(epoch_keys)
+            return Err(err)
+          }
+        }
+      } else {
+        p4c::zero_epoch_keys(epoch_keys)
+      }
       Ok(())
     })
+    if row_alert is Some(alert) {
+      first_alert = Some(alert)
+      return Ok(first_alert)
+    }
+    synced_res?
   }
+  Ok(first_alert)
 }
 
 fn p4_run_exchange(world : World, state : Mutex[Session], target : ActiveSync, events : AppEvents) -> Result[Int64, String] {
@@ -191,37 +247,54 @@ fn p4_run_exchange(world : World, state : Mutex[Session], target : ActiveSync, e
     return Err("Profile 4 session changed")
   }
   let derived = p4::p4_derive_user_keys_from_root(account.root)
-  core::zero_bytes(account.root)
-  guard derived is Ok(keys) else { return Err("Invalid Profile 4 keys") }
+  guard derived is Ok(keys) else {
+    core::zero_bytes(account.root)
+    return Err("Invalid Profile 4 keys")
+  }
   let base = desktop_p4(p4_default_client(world, account.server))
   let opened = desktop_p4(p4_open_session(world, target.dir, account.remote, account.sub, account.server, account.bearer))
-  if base is Err(_) || opened is Err(_) { p4::p4_zeroize_derived_keys(keys) }
+  if base is Err(_) || opened is Err(_) {
+    core::zero_bytes(account.root)
+    p4::p4_zeroize_derived_keys(keys)
+  }
   let client = p4_with_bearer(base?, account.bearer)
   let remote = opened?
+  let local = P4LocalStore::{ world, vault }
   let exchanged = with_db(world, target.dir, fn(db : Database) -> Result[Int64, String] {
-    p4_exchange_local(db, P4LocalStore::{ world, vault }, client, remote, keys)
+    p4_exchange_local(db, local, client, remote, keys)
   })
+  let mut org_alert : Option[P4SecurityAlert] = None
+  let mut org_err : Option[String] = None
   if exchanged is Ok(_) && remote.security_alert.is_none() {
     let _ = p4_list_plugin_grants(client, remote)
-    p4_sync_org_enrollments(world, target.dir, client, account.remote, account.sub, account.server, account.bearer, keys)
+    match p4_sync_org_vaults(world, target.dir, local, client, account.remote, account.sub, account.server, account.bearer, account.root, keys) {
+      Ok(alert) => org_alert = alert
+      Err(err) => org_err = Some(err)
+    }
   }
+  core::zero_bytes(account.root)
   p4::p4_zeroize_derived_keys(keys)
   state.with_lock(fn(session : Session) -> Result[Int64, String] {
     let _ = sync_epoch(session, target)?
     guard session.p4_session is Some(active) && active.bearer_token == account.bearer else {
       return Err("Profile 4 session changed")
     }
+    let effective_alert = match remote.security_alert {
+      Some(a) => Some(a)
+      None => org_alert
+    }
     let updated_view = p4_session_view(remote)
     session.p4_session = Some(P4SessionView::{
       ..active,
-      security_alert: remote.security_alert,
+      security_alert: effective_alert,
       plugin_grants: if exchanged is Ok(_) { updated_view.plugin_grants } else { active.plugin_grants },
     })
-    events.emit(.SecurityAlert(remote.security_alert))
-    if remote.security_alert is Some(alert) { return Err(p4_alert_message(alert)) }
+    events.emit(.SecurityAlert(effective_alert))
+    if effective_alert is Some(alert) { return Err(p4_alert_message(alert)) }
     session.access = load_grants(world, target.dir, vault)?
     events.emit(.Agents(all_agent_summaries(session)))
     refresh(world, target.dir, vault, fn(event) { events.emit(event) })?
+    if org_err is Some(err) { return Err(err) }
     if exchanged is Ok(_) { events.emit(.SyncStatus("SYNCED", "")) }
     exchanged
   })

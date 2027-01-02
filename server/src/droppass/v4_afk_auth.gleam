@@ -41,6 +41,7 @@ pub type VerifiedAfkClaims {
   VerifiedAfkClaims(
     sub: String,
     afk_sid: Option(String),
+    org_ids: List(String),
     jti: String,
     iat: Int,
     exp: Int,
@@ -58,6 +59,7 @@ pub type Session {
     sub: String,
     device_id: String,
     afk_sid: Option(String),
+    org_ids: List(String),
     token_hash: String,
     created_at: Int,
     expires_at: Int,
@@ -286,6 +288,7 @@ fn validate_claims(
     Ok(JString(s)) if s != "" -> Some(s)
     _ -> None
   }
+  let org_ids = extract_org_ids(claims)
   let nbf_ok = case list.key_find(claims, "nbf") {
     Error(_) -> True
     Ok(JInt(nbf)) -> nbf <= now_unix + clock_skew_seconds
@@ -300,9 +303,50 @@ fn validate_claims(
     && nbf_ok
     && exp > now_unix
   {
-    True -> Ok(VerifiedAfkClaims(sub:, afk_sid:, jti:, iat:, exp:))
+    True -> Ok(VerifiedAfkClaims(sub:, afk_sid:, org_ids:, jti:, iat:, exp:))
     False -> Error(InvalidToken)
   }
+}
+
+fn append_unique_org(acc: List(String), org_id: String) -> List(String) {
+  case valid_ident(org_id) && !list.contains(acc, org_id) {
+    True -> [org_id, ..acc]
+    False -> acc
+  }
+}
+
+fn extract_org_ids_from_array(acc: List(String), items: List(JVal)) -> List(String) {
+  list.fold(items, acc, fn(cur, item) {
+    case item {
+      JString(s) -> append_unique_org(cur, s)
+      JObject(fields) ->
+        case list.key_find(fields, "org_id") {
+          Ok(JString(s)) -> append_unique_org(cur, s)
+          _ ->
+            case list.key_find(fields, "id") {
+              Ok(JString(s)) -> append_unique_org(cur, s)
+              _ -> cur
+            }
+        }
+      _ -> cur
+    }
+  })
+}
+
+fn extract_org_ids(claims: List(#(String, JVal))) -> List(String) {
+  let with_single = case list.key_find(claims, "org_id") {
+    Ok(JString(s)) -> append_unique_org([], s)
+    _ -> []
+  }
+  let with_org_ids = case list.key_find(claims, "org_ids") {
+    Ok(JArray(items)) -> extract_org_ids_from_array(with_single, items)
+    _ -> with_single
+  }
+  let with_orgs = case list.key_find(claims, "orgs") {
+    Ok(JArray(items)) -> extract_org_ids_from_array(with_org_ids, items)
+    _ -> with_org_ids
+  }
+  list.reverse(with_orgs)
 }
 
 pub fn session_path(token_hash: String) -> String {
@@ -578,6 +622,7 @@ pub fn encode_session(session: Session) -> BitArray {
       Some(s) -> json.string(s)
       None -> json.null()
     }),
+    #("org_ids", json.array(session.org_ids, json.string)),
     #("token_hash", json.string(session.token_hash)),
     #("created_at", json.int(session.created_at)),
     #("expires_at", json.int(session.expires_at)),
@@ -605,6 +650,11 @@ pub fn decode_session(raw: BitArray) -> Result(Session, AuthError) {
     use sub <- decode.field("sub", decode.string)
     use device_id <- decode.field("device_id", decode.string)
     use afk_sid <- decode.field("afk_sid", decode.optional(decode.string))
+    use org_ids <- decode.optional_field(
+      "org_ids",
+      [],
+      decode.list(decode.string),
+    )
     use token_hash <- decode.field("token_hash", decode.string)
     use created_at <- decode.field("created_at", decode.int)
     use expires_at <- decode.optional_field(
@@ -617,6 +667,7 @@ pub fn decode_session(raw: BitArray) -> Result(Session, AuthError) {
       sub:,
       device_id:,
       afk_sid:,
+      org_ids:,
       token_hash:,
       created_at:,
       expires_at:,
@@ -670,6 +721,7 @@ pub fn exchange_afk_token(
                   sub: claims.sub,
                   device_id:,
                   afk_sid: claims.afk_sid,
+                  org_ids: claims.org_ids,
                   token_hash:,
                   created_at: now_unix,
                   expires_at: now_unix + max_session_ttl_seconds,

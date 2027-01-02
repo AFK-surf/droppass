@@ -601,3 +601,56 @@ test("openVault open-saved preserves restored pending backup phrase in first rep
   assert.equal(reply.phrase, phrase);
   assert.equal((await api.status({})).phrase, phrase);
 });
+
+test("loginProfile persists encrypted backup and keeps pending phrase when vault discovery fails", async () => {
+  const { readFileSync } = await import("node:fs");
+  const vm = await import("node:vm");
+  const workerSrc = readFileSync(join(webDir, "vault-worker.mjs"), "utf8");
+  const start = workerSrc.indexOf("async function loginProfile(");
+  const end = workerSrc.indexOf("function currentSession(", start);
+  assert.ok(start >= 0 && end > start);
+  const loginSrc = workerSrc.slice(start, end);
+
+  const id = "b".repeat(32);
+  const phrase = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art";
+  const backupBytes = new Uint8Array([9, 8, 7, 6]);
+  const backupB64 = Buffer.from(backupBytes).toString("base64");
+  const writes = [];
+  let attached = false;
+  let restored = false;
+
+  const ctx = {
+    connected: null,
+    readEncryptedRecord: async () => new Uint8Array(96),
+    commitEncryptedRecords: async (_db, entries) => { writes.push(...entries); },
+    encodeBase64: (b) => Buffer.from(b).toString("base64"),
+    decodeBase64: (s) => new Uint8Array(Buffer.from(s, "base64")),
+    profile4: async (op) => {
+      assert.equal(op, "login");
+      return {
+        binding: "",
+        phrase,
+        backup: backupB64,
+        remote: "",
+        vaults: [],
+        vault_error: "HTTP 503: upstream unavailable",
+      };
+    },
+    useService: async () => ({}),
+    attachVault: async () => { attached = true; },
+    restoreProfile: async () => { restored = true; },
+    sessionEffect: () => {},
+  };
+  const loginProfile = vm.runInNewContext(`${loginSrc}\nloginProfile`, ctx);
+  await assert.rejects(
+    () => loginProfile({}, id, { kind: "connect", jwt: "stub-jwt" }),
+    /HTTP 503: upstream unavailable/,
+  );
+  assert.equal(attached, false);
+  assert.equal(restored, false);
+  assert.equal(writes.length, 1);
+  assert.deepEqual(Array.from(writes[0].key), [id, "p4", "backup"]);
+  assert.deepEqual(Array.from(writes[0].value), Array.from(backupBytes));
+  assert.equal(ctx.connected.id, id);
+  assert.equal(ctx.connected.phrase, phrase);
+});

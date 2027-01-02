@@ -129,6 +129,57 @@ test("Web Crypto plugin opens encrypted records, plans replay and resets shared 
     assert.match(body.device_id, /^[a-f0-9]{32}$/);
     assert.equal(body.token, "fixture");
     assert.throws(() => json("profile4_step", { ...login, responses: [{ fingerprint, status: 401, body: "e30=" }] }));
+
+    // P1: First-time signup must return and encrypt the 24-word recovery phrase
+    // even if GET /v4/vaults fails (503) after AccountKeyset has committed.
+    const responses = [];
+    const seen = [];
+    let stepResult = null;
+    for (let i = 0; i < 8; i++) {
+      const out = json("profile4_step", { ...login, responses });
+      if (out.result) {
+        stepResult = out.result;
+        break;
+      }
+      const req = out.http;
+      seen.push(`${req.method} ${new URL(req.url).pathname}`);
+      let status = 503;
+      let respBody = { error: "upstream_unavailable" };
+      const headers = [];
+      if (req.method === "POST" && req.url.endsWith("/v4/auth/afk-id")) {
+        status = 201;
+        respBody = { session_token: "tok_signup", sub: "usr_signup", device_id: body.device_id, expires_at: 2000000000, org_ids: [] };
+      } else if (req.method === "GET" && req.url.endsWith("/keyset")) {
+        status = 404;
+        respBody = { error: "not_found" };
+      } else if (req.method === "PUT" && req.url.endsWith("/keyset")) {
+        const sent = JSON.parse(Buffer.from(req.body, "base64").toString());
+        status = 201;
+        respBody = {
+          sub: "usr_signup",
+          key_version: 1,
+          recovery_pub: sent.recovery_pub,
+          body_cbor: sent.body_cbor,
+          signature: sent.signature,
+        };
+        headers.push({ name: "etag", value: "ks-etag-1" });
+      } else if (req.method === "GET" && req.url.endsWith("/v4/vaults")) {
+        status = 503;
+        respBody = { error: "upstream_unavailable" };
+      }
+      responses.push({
+        fingerprint: out.fingerprint,
+        status,
+        headers,
+        body: Buffer.from(JSON.stringify(respBody)).toString("base64"),
+      });
+    }
+    assert.ok(stepResult, `login should return recovery result on vault 503, saw: ${seen.join(", ")}`);
+    assert.equal(stepResult.binding, "", "binding empty when vault discovery failed");
+    assert.equal(stepResult.remote, "", "remote empty when vault discovery failed");
+    assert.equal(stepResult.phrase.trim().split(/\s+/).length, 24, "24-word recovery phrase returned despite vault 503");
+    assert.ok(stepResult.backup && stepResult.backup.length > 0, "encrypted backup returned despite vault 503");
+    assert.ok(stepResult.vault_error && stepResult.vault_error.length > 0, "vault_error surfaced");
   });
 
   await t.test("a reusable remote grant records a lease that revocation and item edits erase", () => {

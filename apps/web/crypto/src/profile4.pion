@@ -116,8 +116,10 @@ fn afk_unlock_account(client : client::P4Client, sub : String, device : mlkem768
   result
 }
 
-fn afk_find_or_create(client : client::P4Client, ks : p4::AccountKeyset, root : Bytes) -> Result[String, String] {
-  if web_result(afk_personal_vault(client))? is Some(id) { return Ok(id) }
+fn afk_find_or_create(client : client::P4Client, ks : p4::AccountKeyset, root : Bytes) -> Result[(String, Array[client::AccountVaultDto]), String] {
+  let directory = web_result(client::fetch_account_directory(client))?
+  let vaults = web_result(client::ensure_org_vaults_remote(client, ks.sub, ks, root, directory))?
+  if web_result(afk_personal_vault_from_rows(vaults))? is Some(id) { return Ok((id, vaults)) }
   let epoch = web_random(client, 32)?
   guard p4::p4_derive_user_keys_from_root(root) is Ok(keys) else { core::zero_bytes(epoch); return Err("Invalid account key") }
   let created = client::create_vault_remote(client, None, ks.sub, keys.user_enc_key.share, keys.user_sign_pk, keys.user_sign_sk,
@@ -125,18 +127,33 @@ fn afk_find_or_create(client : client::P4Client, ks : p4::AccountKeyset, root : 
   p4::p4_zeroize_derived_keys(keys)
   core::zero_bytes(epoch)
   let (head, _, _, _) = web_result(created)?
-  Ok(head.vault_id)
+  let all : Array[client::AccountVaultDto] = [client::AccountVaultDto::{ vault_id: head.vault_id, role: "owner", org_id: None }]
+  for row in vaults { all.push(row) }
+  Ok((head.vault_id, all))
 }
 
-fn afk_personal_vault(client : client::P4Client) -> Result[Option[String], client::ClientError] {
+fn afk_personal_vault_from_rows(vaults : Array[client::AccountVaultDto]) -> Result[Option[String], client::ClientError] {
   let mut personal : Option[String] = None
-  for row in client::list_account_vaults(client)? {
+  for row in vaults {
     if row.role == "owner" && row.org_id.is_none() {
       if personal.is_some() { return Err(.InvalidFormat("multiple personal vaults")) }
       personal = Some(row.vault_id)
     }
   }
   Ok(personal)
+}
+
+fn web_vault_rows_json(vaults : Array[client::AccountVaultDto]) -> json::JsonValue {
+  let rows : Array[json::JsonValue] = []
+  for row in vaults {
+    let org_val : json::JsonValue = match row.org_id { Some(oid) => .JStr(oid); None => .JNull }
+    rows.push(.JObj([
+      json::field("vault_id", .JStr(row.vault_id)),
+      json::field("role", .JStr(row.role)),
+      json::field("org_id", org_val),
+    ]))
+  }
+  .JArr(rows)
 }
 
 fn web_login(id : String, keys : core::VaultKeys, base : client::P4Client, request : json::JsonValue) -> Result[json::JsonValue, String] {
@@ -158,11 +175,42 @@ fn web_login(id : String, keys : core::VaultKeys, base : client::P4Client, reque
   device.zeroize()
   let (ks, root, phrase) = account?
   let found = afk_find_or_create(c, ks, root)
+  // Always return and encrypt the newly generated recovery phrase even if vault
+  // discovery fails or times out after the AccountKeyset has been committed.
+  let backup = if phrase != "" {
+    let pb = phrase.to_bytes()
+    let b_iv = web_random(c, 12)
+    let sealed_backup = match b_iv {
+      Ok(v) => seal_bytes(id, keys, .Grant, "", "p4-backup", v, pb)
+      Err(e) => Err(e)
+    }
+    core::zero_bytes(pb)
+    match sealed_backup {
+      Ok(b) => b
+      Err(e) => { core::zero_bytes(root); return Err(e) }
+    }
+  } else { "" }
+  let (remote, vaults) = match found {
+    Ok(pair) => pair
+    Err(find_err) => {
+      core::zero_bytes(root)
+      if phrase != "" {
+        return Ok(.JObj([
+          json::field("binding", .JStr("")),
+          json::field("phrase", .JStr(phrase)),
+          json::field("backup", .JStr(backup)),
+          json::field("remote", .JStr("")),
+          json::field("vaults", .JArr([])),
+          json::field("vault_error", .JStr(find_err)),
+        ]))
+      }
+      return Err(find_err)
+    }
+  }
   let nonce = web_random(c,12)
   if nonce is Err(_) { core::zero_bytes(root) }
   let root_box = seal_bytes(id, keys, .Grant, "", "p4-root", nonce?, root)
   core::zero_bytes(root)
-  let remote = found?
   let data : json::JsonValue = .JObj([json::field("sub", .JStr(session.sub)), json::field("remote", .JStr(remote)),
     json::field("root", .JStr(root_box?)), json::field("bearer", .JStr(session.session_token))])
   let iv = web_random(c,12)?
@@ -170,18 +218,12 @@ fn web_login(id : String, keys : core::VaultKeys, base : client::P4Client, reque
   let encrypted = seal_bytes(id, keys, .Grant, "", "p4-device", iv, material)
   core::zero_bytes(material)
   let binding = encrypted?
-  let backup = if phrase != "" {
-    let pb = phrase.to_bytes()
-    let b_iv = web_random(c, 12)?
-    let sealed_backup = seal_bytes(id, keys, .Grant, "", "p4-backup", b_iv, pb)
-    core::zero_bytes(pb)
-    sealed_backup?
-  } else { "" }
   Ok(.JObj([
     json::field("binding", .JStr(binding)),
     json::field("phrase", .JStr(phrase)),
     json::field("backup", .JStr(backup)),
     json::field("remote", .JStr(remote)),
+    json::field("vaults", web_vault_rows_json(vaults)),
   ]))
 }
 

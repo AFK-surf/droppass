@@ -9,7 +9,11 @@ const fullDate = new Intl.DateTimeFormat("en-US", {
 const monthDay = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric" });
 
 host.env = (name) => {
-  if (name === "droppass:confirm-delete") return globalThis.confirm("This will permanently delete this secret. This action cannot be undone.") ? "yes" : "no";
+  if (name === "droppass:confirm-delete" || name.startsWith("droppass:confirm-delete:")) {
+    const label = name.startsWith("droppass:confirm-delete:") ? name.slice("droppass:confirm-delete:".length).trim() : "";
+    const prompt = label ? `确定要永久删除「${label}」吗？删除后无法恢复。` : "确定要永久删除这条记录吗？删除后无法恢复。";
+    return globalThis.confirm(prompt) ? "yes" : "no";
+  }
   if (name === "droppass:now-milliseconds") return String(Date.now());
   if (name === "droppass:version") return globalThis.__DROPPASS_VERSION || readEnv(name) || "";
   const date = /^droppass:date:(-?\d+)(?::(year|month-day))?$/.exec(name);

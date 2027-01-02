@@ -117,14 +117,25 @@ pub fn handle(
       })
     Get, ["vaults"] ->
       with_session(req, storage, fn(session) {
-        case v4_store.account_directory(storage, session.sub) {
-          Ok(rows) ->
+        case
+          v4_store.account_directory(storage, session.sub),
+          v4_store.active_org_ids_for_account(
+            storage,
+            session.sub,
+            session.org_ids,
+          )
+        {
+          Ok(rows), Ok(org_ids) ->
             reply(
               200,
-              json.object([#("vaults", json.array(rows, fn(row) { row }))]),
+              json.object([
+                #("vaults", json.array(rows, fn(row) { row })),
+                #("org_ids", json.array(org_ids, json.string)),
+              ]),
             )
             |> response.set_header("cache-control", "no-store")
-          Error(e) -> store_error(e)
+          Error(e), _ -> store_error(e)
+          _, Error(e) -> store_error(e)
         }
       })
     Post, ["vaults", id, "leases", lid, "claim"] ->
@@ -366,16 +377,27 @@ fn auth_exchange(
         )
       {
         Ok(#(bearer, session)) ->
-          reply(
-            201,
-            json.object([
-              #("session_token", json.string(bearer)),
-              #("sub", json.string(session.sub)),
-              #("device_id", json.string(session.device_id)),
-              #("expires_at", json.int(session.expires_at)),
-            ]),
-          )
-          |> response.set_header("cache-control", "no-store")
+          case
+            v4_store.active_org_ids_for_account(
+              storage,
+              session.sub,
+              session.org_ids,
+            )
+          {
+            Ok(org_ids) ->
+              reply(
+                201,
+                json.object([
+                  #("session_token", json.string(bearer)),
+                  #("sub", json.string(session.sub)),
+                  #("device_id", json.string(session.device_id)),
+                  #("expires_at", json.int(session.expires_at)),
+                  #("org_ids", json.array(org_ids, json.string)),
+                ]),
+              )
+              |> response.set_header("cache-control", "no-store")
+            Error(e) -> store_error(e)
+          }
         Error(v4_afk_auth.AccountBlocked) -> error(403, "account_blocked")
         Error(v4_afk_auth.RevokedSession) -> error(401, "session_revoked")
         Error(v4_afk_auth.StorageFailure(_)) ->
@@ -1544,18 +1566,31 @@ fn decide_approval(
       None,
       decode.optional(decode.string),
     )
+    use plugin_grant_id <- decode.optional_field(
+      "plugin_grant_id",
+      None,
+      decode.optional(decode.string),
+    )
     decode.success(#(
       decision,
       response_envelope,
       approver_signature,
       blob_ref,
       blob_sha256,
+      plugin_grant_id,
     ))
   }
   use read <- json_http.with_limited(req, v4_control_max_bytes, decoder)
   case read() {
     Error(reason) -> json_http.rejection(reason, "invalid_json")
-    Ok(#(decision, response_envelope, approver_signature, blob_ref, blob_sha256)) ->
+    Ok(#(
+      decision,
+      response_envelope,
+      approver_signature,
+      blob_ref,
+      blob_sha256,
+      plugin_grant_id,
+    )) ->
       case
         v4_approvals.decide_approval(
           storage,
@@ -1567,6 +1602,7 @@ fn decide_approval(
           approver_signature,
           blob_ref,
           blob_sha256,
+          plugin_grant_id,
           now,
         )
       {
@@ -1605,7 +1641,7 @@ fn put_approval_blob(
             False -> error(404, "not_found")
             True ->
               case rec.status {
-                v4_approvals.Resolved(_, _, _, _, _, _) ->
+                v4_approvals.Resolved(_, _, _, _, _, _, _) ->
                   error(409, "request_not_pending")
                 v4_approvals.Pending -> {
                   let now = utc_time.now_seconds()

@@ -82,15 +82,22 @@ fn afk_unlock_account(world : World, client : p4c::P4Client, sub : String, devic
 }
 
 fn afk_find_or_create(world : World, client : p4c::P4Client, ks : p4::AccountKeyset, root : Bytes) -> Result[String, String] {
-  if desktop_p4(afk_personal_vault(client))? is Some(id) { return Ok(id) }
-  let epoch = random_bytes(world, 32)?
-  guard p4::p4_derive_user_keys_from_root(root) is Ok(keys) else { core::zero_bytes(epoch); return Err("Invalid account key") }
-  let created = p4_create_vault(client, None, ks.sub, keys.user_enc_key.share, keys.user_sign_pk, keys.user_sign_sk,
-    ks.recovery_envelope.recovery_sign_pk, epoch, Some(ks.key_version))
-  p4::p4_zeroize_derived_keys(keys)
-  core::zero_bytes(epoch)
-  let (head, _, _, _) = desktop_p4(created)?
-  Ok(head.vault_id)
+  let directory = desktop_p4(afk_account_directory(client))?
+  let personal = match desktop_p4(afk_personal_vault_from_rows(directory.vaults))? {
+    Some(id) => id
+    None => {
+      let epoch = random_bytes(world, 32)?
+      guard p4::p4_derive_user_keys_from_root(root) is Ok(keys) else { core::zero_bytes(epoch); return Err("Invalid account key") }
+      let created = p4_create_vault(client, None, ks.sub, keys.user_enc_key.share, keys.user_sign_pk, keys.user_sign_sk,
+        ks.recovery_envelope.recovery_sign_pk, epoch, Some(ks.key_version))
+      p4::p4_zeroize_derived_keys(keys)
+      core::zero_bytes(epoch)
+      let (head, _, _, _) = desktop_p4(created)?
+      head.vault_id
+    }
+  }
+  let _ = desktop_p4(p4c::ensure_org_vaults_remote(client, ks.sub, ks, root, directory))?
+  Ok(personal)
 }
 
 fn afk_connect_active(world : World, root : String, state : Mutex[Session], expected : Int64, words : String,

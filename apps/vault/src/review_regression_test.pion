@@ -59,7 +59,7 @@ fn review_item(world : World, root : String, vault : UnlockedVault, name : Strin
 
 fn review_session(vault : UnlockedVault) -> (Mutex[Session], Mutex[service::ApprovalInbox[DecisionMailbox]]) {
   let answers : Mutex[service::ApprovalInbox[DecisionMailbox]] = Mutex::new(service::ApprovalInbox::new())
-  let state = Mutex::new(Session::{ answers, catalog: VaultCatalog::{ active: vault.id, vaults: [LocalVault::{ id: vault.id, name: "Review", legacy_dir: true }] },
+  let state = Mutex::new(Session::{ answers, catalog: VaultCatalog::{ active: vault.id, vaults: [LocalVault::{ id: vault.id, name: "Review" }] },
     settings: desktop_defaults(), runtime: service::VaultSession::new(), access: [], capture: None,
     capture_generation: 0L, capture_cancel: -1, pending_import: None, leases: Map::new(), lease_changes: false, p4_session: None })
   state.with_lock(fn(session : Session) -> Unit { session.runtime.install(vault, clock_monotonic_us()) })
@@ -127,9 +127,12 @@ test "review B1 revoke during in-flight reuse reply never resurrects (0/20)" (wo
 // B3: agent holds grant A; person approves B, then revokes the agent while reply uploads.
 test "review B3 revoke during an in-flight new approval" (world : World) {
   let root = review_root(world)
-  let (vault, seed) = review_vault(world, root)
-  let a = review_item(world, root, vault, "B3 item A")
-  let b = review_item(world, root, vault, "B3 item B")
+  let (id, raw_seed) = match vault_signing_identity(world) { Ok(pair) => pair; Err(error) => panic(error) }
+  let seed = raw_seed.slice(0, raw_seed.length())
+  let dir = match ipc::ensure_private_dir(world, root + "/vault-" + id) { Ok(d) => d; Err(error) => panic(error) }
+  let vault = match create_vault(world, dir, id, raw_seed, "fixture") { Ok(value) => value; Err(error) => panic(error) }
+  let a = review_item(world, dir, vault, "B3 item A")
+  let b = review_item(world, dir, vault, "B3 item B")
   let agent = review_agent(vault.id, seed)
   let fingerprint = core::agent_fingerprint(agent.pk)
   let (state, answers) = review_session(vault)
@@ -137,12 +140,12 @@ test "review B3 revoke during an in-flight new approval" (world : World) {
   let held = core::AuthorizationRecord::{ wire_tail: None, id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", item_name: a.name, reason: "read", caller: "",
     grant: core::Grant::{ wire_tail: None, agent: fingerprint, grant_scope: .Metadata(a.id), expires_at: Some(now + 3600L), last_used_at: now },
     name: "Review Agent", description: "test", device: "CLI", remote: true, lease_id: None }
-  if save_grants(world, root, vault, [held]) is Err(error) { panic(error) }
+  if save_grants(world, dir, vault, [held]) is Err(error) { panic(error) }
   state.with_lock(fn(session : Session) -> Unit { session.access = [held] })
   let (worker, raw) : (ui::Worker[AppCommand, AppEvent], ui::WorkerCtx[AppCommand, AppEvent]) = ui::Worker::pair()
   let notify : Channel[Unit] = Channel::new()
   let events = AppEvents::{ ctx: raw, notify: Some(notify) }
-  let target = ActiveSync::{ epoch: state.with_lock(fn(s : Session) { s.runtime.generation }), dir: root,
+  let target = ActiveSync::{ epoch: state.with_lock(fn(s : Session) { s.runtime.generation }), dir,
     client: SyncClient::{ base: "", vault: vault.id, bearer: "fixture" } }
   let first = "33333333333333333333333333333333"
   let first_raw = review_incoming(agent, first, b.id)
@@ -162,7 +165,7 @@ test "review B3 revoke during an in-flight new approval" (world : World) {
     let _ = send_decision(world, answers, .Allow(first, [b.id].to_imm()))
   })
   let memory = state.with_lock(fn(s : Session) { s.access.length() })
-  let disk = review_stored(world, root, vault)
+  let disk = review_stored(world, dir, vault)
   worker.close()
   let _ = fs::remove_all(world, root)
   debug_assert(memory == 0 && disk == 0, "B3: revoking the agent did not cover the approval in flight")
@@ -171,15 +174,18 @@ test "review B3 revoke during an in-flight new approval" (world : World) {
 // B2: two overlapping approvals keep both grants.
 test "review B2 overlapping approvals keep both grants" (world : World) {
   let root = review_root(world)
-  let (vault, seed) = review_vault(world, root)
-  let a = review_item(world, root, vault, "B2 item A")
-  let b = review_item(world, root, vault, "B2 item B")
+  let (id, raw_seed) = match vault_signing_identity(world) { Ok(pair) => pair; Err(error) => panic(error) }
+  let seed = raw_seed.slice(0, raw_seed.length())
+  let dir = match ipc::ensure_private_dir(world, root + "/vault-" + id) { Ok(d) => d; Err(error) => panic(error) }
+  let vault = match create_vault(world, dir, id, raw_seed, "fixture") { Ok(value) => value; Err(error) => panic(error) }
+  let a = review_item(world, dir, vault, "B2 item A")
+  let b = review_item(world, dir, vault, "B2 item B")
   let agent = review_agent(vault.id, seed)
   let (state, answers) = review_session(vault)
   let (worker, raw) : (ui::Worker[AppCommand, AppEvent], ui::WorkerCtx[AppCommand, AppEvent]) = ui::Worker::pair()
   let notify : Channel[Unit] = Channel::new()
   let events = AppEvents::{ ctx: raw, notify: Some(notify) }
-  let target = ActiveSync::{ epoch: state.with_lock(fn(s : Session) { s.runtime.generation }), dir: root,
+  let target = ActiveSync::{ epoch: state.with_lock(fn(s : Session) { s.runtime.generation }), dir,
     client: SyncClient::{ base: "", vault: vault.id, bearer: "fixture" } }
   let first = "11111111111111111111111111111111"
   let second = "22222222222222222222222222222222"
@@ -206,7 +212,7 @@ test "review B2 overlapping approvals keep both grants" (world : World) {
     let _ = send_decision(world, answers, .Allow(second, [b.id].to_imm()))
   })
   let memory = state.with_lock(fn(s : Session) { s.access.length() })
-  let disk = review_stored(world, root, vault)
+  let disk = review_stored(world, dir, vault)
   worker.close()
   let _ = fs::remove_all(world, root)
   debug_assert(memory == 2 && disk == 2, "B2: one approval dropped the other's grant")

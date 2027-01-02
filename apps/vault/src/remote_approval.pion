@@ -172,6 +172,9 @@ fn p4_handle_remote(world : World, root : String, target : ActiveSync, id : Stri
         let (outcome, _) = desktop_p4(p4_decide_approval_checked_db(db, client, remote, approval, caller,
           synced.head, synced.manifest, if allow { .Approved } else { .Denied }, keys.user_sign_sk,
           unsafe { unix_seconds() } as UInt64, [], [], plugin_grant_opt, payload))?
+        if !(outcome is .Resolved(_)) && plugin_grant_opt is Some(pg) {
+          let _ = p4_revoke_plugin_grant(client, remote, pg.grant_id)
+        }
         Ok((outcome is .Resolved(_), plugin_grant_opt))
       })
       if remote.security_alert is Some(alert) {

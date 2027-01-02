@@ -373,6 +373,10 @@ pub fn org_member_path(org_id: String, sub: String) -> String {
   org_members_path(org_id) <> "/" <> v4_afk_auth.sub_key_hash(sub)
 }
 
+pub fn sub_orgs_path(sub: String) -> String {
+  "v4/sub_orgs/" <> v4_afk_auth.sub_key_hash(sub)
+}
+
 fn version_key(item_id: String, field_key: String) -> String {
   item_id <> "/" <> field_key
 }
@@ -2978,6 +2982,7 @@ pub fn apply_org_member_event(
       apply_org_member_cas(
         storage,
         org_member_path(org_id, sub),
+        org_id,
         Some(sub),
         status,
         event_seq,
@@ -2986,9 +2991,35 @@ pub fn apply_org_member_event(
   }
 }
 
+fn sync_sub_org_index(
+  storage: Storage,
+  org_id: String,
+  sub: Option(String),
+  status: String,
+) -> Result(Nil, StoreError) {
+  case sub, status {
+    Some(s), "active" ->
+      update_string_set_add(
+        storage,
+        sub_orgs_path(s),
+        org_id,
+        max_index_cas_retries,
+      )
+    Some(s), "removed" ->
+      update_string_set_remove(
+        storage,
+        sub_orgs_path(s),
+        org_id,
+        max_index_cas_retries,
+      )
+    _, _ -> Ok(Nil)
+  }
+}
+
 fn apply_org_member_cas(
   storage: Storage,
   path: String,
+  org_id: String,
   sub: Option(String),
   status: String,
   event_seq: Int,
@@ -3004,11 +3035,14 @@ fn apply_org_member_cas(
           encode_org_member_state_with_sub(next, sub),
         )
       {
-        Ok(_) -> Ok(#(True, next))
+        Ok(_) ->
+          sync_sub_org_index(storage, org_id, sub, status)
+          |> result.replace(#(True, next))
         Error(port.PreconditionFailed) if attempts > 1 ->
           apply_org_member_cas(
             storage,
             path,
+            org_id,
             sub,
             status,
             event_seq,
@@ -3041,11 +3075,14 @@ fn apply_org_member_cas(
               encode_org_member_state_with_sub(next, saved_sub),
             )
           {
-            Ok(_) -> Ok(#(True, next))
+            Ok(_) ->
+              sync_sub_org_index(storage, org_id, saved_sub, status)
+              |> result.replace(#(True, next))
             Error(port.PreconditionFailed) if attempts > 1 ->
               apply_org_member_cas(
                 storage,
                 path,
+                org_id,
                 sub,
                 status,
                 event_seq,
@@ -3375,6 +3412,37 @@ fn update_string_set_add(
             Ok(_) -> Ok(Nil)
             Error(port.PreconditionFailed) if attempts > 1 ->
               update_string_set_add(storage, path, item, attempts - 1)
+            Error(err) -> Error(map_put_error(err))
+          }
+        }
+      }
+    }
+    Error(err) -> Error(map_put_error(err))
+  }
+}
+
+fn update_string_set_remove(
+  storage: Storage,
+  path: String,
+  item: String,
+  attempts: Int,
+) -> Result(Nil, StoreError) {
+  case storage.read_object(path) {
+    Error(port.NotFound) -> Ok(Nil)
+    Ok(obj) -> {
+      use ids <- result.try(decode_string_set(obj.bytes))
+      case list.contains(ids, item) {
+        False -> Ok(Nil)
+        True -> {
+          let next = list.filter(ids, fn(id) { id != item })
+          let body =
+            json.array(next, json.string)
+            |> json.to_string
+            |> bit_array.from_string
+          case storage.put_if_match(path, obj.etag, body) {
+            Ok(_) -> Ok(Nil)
+            Error(port.PreconditionFailed) if attempts > 1 ->
+              update_string_set_remove(storage, path, item, attempts - 1)
             Error(err) -> Error(map_put_error(err))
           }
         }
@@ -5522,6 +5590,47 @@ fn index_members(storage, id, members: List(Member)) {
       max_index_cas_retries,
     )
   })
+}
+
+pub fn account_org_ids(
+  storage: Storage,
+  sub: String,
+) -> Result(List(String), StoreError) {
+  use ids <- result.try(case storage.read_object(sub_orgs_path(sub)) {
+    Error(port.NotFound) -> Ok([])
+    Error(e) -> Error(map_put_error(e))
+    Ok(obj) -> decode_string_set(obj.bytes)
+  })
+  list.try_fold(ids, [], fn(acc, org_id) {
+    case is_org_member(storage, org_id, sub) {
+      Ok(True) -> Ok([org_id, ..acc])
+      Ok(False) -> Ok(acc)
+      Error(e) -> Error(e)
+    }
+  })
+  |> result.map(list.reverse)
+}
+
+pub fn active_org_ids_for_account(
+  storage: Storage,
+  sub: String,
+  claim_org_ids: List(String),
+) -> Result(List(String), StoreError) {
+  use indexed <- result.try(account_org_ids(storage, sub))
+  use merged <- result.try(
+    list.try_fold(claim_org_ids, list.reverse(indexed), fn(acc, org_id) {
+      case !v4_afk_auth.valid_ident(org_id) || list.contains(acc, org_id) {
+        True -> Ok(acc)
+        False ->
+          case is_org_member(storage, org_id, sub) {
+            Ok(True) -> Ok([org_id, ..acc])
+            Ok(False) -> Ok(acc)
+            Error(e) -> Error(e)
+          }
+      }
+    }),
+  )
+  Ok(list.reverse(merged))
 }
 
 pub fn account_directory(storage: Storage, sub: String) {

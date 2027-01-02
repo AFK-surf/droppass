@@ -132,6 +132,7 @@ fn reg_seed_approval_dto(vault_id : String, source : String, req_id : String, re
     registered_by: "review", registration_sig: Bytes::new(0),
     status: "pending", decision: None, decided_by: None, decided_at: None,
     response_envelope: None, approver_signature: None, blob_ref: None,
+    plugin_grant_id: None,
   }
 }
 
@@ -202,13 +203,13 @@ test "review 3: default approval provider handles monoid_chat and droppass_cli a
       .Text(d_chat.req_id), .Text(d_chat.vault_id), .Text(d_chat.caller_id), .Text(d_chat.source), .Text(d_chat.grant_kind), .Bytes(d_chat.request_envelope),
       .Unsigned(d_chat.created_at), .Unsigned(d_chat.ttl_secs), .Text(""), .Bytes(Bytes::new(0)), .Bool(true),
       .Bytes(Bytes::new(0)), .Bytes(Bytes::new(0)), .Text("review"), .Bytes(Bytes::new(0)), .Text("pending"),
-      .Null, .Null, .Null, .Null, .Null, .Null,
+      .Null, .Null, .Null, .Null, .Null, .Null, .Null,
     ]),
     .Array([
       .Text(d_cli.req_id), .Text(d_cli.vault_id), .Text(d_cli.caller_id), .Text(d_cli.source), .Text(d_cli.grant_kind), .Bytes(d_cli.request_envelope),
       .Unsigned(d_cli.created_at), .Unsigned(d_cli.ttl_secs), .Text(""), .Bytes(Bytes::new(0)), .Bool(true),
       .Bytes(Bytes::new(0)), .Bytes(Bytes::new(0)), .Text("review"), .Bytes(Bytes::new(0)), .Text("pending"),
-      .Null, .Null, .Null, .Null, .Null, .Null,
+      .Null, .Null, .Null, .Null, .Null, .Null, .Null,
     ]),
   ])) is Ok(encoded) else { panic("dto wire encode") }
 
@@ -602,6 +603,7 @@ fn r2_show_request(body : Bytes) -> Option[ApprovalPreview] {
     registered_by: "review", registration_sig: Bytes::new(0),
     status: "pending", decision: None, decided_by: None, decided_at: None,
     response_envelope: None, approver_signature: None, blob_ref: None,
+    plugin_grant_id: None,
   }
   decrypt_approval_preview(dto, enc, [])
 }
@@ -879,6 +881,7 @@ test "r2 extra: Monoid JSON approval executes end-to-end via build_approval_repl
     registered_by: "review", registration_sig: Bytes::new(0),
     status: "pending", decision: None, decided_by: None, decided_at: None,
     response_envelope: None, approver_signature: None, blob_ref: None,
+    plugin_grant_id: None,
   }
   let entry = core::SecretEntry::{
     ..seed_entries(MOBILE_DEFAULT_NOW_SEC)[0],
@@ -1099,6 +1102,7 @@ fn duration_test_fixture(req_id : String, seed : Int) -> (TestVaultSetup, p4c::A
     response_envelope: None,
     approver_signature: None,
     blob_ref: None,
+    plugin_grant_id: None,
   }
   setup.srv.approvals.push(dto)
   let entry = core::SecretEntry::{

@@ -74,6 +74,7 @@ pub type ApprovalStatus {
     response_envelope: String,
     blob_ref: Option(String),
     approver_signature: String,
+    plugin_grant_id: Option(String),
   )
 }
 
@@ -579,6 +580,7 @@ pub fn approval_json_at(rec: ApprovalRecord, now_unix: Int) -> Json {
       response_envelope,
       blob_ref,
       approver_signature,
+      plugin_grant_id,
     ) -> [
       #("status", json.string("resolved")),
       #("decision", json.string(decision)),
@@ -590,6 +592,7 @@ pub fn approval_json_at(rec: ApprovalRecord, now_unix: Int) -> Json {
         Some(b) -> json.string(b)
         None -> json.null()
       }),
+      #("plugin_grant_id", json.nullable(plugin_grant_id, json.string)),
     ]
   }
   json.object([
@@ -679,6 +682,11 @@ pub fn decode_approval(raw: BitArray) -> Result(ApprovalRecord, ApprovalError) {
           "approver_signature",
           decode.string,
         )
+        use plugin_grant_id <- decode.optional_field(
+          "plugin_grant_id",
+          None,
+          decode.optional(decode.string),
+        )
         decode.success(ApprovalRecord(
           req_id:,
           vault_id:,
@@ -702,6 +710,7 @@ pub fn decode_approval(raw: BitArray) -> Result(ApprovalRecord, ApprovalError) {
             response_envelope:,
             blob_ref:,
             approver_signature:,
+            plugin_grant_id:,
           ),
         ))
       }
@@ -844,7 +853,7 @@ pub fn submit_approval(
       {
         False -> Error(InvalidRequest("invalid_caller_signature"))
         True -> {
-          use _ <- result.try(check_standing_grant_if_needed(storage, req))
+          use _ <- result.try(validate_standing_grant_format(req.grant_kind))
           // Fast-path idempotent retry or conflict before reserving a pending slot.
           use existing_opt <- result.try(
             case read_approval(storage, req.req_id) {
@@ -990,6 +999,56 @@ pub fn submit_approval(
         }
       }
     }
+  }
+}
+
+fn validate_standing_grant_format(grant_kind: String) -> Result(Nil, ApprovalError) {
+  case grant_kind {
+    "plugin_standing:" <> rest ->
+      case string.split_once(rest, ":") {
+        Ok(#(plugin_id, grant_scope)) ->
+          case v4_afk_auth.valid_ident(plugin_id) && grant_scope != "" {
+            True -> Ok(Nil)
+            False -> Error(InvalidRequest("invalid_grant_kind"))
+          }
+        Error(_) -> Error(InvalidRequest("invalid_grant_kind"))
+      }
+    _ -> Ok(Nil)
+  }
+}
+
+fn verify_plugin_grant_id_if_supplied(
+  storage: Storage,
+  req: ApprovalRecord,
+  plugin_grant_id: Option(String),
+) -> Result(Option(String), ApprovalError) {
+  case plugin_grant_id {
+    None ->
+      check_standing_grant_if_needed(storage, req)
+      |> result.replace(None)
+    Some(gid) ->
+      case v4_afk_auth.valid_ident(gid) {
+        False -> Error(InvalidRequest("invalid_plugin_grant_id"))
+        True ->
+          case read_plugin_grant(storage, req.vault_id, gid) {
+            Ok(g) if !g.revoked && g.vault_id == req.vault_id ->
+              case req.grant_kind {
+                "plugin_standing:" <> rest ->
+                  case string.split_once(rest, ":") {
+                    Ok(#(plugin_id, grant_scope))
+                      if g.plugin_id == plugin_id
+                      && g.grant_scope == grant_scope
+                    -> Ok(Some(gid))
+                    Ok(_) -> Error(CallerUnauthorized)
+                    Error(_) -> Error(InvalidRequest("invalid_grant_kind"))
+                  }
+                _ -> Ok(Some(gid))
+              }
+            Ok(_) -> Error(CallerUnauthorized)
+            Error(NotFound) -> Error(CallerUnauthorized)
+            Error(e) -> Error(e)
+          }
+      }
   }
 }
 
@@ -1235,6 +1294,7 @@ pub fn decide_approval(
   approver_signature: String,
   blob_ref: Option(String),
   expected_blob_sha256: Option(String),
+  plugin_grant_id: Option(String),
   now_unix: Int,
 ) -> Result(ApprovalRecord, ApprovalError) {
   case
@@ -1253,7 +1313,7 @@ pub fn decide_approval(
         |> result.replace_error(NotFound),
       )
       case current.status {
-        Resolved(_, _, _, _, _, _) -> Error(AlreadyDecided(current))
+        Resolved(_, _, _, _, _, _, _) -> Error(AlreadyDecided(current))
         Pending -> {
           use _ <- result.try(validity_status(
             current.created_at,
@@ -1261,7 +1321,7 @@ pub fn decide_approval(
             now_unix,
           ))
           // BUG-A1: re-verify caller and standing plugin grant are still active before approving.
-          use _ <- result.try(case decision {
+          use resolved_grant_id <- result.try(case decision {
             "approved" -> {
               use _ <- result.try(verify_caller_active(
                 storage,
@@ -1269,9 +1329,13 @@ pub fn decide_approval(
                 current.vault_id,
                 current.caller_id,
               ))
-              check_standing_grant_if_needed(storage, current)
+              verify_plugin_grant_id_if_supplied(
+                storage,
+                current,
+                plugin_grant_id,
+              )
             }
-            _ -> Ok(Nil)
+            _ -> Ok(None)
           })
           use resp_bytes <- result.try(
             v4_afk_auth.b64url_decode(response_envelope)
@@ -1315,6 +1379,7 @@ pub fn decide_approval(
                     response_envelope:,
                     blob_ref:,
                     approver_signature:,
+                    plugin_grant_id: resolved_grant_id,
                   ),
                 )
               let body =
@@ -1330,6 +1395,10 @@ pub fn decide_approval(
                       #("vault_id", json.string(resolved.vault_id)),
                       #("decision", json.string(decision)),
                       #("decided_by", json.string(decided_by)),
+                      #(
+                        "plugin_grant_id",
+                        json.nullable(resolved_grant_id, json.string),
+                      ),
                     ])
                     |> json.to_string
                   broadcast(bus, resolved.vault_id, evt)
@@ -1344,13 +1413,14 @@ pub fn decide_approval(
                   case read_approval(storage, req_id) {
                     Ok(#(winner, _)) ->
                       case winner.status {
-                        Resolved(d, db, _, re, _, asig)
+                        Resolved(d, db, _, re, _, asig, pg)
                           if d == decision
                           && db == decided_by
                           && re == response_envelope
                           && asig == approver_signature
+                          && pg == resolved_grant_id
                         -> Ok(winner)
-                        Resolved(_, _, _, _, _, _) ->
+                        Resolved(_, _, _, _, _, _, _) ->
                           Error(AlreadyDecided(winner))
                         Pending -> Error(OutcomeUnknown)
                       }
@@ -1422,7 +1492,7 @@ pub fn put_approval_blob(
     True -> {
       use #(rec, _) <- result.try(read_approval(storage, req_id))
       case rec.status {
-        Resolved(_, _, _, _, _, _) -> Error(NotPending)
+        Resolved(_, _, _, _, _, _, _) -> Error(NotPending)
         Pending -> {
           use _ <- result.try(validity_status(
             rec.created_at,

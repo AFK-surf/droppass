@@ -1126,18 +1126,22 @@ fn p4_parse_pending_enrollments(body : String) -> Array[P4PendingEnrollment] {
 }
 
 fn p4_fetch_pending_enrollments(
-  world : World, base_url : String, bearer : String, vault_id : String,
+  client : p4c::P4Client, vault_id : String,
 ) -> Result[Array[P4PendingEnrollment], String] {
-  let url = base_url + "/v4/vaults/" + vault_id + "/members"
-  let req = fetch::minimal("GET", url)
-  if base_url.starts_with("http://127.0.0.1:") { fetch::allow_http(req) }
-  req.timeout_ms = SYNC_HTTP_TIMEOUT_MS
-  if fetch::set_header(req, "Authorization", "Bearer " + bearer) is Err(_) {
-    return Err("Could not prepare member directory request")
+  let headers : Array[p4c::HttpHeader] = match client.bearer_token {
+    Some(bearer) if bearer != "" => [p4c::HttpHeader::{ name: "Authorization", value: "Bearer " + bearer }]
+    _ => []
   }
-  let resp = match fetch::send(world, req) {
+  let req = p4c::HttpRequest::{
+    method: "GET",
+    url: client.base_url + "/v4/vaults/" + vault_id + "/members",
+    headers,
+    body: Bytes::new(0),
+    timeout_ms: client.timeout_ms,
+  }
+  let resp = match (client.transport.send)(req) {
     Ok(r) => r
-    Err(_) => return Err("Could not fetch vault member directory")
+    Err(err) => return Err(humanize_p4_client_error(err))
   }
   if resp.status != 200 { return Ok([]) }
   Ok(p4_parse_pending_enrollments(resp.body.to_string()))

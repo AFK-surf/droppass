@@ -643,6 +643,7 @@ fn bridge_mock_transport(st : BridgeMockServer) -> p4c::HttpTransport {
           response_envelope: None,
           approver_signature: None,
           blob_ref: None,
+          plugin_grant_id: None,
         }
         st.approvals.set(req_id, rec)
         return Ok(bridge_json_resp(201, [], bridge_approval_json(rec)))
@@ -1050,6 +1051,7 @@ test "profile4 R2 regressions: manifest concurrent sync, watermark dominance, al
         registered_by: "usr_alice", registration_sig: Bytes::new(0),
         status: "pending", decision: None, decided_by: None, decided_at: None,
         response_envelope: None, approver_signature: None, blob_ref: None,
+        plugin_grant_id: None,
       }
       let dummy_caller = p4c::CallerRecordDto::{
         caller_id: "c", vault_id: "other_vault", disk_pk_hash: "", caller_sign_pk: Bytes::new(0),
@@ -1581,4 +1583,342 @@ test "desktop valid_approval_id and approval backfill accept hex and r_<ULID> wh
     }
   }
   debug_assert(saw_hex && saw_ulid, "both hex and r_<ULID> approvals accepted from vault approval listing")
+}
+
+// --- P0-6 Cross-Member Org Vault Bootstrap & Security Alert Closed-Loop Test ---
+
+struct OrgLoopMock {
+  org_id : String
+  personal_by_sub : Map[String, String]
+  keysets : Map[String, BridgeKeysetEntry]
+  mut keyset_seq : Int
+  vault_ids : Array[String]
+  heads : Map[String, p4c::VaultHeadDto]
+  manifests : Map[String, Map[UInt64, (Bytes, String, Bytes, Bool, Option[p4c::RotationProofDto])]]
+  logs : Map[String, Map[UInt64, Bytes]]
+  blobs : Map[String, Bytes]
+}
+
+fn org_loop_sub_from_auth(req : p4c::HttpRequest) -> String {
+  match p4c::header_get(req.headers, "Authorization") {
+    Some("Bearer tok_alice") => "usr_alice"
+    Some("Bearer tok_bob") => "usr_bob"
+    _ => ""
+  }
+}
+
+fn org_loop_transport(st : OrgLoopMock) -> p4c::HttpTransport {
+  p4c::HttpTransport::{
+    send: fn(req : p4c::HttpRequest) -> Result[p4c::HttpResponse, p4c::ClientError] {
+      let path = bridge_url_path(req.url)
+      let actor = org_loop_sub_from_auth(req)
+      if req.method == "PUT" && path.starts_with("/v4/accounts/") && path.ends_with("/keyset") {
+        let parsed = bridge_json_obj(req.body, "put ks")
+        let ks = bridge_p4_ok(p4::p4_decode_keyset_parts(bridge_jb64(parsed, "body_cbor"), bridge_jb64(parsed, "signature")), "ks decode")
+        st.keyset_seq = st.keyset_seq + 1
+        let etag = "ks-" + st.keyset_seq.to_string()
+        st.keysets.set(ks.sub, BridgeKeysetEntry::{ ver: ks.key_version, ks, etag })
+        return Ok(bridge_json_resp(201, [p4c::HttpHeader::{ name: "etag", value: etag }], bridge_keyset_json(ks)))
+      }
+      if req.method == "GET" && path.starts_with("/v4/accounts/") && path.ends_with("/keyset") {
+        let sub = path.slice(13, path.length() - 7)
+        return match st.keysets.get(sub) {
+          Some(entry) => Ok(bridge_json_resp(200, [p4c::HttpHeader::{ name: "etag", value: entry.etag }], bridge_keyset_json(entry.ks)))
+          None => Ok(bridge_raw_resp(404, [], Bytes::new(0)))
+        }
+      }
+      if req.method == "GET" && path == "/v4/vaults" {
+        let rows : Array[json::JsonValue] = []
+        for vid in st.vault_ids {
+          if st.heads.get(vid) is Some(h) {
+            let mut role = ""
+            for m in h.members {
+              if m.sub == actor { role = m.role }
+            }
+            if h.org_id == Some(st.org_id) {
+              if role == "" { continue }
+              rows.push(.JObj([
+                json::field("vault_id", .JStr(vid)),
+                json::field("role", .JStr(role)),
+                json::field("org_id", .JStr(st.org_id)),
+              ]))
+            } else if st.personal_by_sub.get(actor) == Some(vid) {
+              rows.push(.JObj([
+                json::field("vault_id", .JStr(vid)),
+                json::field("role", .JStr("owner")),
+                json::field("org_id", .JNull),
+              ]))
+            }
+          }
+        }
+        return Ok(bridge_json_resp(200, [], .JObj([
+          json::field("org_ids", .JArr([.JStr(st.org_id)])),
+          json::field("vaults", .JArr(rows)),
+        ])))
+      }
+      if req.method == "PUT" && path.starts_with("/v4/vaults/") && !path.slice(11, path.length()).contains("/") {
+        let vid = path.slice(11, path.length())
+        let parsed = bridge_json_obj(req.body, "create vault")
+        let gen = bridge_jstr(parsed, "generation")
+        let sig = bridge_jb64(parsed, "creator_signature")
+        let mcbor = bridge_jb64(parsed, "manifest_cbor")
+        let m = bridge_p4_ok(p4::decode_manifest(mcbor), "genesis manifest")
+        let h = bridge_head_from_manifest(vid, 0UL, m, gen, [])
+        st.vault_ids.push(vid)
+        st.heads.set(vid, h)
+        if m.org_id.is_none() { st.personal_by_sub.set(m.creator_sub, vid) }
+        let m_map : Map[UInt64, (Bytes, String, Bytes, Bool, Option[p4c::RotationProofDto])] = Map::new()
+        m_map.set(1UL, (mcbor, m.creator_sub, sig, false, None))
+        st.manifests.set(vid, m_map)
+        st.logs.set(vid, Map::new())
+        return Ok(bridge_json_resp(201, [p4c::HttpHeader::{ name: "etag", value: "v-etag-1" }], bridge_head_json(h)))
+      }
+      if req.method == "GET" && path.starts_with("/v4/vaults/") && path.ends_with("/members") {
+        let vid = path.slice(11, path.length() - 8)
+        let pending : Array[json::JsonValue] = []
+        if st.heads.get(vid) is Some(h) {
+          for sub in st.keysets.keys() {
+            let mut in_manifest = false
+            for m in h.members { if m.sub == sub { in_manifest = true } }
+            if !in_manifest && st.keysets.get(sub) is Some(entry) {
+              let ks = entry.ks
+              pending.push(.JObj([
+                json::field("sub", .JStr(ks.sub)),
+                json::field("role", .JStr("member")),
+                json::field("key_version", .JInt(ks.key_version as Int64)),
+                json::field("user_enc_pk", .JStr(p4c::b64url_encode(ks.user_enc_pk))),
+                json::field("user_sign_pk", .JStr(p4c::b64url_encode(ks.user_sign_pk))),
+                json::field("recovery_sign_pk", .JStr(p4c::b64url_encode(ks.recovery_envelope.recovery_sign_pk))),
+              ]))
+            }
+          }
+        }
+        return Ok(bridge_json_resp(200, [], .JObj([json::field("pending_enrollments", .JArr(pending))])))
+      }
+      if req.method == "GET" && path.starts_with("/v4/vaults/") && path.ends_with("/head") {
+        let vid = path.slice(11, path.length() - 5)
+        return match st.heads.get(vid) {
+          Some(h) => Ok(bridge_json_resp(200, [p4c::HttpHeader::{ name: "etag", value: "v-etag-" + h.seq.to_string() }], bridge_head_json(h)))
+          None => Ok(bridge_raw_resp(404, [], Bytes::new(0)))
+        }
+      }
+      if req.method == "GET" && path.starts_with("/v4/vaults/") && path.contains("/manifests/") {
+        let rest = path.slice(11, path.length())
+        let slash = rest.index_of("/manifests/")
+        let vid = rest.slice(0, slash)
+        let rev = bridge_parse_u64(bridge_last_segment(path))
+        if st.manifests.get(vid) is Some(m_map) && m_map.get(rev) is Some((cbor_bytes, author, sig, succ, _)) {
+          return Ok(bridge_raw_resp(200, [
+            p4c::HttpHeader::{ name: "content-type", value: "application/cbor" },
+            p4c::HttpHeader::{ name: "x-manifest-hash", value: p4::p4_sha256_hex(cbor_bytes) },
+            p4c::HttpHeader::{ name: "x-manifest-author", value: author },
+            p4c::HttpHeader::{ name: "x-manifest-signature", value: p4c::b64url_encode(sig) },
+            p4c::HttpHeader::{ name: "x-manifest-succession", value: if succ { "true" } else { "false" } },
+          ], cbor_bytes))
+        }
+        return Ok(bridge_raw_resp(404, [], Bytes::new(0)))
+      }
+      if req.method == "PUT" && path.starts_with("/v4/vaults/") && path.ends_with("/manifest") {
+        let vid = path.slice(11, path.length() - 9)
+        let parsed = bridge_json_obj(req.body, "put manifest")
+        let sig = bridge_jb64(parsed, "author_signature")
+        let mcbor = bridge_jb64(parsed, "manifest_cbor")
+        let m = bridge_p4_ok(p4::decode_manifest(mcbor), "decode manifest")
+        let prev = bridge_some(st.heads.get(vid), "head")
+        let next_seq = prev.seq + 1UL
+        let h = bridge_head_from_manifest(vid, next_seq, m, prev.generation, [])
+        st.heads.set(vid, h)
+        if st.manifests.get(vid) is Some(m_map) {
+          m_map.set(m.manifest_rev, (mcbor, actor, sig, false, None))
+        }
+        if st.logs.get(vid) is Some(l_map) {
+          l_map.set(next_seq, json::stringify(.JObj([
+            json::field("kind", .JStr("manifest")),
+            json::field("vault_id", .JStr(vid)),
+            json::field("seq", .JInt(next_seq as Int64)),
+            json::field("epoch", .JInt(h.epoch as Int64)),
+            json::field("manifest_rev", .JInt(h.manifest_rev as Int64)),
+            json::field("manifest_hash", .JStr(h.manifest_hash)),
+            json::field("author_sub", .JStr(actor)),
+            json::field("succession", .JBool(false)),
+          ])).to_bytes())
+        }
+        return Ok(bridge_json_resp(200, [p4c::HttpHeader::{ name: "etag", value: "v-etag-" + next_seq.to_string() }], bridge_head_json(h)))
+      }
+      if req.method == "POST" && path.starts_with("/v4/vaults/") && path.ends_with("/commits") {
+        let vid = path.slice(11, path.length() - 8)
+        let prev = bridge_some(st.heads.get(vid), "head")
+        let parsed = bridge_json_obj(req.body, "commit")
+        let next_seq = bridge_jint(parsed, "seq") as UInt64
+        if next_seq != prev.seq + 1UL {
+          return Ok(bridge_json_resp(409, [], .JObj([json::field("error", .JStr("version_conflict"))])))
+        }
+        let log_fields : Array[json::JsonField] = [json::field("vault_id", .JStr(vid))]
+        match parsed { .JObj(fs) => { for f in fs { log_fields.push(f) } }; _ => () }
+        if st.logs.get(vid) is Some(l_map) {
+          l_map.set(next_seq, json::stringify(.JObj(log_fields)).to_bytes())
+        }
+        let next_h = p4c::VaultHeadDto::{ ..prev, seq: next_seq }
+        st.heads.set(vid, next_h)
+        return Ok(bridge_json_resp(200, [p4c::HttpHeader::{ name: "etag", value: "c-etag-" + next_seq.to_string() }], bridge_head_json(next_h)))
+      }
+      if req.method == "GET" && path.starts_with("/v4/vaults/") && path.contains("/log/") {
+        let rest = path.slice(11, path.length())
+        let slash = rest.index_of("/log/")
+        let vid = rest.slice(0, slash)
+        let seq = bridge_parse_u64(bridge_last_segment(path))
+        if st.logs.get(vid) is Some(l_map) && l_map.get(seq) is Some(b) {
+          return Ok(bridge_raw_resp(200, [p4c::HttpHeader::{ name: "content-type", value: "application/json" }], b))
+        }
+        return Ok(bridge_raw_resp(404, [], Bytes::new(0)))
+      }
+      if req.method == "PUT" && path.contains("/blobs/") {
+        st.blobs.set(bridge_last_segment(path), req.body)
+        return Ok(bridge_raw_resp(204, [], Bytes::new(0)))
+      }
+      if req.method == "GET" && path.contains("/blobs/") {
+        return match st.blobs.get(bridge_last_segment(path)) {
+          Some(b) => Ok(bridge_raw_resp(200, [], b))
+          None => Ok(bridge_raw_resp(404, [], Bytes::new(0)))
+        }
+      }
+      Ok(bridge_raw_resp(404, [], Bytes::new(0)))
+    },
+  }
+}
+
+test "P0-6 closed loop: org vault auto-bootstrap, auto-enroll, cross-member decrypt, and PinnedKeyMismatch hard block" (world : World) {
+  let org_id = "org_team_r2"
+  let srv = OrgLoopMock::{
+    org_id,
+    personal_by_sub: Map::new(),
+    keysets: Map::new(),
+    keyset_seq: 0,
+    vault_ids: [],
+    heads: Map::new(),
+    manifests: Map::new(),
+    logs: Map::new(),
+    blobs: Map::new(),
+  }
+  let base_alice = p4_with_bearer(bridge_ok(p4_injected_client("https://sync.example.com", org_loop_transport(srv), bridge_det_rng(701)), "alice client"), "tok_alice")
+  let base_bob = p4_with_bearer(bridge_ok(p4_injected_client("https://sync.example.com", org_loop_transport(srv), bridge_det_rng(702)), "bob client"), "tok_bob")
+  let alice_root = bridge_pattern(32, 711)
+  let bob_root = bridge_pattern(32, 712)
+  let alice_keys = bridge_p4_ok(p4::p4_derive_user_keys_from_root(alice_root), "alice keys")
+  let bob_keys = bridge_p4_ok(p4::p4_derive_user_keys_from_root(bob_root), "bob keys")
+  let (alice_rec_pub, _) = bridge_p4_ok(p4::p4_derive_monoid_recovery_hybrid(bridge_pattern(32, 713)), "alice rec h")
+  let (bob_rec_pub, _) = bridge_p4_ok(p4::p4_derive_monoid_recovery_hybrid(bridge_pattern(32, 714)), "bob rec h")
+  let (alice_rec_pk, alice_rec_sk) = bridge_p4_ok(p4::p4_derive_recovery_sign_key(bridge_pattern(32, 713)), "alice rec")
+  let (bob_rec_pk, bob_rec_sk) = bridge_p4_ok(p4::p4_derive_recovery_sign_key(bridge_pattern(32, 714)), "bob rec")
+  let alice_dev = p4::DeviceTarget::{ device_id: "dev_alice", device_enc_pk: bridge_hybrid(715).share }
+  let bob_dev = p4::DeviceTarget::{ device_id: "dev_bob", device_enc_pk: bridge_hybrid(716).share }
+  let _ = bridge_ok(p4_create_account_keyset(base_alice, "usr_alice", alice_root, alice_rec_pub, alice_rec_pk, alice_rec_sk, [alice_dev], "dev_alice"), "put alice ks")
+  let (personal_a, _, _, _) = bridge_ok(p4_create_vault(base_alice, None, "usr_alice", alice_keys.user_enc_key.share, alice_keys.user_sign_pk, alice_keys.user_sign_sk, alice_rec_pk, bridge_pattern(32, 720), Some(1UL)), "alice personal")
+
+  with_temp_sqlite_dir(world, "dp-p06-a-*", fn(dir_a : String) -> Unit {
+    with_temp_sqlite_dir(world, "dp-p06-b-*", fn(dir_b : String) -> Unit {
+      let (id_a, seed_a) = match vault_signing_identity(world) { Ok(p) => p; Err(e) => panic(e) }
+      let (id_b, seed_b) = match vault_signing_identity(world) { Ok(p) => p; Err(e) => panic(e) }
+      let vault_a = match create_vault(world, dir_a, id_a, seed_a, "pw-a") { Ok(v) => v; Err(e) => panic(e) }
+      let vault_b = match create_vault(world, dir_b, id_b, seed_b, "pw-b") { Ok(v) => v; Err(e) => panic(e) }
+      let local_a = P4LocalStore::{ world, vault: vault_a }
+      let local_b = P4LocalStore::{ world, vault: vault_b }
+
+      // 1) Member A (new org, zero existing org vaults) syncs -> auto-bootstraps org vault.
+      match p4_sync_org_vaults(world, dir_a, local_a, base_alice, personal_a.vault_id, "usr_alice", "https://sync.example.com", "tok_alice", alice_root, alice_keys) {
+        Ok(None) => ()
+        Ok(Some(a)) => panic("unexpected alert on A bootstrap: " + p4_alert_message(a))
+        Err(e) => panic("A bootstrap failed: " + e)
+      }
+      let mut org_vid = ""
+      for vid in srv.vault_ids {
+        if srv.heads.get(vid) is Some(h) && h.org_id == Some(org_id) { org_vid = vid }
+      }
+      debug_assert(org_vid != "", "first org team vault must be auto-created")
+
+      // 2) Member A writes a shared team entry into org_vid.
+      let shared_item_id = "0123456789abcdef0123456789abcdef"
+      let shared_entry = core::SecretEntry::{
+        wire_tail: None, id: shared_item_id, name: "Team DB Password", auth_method: None,
+        fields: [core::Field::{ wire_tail: None, key: "password", label: "Password", kind: "password", value: .Inline("team-secret-42"), preview: "" }],
+        url: "https://db.example.com", tags: ["team"],
+        favorite: false, trashed: false, created_at: 1700000000L, updated_at: 1700000000L,
+      }
+      let encoded_entry = match encode(core::entry_value(shared_entry)) { Ok(b) => b; Err(e) => panic(e) }
+      debug_assert(with_db(world, dir_a, fn(db : Database) -> Result[Unit, String] {
+        let sess_a = bridge_ok(p4_open_session_db(db, org_vid, "usr_alice", "https://sync.example.com", "tok_alice"), "open A org")
+        let _ = bridge_ok(p4_sync_vault_db(db, base_alice, sess_a, alice_keys.user_enc_key), "sync A org")
+        let _ = bridge_ok(p4_write_field_db(db, base_alice, sess_a, alice_keys.user_enc_key, alice_keys.user_sign_sk, shared_item_id, "__entry__", encoded_entry), "write shared entry")
+        Ok(())
+      }) is Ok(()), "A wrote team entry")
+
+      // 3) Member B joins org & uploads keyset + creates personal vault.
+      let _ = bridge_ok(p4_create_account_keyset(base_bob, "usr_bob", bob_root, bob_rec_pub, bob_rec_pk, bob_rec_sk, [bob_dev], "dev_bob"), "put bob ks")
+      let (personal_b, _, _, _) = bridge_ok(p4_create_vault(base_bob, None, "usr_bob", bob_keys.user_enc_key.share, bob_keys.user_sign_pk, bob_keys.user_sign_sk, bob_rec_pk, bridge_pattern(32, 721), Some(1UL)), "bob personal")
+
+      // 4) Member A syncs -> auto-enrolls Member B into org_vid.
+      match p4_sync_org_vaults(world, dir_a, local_a, base_alice, personal_a.vault_id, "usr_alice", "https://sync.example.com", "tok_alice", alice_root, alice_keys) {
+        Ok(None) => ()
+        Ok(Some(a)) => panic("unexpected alert on A auto-enroll: " + p4_alert_message(a))
+        Err(e) => panic("A auto-enroll failed: " + e)
+      }
+      let head_after_enroll = bridge_some(srv.heads.get(org_vid), "org head")
+      let mut bob_enrolled = false
+      for m in head_after_enroll.members { if m.sub == "usr_bob" { bob_enrolled = true } }
+      debug_assert(bob_enrolled, "Member B must be auto-enrolled into org vault")
+
+      // 5) Member B syncs on separate device -> decrypts & persists shared team entry (no dropped records).
+      match p4_sync_org_vaults(world, dir_b, local_b, base_bob, personal_b.vault_id, "usr_bob", "https://sync.example.com", "tok_bob", bob_root, bob_keys) {
+        Ok(None) => ()
+        Ok(Some(a)) => panic("unexpected alert on B sync: " + p4_alert_message(a))
+        Err(e) => panic("B sync failed: " + e)
+      }
+      let got_b = match get_item(world, dir_b, vault_b, shared_item_id) { Ok(v) => v; Err(e) => panic(e) }
+      match got_b {
+        Some(entry) => debug_assert(entry.name == "Team DB Password", "Member B must decrypt exact shared entry name")
+        None => panic("Member B did not receive shared team entry from p4_sync_org_vaults")
+      }
+
+      // 6) Tamper Member B's pinned key for usr_alice -> manifest advances (Carol joins) & Alice writes entry #2
+      //    -> Member B hits hard PinnedKeyMismatch and does NOT ingest entry #2.
+      debug_assert(with_db(world, dir_b, fn(db : Database) -> Result[Unit, String] {
+        let sess_b = bridge_ok(p4_open_session_db(db, org_vid, "usr_bob", "https://sync.example.com", "tok_bob"), "open B org")
+        let next_pins : Array[p4::PinnedMemberKey] = []
+        for p in sess_b.state.pins {
+          if p.sub == "usr_alice" {
+            next_pins.push(p4::PinnedMemberKey::{ ..p, sign_pk_hash: "deadbeefdeadbeefdeadbeefdeadbeef" })
+          } else { next_pins.push(p) }
+        }
+        sess_b.state = p4c::VaultSyncState::{ ..sess_b.state, pins: next_pins }
+        let _ = bridge_ok(p4_save_watermark_db(db, sess_b.state), "save tampered pin")
+        Ok(())
+      }) is Ok(()), "tamper pin")
+      let carol_root = bridge_pattern(32, 730)
+      let (carol_rec_pub, _) = bridge_p4_ok(p4::p4_derive_monoid_recovery_hybrid(bridge_pattern(32, 731)), "carol rec h")
+      let (carol_rec_pk, carol_rec_sk) = bridge_p4_ok(p4::p4_derive_recovery_sign_key(bridge_pattern(32, 731)), "carol rec")
+      let carol_dev = p4::DeviceTarget::{ device_id: "dev_carol", device_enc_pk: bridge_hybrid(732).share }
+      let _ = bridge_ok(p4_create_account_keyset(base_alice, "usr_carol", carol_root, carol_rec_pub, carol_rec_pk, carol_rec_sk, [carol_dev], "dev_carol"), "put carol ks")
+      match p4_sync_org_vaults(world, dir_a, local_a, base_alice, personal_a.vault_id, "usr_alice", "https://sync.example.com", "tok_alice", alice_root, alice_keys) {
+        Ok(None) => ()
+        Ok(Some(a)) => panic("unexpected alert on A enrolling carol: " + p4_alert_message(a))
+        Err(e) => panic("A enroll carol failed: " + e)
+      }
+      let second_item_id = "fedcba9876543210fedcba9876543210"
+      let second_entry = core::SecretEntry::{ ..shared_entry, id: second_item_id, name: "Blocked After Tamper" }
+      let encoded_second = match encode(core::entry_value(second_entry)) { Ok(b) => b; Err(e) => panic(e) }
+      debug_assert(with_db(world, dir_a, fn(db : Database) -> Result[Unit, String] {
+        let sess_a = bridge_ok(p4_open_session_db(db, org_vid, "usr_alice", "https://sync.example.com", "tok_alice"), "open A org 2")
+        let _ = bridge_ok(p4_write_field_db(db, base_alice, sess_a, alice_keys.user_enc_key, alice_keys.user_sign_sk, second_item_id, "__entry__", encoded_second), "write second entry")
+        Ok(())
+      }) is Ok(()), "A wrote second entry")
+      let tamper_res = p4_sync_org_vaults(world, dir_b, local_b, base_bob, personal_b.vault_id, "usr_bob", "https://sync.example.com", "tok_bob", bob_root, bob_keys)
+      match tamper_res {
+        Ok(Some(.PinnedKeyMismatch("usr_alice"))) => ()
+        Ok(Some(other)) => panic("expected PinnedKeyMismatch(usr_alice), got: " + p4_alert_message(other))
+        Ok(None) => panic("expected hard PinnedKeyMismatch alert, got None")
+        Err(e) => panic("expected Ok(Some(PinnedKeyMismatch)), got Err: " + e)
+      }
+      debug_assert(match get_item(world, dir_b, vault_b, second_item_id) { Ok(v) => v.is_none(); Err(_) => false }, "blocked entry must not be merged after PinnedKeyMismatch")
+    })
+  })
 }

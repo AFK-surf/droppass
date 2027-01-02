@@ -2072,6 +2072,7 @@ fn approvals_e2e_signed_grants_slots_bug_a1_and_outcome_unknown() {
       v4_afk_auth.b64url_encode(ny_sig),
       None,
       None,
+      None,
       1029,
     )
   let assert Error(v4_approvals.InvalidRequest("approval_not_yet_valid")) =
@@ -2270,6 +2271,7 @@ fn approvals_e2e_signed_grants_slots_bug_a1_and_outcome_unknown() {
       rsig_b64,
       Some("b1"),
       None,
+      None,
       1010,
     )
 
@@ -2293,6 +2295,7 @@ fn approvals_e2e_signed_grants_slots_bug_a1_and_outcome_unknown() {
       rsig_b64,
       Some("b1"),
       Some(bhash),
+      None,
       1010,
     )
 
@@ -2308,6 +2311,7 @@ fn approvals_e2e_signed_grants_slots_bug_a1_and_outcome_unknown() {
       rsig_b64,
       Some("b1"),
       Some(bhash),
+      None,
       1010,
     )
   // P2-B: non-member probing already-decided request gets NotFound (404), NOT AlreadyDecided!
@@ -2322,6 +2326,7 @@ fn approvals_e2e_signed_grants_slots_bug_a1_and_outcome_unknown() {
       rsig_b64,
       None,
       None,
+      None,
       1011,
     )
   // Member gets AlreadyDecided.
@@ -2334,6 +2339,7 @@ fn approvals_e2e_signed_grants_slots_bug_a1_and_outcome_unknown() {
       "bob",
       resp_b64,
       rsig_b64,
+      None,
       None,
       None,
       1011,
@@ -2432,6 +2438,7 @@ fn approvals_e2e_signed_grants_slots_bug_a1_and_outcome_unknown() {
       v4_afk_auth.b64url_encode(sr_sig),
       None,
       None,
+      None,
       1010,
     )
   // Cancelling the in-flight request still succeeds!
@@ -2458,6 +2465,7 @@ fn approvals_e2e_signed_grants_slots_bug_a1_and_outcome_unknown() {
       "alice",
       resp_b64,
       v4_afk_auth.b64url_encode(cr_sig),
+      None,
       None,
       None,
       1011,
@@ -2500,6 +2508,7 @@ fn approvals_e2e_signed_grants_slots_bug_a1_and_outcome_unknown() {
       "alice",
       resp_b64,
       v4_afk_auth.b64url_encode(ir_sig),
+      None,
       None,
       None,
       1012,
@@ -5682,7 +5691,7 @@ fn r2_hardening_regressions() -> Nil {
       ..w_req0,
       caller_signature: v4_afk_auth.b64url_encode(ws_sig),
     )
-  let assert Error(v4_approvals.CallerUnauthorized) =
+  let assert Ok(_) =
     v4_approvals.submit_approval(
       app_storage,
       sync_events.Local,
@@ -5690,6 +5699,107 @@ fn r2_hardening_regressions() -> Nil {
       w_req,
       1005,
     )
+  // Submitting a first-time plugin_standing request is allowed so the user can approve it,
+  // but approving it with only a wildcard "*" grant must still fail with CallerUnauthorized.
+  let wr_resp = <<"wild-resp":utf8>>
+  let wr_body =
+    v4_approvals.encode_approval_response_sign_body(
+      "r_wild",
+      vid,
+      "approved",
+      "alice",
+      wr_resp,
+    )
+  let assert Ok(wr_sig) =
+    v4_afk_auth.mldsa87_sign_domain(
+      alice.sign_sk,
+      <<"droppass/p4-approval-resp/v4":utf8>>,
+      wr_body,
+    )
+  let assert Error(v4_approvals.CallerUnauthorized) =
+    v4_approvals.decide_approval(
+      app_storage,
+      sync_events.Local,
+      "r_wild",
+      "approved",
+      "alice",
+      v4_afk_auth.b64url_encode(wr_resp),
+      v4_afk_auth.b64url_encode(wr_sig),
+      None,
+      None,
+      Some("g_wild"),
+      1010,
+    )
+  let assert Error(v4_approvals.CallerUnauthorized) =
+    v4_approvals.decide_approval(
+      app_storage,
+      sync_events.Local,
+      "r_wild",
+      "approved",
+      "alice",
+      v4_afk_auth.b64url_encode(wr_resp),
+      v4_afk_auth.b64url_encode(wr_sig),
+      None,
+      None,
+      None,
+      1010,
+    )
+  // Creating a scoped grant and approving with its canonical grant_id succeeds and records it.
+  let g_exact_body =
+    v4_approvals.encode_plugin_grant_body(
+      "g_exact",
+      vid,
+      "slack_bot",
+      "read:tok",
+      "alice",
+    )
+  let assert Ok(g_exact_sig) =
+    v4_afk_auth.mldsa87_sign_domain(
+      alice.sign_sk,
+      <<"droppass/p4-plugin-grant/v4":utf8>>,
+      g_exact_body,
+    )
+  let assert Ok(_) =
+    v4_approvals.create_plugin_grant(
+      app_storage,
+      v4_approvals.PluginGrant(
+        "g_exact",
+        vid,
+        "slack_bot",
+        "read:tok",
+        "alice",
+        g_exact_sig,
+        False,
+        1010,
+      ),
+    )
+  let assert Ok(wild_resolved) =
+    v4_approvals.decide_approval(
+      app_storage,
+      sync_events.Local,
+      "r_wild",
+      "approved",
+      "alice",
+      v4_afk_auth.b64url_encode(wr_resp),
+      v4_afk_auth.b64url_encode(wr_sig),
+      None,
+      None,
+      Some("g_exact"),
+      1011,
+    )
+  let assert v4_approvals.Resolved(_, _, _, _, _, _, Some("g_exact")) =
+    wild_resolved.status
+  let assert True =
+    string.contains(
+      json.to_string(v4_approvals.approval_json_at(wild_resolved, 1011)),
+      "\"plugin_grant_id\":\"g_exact\"",
+    )
+  let assert Ok(_) = v4_approvals.revoke_plugin_grant(app_storage, vid, "g_exact")
+  let assert Ok(revoked_g) =
+    v4_approvals.read_plugin_grant(app_storage, vid, "g_exact")
+  let assert True = revoked_g.revoked
+  let assert Ok(["org_r2"]) =
+    v4_store.account_org_ids(app_storage, "alice")
   let _ = ah1
 
   // Partial target_subs must not silently drop pending_removals entries

@@ -498,6 +498,7 @@ fn encode_approval_dtos_cbor(dtos : Array[p4c::ApprovalRecordDto]) -> Result[Imm
       opt_bytes_cbor(d.response_envelope),
       opt_bytes_cbor(d.approver_signature),
       opt_text_cbor(d.blob_ref),
+      opt_text_cbor(d.plugin_grant_id),
     ]))
   }
   match p4::p4_cbor_encode(.Array(items)) {
@@ -517,7 +518,7 @@ fn decode_approval_dtos_cbor(raw : ImmBytes) -> Result[Array[p4c::ApprovalRecord
   }
   let out : Array[p4c::ApprovalRecordDto] = []
   for item in arr {
-    let p = match p4::p4_expect_array(item, 22) {
+    let p = match p4::p4_expect_array(item, 23) {
       Ok(parts) => parts
       Err(e) => return Err(p4c::map_p4_error(e))
     }
@@ -548,6 +549,7 @@ fn decode_approval_dtos_cbor(raw : ImmBytes) -> Result[Array[p4c::ApprovalRecord
       response_envelope: expect_opt_bytes(p[19])?,
       approver_signature: expect_opt_bytes(p[20])?,
       blob_ref: expect_opt_text(p[21])?,
+      plugin_grant_id: expect_opt_text(p[22])?,
     })
   }
   Ok(out)
@@ -1523,6 +1525,9 @@ pub fn handle_p4_worker_cmd(
           emit(.DecideApprovalResult(req_id, decision_code, Err(worker_err_from_client(err))))
         }
         Ok(.AlreadyDecided(_)) => {
+          if plugin_grant_opt is Some(pg) {
+            let _ = p4c::revoke_plugin_grant_remote(session.client, session.vault_id, pg.grant_id)
+          }
           pending_dtos_ref.v.remove(req_id)
           emit(.DecideApprovalResult(req_id, decision_code, Ok(true)))
         }
@@ -1595,6 +1600,9 @@ pub fn handle_p4_worker_cmd(
           emit(.DecideApprovalResult(req_id, decision_code, Err(worker_err_from_client(err))))
         }
         Ok(.AlreadyDecided(_)) => {
+          if ctx.plugin_grant is Some(pg) {
+            let _ = p4c::revoke_plugin_grant_remote(session.client, session.vault_id, pg.grant_id)
+          }
           pending_dtos_ref.v.remove(req_id)
           emit(.DecideApprovalResult(req_id, decision_code, Ok(true)))
         }

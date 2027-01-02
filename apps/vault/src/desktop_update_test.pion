@@ -161,7 +161,6 @@ test "Unified desktop update accepts only authenticated stable target assets and
   let bodies : Array[ImmBytes] = []
   for fixture in rejects { bodies.push(fixture.0.to_bytes().to_imm()) }
   let rejected_bodies = bodies.to_imm()
-  let unexpected_fallback = fn() -> Result[Option[DesktopUpdate], String] { panic("incorrect legacy fallback") }
   scope(world, fn(tasks : Scope) -> Unit {
     spawn(tasks, fn() -> Unit {
       serve_update_fixture(world, listener, route, 200, valid_body, user_agent="droppass-desktop/0.1.9")
@@ -171,34 +170,25 @@ test "Unified desktop update accepts only authenticated stable target assets and
       }
       serve_update_fixture(world, listener, route, 503, valid_body, user_agent="droppass-desktop/0.1.9")
     })
-    let update = check_desktop_update(world, (0L, 1L, 9L), base, "linux", public_key, unexpected_fallback, allow_http=true)
+    let update = check_desktop_update(world, (0L, 1L, 9L), base, "linux", public_key, allow_http=true)
     guard update is Ok(Some(asset)) else { panic("valid unified update was not offered") }
     debug_assert(asset.download_url == base + "/download/latest-stable/" + filename, "choose the stable asset URL")
-    debug_assert(check_desktop_update(world, (0L, 1L, 10L), base, "linux", public_key, unexpected_fallback,
+    debug_assert(check_desktop_update(world, (0L, 1L, 10L), base, "linux", public_key,
       allow_http=true) is Ok(None), "same version is not an update")
     for fixture in rejects {
       let rejection = check_desktop_update(world, (0L, 1L, 9L), base, "linux", fixture.1,
-        unexpected_fallback, allow_http=true)
+        allow_http=true)
       debug_assert(rejection.is_err(), "reject the invalid stable response")
     }
-    debug_assert(check_desktop_update(world, (0L, 1L, 9L), base, "linux", public_key, unexpected_fallback,
-      allow_http=true).is_err(), "a server error is not a legacy fallback")
+    debug_assert(check_desktop_update(world, (0L, 1L, 9L), base, "linux", public_key,
+      allow_http=true).is_err(), "a server error is not a fallback")
   })
   tcp_close(world, listener)
 }
 
-test "Unified desktop update uses the ML-DSA legacy feed only for an unconfigured key or HTTP 404" (world : World) {
+test "Unified desktop update rejects missing key and treats HTTP 404 as no update" (world : World) {
   let seed = "01234567890123456789012345678901".to_bytes()
   guard crypto::ed25519_public_key(seed) is Ok(ed25519) else { panic("fixture key") }
-  let name = "droppass-desktop-linux-x64.tar.gz"
-  let digest = crypto::sha256_hex("0123456789".to_bytes())
-  let manifest = ("{\"version\":\"0.1.10\",\"platforms\":{\"linux-x64\":{\"file\":\"" +
-    name + "\",\"sha256\":\"" + digest + "\",\"size\":10}}}").to_bytes()
-  guard core::sign_dry_run_manifest(manifest, seed, Bytes::new(32)) is Ok((public, signature)) else {
-    panic("Cannot sign ML-DSA fixture")
-  }
-  let body = manifest.to_imm()
-  let signature = signature.to_imm()
   let listener = tcp_listen(world, "127.0.0.1", 0)
   let base = "http://127.0.0.1:" + tcp_local_port(world, listener).to_string()
   let installed = (0L, 1L, 9L)
@@ -206,20 +196,11 @@ test "Unified desktop update uses the ML-DSA legacy feed only for an unconfigure
     spawn(tasks, fn() -> Unit {
       serve_update_fixture(world, listener, "/download/latest-stable/latest-linux-x64.json", 404, "".to_bytes().to_imm(),
         user_agent="droppass-desktop/0.1.9")
-      for _ in 0..<2 {
-        serve_update_fixture(world, listener, "/latest/download/latest.json", 200, body)
-        serve_update_fixture(world, listener, "/latest/download/latest.json.sig", 200, signature)
-      }
     })
-    let legacy = fn() {
-      check_legacy_desktop_update(world, installed, base, "linux", allow_http=true,
-        verify=fn(manifest, signed) { core::verify_release_signature(manifest, signed, public) })
-    }
-    for key in [base64::encode(ed25519), ""] {
-      let result = check_desktop_update(world, installed, base, "linux", key, legacy, allow_http=true)
-      guard result is Ok(Some(asset)) else { panic("legacy update was not offered") }
-      debug_assert(asset.download_url == base + "/download/v0.1.10/" + name, "preserve the legacy archive URL")
-    }
+    debug_assert(check_desktop_update(world, installed, base, "linux", "", allow_http=true).is_err(),
+      "missing unified release public key fails closed")
+    debug_assert(check_desktop_update(world, installed, base, "linux", base64::encode(ed25519), allow_http=true) is Ok(None),
+      "404 on unified channel reports no update without legacy fallback")
   })
   tcp_close(world, listener)
 }
@@ -1097,7 +1078,7 @@ test "freeze_session_on_lock_loss locks vault, blocks worker commands and halts 
   let (vault_id, seed) = match vault_signing_identity(world) { Ok(v) => v; Err(e) => panic(e) }
   let vdir = match ipc::ensure_private_dir(world, dir + "/vault-" + vault_id) { Ok(d) => d; Err(e) => panic(e) }
   let vault = match create_vault(world, vdir, vault_id, seed, "test-pw") { Ok(v) => v; Err(e) => panic(e) }
-  let catalog = VaultCatalog::{ active: vault_id, vaults: [LocalVault::{ id: vault_id, name: "LossTest", legacy_dir: false }] }
+  let catalog = VaultCatalog::{ active: vault_id, vaults: [LocalVault::{ id: vault_id, name: "LossTest" }] }
   let session = Session::{
     answers: Mutex::new(vault_service::ApprovalInbox::new()),
     catalog, settings: desktop_defaults(),
@@ -1137,7 +1118,7 @@ fn run_lock_loss_race_case(world : World, handoff : Bool) -> Unit {
   let initial_settings = desktop_defaults()
   let _ = match save_settings(world, dir, initial_settings) { Ok(s) => s; Err(e) => panic(e) }
   let initial_bytes = match fs::read_file(world, dir + "/settings.cbor") { Ok(b) => b; Err(e) => panic(e.to_string()) }
-  let catalog = VaultCatalog::{ active: vault_id, vaults: [LocalVault::{ id: vault_id, name: "RaceTest", legacy_dir: false }] }
+  let catalog = VaultCatalog::{ active: vault_id, vaults: [LocalVault::{ id: vault_id, name: "RaceTest" }] }
   let session = Session::{
     answers: Mutex::new(vault_service::ApprovalInbox::new()),
     catalog, settings: initial_settings,
@@ -1228,7 +1209,7 @@ test "ApplyUpdateNow freezes session atomically inside state lock so blocked Sav
   let (vault_id, seed) = match vault_signing_identity(world) { Ok(v) => v; Err(e) => panic(e) }
   let vdir = match ipc::ensure_private_dir(world, dir + "/vault-" + vault_id) { Ok(d) => d; Err(e) => panic(e) }
   let vault = match create_vault(world, vdir, vault_id, seed, "test-pw") { Ok(v) => v; Err(e) => panic(e) }
-  let catalog = VaultCatalog::{ active: vault_id, vaults: [LocalVault::{ id: vault_id, name: "RollbackTest", legacy_dir: false }] }
+  let catalog = VaultCatalog::{ active: vault_id, vaults: [LocalVault::{ id: vault_id, name: "RollbackTest" }] }
   let session = Session::{
     answers: Mutex::new(vault_service::ApprovalInbox::new()),
     catalog, settings: desktop_defaults(),
