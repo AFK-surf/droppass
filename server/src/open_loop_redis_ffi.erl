@@ -502,7 +502,7 @@ parse_line($:, Line, Tail, _) ->
 parse_line($$, Line, Tail, Shape) ->
     case number(Line) of
         -1 -> {ok, null, Tail};
-        N when is_integer(N), N >= 0, Shape =:= value orelse N =< byte_size(<<"droppass:sync:">>) + 32 + 1 + 32 ->
+        N when is_integer(N), N >= 0, Shape =:= value orelse (Shape =:= event andalso N =< 4096) orelse N =< byte_size(<<"droppass:sync:">>) + 32 + 1 + 32 ->
             case Tail of
                 <<Value:N/binary, "\r\n", Rest/binary>> -> {ok, {text, Value}, Rest};
                 _ when byte_size(Tail) < N + 2 -> more;
@@ -520,7 +520,12 @@ number(_) -> error.
 
 parse_items(0, Tail, Acc) -> {ok, {items, lists:reverse(Acc)}, Tail};
 parse_items(N, Tail, Acc) ->
-    case parse(Tail, false) of
+    %% The channel name bound does not apply to Profile 4 JSON events.
+    Shape = case {N, Acc} of
+        {1, [_, {text, <<"message">>}]} -> event;
+        _ -> false
+    end,
+    case parse(Tail, Shape) of
         {ok, Item, Rest} -> parse_items(N - 1, Rest, [Item | Acc]);
         Other -> Other
     end.

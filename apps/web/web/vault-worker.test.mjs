@@ -63,7 +63,7 @@ test("vault-worker publishes unzeroed lease half matching the sealed reply bundl
     put([vault, "bootstrap"], new Uint8Array([1]));
     let sealedRandom = null;
     const reply = {
-      vault_browser_session: () => ({ id: vault, bearer: "BEARER", cloud: true, syncError: "" }),
+      vault_browser_session: () => ({ id: vault, binding: "fixture", bearer: "BEARER", cloud: true, syncError: "" }),
       vault_command_effect: () => "respond",
       vault_approval_inbox: r => r.kind === "decide" ? { read_records: true, payload: {
         wire: { request_id: request, expires: 9e9, packet: "", bootstrap: "", accepts_lease: true },
@@ -82,9 +82,14 @@ test("vault-worker publishes unzeroed lease half matching the sealed reply bundl
     const wasm = { memory, pion_plugin_alloc: alloc, pion_plugin_free() {}, lock_vault() {}, discard_staged_vault() {} };
     const answer = bytes => { const at = alloc(8 + bytes.length); const v = new DataView(memory.buffer, at, 8);
       v.setInt32(0, 1, true); v.setInt32(4, bytes.length, true); new Uint8Array(memory.buffer, at + 8, bytes.length).set(bytes); return BigInt(at); };
-    for (const op of [...Object.keys(reply), "answer_approval"]) wasm[op] = (ptr, size) => {
+    for (const op of [...Object.keys(reply), "profile4_step"]) wasm[op] = (ptr, size) => {
       const body = JSON.parse(dec.decode(new Uint8Array(memory.buffer, Number(ptr), size).slice()));
-      if (op === "answer_approval") { if (body.lease) sealedRandom = Buffer.from(body.lease.random, "base64"); return answer(enc.encode("sealed")); }
+      if (op === "profile4_step") {
+        if (body.lease) sealedRandom = Buffer.from(body.lease.random, "base64");
+        return answer(enc.encode(JSON.stringify(body.responses.length ?
+          { result: { won: true, leased: Boolean(body.lease) } } :
+          { http: { method: "PUT", url: location.origin + "/v4/approvals/" + body.request_id + "/decision", headers: [], body: "" } })));
+      }
       if (op === "change_record" && body.operation === "log") return answer(enc.encode(btoa("audit")));
       return answer(enc.encode(JSON.stringify(reply[op](body))));
     };
@@ -92,10 +97,10 @@ test("vault-worker publishes unzeroed lease half matching the sealed reply bundl
     let published = null;
     const calls = [];
     globalThis.fetch = async (url, init = {}) => {
-      if (!String(url).startsWith("/v1/")) return {};
+      if (!String(url).startsWith("/v4/")) return {};
       calls.push([init.method, String(url).replace(vault, ":vault").replace(/leases\\/.*/, "leases/:id")]);
       if (String(url).includes("/leases/") && init.method === "PUT") published = JSON.parse(init.body);
-      return { ok: true, status: 204, json: async () => ({}) };
+      return new Response(null, { status: 204 });
     };
     globalThis.self = globalThis;
     globalThis.location = { origin: "https://sync.example" };
@@ -109,7 +114,7 @@ test("vault-worker publishes unzeroed lease half matching the sealed reply bundl
     });
     const share = Buffer.from(published.share, "base64");
     const wantShare = sealedRandom.subarray(32, 64), wantToken = sealedRandom.subarray(64, 96);
-    const sha = b => createHash("sha256").update(b).digest("base64");
+    const sha = b => createHash("sha256").update(b).digest("base64url");
     console.log(JSON.stringify({
       error: result.error ?? null,
       calls,
@@ -121,15 +126,15 @@ test("vault-worker publishes unzeroed lease half matching the sealed reply bundl
   `, dir));
   assert.equal(output.error, null);
   assert.deepEqual(output.calls, [
-    ["PUT", `/v1/vaults/:vault/approvals/${"c".repeat(32)}/response`],
-    ["PUT", "/v1/vaults/:vault/leases/:id"],
+    ["PUT", `/v4/approvals/${"c".repeat(32)}/decision`],
+    ["PUT", "/v4/vaults/:vault/leases/:id"],
   ]);
   assert.equal(output.shareMatches, true, "PUT /leases share must match sealed bundle k_srv");
   assert.equal(output.verifierMatches, true, "PUT /leases verifier must match SHA-256(claim token)");
   assert.equal(output.verifierIsZeroHash, false, "PUT /leases verifier must never be SHA-256(zeroes)");
 });
 
-test("vault-worker agent-code command requests POST /agents/codes with bearer", async () => {
+test("vault-worker agent-code command requests POST /v4/callers with bearer", async () => {
   const output = await withStubbedWorker((workerUrl, dir) => runIsolated(`
     const enc = new TextEncoder(), dec = new TextDecoder();
     const vault = "a".repeat(32);
@@ -142,6 +147,12 @@ test("vault-worker agent-code command requests POST /agents/codes with bearer", 
     const wasm = {
       memory, pion_plugin_alloc: alloc, pion_plugin_free() {}, lock_vault() {}, discard_staged_vault() {},
       vault_browser_session: () => answer(enc.encode(JSON.stringify({ id: vault, bearer: "SECRET_BEARER", cloud: true, syncError: "" }))),
+      profile4_step: (ptr,size) => {
+        const body = JSON.parse(dec.decode(new Uint8Array(memory.buffer, Number(ptr), size).slice()));
+        return answer(enc.encode(JSON.stringify(body.responses.length ?
+          { result: { code: "K7M9P2QX4R8W", expires: 123456789 } } :
+          { http: { method: "POST", url: location.origin + "/v4/callers", headers: [["Authorization","Bearer SECRET_BEARER"]], body: "" } })));
+      },
       vault_command_effect: () => answer(enc.encode(JSON.stringify("agent-code"))),
       vault_notification_effect: () => answer(enc.encode(JSON.stringify({ kind: "ignore" }))),
       vault_idle_timer: () => answer(enc.encode(JSON.stringify({ kind: "ignore" }))),
@@ -149,8 +160,8 @@ test("vault-worker agent-code command requests POST /agents/codes with bearer", 
     WebAssembly.instantiateStreaming = async () => ({ instance: { exports: wasm } });
     const calls = [];
     globalThis.fetch = async (url, init = {}) => {
-      if (String(url).startsWith("/v1/")) calls.push([init.method, String(url), init.headers?.Authorization ?? ""]);
-      return { ok: true, status: 201, json: async () => ({ code: "K7M9P2QX4R8W", expires: 123456789 }) };
+      if (String(url).startsWith("/v4/")) calls.push([init.method, String(url), new Headers(init.headers).get("Authorization") ?? ""]);
+      return new Response("{}", { status: 201 });
     };
     globalThis.self = globalThis;
     globalThis.location = { origin: "https://sync.example" };
@@ -165,11 +176,11 @@ test("vault-worker agent-code command requests POST /agents/codes with bearer", 
     console.log(JSON.stringify({ calls, result }));
     process.exit(0);
   `, dir));
-  assert.deepEqual(output.calls, [["POST", `/v1/vaults/${"a".repeat(32)}/agents/codes`, "Bearer SECRET_BEARER"]]);
+  assert.deepEqual(output.calls, [["POST", `/v4/callers`, "Bearer SECRET_BEARER"]]);
   assert.deepEqual(output.result.result, { agent_code: { code: "K7M9P2QX4R8W", expires: 123456789 } });
 });
 
-test("vault-worker persists audit only on unknown PUT /response outcomes, not definite rejections", async () => {
+test("vault-worker persists audit only on unknown PUT /decision outcomes, not definite rejections", async () => {
   const cases = [
     { name: "network", status: null, expectAudit: true },
     { name: "503", status: 503, expectAudit: true },
@@ -193,7 +204,7 @@ test("vault-worker persists audit only on unknown PUT /response outcomes, not de
       put([vault, "items", item], new Uint8Array(itemCipher));
       put([vault, "bootstrap"], new Uint8Array([1]));
       const reply = {
-        vault_browser_session: () => ({ id: vault, bearer: "BEARER", cloud: true, syncError: "" }),
+        vault_browser_session: () => ({ id: vault, binding: "fixture", bearer: "BEARER", cloud: true, syncError: "" }),
         vault_command_effect: () => "respond",
         vault_approval_inbox: r => r.kind === "decide" ? { read_records: true, payload: {
           wire: { request_id: request, expires: 9e9, packet: "", bootstrap: "", accepts_lease: false },
@@ -211,17 +222,22 @@ test("vault-worker persists audit only on unknown PUT /response outcomes, not de
       const wasm = { memory, pion_plugin_alloc: alloc, pion_plugin_free() {}, lock_vault() {}, discard_staged_vault() {} };
       const answer = bytes => { const at = alloc(8 + bytes.length); const v = new DataView(memory.buffer, at, 8);
         v.setInt32(0, 1, true); v.setInt32(4, bytes.length, true); new Uint8Array(memory.buffer, at + 8, bytes.length).set(bytes); return BigInt(at); };
-      for (const op of [...Object.keys(reply), "answer_approval"]) wasm[op] = (ptr, size) => {
+      for (const op of [...Object.keys(reply), "profile4_step"]) wasm[op] = (ptr, size) => {
         const body = JSON.parse(dec.decode(new Uint8Array(memory.buffer, Number(ptr), size).slice()));
-        if (op === "answer_approval") return answer(enc.encode("sealed"));
+      if (op === "profile4_step") {
+
+        return answer(enc.encode(JSON.stringify(body.responses.length ?
+          { result: { won: true, leased: Boolean(body.lease) } } :
+          { http: { method: "PUT", url: location.origin + "/v4/approvals/" + body.request_id + "/decision", headers: [], body: "" } })));
+      }
         if (op === "change_record" && body.operation === "log") return answer(enc.encode(btoa("audit")));
         return answer(enc.encode(JSON.stringify(reply[op](body))));
       };
       WebAssembly.instantiateStreaming = async () => ({ instance: { exports: wasm } });
       const status = ${JSON.stringify(c.status)};
       globalThis.fetch = async (url, init = {}) => {
-        if (!String(url).startsWith("/v1/")) return {};
-        if (init.method === "PUT" && String(url).endsWith("/response")) {
+        if (!String(url).startsWith("/v4/")) return {};
+        if (init.method === "PUT" && String(url).endsWith("/decision")) {
           if (status === null) throw new TypeError("network lost");
           return { ok: false, status, json: async () => ({ error: "rejected" }) };
         }
@@ -263,7 +279,7 @@ test("vault-worker one-time approval omits grant/lease and commits audit on CAS 
     put([vault, "bootstrap"], new Uint8Array([1]));
     let seenCommand = null;
     const reply = {
-      vault_browser_session: () => ({ id: vault, bearer: "BEARER", cloud: true, syncError: "" }),
+      vault_browser_session: () => ({ id: vault, binding: "fixture", bearer: "BEARER", cloud: true, syncError: "" }),
       vault_command_effect: () => "respond",
       vault_approval_inbox: r => r.kind === "decide" ? { read_records: true, payload: {
         wire: { request_id: request, expires: 9e9, packet: "", bootstrap: "", accepts_lease: true },
@@ -284,14 +300,19 @@ test("vault-worker one-time approval omits grant/lease and commits audit on CAS 
     const wasm = { memory, pion_plugin_alloc: alloc, pion_plugin_free() {}, lock_vault() {}, discard_staged_vault() {} };
     const answer = bytes => { const at = alloc(8 + bytes.length); const v = new DataView(memory.buffer, at, 8);
       v.setInt32(0, 1, true); v.setInt32(4, bytes.length, true); new Uint8Array(memory.buffer, at + 8, bytes.length).set(bytes); return BigInt(at); };
-    for (const op of [...Object.keys(reply), "answer_approval"]) wasm[op] = (ptr, size) => {
+    for (const op of [...Object.keys(reply), "profile4_step"]) wasm[op] = (ptr, size) => {
       const body = JSON.parse(dec.decode(new Uint8Array(memory.buffer, Number(ptr), size).slice()));
-      if (op === "answer_approval") return answer(enc.encode("sealed"));
+      if (op === "profile4_step") {
+
+        return answer(enc.encode(JSON.stringify(body.responses.length ?
+          { result: { won: true, leased: Boolean(body.lease) } } :
+          { http: { method: "PUT", url: location.origin + "/v4/approvals/" + body.request_id + "/decision", headers: [], body: "" } })));
+      }
       if (op === "change_record" && body.operation === "log") return answer(enc.encode(btoa("audit")));
       return answer(enc.encode(JSON.stringify(reply[op](body))));
     };
     WebAssembly.instantiateStreaming = async () => ({ instance: { exports: wasm } });
-    globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => ({}) });
+    globalThis.fetch = async () => new Response("{}");
     globalThis.self = globalThis;
     globalThis.location = { origin: "https://sync.example" };
     Object.defineProperty(globalThis, "navigator", { value: { locks: { request: async (_, run) => run() } }, configurable: true });

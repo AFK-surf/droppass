@@ -691,7 +691,7 @@ test "profile4 bridge: AFK ID session, keyset v1 create, 24-word recovery enroll
   debug_assert(ks3.key_version == 3UL && ks3.device_envelopes.length() == 1, "lost device removed and root rotated")
 }
 
-test "profile4 bridge: SQLite watermark anti-rollback, coexistence with legacy sync keys, CommitOutcome merge, 64 KiB Blob, tombstone" (world : World) {
+test "profile4 bridge: SQLite watermark anti-rollback, CommitOutcome merge, 64 KiB Blob, tombstone" (world : World) {
   with_temp_sqlite_dir(world, "dp-p4-wm-*", fn(root : String) -> Unit {
     let st = new_bridge_mock()
     let base_client = bridge_ok(p4_injected_client("https://sync.example.com", bridge_mock_transport(st), bridge_det_rng(20)), "client")
@@ -705,12 +705,6 @@ test "profile4 bridge: SQLite watermark anti-rollback, coexistence with legacy s
     ), "create vault")
     let vid = head0.vault_id
 
-    // Seed legacy Profile 1/2/3 keys in the same "sync" collection to verify zero collision.
-    debug_assert(with_db(world, root, fn(db : Database) -> Result[Unit, String] {
-      replace_record(db, "sync", "server", "https://legacy.example.com".to_bytes())?;
-      set_sync_number(db, "cursor", 42L)?;
-      set_sync_number(db, "clock", 123456L)
-    }) is Ok(()), "seed legacy sync keys")
 
     let session = p4_new_session(vid, "usr_alice", "https://sync.example.com", "tok_1", state0)
     debug_assert(p4_save_watermark(world, root, state0) is Ok(()), "save initial watermark")
@@ -748,8 +742,6 @@ test "profile4 bridge: SQLite watermark anti-rollback, coexistence with legacy s
 
       let _ = bridge_ok(p4_delete_field_tombstone_db(db, authed, session, alice.user_enc_key, alice.user_sign_sk, "item_local", "pw"), "delete tombstone")
       // Verify legacy sync keys untouched.
-      debug_assert(sync_association(db)? == Some("https://legacy.example.com"), "legacy server key intact")
-      debug_assert(sync_number(db, "cursor")? == 42L && sync_number(db, "clock")? == 123456L, "legacy cursor/clock intact")
       // Reopening session from SQLite restores persisted watermark.
       let reloaded = bridge_ok(p4_open_session_db(db, vid, "usr_alice", "https://sync.example.com", "tok_1"), "reload session")
       debug_assert(reloaded.state.watermark.max_seq == session.state.watermark.max_seq && reloaded.state.watermark.max_seq >= 4UL, "watermark restored")

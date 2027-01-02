@@ -107,7 +107,6 @@ fn manage_vaults(
   let cloud = signals::signal(false)
   let name_field = ui::Field::new()
   let password = ui::Field::new()
-  let remote_id = ui::Field::new()
   let create = fn(_ : String) -> Unit {
     let value = password.text()
     if value == "" { return }
@@ -115,19 +114,10 @@ fn manage_vaults(
     message.set("")
     let _ = worker.send(if cloud.untracked() { .CreateSynced(name_field.text().trim(), value) } else { .Create(name_field.text().trim(), value) })
   }
-  let connect = fn(_ : String) -> Unit {
-    let id = remote_id.text().trim()
-    let value = password.text()
-    if id == "" || value == "" { return }
-    password.set("")
-    message.set("")
-    let _ = worker.send(.ConnectVault(id, value))
-  }
   let compact = fn() -> Bool { touch_layout(parent) }
   let dismiss = fn() -> Unit {
     password.set("")
     name_field.set("")
-    remote_id.set("")
     panel.set("list")
     close()
   }
@@ -193,21 +183,6 @@ fn manage_vaults(
               }} />
               gate_submit(section, "创建密钥库", fn() { create("") }, fn() { password.text() == "" })
             }
-            "connect" => {
-              let _ = desktop_ui::Field(section, label=fn() { "同步库标识" }, children=fn(slot : view::View) -> Unit {
-                gate_input(slot, remote_id, "输入同步库标识", false, fn(_) {})
-              })
-              let _ = desktop_ui::Field(section, label=fn() { "主密码" }, children=fn(slot : view::View) -> Unit {
-                gate_input(slot, password, "输入主密码", true, connect)
-              })
-              let _ = remote_id.focus()
-              <ui::Show in={section} when=>{ message.get() != "" } children={fn(slot : view::View) -> Unit {
-                let _ = desktop_ui::Alert(slot, tone=.Danger, title=fn() { message.get() })
-              }} />
-              gate_submit(section, "连接", fn() { connect("") }, fn() {
-                remote_id.text().trim() == "" || password.text() == ""
-              })
-            }
             _ => {
               let _ = section.box(fn(list : view::View) -> Unit {
                 vault_choices(list, worker, vaults, fn() { active.get() }, idle_minutes, compact, gate=false)
@@ -218,10 +193,6 @@ fn manage_vaults(
                 let _ = actions.box(fn(left : view::View) -> Unit {
                   let _ = left.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
                   let _ = desktop_ui::Button(left, label=fn() { "新建密钥库" }, kind=.Ink, fill=true, on_press=fn() { panel.set("create") })
-                })
-                let _ = actions.box(fn(right : view::View) -> Unit {
-                  let _ = right.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
-                  let _ = desktop_ui::Button(right, label=fn() { "连接同步库" }, style=outline_button_style(), fill=true, on_press=fn() { panel.set("connect") })
                 })
               })
             }
@@ -320,6 +291,8 @@ fn settings_view(
   vaults : signals::Signal[ImmArray[(String, String, Bool)]],
   unlocked : Bool, manage : () -> Unit, close : () -> Unit,
   sync_status : () -> (String, String),
+  security_alert~ : signals::Signal[Option[P4SecurityAlert]] = signals::signal(None),
+  recovery_words~ : signals::Signal[String] = signals::signal(""),
   touch_id~ : () -> Bool = fn() { false },
   agents~ : signals::Signal[ImmArray[AgentSummary]] = signals::signal([]),
   update_state~ : signals::Signal[UpdateCheckState] = signals::signal(.Idle),
@@ -331,6 +304,8 @@ fn settings_view(
   let _ = vaults
   let _ = agents
   let _ = touch_id
+  let input_words = ui::Field::new()
+  let recovering = signals::signal(false)
   let confirmation = ui::Field::new()
   let server = ui::Field::new()
   server.set(settings.untracked().sync_server)
@@ -402,9 +377,18 @@ fn settings_view(
           },
           fn(slot) {
             if unlocked {
+              let _ = slot.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_8))
+              <ui::Show in={slot} when=>{ sync_status().0 == "LOCAL ONLY" } children={fn(actions : view::View) -> Unit {
+                let _ = desktop_ui::Button(actions, label=fn() { "24 词恢复" }, style=outline_button_style(), size=.S,
+                  on_press=fn() { recovering.set(!recovering.untracked()); input_words.set("") })
+              }} />
+              <ui::Show in={slot} when=>{ sync_status().0 != "LOCAL ONLY" } children={fn(actions : view::View) -> Unit {
+                let _ = desktop_ui::Button(actions, label=fn() { "退出 AFK ID" }, style=outline_button_style(), size=.S,
+                  on_press=fn() { let _ = worker.send(.SignOutAfkId) })
+              }} />
               let label = fn() {
                 match sync_status().0 {
-                  "LOCAL ONLY" => "启用同步"
+                  "LOCAL ONLY" => "用 AFK ID 登录开启同步"
                   "OFFLINE" => "重试"
                   "SYNCING" => "同步中…"
                   _ => "立即同步"
@@ -419,6 +403,31 @@ fn settings_view(
               let _ = desktop_ui::Label(slot, text=fn() { "解锁后可管理" }, style=.Footnote, ink=.Tertiary)
             }
           }, icon=invar_icons::users())
+        if unlocked {
+          <ui::Show in={card} when=>{ recovering.get() && sync_status().0 == "LOCAL ONLY" } children={fn(box : view::View) -> Unit {
+            let submit_words = fn(words : String) -> Unit {
+              if words.trim() == "" { return }
+              let _ = worker.send(.RecoverWithWords(words))
+              input_words.set("")
+              recovering.set(false)
+            }
+            settings_input(box, input_words, "依次输入 24 个英文恢复词", submit_words)
+            let _ = desktop_ui::Button(box, label=fn() { "登录并恢复" }, style=outline_button_style(), size=.S,
+              on_press=fn() { submit_words(input_words.text()) })
+          }} />
+          if !runtime.native_approval_window {
+            <ui::Show in={card} when=>{ security_alert.get().is_some() } children={fn(box : view::View) -> Unit {
+              let _ = desktop_ui::Button(box, label=fn() { "已核实安全告警，重新验证" }, style=outline_button_style(), size=.S,
+                on_press=fn() { let _ = worker.send(.ConfirmWebSecurityAlert) })
+            }} />
+          }
+          <ui::Show in={card} when=>{ recovery_words.get() != "" } children={fn(box : view::View) -> Unit {
+            let _ = desktop_ui::Label(box, text=fn() { "请离线保存这 24 个恢复词，切勿分享" }, style=.Body)
+            let _ = desktop_ui::Label(box, text=fn() { recovery_words.get() }, style=.Body, lines=.Wrap)
+            let _ = desktop_ui::Button(box, label=fn() { "已保存" }, style=outline_button_style(), size=.S,
+              on_press=fn() { if runtime.native_approval_window { let _ = worker.send(.ConfirmRecoveryBackup) } else { recovery_words.set("") } })
+          }} />
+        }
         if runtime.native_approval_window {
           card.switch_by(fn() { update_needs_main_row(update_state.get()) }, fn(update_slot : view::View, show_update : Bool) -> Unit {
             if !show_update { return }
@@ -444,7 +453,7 @@ fn settings_view(
               let _ = card.padding(view::Live::Is((desktop_tokens::sp_16, desktop_tokens::sp_4, desktop_tokens::sp_16, desktop_tokens::sp_4)))
               if runtime.native_approval_window {
                 settings_row(card, "自建同步服务地址",
-                  fn() { "仅对新建同步库生效，离开输入框自动保存。" },
+                  fn() { "下次登录时使用，离开输入框自动保存。" },
                   fn(slot) {
                     let _ = slot.width(view::Live::By(fn() { Some(if compact() { 220.0 } else { 260.0 }) }))
                     preference_field(slot, server, "https://sync.example.com", fn(value) {
@@ -467,12 +476,9 @@ fn settings_view(
                     let _ = desktop_ui::Button(slot, label=fn() { "打开导入" }, style=outline_button_style(), size=.S,
                       on_press=on_open_import)
                   }, first=!runtime.native_approval_window)
-                settings_row(card, "连接已有同步库",
-                  fn() { "通过同步库标识和主密码接入其他设备上的密钥库。" },
-                  fn(slot) {
-                    let _ = desktop_ui::Button(slot, label=fn() { "连接" }, style=outline_button_style(), size=.S,
-                      on_press=manage)
-                  })
+                settings_row(card, "密钥库管理", fn() { "新建或切换本机密钥库。" }, fn(slot) {
+                  let _ = desktop_ui::Button(slot, label=fn() { "管理密钥库" }, style=outline_button_style(), size=.S, on_press=manage)
+                })
               }
             })
           }
@@ -497,11 +503,6 @@ fn settings_view(
               vault_deletion_row(danger, "从本机移除",
                 "仅删除本机数据库文件，不影响其他设备或云端。", disabled,
                 fn() { let _ = worker.send(.RemoveVault(confirmation.text())) })
-              <ui::Show in={danger} when=>{ sync_status().0 != "LOCAL ONLY" } children={fn(remote : view::View) -> Unit {
-                vault_deletion_row(remote, "彻底删除同步库",
-                  "从服务端和本机同时删除该密钥库，所有设备都将失去访问。", disabled,
-                  fn() { let _ = worker.send(.DeleteRemoteVault(confirmation.text())) })
-              }} />
             })
           }
         },
@@ -996,9 +997,10 @@ fn setup_agent_view(
   sync_status~ : () -> (String, String) = fn() { ("LOCAL ONLY", "") },
   sync_server~ : () -> String = fn() { "" },
   agent_code~ : signals::Signal[AgentCodeState] = signals::signal(.Idle),
-  on_issue_code~ : () -> Unit = fn() {},
+  on_issue_code~ : (String) -> Unit = fn(_) {},
   runtime~ : VaultViewRuntime = desktop_view_runtime(),
 ) -> Unit {
+  let public_keys = ui::Field::new()
   let cloud_enabled = fn() -> Bool { sync_status().0 != "LOCAL ONLY" }
   let resolved_server = fn(issued_server : String) -> String {
     let server = if issued_server != "" { issued_server } else { sync_server() }
@@ -1027,17 +1029,17 @@ fn setup_agent_view(
   let connect_cmd_for = fn(issued_server : String, code : String) -> String {
     if cloud_enabled() && vault_id != "" {
       "droppass connect " + vault_id + " --backend " + resolved_server(issued_server) +
-        " --code " + code + " --agent-name \"My Agent\" --agent-description \"Coding assistant\""
+        (if code == "" { "" } else { " --code " + code }) + " --agent-name \"My Agent\" --agent-description \"Coding assistant\""
     } else {
       "droppass connect local --agent-name \"My Agent\" --agent-description \"Coding assistant\""
     }
   }
-  let command_ready = fn() -> Bool { !cloud_enabled() || active_code().is_some() }
+  let command_ready = fn() -> Bool { !cloud_enabled() || vault_id != "" }
   let connect_cmd_text = fn() -> String {
     if cloud_enabled() {
       match active_code() {
-        Some((code, issued_server)) => connect_cmd_for(issued_server, code)
-        None => ""
+        Some((code, issued_server)) => connect_cmd_for(issued_server, if code.length() > 32 { code.slice(0, 18) + "…" } else { code })
+        None => connect_cmd_for("", "")
       }
     } else {
       connect_cmd_for("", "")
@@ -1051,7 +1053,7 @@ fn setup_agent_view(
       match active_code() {
         Some((code, issued_server)) => {
           if with_server { lines.push("同步服务：" + resolved_server(issued_server)) }
-          lines.push("一次性连接码：" + code)
+          if with_server { lines.push("设备连接码：" + code) }
         }
         None => if with_server && sync_server() != "" {
           lines.push("同步服务：" + sync_server())
@@ -1097,11 +1099,12 @@ fn setup_agent_view(
       <ui::Show in={shell} when={cloud_enabled} children={fn(section : view::View) -> Unit {
         let _ = section.gap(view::Live::Is(desktop_tokens::sp_12))
         let _ = desktop_ui::Separator(section, tone=.RuleHair)
+        settings_input(section, public_keys, "粘贴 CLI 设备公钥", fn(value) { on_issue_code(value) })
         let _ = section.box(fn(header_slot : view::View) -> Unit {
           let draw_heading = fn(p : view::View, grow : Double) -> Unit {
             let _ = p.box(fn(col : view::View) -> Unit {
               let _ = col.grow(view::Live::Is(grow)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(2.0))
-              let _ = desktop_ui::Label(col, text=fn() { "云端一次性连接码" }, style=.Footnote, weight=desktop_tokens::w_semibold)
+              let _ = desktop_ui::Label(col, text=fn() { "云端设备连接码" }, style=.Footnote, weight=desktop_tokens::w_semibold)
               let _ = desktop_ui::Label(col, text=fn() { "每个新远程工具注册时需使用一次。" }, style=.Footnote, ink=.Secondary, lines=.Wrap)
             })
           }
@@ -1110,13 +1113,13 @@ fn setup_agent_view(
               match agent_code.get() {
                 .Loading => "正在生成…"
                 .Ready(_, _, _) => "重新生成连接码"
-                _ => "生成一次性连接码"
+                _ => "生成设备连接码"
               }
             }, style=outline_button_style(), size=.S, disabled=fn() { agent_code.get() is .Loading }, on_press=fn() {
               code_copied.set(false)
               cmd_copied.set(false)
               agent_code.set(.Loading)
-              on_issue_code()
+              on_issue_code(public_keys.text())
             })
           }
           header_slot.switch_by(fn() { parent.window_w() > COMPACT_WIDTH }, fn(row : view::View, wide : Bool) -> Unit {
@@ -1170,7 +1173,7 @@ fn setup_agent_view(
                     let _ = top.row(view::Live::Is(true)).align_items(.Middle).gap(view::Live::Is(desktop_tokens::sp_8))
                     let _ = top.box(fn(code_slot : view::View) -> Unit {
                       let _ = code_slot.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-                      let _ = desktop_ui::Label(code_slot, text=fn() { code }, style=.Callout, weight=desktop_tokens::w_semibold, face=hostapi::face_code, tabular=true)
+                      let _ = desktop_ui::Label(code_slot, text=fn() { if code.length() > 32 { code.slice(0, 24) + "…" } else { code } }, style=.Callout, weight=desktop_tokens::w_semibold, face=hostapi::face_code, tabular=true)
                     })
                     let _ = desktop_ui::Button(top,
                       label=fn() { if code_copied.get() { "已复制" } else { "复制" } },
@@ -1188,11 +1191,11 @@ fn setup_agent_view(
                         }
                       })
                   })
-                  let _ = desktop_ui::Label(card, text=fn() { agent_code_expiry_text(expires, runtime) + "，单次有效。" }, style=.Footnote, ink=.Secondary, lines=.Wrap)
+                  let _ = desktop_ui::Label(card, text=fn() { agent_code_expiry_text(expires, runtime) + "，仅限此设备。" }, style=.Footnote, ink=.Secondary, lines=.Wrap)
                 }
                 .Ready(_, _, _) => {
                   let _ = desktop_ui::Label(card, text=fn() { "连接码已过期" }, style=.Callout, weight=desktop_tokens::w_medium, ink=.Danger)
-                  let _ = desktop_ui::Label(card, text=fn() { "请重新生成一次性连接码后再复制连接命令。" }, style=.Footnote, ink=.Secondary, lines=.Wrap)
+                  let _ = desktop_ui::Label(card, text=fn() { "请重新生成设备连接码后再复制连接命令。" }, style=.Footnote, ink=.Secondary, lines=.Wrap)
                 }
                 .Loading => {
                   let _ = desktop_ui::Label(card, text=fn() { "正在生成连接码…" }, style=.Callout, weight=desktop_tokens::w_medium, ink=.Secondary)
@@ -1204,7 +1207,7 @@ fn setup_agent_view(
                 }
                 .Idle => {
                   let _ = desktop_ui::Label(card, text=fn() { "尚未生成连接码" }, style=.Callout, weight=desktop_tokens::w_medium, ink=.Secondary)
-                  let _ = desktop_ui::Label(card, text=fn() { "点击「生成一次性连接码」，5 分钟内有效，单次使用。" }, style=.Footnote, ink=.Secondary, lines=.Wrap)
+                  let _ = desktop_ui::Label(card, text=fn() { "先复制下方命令到终端，粘贴返回的公钥，再生成连接码。" }, style=.Footnote, ink=.Secondary, lines=.Wrap)
                 }
               }
             })
@@ -1230,7 +1233,7 @@ fn setup_agent_view(
                       ui::clipboard_set_then(connect_cmd_for(issued_server, fresh_code), fn(ok) { cmd_copied.set(ok) })
                     }
                     _ => {
-                      cmd_copied.set(false)
+                      ui::clipboard_set_then(connect_cmd_for("", ""), fn(ok) { cmd_copied.set(ok) })
                       bump_expiry_tick()
                     }
                   }
@@ -1248,7 +1251,7 @@ fn setup_agent_view(
             if ready {
               let _ = desktop_ui::Label(slot, text=connect_cmd_text, style=.Footnote, face=hostapi::face_code, ink=.Primary, lines=.Wrap)
             } else {
-              let _ = desktop_ui::Label(slot, text=fn() { "请先生成有效的一次性连接码，生成后将在此显示完整连接命令。" }, style=.Footnote, ink=.Secondary, lines=.Wrap)
+              let _ = desktop_ui::Label(slot, text=fn() { "请先登录 AFK ID。" }, style=.Footnote, ink=.Secondary, lines=.Wrap)
             }
           })
         })

@@ -5,25 +5,15 @@ import "droppass_vault_service" as service
 struct BrowserVault {
   id : String
   keys : core::VaultKeys
-  bearer : String
   mut cloud : Bool
   mut sync_error : String
 }
 
-struct StagedPublic {
-  id : String
-  salt : ImmBytes
-  kdf : core::VaultKdf
-  descriptor : ImmBytes
-  keys : core::VaultKeys
-}
-
 struct BrowserVaultStaging {
-  mut candidate : Option[(String, core::VaultKeys, String)]
-  mut public_bootstrap : Option[StagedPublic]
+  mut candidate : Option[(String, core::VaultKeys)]
 }
 
-let staged_vault : Mutex[BrowserVaultStaging] = Mutex::new(BrowserVaultStaging::{ candidate: None, public_bootstrap: None })
+let staged_vault : Mutex[BrowserVaultStaging] = Mutex::new(BrowserVaultStaging::{ candidate: None })
 let active_vault : Mutex[service::VaultSession[BrowserVault]] = Mutex::new(service::VaultSession::new())
 
 fn with_active_vault(run : (String, core::VaultKeys) -> Result[Bytes, String]) -> Result[Bytes, String] {
@@ -87,15 +77,8 @@ pub extern "C" fn create_vault(input : Ptr, size : Int) -> Ptr = "create_vault" 
 }
 
 fn activate_vault(id : String, keys : core::VaultKeys) -> Result[Bytes, String] {
-  let bearer = match core::vault_sync_bearer(keys, id) {
-    Ok(bytes) => bytes
-    Err(_) => return Err("Could not derive the vault synchronization credential")
-  }
-  let candidate = (id, keys, base64::encode(bearer))
-  staged_vault.with_lock(fn(staging : BrowserVaultStaging) { staging.candidate = Some(candidate) })
-  let credential = id.to_bytes().concat(bearer)
-  core::zero_bytes(bearer)
-  Ok(credential)
+  staged_vault.with_lock(fn(staging : BrowserVaultStaging) { staging.candidate = Some((id, keys)) })
+  Ok(id.to_bytes())
 }
 
 unsafe fn unlock(input : Ptr, size : Int, remote : Bool) -> Ptr {
@@ -122,100 +105,13 @@ unsafe fn unlock(input : Ptr, size : Int, remote : Bool) -> Ptr {
   })
 }
 
-pub extern "C" fn derive_public_bootstrap_bearer(input : Ptr, size : Int) -> Ptr = "derive_public_bootstrap_bearer" {
-  let id_size = service::ID_RANDOM_BYTES * 2
-  let header = 4 + id_size
-  if size < header {
-    unsafe { free_input(input, size) }
-    return response(Err("Invalid bootstrap request"))
-  }
-  let bootstrap_size = unsafe { ptr_read_i32(input, 0L) }
-  if bootstrap_size < 0 || bootstrap_size > size - header {
-    unsafe { free_input(input, size) }
-    return response(Err("Invalid bootstrap request"))
-  }
-  let expected = unsafe { bytes_from_ptr(ptr_offset(input, 4L), id_size) }.to_string()
-  let bytes = unsafe { bytes_from_ptr(ptr_offset(input, header.to_int64()), size - header) }
-  unsafe { free_input(input, size) }
-  let bootstrap = bytes.slice(0, bootstrap_size)
-  let password = bytes.slice(bootstrap_size, bytes.length()).to_string()
-  core::zero_bytes(bytes)
-  let result = match core::derive_public_bootstrap_keys(bootstrap, password, expected) {
-    Ok((public, keys)) => {
-      let id = public.id
-      match core::vault_sync_bearer(keys, id) {
-        Ok(bearer) => {
-          let credential = id.to_bytes().concat(bearer)
-          core::zero_bytes(bearer)
-          let salt = public.salt.to_imm()
-          let kdf = public.kdf
-          let descriptor = public.descriptor.to_imm()
-          let staged = StagedPublic::{ id, salt, kdf, descriptor, keys }
-          staged_vault.with_lock(fn(staging : BrowserVaultStaging) {
-            staging.public_bootstrap = Some(staged)
-          })
-          Ok(credential)
-        }
-        Err(_) => Err("Could not derive the vault synchronization credential"),
-      }
-    }
-    Err(message) => Err(message),
-  }
-  core::zero_bytes(bootstrap)
-  response(result)
-}
-
-pub extern "C" fn open_staged_bootstrap(input : Ptr, size : Int) -> Ptr = "open_staged_bootstrap" {
-  let id_size = service::ID_RANDOM_BYTES * 2
-  let header = 4 + id_size
-  if size < header {
-    unsafe { free_input(input, size) }
-    return response(Err("Invalid bootstrap request"))
-  }
-  let bootstrap_size = unsafe { ptr_read_i32(input, 0L) }
-  if bootstrap_size < 0 || bootstrap_size > size - header {
-    unsafe { free_input(input, size) }
-    return response(Err("Invalid bootstrap request"))
-  }
-  let expected = unsafe { bytes_from_ptr(ptr_offset(input, 4L), id_size) }.to_string()
-  let bootstrap = unsafe { bytes_from_ptr(ptr_offset(input, header.to_int64()), bootstrap_size) }
-  unsafe { free_input(input, size) }
-  let result = staged_vault.with_lock(fn(staging : BrowserVaultStaging) -> Result[ImmBytes, String] {
-    guard staging.public_bootstrap is Some(staged) else { return Err("Missing staged vault bootstrap") }
-    staging.public_bootstrap = None
-    if staged.id != expected { return Err("The sync server returned a different vault") }
-    let public = core::PublicBootstrap::{
-      id: staged.id, salt: staged.salt.to_bytes(), kdf: staged.kdf, descriptor: staged.descriptor.to_bytes(),
-    }
-    let id = core::open_bootstrap_with_keys(bootstrap, public, staged.keys)?
-    let bearer = match core::vault_sync_bearer(staged.keys, id) {
-      Ok(bytes) => bytes
-      Err(_) => return Err("Could not derive the vault synchronization credential"),
-    }
-    staging.candidate = Some((id, staged.keys, base64::encode(bearer)))
-    let credential = id.to_bytes().concat(bearer)
-    core::zero_bytes(bearer)
-    Ok(credential.to_imm())
-  })
-  core::zero_bytes(bootstrap)
-  response(match result {
-    Ok(credential) => Ok(credential.to_bytes())
-    Err(message) => Err(message)
-  })
-}
-
 pub extern "C" fn unlock_vault(input : Ptr, size : Int) -> Ptr = "unlock_vault" {
   unsafe { unlock(input, size, false) }
-}
-
-pub extern "C" fn connect_vault(input : Ptr, size : Int) -> Ptr = "connect_vault" {
-  unsafe { unlock(input, size, true) }
 }
 
 pub extern "C" fn discard_staged_vault() -> Unit = "discard_staged_vault" {
   staged_vault.with_lock(fn(staging : BrowserVaultStaging) {
     staging.candidate = None
-    staging.public_bootstrap = None
   })
 }
 

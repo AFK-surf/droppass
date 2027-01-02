@@ -1,5 +1,7 @@
 //// HTTP & WebSocket router for DropPass Profile 4 (`/v4/...`).
-//// Mounted alongside existing `/v1/` routes without altering Profile 3 behavior.
+
+import droppass/v4_leases
+import gleam/dict
 
 import droppass/json_http.{type Response, empty, error, reply}
 import droppass/sync_events.{type Bus}
@@ -22,10 +24,15 @@ import mist
 import open_loop/storage/port.{type Storage}
 
 const v4_control_max_bytes = 262_144
+
 const v4_manifest_stage_max_bytes = 4_194_304
+
 const v4_commit_max_bytes = 2_097_152
+
 const v4_blob_max_bytes = 16_777_216
+
 const v4_read_chunk_bytes = 16_384
+
 const v4_ws_auth_timeout_ms = 15_000
 
 @external(erlang, "droppass_remote_clock", "unix_seconds")
@@ -45,138 +52,191 @@ pub fn handle(
         Error(_) -> error(503, "v4_auth_unconfigured")
       }
     // Per-device session listing and revocation.
-    Get, ["sessions"] -> with_session(req, storage, fn(session) {
-      case v4_afk_auth.list_active_sessions(storage, session.sub, unix_seconds()) {
-        Ok(sessions) ->
-          reply(200, json.object([#("sessions", json.array(sessions, v4_afk_auth.session_json))]))
-          |> response.set_header("cache-control", "no-store")
-        Error(_) -> error(503, "storage_unavailable")
-      }
-    })
-    Delete, ["sessions", token_hash] -> with_session(req, storage, fn(session) {
-      case v4_afk_auth.revoke_own_session(storage, session.sub, token_hash) {
-        Ok(True) -> empty(204)
-        Ok(False) -> error(404, "not_found")
-        Error(v4_afk_auth.InvalidToken) -> error(400, "invalid_session_hash")
-        Error(_) -> error(503, "storage_unavailable")
-      }
-    })
+    Get, ["sessions"] ->
+      with_session(req, storage, fn(session) {
+        case
+          v4_afk_auth.list_active_sessions(storage, session.sub, unix_seconds())
+        {
+          Ok(sessions) ->
+            reply(
+              200,
+              json.object([
+                #("sessions", json.array(sessions, v4_afk_auth.session_json)),
+              ]),
+            )
+            |> response.set_header("cache-control", "no-store")
+          Error(_) -> error(503, "storage_unavailable")
+        }
+      })
+    Delete, ["sessions", token_hash] ->
+      with_session(req, storage, fn(session) {
+        case v4_afk_auth.revoke_own_session(storage, session.sub, token_hash) {
+          Ok(True) -> empty(204)
+          Ok(False) -> error(404, "not_found")
+          Error(v4_afk_auth.InvalidToken) -> error(400, "invalid_session_hash")
+          Error(_) -> error(503, "storage_unavailable")
+        }
+      })
     // AccountKeyset S3 CAS (signed + 24-word recovery endorsement).
-    Get, ["accounts", sub, "keyset"] -> with_session(req, storage, fn(session) {
-      case session.sub == sub {
-        False -> error(403, "forbidden")
-        True ->
-          case v4_store.read_keyset(storage, sub) {
-            Ok(#(ks, etag)) ->
-              reply(200, v4_store.keyset_summary_json(ks))
-              |> response.set_header("etag", etag)
-              |> response.set_header("cache-control", "no-store")
-            Error(e) -> store_error(e)
-          }
-      }
-    })
-    Get, ["accounts", sub, "keysets", ver_raw] -> with_session(req, storage, fn(session) {
-      case session.sub == sub, int.parse(ver_raw) {
-        False, _ -> error(403, "forbidden")
-        True, Ok(ver) if ver >= 1 ->
-          case v4_store.read_keyset_version(storage, sub, ver) {
-            Ok(ks) ->
-              reply(200, v4_store.keyset_summary_json(ks))
-              |> response.set_header("cache-control", "no-store")
-            Error(e) -> store_error(e)
-          }
-        True, _ -> error(400, "invalid_key_version")
-      }
-    })
-    Put, ["accounts", sub, "keyset"] -> with_session(req, storage, fn(session) {
-      case session.sub == sub {
-        False -> error(403, "forbidden")
-        True -> upsert_keyset(req, storage, sub)
-      }
-    })
+    Get, ["accounts", sub, "keyset"] ->
+      with_session(req, storage, fn(session) {
+        case session.sub == sub {
+          False -> error(403, "forbidden")
+          True ->
+            case v4_store.read_keyset(storage, sub) {
+              Ok(#(ks, etag)) ->
+                reply(200, v4_store.keyset_summary_json(ks))
+                |> response.set_header("etag", etag)
+                |> response.set_header("cache-control", "no-store")
+              Error(e) -> store_error(e)
+            }
+        }
+      })
+    Get, ["accounts", sub, "keysets", ver_raw] ->
+      with_session(req, storage, fn(session) {
+        case session.sub == sub, int.parse(ver_raw) {
+          False, _ -> error(403, "forbidden")
+          True, Ok(ver) if ver >= 1 ->
+            case v4_store.read_keyset_version(storage, sub, ver) {
+              Ok(ks) ->
+                reply(200, v4_store.keyset_summary_json(ks))
+                |> response.set_header("cache-control", "no-store")
+              Error(e) -> store_error(e)
+            }
+          True, _ -> error(400, "invalid_key_version")
+        }
+      })
+    Put, ["accounts", sub, "keyset"] ->
+      with_session(req, storage, fn(session) {
+        case session.sub == sub {
+          False -> error(403, "forbidden")
+          True -> upsert_keyset(req, storage, sub)
+        }
+      })
+    Get, ["vaults"] ->
+      with_session(req, storage, fn(session) {
+        case v4_store.account_directory(storage, session.sub) {
+          Ok(rows) ->
+            reply(
+              200,
+              json.object([#("vaults", json.array(rows, fn(row) { row }))]),
+            )
+            |> response.set_header("cache-control", "no-store")
+          Error(e) -> store_error(e)
+        }
+      })
+    Post, ["vaults", id, "leases", lid, "claim"] ->
+      lease_request(req, storage, id, [lid, "claim"], None)
+    _, ["vaults", id, "leases", ..parts] ->
+      with_session(req, storage, fn(session) {
+        lease_request(req, storage, id, parts, Some(session.sub))
+      })
     // Vault Profile 4 routes.
-    Put, ["vaults", vault_id] -> with_session(req, storage, fn(session) {
-      create_vault(req, storage, vault_id, session.sub)
-    })
-    Get, ["vaults", vault_id, "head"] -> with_session(req, storage, fn(session) {
-      case v4_store.read_head(storage, vault_id) {
-        Error(e) -> store_error(e)
-        Ok(#(head, etag)) ->
-          case can_read_head(storage, head, session.sub) {
-            False -> error(403, "forbidden")
-            True ->
-              reply(200, v4_store.head_json(head))
-              |> response.set_header("etag", etag)
-          }
-      }
-    })
-    Post, ["vaults", vault_id, "commits"] -> with_session(req, storage, fn(session) {
-      commit_vault(req, storage, vault_id, session.sub)
-    })
-    Put, ["vaults", vault_id, "manifests", "stage"] -> with_session(req, storage, fn(session) {
-      stage_vault_manifest(req, storage, vault_id, session.sub)
-    })
-    Put, ["vaults", vault_id, "manifest"] -> with_session(req, storage, fn(session) {
-      update_manifest(req, storage, bus, vault_id, session.sub)
-    })
-    Get, ["vaults", vault_id, "members"] -> with_session(req, storage, fn(session) {
-      read_vault_members(storage, vault_id, session.sub)
-    })
-    Get, ["vaults", vault_id, "callers", caller_id] -> with_session(req, storage, fn(session) {
-      read_vault_caller(storage, vault_id, session.sub, caller_id)
-    })
-    Get, ["vaults", vault_id, "manifests", rev_raw] -> with_session(req, storage, fn(session) {
-      read_vault_manifest(storage, vault_id, session.sub, rev_raw)
-    })
-    Get, ["vaults", vault_id, "blobs", digest] -> with_session(req, storage, fn(session) {
-      read_vault_blob(storage, vault_id, session.sub, digest)
-    })
-    Put, ["vaults", vault_id, "blobs", digest] -> with_session(req, storage, fn(session) {
-      put_vault_blob(req, storage, vault_id, session.sub, digest)
-    })
-    Get, ["vaults", vault_id, "log", seq_raw] -> with_session(req, storage, fn(session) {
-      read_vault_log(storage, vault_id, session.sub, seq_raw)
-    })
-    Put, ["vaults", vault_id, "snapshots", snap_id] -> with_session(req, storage, fn(session) {
-      put_vault_snapshot(req, storage, vault_id, session.sub, snap_id)
-    })
-    Get, ["vaults", vault_id, "snapshots", snap_id] -> with_session(req, storage, fn(session) {
-      read_vault_snapshot(storage, vault_id, session.sub, snap_id)
-    })
+    Put, ["vaults", vault_id] ->
+      with_session(req, storage, fn(session) {
+        create_vault(req, storage, vault_id, session.sub)
+      })
+    Get, ["vaults", vault_id, "head"] ->
+      with_session(req, storage, fn(session) {
+        case v4_store.read_head(storage, vault_id) {
+          Error(e) -> store_error(e)
+          Ok(#(head, etag)) ->
+            case can_read_head(storage, head, session.sub) {
+              False -> error(403, "forbidden")
+              True ->
+                reply(200, v4_store.head_json(head))
+                |> response.set_header("etag", etag)
+            }
+        }
+      })
+    Post, ["vaults", vault_id, "commits"] ->
+      with_session(req, storage, fn(session) {
+        commit_vault(req, storage, bus, vault_id, session.sub)
+      })
+    Put, ["vaults", vault_id, "manifests", "stage"] ->
+      with_session(req, storage, fn(session) {
+        stage_vault_manifest(req, storage, vault_id, session.sub)
+      })
+    Put, ["vaults", vault_id, "manifest"] ->
+      with_session(req, storage, fn(session) {
+        update_manifest(req, storage, bus, vault_id, session.sub)
+      })
+    Get, ["vaults", vault_id, "members"] ->
+      with_session(req, storage, fn(session) {
+        read_vault_members(storage, vault_id, session.sub)
+      })
+    Get, ["vaults", vault_id, "callers", caller_id] ->
+      with_session(req, storage, fn(session) {
+        read_vault_caller(storage, vault_id, session.sub, caller_id)
+      })
+    Get, ["vaults", vault_id, "manifests", rev_raw] ->
+      with_session(req, storage, fn(session) {
+        read_vault_manifest(storage, vault_id, session.sub, rev_raw)
+      })
+    Get, ["vaults", vault_id, "blobs", digest] ->
+      with_session(req, storage, fn(session) {
+        read_vault_blob(storage, vault_id, session.sub, digest)
+      })
+    Put, ["vaults", vault_id, "blobs", digest] ->
+      with_session(req, storage, fn(session) {
+        put_vault_blob(req, storage, vault_id, session.sub, digest)
+      })
+    Get, ["vaults", vault_id, "log", seq_raw] ->
+      with_session(req, storage, fn(session) {
+        read_vault_log(storage, vault_id, session.sub, seq_raw)
+      })
+    Put, ["vaults", vault_id, "snapshots", snap_id] ->
+      with_session(req, storage, fn(session) {
+        put_vault_snapshot(req, storage, vault_id, session.sub, snap_id)
+      })
+    Get, ["vaults", vault_id, "snapshots", snap_id] ->
+      with_session(req, storage, fn(session) {
+        read_vault_snapshot(storage, vault_id, session.sub, snap_id)
+      })
     // Q2: Owner/Admin-signed standing plugin grants.
-    Post, ["vaults", vault_id, "plugin-grants"] -> with_session(req, storage, fn(session) {
-      create_plugin_grant(req, storage, vault_id, session.sub)
-    })
-    Get, ["vaults", vault_id, "plugin-grants"] -> with_session(req, storage, fn(session) {
-      list_plugin_grants(storage, vault_id, session.sub)
-    })
-    Get, ["vaults", vault_id, "plugin-grants", grant_id] -> with_session(req, storage, fn(session) {
-      read_plugin_grant(storage, vault_id, session.sub, grant_id)
-    })
-    Delete, ["vaults", vault_id, "plugin-grants", grant_id] -> with_session(req, storage, fn(session) {
-      revoke_plugin_grant(storage, vault_id, session.sub, grant_id)
-    })
+    Post, ["vaults", vault_id, "plugin-grants"] ->
+      with_session(req, storage, fn(session) {
+        create_plugin_grant(req, storage, vault_id, session.sub)
+      })
+    Get, ["vaults", vault_id, "plugin-grants"] ->
+      with_session(req, storage, fn(session) {
+        list_plugin_grants(storage, vault_id, session.sub)
+      })
+    Get, ["vaults", vault_id, "plugin-grants", grant_id] ->
+      with_session(req, storage, fn(session) {
+        read_plugin_grant(storage, vault_id, session.sub, grant_id)
+      })
+    Delete, ["vaults", vault_id, "plugin-grants", grant_id] ->
+      with_session(req, storage, fn(session) {
+        revoke_plugin_grant(storage, vault_id, session.sub, grant_id)
+      })
     // Vault-namespaced caller registration & revocation.
-    Post, ["callers"] -> with_session(req, storage, fn(session) {
-      register_caller(req, storage, session.sub)
-    })
-    Delete, ["vaults", vault_id, "callers", caller_id] -> with_session(req, storage, fn(session) {
-      revoke_caller_http(storage, vault_id, session.sub, caller_id)
-    })
+    Post, ["callers"] ->
+      with_session(req, storage, fn(session) {
+        register_caller(req, storage, session.sub)
+      })
+    Delete, ["vaults", vault_id, "callers", caller_id] ->
+      with_session(req, storage, fn(session) {
+        revoke_caller_http(storage, vault_id, session.sub, caller_id)
+      })
     // Dual-end approval single-commit-point relay.
-    Get, ["vaults", vault_id, "approvals"] -> with_session(req, storage, fn(session) {
-      list_vault_approvals(storage, vault_id, session.sub)
-    })
-    Get, ["vaults", vault_id, "approvals", "events"] ->
-      approvals_websocket(req, bus, storage, vault_id)
+    Get, ["vaults", vault_id, "approvals"] ->
+      with_session(req, storage, fn(session) {
+        list_vault_approvals(storage, vault_id, session.sub)
+      })
+    Get, ["vaults", vault_id, "events"]
+    | Get, ["vaults", vault_id, "approvals", "events"]
+    -> approvals_websocket(req, bus, storage, vault_id)
     Put, ["approvals", req_id] -> submit_approval(req, storage, bus, req_id)
     Get, ["approvals", req_id] -> read_approval_http(req, storage, req_id)
-    Put, ["approvals", req_id, "decision"] -> with_session(req, storage, fn(session) {
-      decide_approval(req, storage, bus, req_id, session.sub)
-    })
-    Put, ["approvals", req_id, "blob", blob_ref] -> with_session(req, storage, fn(session) {
-      put_approval_blob(req, storage, req_id, blob_ref, session.sub)
-    })
+    Put, ["approvals", req_id, "decision"] ->
+      with_session(req, storage, fn(session) {
+        decide_approval(req, storage, bus, req_id, session.sub)
+      })
+    Put, ["approvals", req_id, "blob", blob_ref] ->
+      with_session(req, storage, fn(session) {
+        put_approval_blob(req, storage, req_id, blob_ref, session.sub)
+      })
     Get, ["approvals", req_id, "blob", blob_ref] ->
       get_approval_blob(req, storage, req_id, blob_ref)
     _, _ -> error(404, "not_found")
@@ -217,7 +277,12 @@ fn authorize_approval_reader(
 ) -> Result(Nil, Response) {
   case request.get_header(req, "x-caller-token") {
     Ok(tok) if tok != "" ->
-      v4_approvals.verify_caller_token(storage, rec.vault_id, rec.caller_id, tok)
+      v4_approvals.verify_caller_token(
+        storage,
+        rec.vault_id,
+        rec.caller_id,
+        tok,
+      )
       |> result.replace(Nil)
       |> result.replace_error(error(404, "not_found"))
     _ ->
@@ -234,7 +299,12 @@ fn authorize_approval_reader(
                 Error(_) -> Error(error(404, "not_found"))
               }
             Error(_) ->
-              v4_approvals.verify_caller_token(storage, rec.vault_id, rec.caller_id, tok)
+              v4_approvals.verify_caller_token(
+                storage,
+                rec.vault_id,
+                rec.caller_id,
+                tok,
+              )
               |> result.replace(Nil)
               |> result.replace_error(error(404, "not_found"))
           }
@@ -250,18 +320,31 @@ fn is_active_member(head: v4_store.VaultHead, sub: String) -> Bool {
   }
 }
 
-fn can_read_head(storage: Storage, head: v4_store.VaultHead, sub: String) -> Bool {
+fn can_read_head(
+  storage: Storage,
+  head: v4_store.VaultHead,
+  sub: String,
+) -> Bool {
   case is_active_member(head, sub) {
     True -> True
     False ->
-      case list.is_empty(head.members), head.org_id, list.contains(head.pending_removals, sub) {
-        True, Some(org_id), True -> v4_store.is_org_member(storage, org_id, sub) == Ok(True)
+      case
+        list.is_empty(head.members),
+        head.org_id,
+        list.contains(head.pending_removals, sub)
+      {
+        True, Some(org_id), True ->
+          v4_store.is_org_member(storage, org_id, sub) == Ok(True)
         _, _, _ -> False
       }
   }
 }
 
-fn auth_exchange(req: Request(mist.Connection), storage: Storage, auth: AuthConfig) -> Response {
+fn auth_exchange(
+  req: Request(mist.Connection),
+  storage: Storage,
+  auth: AuthConfig,
+) -> Response {
   let decoder = {
     use token <- decode.field("token", decode.string)
     use device_id <- decode.field("device_id", decode.string)
@@ -271,7 +354,15 @@ fn auth_exchange(req: Request(mist.Connection), storage: Storage, auth: AuthConf
   case read() {
     Error(reason) -> json_http.rejection(reason, "invalid_json")
     Ok(#(token, device_id)) ->
-      case v4_afk_auth.exchange_afk_token(storage, auth, token, device_id, unix_seconds()) {
+      case
+        v4_afk_auth.exchange_afk_token(
+          storage,
+          auth,
+          token,
+          device_id,
+          unix_seconds(),
+        )
+      {
         Ok(#(bearer, session)) ->
           reply(
             201,
@@ -285,25 +376,49 @@ fn auth_exchange(req: Request(mist.Connection), storage: Storage, auth: AuthConf
           |> response.set_header("cache-control", "no-store")
         Error(v4_afk_auth.AccountBlocked) -> error(403, "account_blocked")
         Error(v4_afk_auth.RevokedSession) -> error(401, "session_revoked")
-        Error(v4_afk_auth.StorageFailure(_)) -> error(503, "storage_unavailable")
+        Error(v4_afk_auth.StorageFailure(_)) ->
+          error(503, "storage_unavailable")
         Error(_) -> error(401, "invalid_afk_id_token")
       }
   }
 }
 
-fn upsert_keyset(req: Request(mist.Connection), storage: Storage, sub: String) -> Response {
+fn upsert_keyset(
+  req: Request(mist.Connection),
+  storage: Storage,
+  sub: String,
+) -> Response {
   let decoder = {
     use key_version <- decode.field("key_version", decode.int)
     use user_sign_pk_b64 <- decode.field("user_sign_pk", decode.string)
     use recovery_pub <- decode.field("recovery_pub", decode.string)
     use body_cbor_b64 <- decode.field("body_cbor", decode.string)
+    use device_public_keys <- decode.optional_field(
+      "device_public_keys",
+      dict.new(),
+      decode.dict(decode.string, decode.string),
+    )
     use sig_b64 <- decode.field("signature", decode.string)
-    decode.success(#(key_version, user_sign_pk_b64, recovery_pub, body_cbor_b64, sig_b64))
+    decode.success(#(
+      key_version,
+      user_sign_pk_b64,
+      recovery_pub,
+      body_cbor_b64,
+      sig_b64,
+      device_public_keys,
+    ))
   }
   use read <- json_http.with_limited(req, v4_control_max_bytes, decoder)
   case read() {
     Error(reason) -> json_http.rejection(reason, "invalid_json")
-    Ok(#(key_version, sign_b64, recovery_pub, body_b64, sig_b64)) ->
+    Ok(#(
+      key_version,
+      sign_b64,
+      recovery_pub,
+      body_b64,
+      sig_b64,
+      device_public_keys,
+    )) ->
       case
         v4_afk_auth.b64url_decode(sign_b64),
         v4_afk_auth.b64url_decode(body_b64),
@@ -311,8 +426,19 @@ fn upsert_keyset(req: Request(mist.Connection), storage: Storage, sub: String) -
       {
         Ok(user_sign_pk), Ok(body_cbor), Ok(signature) -> {
           let ks =
-            v4_store.KeysetRecord(sub:, key_version:, user_sign_pk:, recovery_pub:, body_cbor:, signature:)
-          case request.get_header(req, "if-none-match"), request.get_header(req, "if-match") {
+            v4_store.KeysetRecord(
+              sub:,
+              key_version:,
+              user_sign_pk:,
+              recovery_pub:,
+              body_cbor:,
+              signature:,
+              device_public_keys:,
+            )
+          case
+            request.get_header(req, "if-none-match"),
+            request.get_header(req, "if-match")
+          {
             Ok("*"), _ ->
               case v4_store.create_keyset(storage, ks) {
                 Ok(etag) ->
@@ -346,13 +472,31 @@ fn upsert_keyset(req: Request(mist.Connection), storage: Storage, sub: String) -
   }
 }
 
-fn create_vault(req: Request(mist.Connection), storage: Storage, vault_id: String, creator_sub: String) -> Response {
+fn create_vault(
+  req: Request(mist.Connection),
+  storage: Storage,
+  vault_id: String,
+  creator_sub: String,
+) -> Response {
   let decoder = {
     use generation <- decode.field("generation", decode.string)
     use creator_sig_b64 <- decode.field("creator_signature", decode.string)
-    use manifest_cbor_b64 <- decode.optional_field("manifest_cbor", "", decode.string)
-    use staged_hash <- decode.optional_field("staged_manifest_hash", "", decode.string)
-    decode.success(#(generation, creator_sig_b64, manifest_cbor_b64, staged_hash))
+    use manifest_cbor_b64 <- decode.optional_field(
+      "manifest_cbor",
+      "",
+      decode.string,
+    )
+    use staged_hash <- decode.optional_field(
+      "staged_manifest_hash",
+      "",
+      decode.string,
+    )
+    decode.success(#(
+      generation,
+      creator_sig_b64,
+      manifest_cbor_b64,
+      staged_hash,
+    ))
   }
   use read <- json_http.with_limited(req, v4_manifest_stage_max_bytes, decoder)
   case read() {
@@ -362,15 +506,29 @@ fn create_vault(req: Request(mist.Connection), storage: Storage, vault_id: Strin
         Error(_) -> error(400, "invalid_signature_encoding")
         Ok(creator_sig) -> {
           let mcbor_res = case staged_hash, mcbor_b64 {
-            h, _ if h != "" -> v4_store.read_staged_manifest(storage, vault_id, h)
+            h, _ if h != "" ->
+              v4_store.read_staged_manifest(storage, vault_id, h)
             _, b if b != "" ->
-              v4_afk_auth.b64url_decode(b) |> result.replace_error(v4_store.InvalidInput("invalid_manifest_encoding"))
+              v4_afk_auth.b64url_decode(b)
+              |> result.replace_error(v4_store.InvalidInput(
+                "invalid_manifest_encoding",
+              ))
             _, _ -> Error(v4_store.InvalidInput("missing_manifest"))
           }
           case mcbor_res {
             Error(e) -> store_error(e)
             Ok(mcbor) ->
-              case v4_store.create_vault(storage, creator_sub, vault_id, generation, mcbor, creator_sig, True) {
+              case
+                v4_store.create_vault(
+                  storage,
+                  creator_sub,
+                  vault_id,
+                  generation,
+                  mcbor,
+                  creator_sig,
+                  True,
+                )
+              {
                 Ok(#(saved, etag)) ->
                   reply(201, v4_store.head_json(saved))
                   |> response.set_header("etag", etag)
@@ -382,7 +540,13 @@ fn create_vault(req: Request(mist.Connection), storage: Storage, vault_id: Strin
   }
 }
 
-fn commit_vault(req: Request(mist.Connection), storage: Storage, vault_id: String, actor_sub: String) -> Response {
+fn commit_vault(
+  req: Request(mist.Connection),
+  storage: Storage,
+  bus: Bus,
+  vault_id: String,
+  actor_sub: String,
+) -> Response {
   let rec_dec = {
     use r_vault <- decode.field("vault_id", decode.string)
     use r_epoch <- decode.field("epoch", decode.int)
@@ -392,7 +556,16 @@ fn commit_vault(req: Request(mist.Connection), storage: Storage, vault_id: Strin
     use base_ver <- decode.field("base_ver", decode.int)
     use nonce_b64 <- decode.field("nonce", decode.string)
     use ct_b64 <- decode.field("ciphertext", decode.string)
-    decode.success(#(r_vault, r_epoch, item_id, field_key, ver, base_ver, nonce_b64, ct_b64))
+    decode.success(#(
+      r_vault,
+      r_epoch,
+      item_id,
+      field_key,
+      ver,
+      base_ver,
+      nonce_b64,
+      ct_b64,
+    ))
   }
   let decoder = {
     use seq <- decode.field("seq", decode.int)
@@ -402,7 +575,15 @@ fn commit_vault(req: Request(mist.Connection), storage: Storage, vault_id: Strin
     use author_sub <- decode.field("author_sub", decode.string)
     use records <- decode.field("records", decode.list(rec_dec))
     use sig_b64 <- decode.field("author_signature", decode.string)
-    decode.success(#(seq, epoch, manifest_rev, manifest_hash, author_sub, records, sig_b64))
+    decode.success(#(
+      seq,
+      epoch,
+      manifest_rev,
+      manifest_hash,
+      author_sub,
+      records,
+      sig_b64,
+    ))
   }
   use read <- json_http.with_limited(req, v4_commit_max_bytes, decoder)
   case read() {
@@ -411,11 +592,25 @@ fn commit_vault(req: Request(mist.Connection), storage: Storage, vault_id: Strin
       case v4_afk_auth.b64url_decode(sig_b64), decode_commit_records(raw_recs) {
         Ok(sig), Ok(records) -> {
           let commit =
-            v4_store.CommitRequest(seq:, epoch:, manifest_rev:, manifest_hash:, author_sub:, records:, author_signature: sig)
+            v4_store.CommitRequest(
+              seq:,
+              epoch:,
+              manifest_rev:,
+              manifest_hash:,
+              author_sub:,
+              records:,
+              author_signature: sig,
+            )
           case v4_store.commit_vault(storage, vault_id, actor_sub, commit) {
-            Ok(#(head, etag)) ->
+            Ok(#(head, etag)) -> {
+              v4_approvals.broadcast(
+                bus,
+                vault_id,
+                vault_event("vault.committed", head, None),
+              )
               reply(200, v4_store.head_json(head))
               |> response.set_header("etag", etag)
+            }
             Error(e) -> store_error(e)
           }
         }
@@ -429,16 +624,36 @@ fn decode_commit_records(
 ) -> Result(List(v4_store.CommitRecord), Nil) {
   case rows {
     [] -> Ok([])
-    [#(vault_id, epoch, item_id, field_key, ver, base_ver, nonce_b64, ct_b64), ..rest] -> {
+    [
+      #(vault_id, epoch, item_id, field_key, ver, base_ver, nonce_b64, ct_b64),
+      ..rest
+    ] -> {
       use nonce <- result.try(v4_afk_auth.b64url_decode(nonce_b64))
       use ciphertext <- result.try(v4_afk_auth.b64url_decode(ct_b64))
       use tail <- result.try(decode_commit_records(rest))
-      Ok([v4_store.CommitRecord(vault_id:, epoch:, item_id:, field_key:, ver:, base_ver:, nonce:, ciphertext:), ..tail])
+      Ok([
+        v4_store.CommitRecord(
+          vault_id:,
+          epoch:,
+          item_id:,
+          field_key:,
+          ver:,
+          base_ver:,
+          nonce:,
+          ciphertext:,
+        ),
+        ..tail
+      ])
     }
   }
 }
 
-fn stage_vault_manifest(req: Request(mist.Connection), storage: Storage, vault_id: String, actor_sub: String) -> Response {
+fn stage_vault_manifest(
+  req: Request(mist.Connection),
+  storage: Storage,
+  vault_id: String,
+  actor_sub: String,
+) -> Response {
   case v4_store.read_head(storage, vault_id) {
     Error(e) -> store_error(e)
     Ok(#(head, _)) ->
@@ -450,10 +665,13 @@ fn stage_vault_manifest(req: Request(mist.Connection), storage: Storage, vault_i
             Ok(bytes) ->
               case v4_store.stage_manifest(storage, vault_id, bytes) {
                 Ok(digest) ->
-                  reply(201, json.object([
-                    #("staged_manifest_hash", json.string(digest)),
-                    #("size", json.int(bit_array.byte_size(bytes))),
-                  ]))
+                  reply(
+                    201,
+                    json.object([
+                      #("staged_manifest_hash", json.string(digest)),
+                      #("size", json.int(bit_array.byte_size(bytes))),
+                    ]),
+                  )
                 Error(e) -> store_error(e)
               }
           }
@@ -470,40 +688,114 @@ fn update_manifest(
 ) -> Response {
   let decoder = {
     use kind <- decode.field("kind", decode.string)
-    use expected_manifest_rev <- decode.field("expected_manifest_rev", decode.int)
+    use expected_manifest_rev <- decode.field(
+      "expected_manifest_rev",
+      decode.int,
+    )
     use author_sig_b64 <- decode.field("author_signature", decode.string)
     use manifest_hash <- decode.field("manifest_hash", decode.string)
-    use manifest_cbor_b64 <- decode.optional_field("manifest_cbor", "", decode.string)
-    use staged_hash <- decode.optional_field("staged_manifest_hash", "", decode.string)
+    use manifest_cbor_b64 <- decode.optional_field(
+      "manifest_cbor",
+      "",
+      decode.string,
+    )
+    use staged_hash <- decode.optional_field(
+      "staged_manifest_hash",
+      "",
+      decode.string,
+    )
     use target_sub <- decode.optional_field("target_sub", "", decode.string)
-    use target_subs_raw <- decode.optional_field("target_subs", [], decode.list(decode.string))
-    use promote_owner_sub <- decode.optional_field("promote_owner_sub", None, decode.optional(decode.string))
+    use target_subs_raw <- decode.optional_field(
+      "target_subs",
+      [],
+      decode.list(decode.string),
+    )
+    use promote_owner_sub <- decode.optional_field(
+      "promote_owner_sub",
+      None,
+      decode.optional(decode.string),
+    )
     use role <- decode.optional_field("role", "member", decode.string)
     use next_epoch <- decode.optional_field("next_epoch", 0, decode.int)
-    use new_key_version <- decode.optional_field("new_key_version", 0, decode.int)
-    use new_recovery_pub <- decode.optional_field("new_recovery_pub", "", decode.string)
-    use new_rec_pk_b64 <- decode.optional_field("new_recovery_sign_pk", "", decode.string)
-    use prev_rec_pk_b64 <- decode.optional_field("prev_recovery_sign_pk", "", decode.string)
-    use rec_end_b64 <- decode.optional_field("recovery_endorsement", "", decode.string)
-    use rotation_proof <- decode.optional_field("rotation_proof", None, decode.optional(v4_store.rotation_proof_decoder()))
+    use new_key_version <- decode.optional_field(
+      "new_key_version",
+      0,
+      decode.int,
+    )
+    use new_recovery_pub <- decode.optional_field(
+      "new_recovery_pub",
+      "",
+      decode.string,
+    )
+    use new_rec_pk_b64 <- decode.optional_field(
+      "new_recovery_sign_pk",
+      "",
+      decode.string,
+    )
+    use prev_rec_pk_b64 <- decode.optional_field(
+      "prev_recovery_sign_pk",
+      "",
+      decode.string,
+    )
+    use rec_end_b64 <- decode.optional_field(
+      "recovery_endorsement",
+      "",
+      decode.string,
+    )
+    use rotation_proof <- decode.optional_field(
+      "rotation_proof",
+      None,
+      decode.optional(v4_store.rotation_proof_decoder()),
+    )
     decode.success(#(
-      kind, expected_manifest_rev, author_sig_b64, manifest_hash, manifest_cbor_b64, staged_hash,
-      target_sub, target_subs_raw, promote_owner_sub, role, next_epoch, new_key_version,
-      new_recovery_pub, new_rec_pk_b64, prev_rec_pk_b64, rec_end_b64, rotation_proof,
+      kind,
+      expected_manifest_rev,
+      author_sig_b64,
+      manifest_hash,
+      manifest_cbor_b64,
+      staged_hash,
+      target_sub,
+      target_subs_raw,
+      promote_owner_sub,
+      role,
+      next_epoch,
+      new_key_version,
+      new_recovery_pub,
+      new_rec_pk_b64,
+      prev_rec_pk_b64,
+      rec_end_b64,
+      rotation_proof,
     ))
   }
   use read <- json_http.with_limited(req, v4_control_max_bytes, decoder)
   case read() {
     Error(reason) -> json_http.rejection(reason, "invalid_json")
     Ok(#(
-      kind, expected_rev, author_sig_b64, mhash, mcbor_b64, staged_hash,
-      target_sub, target_subs_raw, promote_owner_sub, role, next_epoch, new_kv,
-      new_rec_pub, new_rec_pk_b64, prev_rec_pk_b64, rec_end_b64, rotation_proof,
+      kind,
+      expected_rev,
+      author_sig_b64,
+      mhash,
+      mcbor_b64,
+      staged_hash,
+      target_sub,
+      target_subs_raw,
+      promote_owner_sub,
+      role,
+      next_epoch,
+      new_kv,
+      new_rec_pub,
+      new_rec_pk_b64,
+      prev_rec_pk_b64,
+      rec_end_b64,
+      rotation_proof,
     )) -> {
       let mcbor_res = case staged_hash, mcbor_b64 {
         h, _ if h != "" -> v4_store.read_staged_manifest(storage, vault_id, h)
         _, b if b != "" ->
-          v4_afk_auth.b64url_decode(b) |> result.replace_error(v4_store.InvalidInput("invalid_manifest_encoding"))
+          v4_afk_auth.b64url_decode(b)
+          |> result.replace_error(v4_store.InvalidInput(
+            "invalid_manifest_encoding",
+          ))
         _, _ -> Error(v4_store.InvalidInput("missing_manifest"))
       }
       case mcbor_res, v4_afk_auth.b64url_decode(author_sig_b64) {
@@ -514,18 +806,37 @@ fn update_manifest(
           }
           let update_res = case kind {
             "auto_join" -> Ok(v4_store.AutoJoin(mhash, mcbor, rotation_proof))
-            "role_change" -> Ok(v4_store.RoleChange(target_sub, role, mhash, mcbor))
+            "role_change" ->
+              Ok(v4_store.RoleChange(target_sub, role, mhash, mcbor))
             "remove_and_rekey" ->
-              Ok(v4_store.RemoveMemberAndRekey(target_subs, promote_owner_sub, next_epoch, mhash, mcbor))
+              Ok(v4_store.RemoveMemberAndRekey(
+                target_subs,
+                promote_owner_sub,
+                next_epoch,
+                mhash,
+                mcbor,
+              ))
             "rotate_member_keys" -> {
               let new_rec_res = case new_rec_pk_b64 {
                 "" -> Ok(None)
                 b -> v4_afk_auth.b64url_decode(b) |> result.map(Some)
               }
-              case new_rec_res, v4_afk_auth.b64url_decode(prev_rec_pk_b64), v4_afk_auth.b64url_decode(rec_end_b64) {
+              case
+                new_rec_res,
+                v4_afk_auth.b64url_decode(prev_rec_pk_b64),
+                v4_afk_auth.b64url_decode(rec_end_b64)
+              {
                 Ok(new_rec_pk), Ok(prev_pk), Ok(end_sig) ->
                   Ok(v4_store.RotateMemberKeys(
-                    target_sub, new_kv, new_rec_pub, new_rec_pk, prev_pk, end_sig, next_epoch, mhash, mcbor,
+                    target_sub,
+                    new_kv,
+                    new_rec_pub,
+                    new_rec_pk,
+                    prev_pk,
+                    end_sig,
+                    next_epoch,
+                    mhash,
+                    mcbor,
                   ))
                 _, _, _ -> Error("invalid_rotation_encoding")
               }
@@ -535,11 +846,25 @@ fn update_manifest(
           case update_res {
             Error(code) -> error(400, code)
             Ok(upd) ->
-              case v4_store.update_manifest(storage, vault_id, actor_sub, expected_rev, author_sig, upd) {
+              case
+                v4_store.update_manifest(
+                  storage,
+                  vault_id,
+                  actor_sub,
+                  expected_rev,
+                  author_sig,
+                  upd,
+                )
+              {
                 Ok(#(head, etag, succession, removed_subs)) -> {
                   list.each(removed_subs, fn(sub) {
                     v4_approvals.broadcast_disconnect(bus, vault_id, sub)
                   })
+                  v4_approvals.broadcast(
+                    bus,
+                    vault_id,
+                    vault_event("manifest.updated", head, Some(succession)),
+                  )
                   let succ_text = case succession {
                     True -> "true"
                     False -> "false"
@@ -559,7 +884,11 @@ fn update_manifest(
   }
 }
 
-fn read_vault_members(storage: Storage, vault_id: String, sub: String) -> Response {
+fn read_vault_members(
+  storage: Storage,
+  vault_id: String,
+  sub: String,
+) -> Response {
   case v4_store.read_head(storage, vault_id) {
     Error(e) -> store_error(e)
     Ok(#(head, _)) ->
@@ -574,7 +903,12 @@ fn read_vault_members(storage: Storage, vault_id: String, sub: String) -> Respon
   }
 }
 
-fn read_vault_caller(storage: Storage, vault_id: String, sub: String, caller_id: String) -> Response {
+fn read_vault_caller(
+  storage: Storage,
+  vault_id: String,
+  sub: String,
+  caller_id: String,
+) -> Response {
   case v4_store.read_head(storage, vault_id) {
     Error(e) -> store_error(e)
     Ok(#(head, _)) ->
@@ -582,7 +916,8 @@ fn read_vault_caller(storage: Storage, vault_id: String, sub: String, caller_id:
         False -> error(403, "forbidden")
         True ->
           case v4_approvals.read_caller(storage, vault_id, caller_id) {
-            Ok(#(caller, _)) -> reply(200, v4_approvals.caller_credential_json(caller))
+            Ok(#(caller, _)) ->
+              reply(200, v4_approvals.caller_credential_json(caller))
             Error(v4_approvals.CallerUnauthorized) -> error(404, "not_found")
             Error(e) -> approval_error(e)
           }
@@ -590,7 +925,12 @@ fn read_vault_caller(storage: Storage, vault_id: String, sub: String, caller_id:
   }
 }
 
-fn read_vault_manifest(storage: Storage, vault_id: String, sub: String, rev_raw: String) -> Response {
+fn read_vault_manifest(
+  storage: Storage,
+  vault_id: String,
+  sub: String,
+  rev_raw: String,
+) -> Response {
   case int.parse(rev_raw) {
     Error(_) -> error(400, "invalid_manifest_rev")
     Ok(rev) if rev < 1 -> error(400, "invalid_manifest_rev")
@@ -610,9 +950,18 @@ fn read_vault_manifest(storage: Storage, vault_id: String, sub: String, rev_raw:
                   let base =
                     response.new(200)
                     |> response.set_header("content-type", "application/cbor")
-                    |> response.set_header("x-manifest-hash", v4_afk_auth.sha256_hex(entry.manifest_cbor))
-                    |> response.set_header("x-manifest-author", entry.author_sub)
-                    |> response.set_header("x-manifest-signature", v4_afk_auth.b64url_encode(entry.author_signature))
+                    |> response.set_header(
+                      "x-manifest-hash",
+                      v4_afk_auth.sha256_hex(entry.manifest_cbor),
+                    )
+                    |> response.set_header(
+                      "x-manifest-author",
+                      entry.author_sub,
+                    )
+                    |> response.set_header(
+                      "x-manifest-signature",
+                      v4_afk_auth.b64url_encode(entry.author_signature),
+                    )
                     |> response.set_header("x-manifest-succession", succ_text)
                   let with_proof = case entry.rotation_proof {
                     None -> base
@@ -623,7 +972,10 @@ fn read_vault_manifest(storage: Storage, vault_id: String, sub: String, rev_raw:
                         json.to_string(v4_store.rotation_proof_json(proof)),
                       )
                   }
-                  response.set_body(with_proof, mist.Bytes(bytes_tree.from_bit_array(entry.manifest_cbor)))
+                  response.set_body(
+                    with_proof,
+                    mist.Bytes(bytes_tree.from_bit_array(entry.manifest_cbor)),
+                  )
                 }
                 Error(e) -> store_error(e)
               }
@@ -632,7 +984,12 @@ fn read_vault_manifest(storage: Storage, vault_id: String, sub: String, rev_raw:
   }
 }
 
-pub fn read_vault_blob(storage: Storage, vault_id: String, sub: String, digest: String) -> Response {
+pub fn read_vault_blob(
+  storage: Storage,
+  vault_id: String,
+  sub: String,
+  digest: String,
+) -> Response {
   case v4_afk_auth.valid_hex(digest, 64) {
     False -> error(400, "invalid_blob_digest")
     True ->
@@ -642,13 +999,20 @@ pub fn read_vault_blob(storage: Storage, vault_id: String, sub: String, digest: 
           case is_active_member(head, sub) {
             False -> error(403, "forbidden")
             True ->
-              case storage.read_object(v4_store.vault_blob_path(vault_id, digest)) {
+              case
+                storage.read_object(v4_store.vault_blob_path(vault_id, digest))
+              {
                 Ok(obj) ->
                   case v4_afk_auth.sha256_hex(obj.bytes) == digest {
                     True ->
                       response.new(200)
-                      |> response.set_header("content-type", "application/octet-stream")
-                      |> response.set_body(mist.Bytes(bytes_tree.from_bit_array(obj.bytes)))
+                      |> response.set_header(
+                        "content-type",
+                        "application/octet-stream",
+                      )
+                      |> response.set_body(
+                        mist.Bytes(bytes_tree.from_bit_array(obj.bytes)),
+                      )
                     False ->
                       error(503, "storage_unavailable")
                       |> response.set_header("retry-after", "1")
@@ -661,7 +1025,12 @@ pub fn read_vault_blob(storage: Storage, vault_id: String, sub: String, digest: 
   }
 }
 
-fn read_vault_log(storage: Storage, vault_id: String, sub: String, seq_raw: String) -> Response {
+fn read_vault_log(
+  storage: Storage,
+  vault_id: String,
+  sub: String,
+  seq_raw: String,
+) -> Response {
   case int.parse(seq_raw) {
     Error(_) -> error(400, "invalid_seq")
     Ok(seq) if seq < 1 -> error(400, "invalid_seq")
@@ -676,7 +1045,9 @@ fn read_vault_log(storage: Storage, vault_id: String, sub: String, seq_raw: Stri
                 Ok(bytes) ->
                   response.new(200)
                   |> response.set_header("content-type", "application/json")
-                  |> response.set_body(mist.Bytes(bytes_tree.from_bit_array(bytes)))
+                  |> response.set_body(
+                    mist.Bytes(bytes_tree.from_bit_array(bytes)),
+                  )
                 Error(e) -> store_error(e)
               }
           }
@@ -684,7 +1055,13 @@ fn read_vault_log(storage: Storage, vault_id: String, sub: String, seq_raw: Stri
   }
 }
 
-fn put_vault_snapshot(req: Request(mist.Connection), storage: Storage, vault_id: String, sub: String, snap_id: String) -> Response {
+fn put_vault_snapshot(
+  req: Request(mist.Connection),
+  storage: Storage,
+  vault_id: String,
+  sub: String,
+  snap_id: String,
+) -> Response {
   case v4_afk_auth.valid_ident(snap_id) {
     False -> error(400, "invalid_snapshot_id")
     True ->
@@ -697,10 +1074,17 @@ fn put_vault_snapshot(req: Request(mist.Connection), storage: Storage, vault_id:
               case read_raw_body(req, v4_blob_max_bytes) {
                 Error(reason) -> json_http.rejection(reason, "invalid_body")
                 Ok(bytes) ->
-                  case storage.put_if_none_match(v4_store.vault_snapshot_path(vault_id, snap_id), bytes) {
+                  case
+                    storage.put_if_none_match(
+                      v4_store.vault_snapshot_path(vault_id, snap_id),
+                      bytes,
+                    )
+                  {
                     Ok(_) -> empty(201)
-                    Error(port.PreconditionFailed) -> error(409, "snapshot_exists")
-                    Error(port.OutcomeUnknown(_)) -> error(504, "outcome_unknown")
+                    Error(port.PreconditionFailed) ->
+                      error(409, "snapshot_exists")
+                    Error(port.OutcomeUnknown(_)) ->
+                      error(504, "outcome_unknown")
                     Error(_) -> error(503, "storage_unavailable")
                   }
               }
@@ -709,7 +1093,12 @@ fn put_vault_snapshot(req: Request(mist.Connection), storage: Storage, vault_id:
   }
 }
 
-fn read_vault_snapshot(storage: Storage, vault_id: String, sub: String, snap_id: String) -> Response {
+fn read_vault_snapshot(
+  storage: Storage,
+  vault_id: String,
+  sub: String,
+  snap_id: String,
+) -> Response {
   case v4_afk_auth.valid_ident(snap_id) {
     False -> error(400, "invalid_snapshot_id")
     True ->
@@ -719,11 +1108,21 @@ fn read_vault_snapshot(storage: Storage, vault_id: String, sub: String, snap_id:
           case is_active_member(head, sub) {
             False -> error(403, "forbidden")
             True ->
-              case storage.read_object(v4_store.vault_snapshot_path(vault_id, snap_id)) {
+              case
+                storage.read_object(v4_store.vault_snapshot_path(
+                  vault_id,
+                  snap_id,
+                ))
+              {
                 Ok(obj) ->
                   response.new(200)
-                  |> response.set_header("content-type", "application/octet-stream")
-                  |> response.set_body(mist.Bytes(bytes_tree.from_bit_array(obj.bytes)))
+                  |> response.set_header(
+                    "content-type",
+                    "application/octet-stream",
+                  )
+                  |> response.set_body(
+                    mist.Bytes(bytes_tree.from_bit_array(obj.bytes)),
+                  )
                 Error(port.NotFound) -> error(404, "not_found")
                 Error(_) -> error(503, "storage_unavailable")
               }
@@ -732,7 +1131,13 @@ fn read_vault_snapshot(storage: Storage, vault_id: String, sub: String, snap_id:
   }
 }
 
-fn put_vault_blob(req: Request(mist.Connection), storage: Storage, vault_id: String, sub: String, digest: String) -> Response {
+fn put_vault_blob(
+  req: Request(mist.Connection),
+  storage: Storage,
+  vault_id: String,
+  sub: String,
+  digest: String,
+) -> Response {
   case v4_afk_auth.valid_hex(digest, 64) {
     False -> error(400, "invalid_blob_digest")
     True ->
@@ -748,10 +1153,20 @@ fn put_vault_blob(req: Request(mist.Connection), storage: Storage, vault_id: Str
                   case v4_afk_auth.sha256_hex(bytes) == digest {
                     False -> error(400, "digest_mismatch")
                     True ->
-                      case storage.put_if_none_match(v4_store.vault_blob_path(vault_id, digest), bytes) {
+                      case
+                        storage.put_if_none_match(
+                          v4_store.vault_blob_path(vault_id, digest),
+                          bytes,
+                        )
+                      {
                         Ok(_) -> empty(204)
                         Error(port.PreconditionFailed) ->
-                          case storage.read_object(v4_store.vault_blob_path(vault_id, digest)) {
+                          case
+                            storage.read_object(v4_store.vault_blob_path(
+                              vault_id,
+                              digest,
+                            ))
+                          {
                             Ok(obj) ->
                               case v4_afk_auth.sha256_hex(obj.bytes) == digest {
                                 True -> empty(204)
@@ -759,7 +1174,8 @@ fn put_vault_blob(req: Request(mist.Connection), storage: Storage, vault_id: Str
                               }
                             Error(_) -> error(503, "storage_unavailable")
                           }
-                        Error(port.OutcomeUnknown(_)) -> error(504, "outcome_unknown")
+                        Error(port.OutcomeUnknown(_)) ->
+                          error(504, "outcome_unknown")
                         Error(_) -> error(503, "storage_unavailable")
                       }
                   }
@@ -769,7 +1185,12 @@ fn put_vault_blob(req: Request(mist.Connection), storage: Storage, vault_id: Str
   }
 }
 
-fn create_plugin_grant(req: Request(mist.Connection), storage: Storage, vault_id: String, actor_sub: String) -> Response {
+fn create_plugin_grant(
+  req: Request(mist.Connection),
+  storage: Storage,
+  vault_id: String,
+  actor_sub: String,
+) -> Response {
   let decoder = {
     use grant_id <- decode.field("grant_id", decode.string)
     use plugin_id <- decode.field("plugin_id", decode.string)
@@ -786,8 +1207,14 @@ fn create_plugin_grant(req: Request(mist.Connection), storage: Storage, vault_id
         Ok(author_signature) -> {
           let grant =
             v4_approvals.PluginGrant(
-              grant_id:, vault_id:, plugin_id:, grant_scope:,
-              granted_by: actor_sub, author_signature:, revoked: False, created_at: unix_seconds(),
+              grant_id:,
+              vault_id:,
+              plugin_id:,
+              grant_scope:,
+              granted_by: actor_sub,
+              author_signature:,
+              revoked: False,
+              created_at: unix_seconds(),
             )
           case v4_approvals.create_plugin_grant(storage, grant) {
             Ok(saved) -> reply(201, v4_approvals.plugin_grant_json(saved))
@@ -798,7 +1225,11 @@ fn create_plugin_grant(req: Request(mist.Connection), storage: Storage, vault_id
   }
 }
 
-fn list_plugin_grants(storage: Storage, vault_id: String, actor_sub: String) -> Response {
+fn list_plugin_grants(
+  storage: Storage,
+  vault_id: String,
+  actor_sub: String,
+) -> Response {
   case v4_store.read_head(storage, vault_id) {
     Error(e) -> store_error(e)
     Ok(#(head, _)) ->
@@ -806,14 +1237,28 @@ fn list_plugin_grants(storage: Storage, vault_id: String, actor_sub: String) -> 
         False -> error(403, "forbidden")
         True ->
           case v4_approvals.list_plugin_grants(storage, vault_id) {
-            Ok(grants) -> reply(200, json.object([#("grants", json.array(grants, v4_approvals.plugin_grant_json))]))
+            Ok(grants) ->
+              reply(
+                200,
+                json.object([
+                  #(
+                    "grants",
+                    json.array(grants, v4_approvals.plugin_grant_json),
+                  ),
+                ]),
+              )
             Error(e) -> approval_error(e)
           }
       }
   }
 }
 
-fn read_plugin_grant(storage: Storage, vault_id: String, actor_sub: String, grant_id: String) -> Response {
+fn read_plugin_grant(
+  storage: Storage,
+  vault_id: String,
+  actor_sub: String,
+  grant_id: String,
+) -> Response {
   case v4_store.read_head(storage, vault_id) {
     Error(e) -> store_error(e)
     Ok(#(head, _)) ->
@@ -828,7 +1273,12 @@ fn read_plugin_grant(storage: Storage, vault_id: String, actor_sub: String, gran
   }
 }
 
-fn revoke_plugin_grant(storage: Storage, vault_id: String, actor_sub: String, grant_id: String) -> Response {
+fn revoke_plugin_grant(
+  storage: Storage,
+  vault_id: String,
+  actor_sub: String,
+  grant_id: String,
+) -> Response {
   case v4_store.read_head(storage, vault_id) {
     Error(e) -> store_error(e)
     Ok(#(head, _)) ->
@@ -843,28 +1293,54 @@ fn revoke_plugin_grant(storage: Storage, vault_id: String, actor_sub: String, gr
   }
 }
 
-fn register_caller(req: Request(mist.Connection), storage: Storage, actor_sub: String) -> Response {
+fn register_caller(
+  req: Request(mist.Connection),
+  storage: Storage,
+  actor_sub: String,
+) -> Response {
   let decoder = {
     use vault_id <- decode.field("vault_id", decode.string)
     use caller_id <- decode.field("caller_id", decode.string)
     use disk_pk_hash <- decode.field("disk_pk_hash", decode.string)
     use caller_sign_pk_b64 <- decode.field("caller_sign_pk", decode.string)
     use reg_sig_b64 <- decode.field("registration_sig", decode.string)
-    decode.success(#(vault_id, caller_id, disk_pk_hash, caller_sign_pk_b64, reg_sig_b64))
+    decode.success(#(
+      vault_id,
+      caller_id,
+      disk_pk_hash,
+      caller_sign_pk_b64,
+      reg_sig_b64,
+    ))
   }
   use read <- json_http.with_limited(req, v4_control_max_bytes, decoder)
   case read() {
     Error(reason) -> json_http.rejection(reason, "invalid_json")
     Ok(#(vault_id, caller_id, disk_pk_hash, pk_b64, reg_b64)) ->
-      case v4_afk_auth.b64url_decode(pk_b64), v4_afk_auth.b64url_decode(reg_b64) {
+      case
+        v4_afk_auth.b64url_decode(pk_b64),
+        v4_afk_auth.b64url_decode(reg_b64)
+      {
         Ok(caller_sign_pk), Ok(registration_sig) ->
-          case v4_approvals.register_caller(storage, vault_id, caller_id, disk_pk_hash, caller_sign_pk, registration_sig, actor_sub) {
+          case
+            v4_approvals.register_caller(
+              storage,
+              vault_id,
+              caller_id,
+              disk_pk_hash,
+              caller_sign_pk,
+              registration_sig,
+              actor_sub,
+            )
+          {
             Ok(#(caller, token)) ->
-              reply(201, json.object([
-                #("caller_id", json.string(caller.caller_id)),
-                #("vault_id", json.string(caller.vault_id)),
-                #("caller_token", json.string(token)),
-              ]))
+              reply(
+                201,
+                json.object([
+                  #("caller_id", json.string(caller.caller_id)),
+                  #("vault_id", json.string(caller.vault_id)),
+                  #("caller_token", json.string(token)),
+                ]),
+              )
             Error(e) -> approval_error(e)
           }
         _, _ -> error(400, "invalid_encoding")
@@ -872,7 +1348,12 @@ fn register_caller(req: Request(mist.Connection), storage: Storage, actor_sub: S
   }
 }
 
-fn revoke_caller_http(storage: Storage, vault_id: String, actor_sub: String, caller_id: String) -> Response {
+fn revoke_caller_http(
+  storage: Storage,
+  vault_id: String,
+  actor_sub: String,
+  caller_id: String,
+) -> Response {
   case v4_store.read_head(storage, vault_id) {
     Error(e) -> store_error(e)
     Ok(#(head, _)) ->
@@ -887,7 +1368,11 @@ fn revoke_caller_http(storage: Storage, vault_id: String, actor_sub: String, cal
   }
 }
 
-fn list_vault_approvals(storage: Storage, vault_id: String, actor_sub: String) -> Response {
+fn list_vault_approvals(
+  storage: Storage,
+  vault_id: String,
+  actor_sub: String,
+) -> Response {
   case v4_store.read_head(storage, vault_id) {
     Error(e) -> store_error(e)
     Ok(#(head, _)) ->
@@ -897,9 +1382,17 @@ fn list_vault_approvals(storage: Storage, vault_id: String, actor_sub: String) -
           let now = unix_seconds()
           case v4_approvals.list_pending_approvals(storage, vault_id, now) {
             Ok(list_recs) ->
-              reply(200, json.object([
-                #("approvals", json.array(list_recs, fn(r) { v4_approvals.approval_json_at(r, now) })),
-              ]))
+              reply(
+                200,
+                json.object([
+                  #(
+                    "approvals",
+                    json.array(list_recs, fn(r) {
+                      v4_approvals.approval_json_at(r, now)
+                    }),
+                  ),
+                ]),
+              )
             Error(e) -> approval_error(e)
           }
         }
@@ -907,7 +1400,12 @@ fn list_vault_approvals(storage: Storage, vault_id: String, actor_sub: String) -
   }
 }
 
-fn submit_approval(req: Request(mist.Connection), storage: Storage, bus: Bus, req_id: String) -> Response {
+fn submit_approval(
+  req: Request(mist.Connection),
+  storage: Storage,
+  bus: Bus,
+  req_id: String,
+) -> Response {
   case extract_caller_token(req) {
     None -> error(401, "unauthorized")
     Some(caller_token) -> {
@@ -916,27 +1414,70 @@ fn submit_approval(req: Request(mist.Connection), storage: Storage, bus: Bus, re
         use vault_id <- decode.field("vault_id", decode.string)
         use caller_id <- decode.field("caller_id", decode.string)
         use source <- decode.field("source", decode.string)
-        use grant_kind <- decode.optional_field("grant_kind", "once", decode.string)
+        use grant_kind <- decode.optional_field(
+          "grant_kind",
+          "once",
+          decode.string,
+        )
         use request_envelope <- decode.field("request_envelope", decode.string)
         use created_at <- decode.optional_field("created_at", now, decode.int)
         use ttl_secs <- decode.field("ttl_secs", decode.int)
         use req_eph_pk_b64 <- decode.field("req_eph_pk", decode.string)
-        use eph_is_memory_only <- decode.field("eph_is_memory_only", decode.bool)
+        use eph_is_memory_only <- decode.field(
+          "eph_is_memory_only",
+          decode.bool,
+        )
         use caller_signature <- decode.field("caller_signature", decode.string)
-        decode.success(#(vault_id, caller_id, source, grant_kind, request_envelope, created_at, ttl_secs, req_eph_pk_b64, eph_is_memory_only, caller_signature))
+        decode.success(#(
+          vault_id,
+          caller_id,
+          source,
+          grant_kind,
+          request_envelope,
+          created_at,
+          ttl_secs,
+          req_eph_pk_b64,
+          eph_is_memory_only,
+          caller_signature,
+        ))
       }
       use read <- json_http.with_limited(req, v4_control_max_bytes, decoder)
       case read() {
         Error(reason) -> json_http.rejection(reason, "invalid_json")
-        Ok(#(vault_id, caller_id, source, grant_kind, request_envelope, created_at, ttl_secs, req_eph_pk_b64, eph_is_memory_only, caller_signature)) -> {
+        Ok(#(
+          vault_id,
+          caller_id,
+          source,
+          grant_kind,
+          request_envelope,
+          created_at,
+          ttl_secs,
+          req_eph_pk_b64,
+          eph_is_memory_only,
+          caller_signature,
+        )) -> {
           let rec =
             v4_approvals.ApprovalRecord(
-              req_id:, vault_id:, caller_id:, source:, grant_kind:, request_envelope:,
-              created_at:, ttl_secs:, req_eph_pk_hash: "", req_eph_pk_b64:,
-              eph_is_memory_only:, caller_signature:, caller_sign_pk: "",
-              registered_by: "", registration_sig: "", status: v4_approvals.Pending,
+              req_id:,
+              vault_id:,
+              caller_id:,
+              source:,
+              grant_kind:,
+              request_envelope:,
+              created_at:,
+              ttl_secs:,
+              req_eph_pk_hash: "",
+              req_eph_pk_b64:,
+              eph_is_memory_only:,
+              caller_signature:,
+              caller_sign_pk: "",
+              registered_by: "",
+              registration_sig: "",
+              status: v4_approvals.Pending,
             )
-          case v4_approvals.submit_approval(storage, bus, caller_token, rec, now) {
+          case
+            v4_approvals.submit_approval(storage, bus, caller_token, rec, now)
+          {
             Ok(saved) -> reply(201, v4_approvals.approval_json_at(saved, now))
             Error(e) -> approval_error(e)
           }
@@ -946,7 +1487,11 @@ fn submit_approval(req: Request(mist.Connection), storage: Storage, bus: Bus, re
   }
 }
 
-fn read_approval_http(req: Request(mist.Connection), storage: Storage, req_id: String) -> Response {
+fn read_approval_http(
+  req: Request(mist.Connection),
+  storage: Storage,
+  req_id: String,
+) -> Response {
   case extract_caller_token(req) {
     None -> error(401, "unauthorized")
     Some(_) ->
@@ -955,30 +1500,61 @@ fn read_approval_http(req: Request(mist.Connection), storage: Storage, req_id: S
         Ok(#(rec, _)) ->
           case authorize_approval_reader(req, storage, rec) {
             Error(rejection) -> rejection
-            Ok(_) -> reply(200, v4_approvals.approval_json_at(rec, unix_seconds()))
+            Ok(_) ->
+              reply(200, v4_approvals.approval_json_at(rec, unix_seconds()))
           }
       }
   }
 }
 
-fn decide_approval(req: Request(mist.Connection), storage: Storage, bus: Bus, req_id: String, actor_sub: String) -> Response {
+fn decide_approval(
+  req: Request(mist.Connection),
+  storage: Storage,
+  bus: Bus,
+  req_id: String,
+  actor_sub: String,
+) -> Response {
   let now = unix_seconds()
   let decoder = {
     use decision <- decode.field("decision", decode.string)
     use response_envelope <- decode.field("response_envelope", decode.string)
     use approver_signature <- decode.field("approver_signature", decode.string)
-    use blob_ref <- decode.optional_field("blob_ref", None, decode.optional(decode.string))
-    use blob_sha256 <- decode.optional_field("blob_sha256", None, decode.optional(decode.string))
-    decode.success(#(decision, response_envelope, approver_signature, blob_ref, blob_sha256))
+    use blob_ref <- decode.optional_field(
+      "blob_ref",
+      None,
+      decode.optional(decode.string),
+    )
+    use blob_sha256 <- decode.optional_field(
+      "blob_sha256",
+      None,
+      decode.optional(decode.string),
+    )
+    decode.success(#(
+      decision,
+      response_envelope,
+      approver_signature,
+      blob_ref,
+      blob_sha256,
+    ))
   }
   use read <- json_http.with_limited(req, v4_control_max_bytes, decoder)
   case read() {
     Error(reason) -> json_http.rejection(reason, "invalid_json")
     Ok(#(decision, response_envelope, approver_signature, blob_ref, blob_sha256)) ->
-      case v4_approvals.decide_approval(
-        storage, bus, req_id, decision, actor_sub, response_envelope, approver_signature,
-        blob_ref, blob_sha256, now,
-      ) {
+      case
+        v4_approvals.decide_approval(
+          storage,
+          bus,
+          req_id,
+          decision,
+          actor_sub,
+          response_envelope,
+          approver_signature,
+          blob_ref,
+          blob_sha256,
+          now,
+        )
+      {
         Ok(resolved) -> reply(200, v4_approvals.approval_json_at(resolved, now))
         Error(v4_approvals.AlreadyDecided(terminal)) ->
           reply(
@@ -1014,22 +1590,45 @@ fn put_approval_blob(
             False -> error(404, "not_found")
             True ->
               case rec.status {
-                v4_approvals.Resolved(_, _, _, _, _, _) -> error(409, "request_not_pending")
+                v4_approvals.Resolved(_, _, _, _, _, _) ->
+                  error(409, "request_not_pending")
                 v4_approvals.Pending -> {
                   let now = unix_seconds()
-                  case v4_approvals.validity_status(rec.created_at, rec.ttl_secs, now) {
+                  case
+                    v4_approvals.validity_status(
+                      rec.created_at,
+                      rec.ttl_secs,
+                      now,
+                    )
+                  {
                     Error(e) -> approval_error(e)
                     Ok(Nil) ->
                       case read_raw_body(req, v4_blob_max_bytes) {
-                        Error(reason) -> json_http.rejection(reason, "invalid_body")
+                        Error(reason) ->
+                          json_http.rejection(reason, "invalid_body")
                         Ok(bytes) ->
-                          case v4_approvals.put_approval_blob(storage, req_id, blob_ref, bytes, expected, now) {
+                          case
+                            v4_approvals.put_approval_blob(
+                              storage,
+                              req_id,
+                              blob_ref,
+                              bytes,
+                              expected,
+                              now,
+                            )
+                          {
                             Ok(digest) ->
-                              reply(201, json.object([
-                                #("blob_ref", json.string(blob_ref)),
-                                #("sha256", json.string(digest)),
-                                #("size", json.int(bit_array.byte_size(bytes))),
-                              ]))
+                              reply(
+                                201,
+                                json.object([
+                                  #("blob_ref", json.string(blob_ref)),
+                                  #("sha256", json.string(digest)),
+                                  #(
+                                    "size",
+                                    json.int(bit_array.byte_size(bytes)),
+                                  ),
+                                ]),
+                              )
                             Error(e) -> approval_error(e)
                           }
                       }
@@ -1059,9 +1658,14 @@ fn get_approval_blob(
               case v4_approvals.get_approval_blob(storage, req_id, blob_ref) {
                 Ok(bytes) ->
                   response.new(200)
-                  |> response.set_header("content-type", "application/octet-stream")
+                  |> response.set_header(
+                    "content-type",
+                    "application/octet-stream",
+                  )
                   |> response.set_header("cache-control", "private, no-store")
-                  |> response.set_body(mist.Bytes(bytes_tree.from_bit_array(bytes)))
+                  |> response.set_body(
+                    mist.Bytes(bytes_tree.from_bit_array(bytes)),
+                  )
                 Error(e) -> approval_error(e)
               }
           }
@@ -1079,7 +1683,12 @@ type WsState {
   WsSubscribed(String, String, String)
 }
 
-fn ws_session_still_valid(storage: Storage, vault_id: String, sub: String, bearer: String) -> Bool {
+fn ws_session_still_valid(
+  storage: Storage,
+  vault_id: String,
+  sub: String,
+  bearer: String,
+) -> Bool {
   case v4_afk_auth.verify_session_bearer(storage, bearer) {
     Ok(session) if session.sub == sub ->
       case v4_store.read_head(storage, vault_id) {
@@ -1116,8 +1725,12 @@ fn approvals_websocket(
         request: req,
         on_init: fn(_) {
           let subject = process.new_subject()
-          let timer = process.send_after(subject, v4_ws_auth_timeout_ms, WsAuthExpired)
-          #(WsAwaitingAuth(subject, timer), Some(process.new_selector() |> process.select(subject)))
+          let timer =
+            process.send_after(subject, v4_ws_auth_timeout_ms, WsAuthExpired)
+          #(
+            WsAwaitingAuth(subject, timer),
+            Some(process.new_selector() |> process.select(subject)),
+          )
         },
         on_close: fn(state) {
           case state {
@@ -1142,8 +1755,46 @@ fn approvals_websocket(
                           case is_active_member(head, session.sub) {
                             False -> mist.stop()
                             True ->
-                              case sync_events.subscribe(bus, ch, fn(payload) { process.send(subject, WsPayload(payload)) }) {
-                                Ok(_) -> mist.continue(WsSubscribed(ch, session.sub, bearer))
+                              case
+                                sync_events.subscribe(bus, ch, fn(payload) {
+                                  process.send(subject, WsPayload(payload))
+                                })
+                              {
+                                Ok(_) -> {
+                                  // Subscribe first, then fetch the snapshot so no commit falls in the gap.
+                                  let sent = case
+                                    v4_store.read_head(storage, vault_id)
+                                  {
+                                    Ok(#(fresh, _)) ->
+                                      case
+                                        is_active_member(fresh, session.sub)
+                                      {
+                                        True ->
+                                          result.is_ok(mist.send_text_frame(
+                                            conn,
+                                            vault_event(
+                                              "vault.connected",
+                                              fresh,
+                                              None,
+                                            ),
+                                          ))
+                                        False -> False
+                                      }
+                                    Error(_) -> False
+                                  }
+                                  case sent {
+                                    True ->
+                                      mist.continue(WsSubscribed(
+                                        ch,
+                                        session.sub,
+                                        bearer,
+                                      ))
+                                    False -> {
+                                      sync_events.unsubscribe(bus, ch)
+                                      mist.stop()
+                                    }
+                                  }
+                                }
                                 Error(_) -> mist.stop()
                               }
                           }
@@ -1152,9 +1803,14 @@ fn approvals_websocket(
                   }
               }
             WsAwaitingAuth(_, _), _ -> mist.stop()
-            WsSubscribed(_, _, _), mist.Custom(WsAuthExpired) -> mist.continue(state)
+            WsSubscribed(_, _, _), mist.Custom(WsAuthExpired) ->
+              mist.continue(state)
             WsSubscribed(_, sub, bearer), mist.Custom(WsPayload(payload)) ->
-              case is_removal_event_for(payload, sub) || !ws_session_still_valid(storage, vault_id, sub, bearer) {
+              case
+                payload == "disconnect"
+                || is_removal_event_for(payload, sub)
+                || !ws_session_still_valid(storage, vault_id, sub, bearer)
+              {
                 True -> mist.stop()
                 False ->
                   case mist.send_text_frame(conn, payload) {
@@ -1179,9 +1835,14 @@ fn approvals_websocket(
   }
 }
 
-fn read_raw_body(req: Request(mist.Connection), max_bytes: Int) -> Result(BitArray, json_http.ReadError) {
+fn read_raw_body(
+  req: Request(mist.Connection),
+  max_bytes: Int,
+) -> Result(BitArray, json_http.ReadError) {
   use _ <- result.try(json_http.check_length(req, max_bytes))
-  use stream <- result.try(mist.stream(req) |> result.replace_error(json_http.InvalidJson))
+  use stream <- result.try(
+    mist.stream(req) |> result.replace_error(json_http.InvalidJson),
+  )
   read_raw_chunks(stream, bytes_tree.new(), max_bytes)
 }
 
@@ -1195,7 +1856,8 @@ fn read_raw_chunks(
       let size = bit_array.byte_size(chunk)
       case size > remaining {
         True -> Error(json_http.TooLarge)
-        False -> read_raw_chunks(next, bytes_tree.append(acc, chunk), remaining - size)
+        False ->
+          read_raw_chunks(next, bytes_tree.append(acc, chunk), remaining - size)
       }
     }
     Ok(mist.Done) -> Ok(bytes_tree.to_bit_array(acc))
@@ -1213,13 +1875,20 @@ fn store_error(err: v4_store.StoreError) -> Response {
     v4_store.RekeyRequired -> error(409, "rekey_required")
     v4_store.ManifestConflict -> error(409, "manifest_conflict")
     v4_store.PinnedKeyMismatch(sub) ->
-      reply(409, json.object([#("error", json.string("pinned_key_mismatch")), #("sub", json.string(sub))]))
+      reply(
+        409,
+        json.object([
+          #("error", json.string("pinned_key_mismatch")),
+          #("sub", json.string(sub)),
+        ]),
+      )
     v4_store.InvalidSignature -> error(403, "invalid_signature")
     v4_store.Forbidden -> error(403, "forbidden")
     v4_store.InvalidInput(msg) -> error(400, msg)
     v4_store.OutcomeUnknown -> error(504, "outcome_unknown")
     v4_store.StorageUnavailable ->
-      error(503, "storage_unavailable") |> response.set_header("retry-after", "1")
+      error(503, "storage_unavailable")
+      |> response.set_header("retry-after", "1")
   }
 }
 
@@ -1236,6 +1905,70 @@ fn approval_error(err: v4_approvals.ApprovalError) -> Response {
     v4_approvals.BlobDigestMismatch -> error(400, "digest_mismatch")
     v4_approvals.OutcomeUnknown -> error(504, "outcome_unknown")
     v4_approvals.StorageFailure ->
-      error(503, "storage_unavailable") |> response.set_header("retry-after", "1")
+      error(503, "storage_unavailable")
+      |> response.set_header("retry-after", "1")
   }
+}
+
+fn lease_request(req: Request(mist.Connection), storage, id, parts, actor) {
+  let body = case req.method {
+    Get | Delete -> Ok(<<>>)
+    _ -> read_raw_body(req, 4096)
+  }
+  case body {
+    Error(e) ->
+      json_http.rejection(e, case actor {
+        None -> "invalid_claim_token"
+        _ -> "invalid_lease"
+      })
+    Ok(raw) ->
+      case actor {
+        None ->
+          v4_leases.handle(
+            storage,
+            id,
+            req.method,
+            parts,
+            None,
+            raw,
+            unix_seconds,
+          )
+        Some(sub) -> member_lease(storage, id, req.method, parts, sub, raw)
+      }
+  }
+}
+
+pub fn member_lease(storage, id, method, parts, sub, raw) {
+  case v4_store.read_head(storage, id) {
+    Error(e) -> store_error(e)
+    Ok(#(head, _)) ->
+      case is_active_member(head, sub) {
+        False -> error(403, "forbidden")
+        True ->
+          v4_leases.handle(
+            storage,
+            id,
+            method,
+            parts,
+            Some(sub),
+            raw,
+            unix_seconds,
+          )
+      }
+  }
+}
+
+pub fn vault_event(event, head: v4_store.VaultHead, succession) {
+  let extra = case succession {
+    None -> #("seq", json.int(head.seq))
+    Some(b) -> #("succession", json.bool(b))
+  }
+  json.object([
+    #("event", json.string(event)),
+    #("vault_id", json.string(head.vault_id)),
+    #("manifest_rev", json.int(head.manifest_rev)),
+    #("epoch", json.int(head.epoch)),
+    extra,
+  ])
+  |> json.to_string
 }

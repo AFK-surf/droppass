@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { approvalReplyFits, changedItems, fieldReadReply, sealLeaseReply, submitApprovalResponse, decodeBase64, encodeBase64, flushLeaseOutbox, leaseChangeSettled, monitorPorts, obsoleteBlobs, openApproval, pullVault, queueItem, watchVault } from "./vault-sync.mjs";
+import { acknowledgeSuccession, changedItems, fieldReadReply, submitApprovalResponse, decodeBase64, encodeBase64, flushLeaseOutbox, leaseChangeSettled, monitorPorts, syncVault, profile4, queueItem, watchVault } from "./vault-sync.mjs";
 
 test("large uneven byte arrays round trip across chunk boundaries", () => {
   const bytes = Uint8Array.from({ length: 1048579 }, (_, i) => i);
@@ -42,71 +42,6 @@ test("changed, replaced and removed items end leases; new and rewritten-equal it
   assert.deepEqual(changed.sort(), ["edited", "removed"]);
 });
 
-test("an approval reply over the relay limit is detected before it is sent", () => {
-  assert.equal(approvalReplyFits(new Uint8Array(49140)), true);
-  assert.equal(approvalReplyFits(new Uint8Array(49143)), false);
-});
-
-test("every seal draws fresh randomness, including the plain fallback", async () => {
-  const offer = { id: "lease", expires: null, random: "secret" };
-  for (const [name, fits, published] of [["oversized", false, true], ["unpublished", true, false], ["leased", true, true]]) {
-    const seen = [];
-    const state = {};
-    const args = { packet: "p" };
-    let publishes = 0;
-    const result = await sealLeaseReply(args, offer, {
-      invoke: async request => { seen.push({ random: request.random, lease: request.lease }); return new Uint8Array(1); },
-      publish: async () => { publishes++; return published; },
-      fits: () => fits,
-      state,
-    });
-    assert.ok(!("random" in args) && !("lease" in args), name + ": no secret stays on the request");
-    assert.equal(seen[0].lease, offer, name + ": the first seal offers the lease");
-    assert.equal(publishes, fits ? 1 : 0, name + ": an oversized reply publishes no half");
-    if (name === "leased") {
-      assert.equal(seen.length, 1);
-      assert.equal(result.leased, true);
-      assert.equal(state.erasing, false);
-    } else {
-      assert.equal(seen.length, 2, name + ": falls back to the plain reply");
-      assert.equal(seen[1].lease, undefined);
-      assert.notEqual(seen[0].random, seen[1].random, name + ": the fallback seal uses new randomness");
-      assert.equal(decodeBase64(seen[1].random).length, 76);
-      assert.equal(result.leased, false);
-      assert.equal(state.erasing, true);
-    }
-  }
-});
-
-test("each pulled page commits its lease erasures with its cursor", async () => {
-  const vault = "0".repeat(32);
-  const store = memoryStore([[[vault, "items", "a"], bytes("old a")], [[vault, "items", "b"], bytes("old b")]]);
-  const forgotten = [];
-  const forget = async items => {
-    forgotten.push(...items);
-    return items.map(item => ({ key: [vault, "lease-outbox", "lease-" + item], value: bytes("{}") }));
-  };
-  let pages = 0;
-  const request = async () => {
-    if (++pages === 2) throw new Error("offline");
-    return {};
-  };
-  const planReplay = async ({ after }) => ({
-    through: after + 1, complete: false,
-    edits: [
-      { key: [vault, "items", "a"], value: encodeBase64(bytes("new a")) },
-      { key: [vault, "sync", "cursor"], value: encodeBase64(bytes(String(after + 1))) },
-    ],
-  });
-  await assert.rejects(pullVault(null, { id: vault, bearer: "" }, planReplay, { forget, store, request }), /offline/);
-  assert.deepEqual(forgotten, ["a"]);
-  assert.equal(store.commits.length, 1);
-  const committed = store.commits[0].map(({ key }) => key.join("/"));
-  assert.ok(committed.includes(vault + "/sync/cursor") && committed.includes(vault + "/lease-outbox/lease-a"),
-    "the page's cursor and lease erasure commit together");
-  assert.ok(store.rows.has(JSON.stringify([vault, "lease-outbox", "lease-a"])), "a later page failing keeps the erasure");
-});
-
 test("one failing lease change neither blocks the others nor leaves the queue unless settled", async () => {
   const vault = "1".repeat(32);
   const op = id => [[vault, "lease-outbox", id], bytes(JSON.stringify({ id, op: "delete" }))];
@@ -125,15 +60,6 @@ test("one failing lease change neither blocks the others nor leaves the queue un
   const left = [...store.rows.values()].map(([key]) => key[2]).sort();
   assert.deepEqual(left, ["down", "proxy"]);
   assert.ok(leaseChangeSettled(404, "vault_not_found") && !leaseChangeSettled(404, "not_found") && !leaseChangeSettled(410, ""));
-});
-
-test("local and cloud edits preserve kept and pending attachments", () => {
-  const keys = ["old", "kept", "pending"].map(id => ["v", "blobs", "i", id]);
-  const pending = [{ mutations: [{ record: { item: "i", field: "pending" }, blob: "digest" }] }];
-  assert.deepEqual(obsoleteBlobs(keys, ["kept"], pending), [
-    { key: keys[0], value: null }, { key: ["v", "digests", "i", "old"], value: null },
-  ]);
-  assert.deepEqual(obsoleteBlobs(keys, ["kept"], []).map(edit => edit.key[3]), ["old", "old", "pending", "pending"]);
 });
 
 test("frozen clients lose imports and broadcasts but can rejoin until disconnected", () => {
@@ -215,87 +141,6 @@ test("idle socket consumes pong, accepts normal responses and reconnects on sile
   assert.deepEqual(sent, ["token", "ping", "ping", "ping", "closed"]);
 });
 
-test("only invalid approval packets trigger authenticated best-effort discard", async t => {
-  const calls = [];
-  t.mock.method(globalThis, "fetch", async (path, options) => {
-    calls.push([path, options.method, options.headers.Authorization]);
-    throw new Error("offline");
-  });
-  const vault = "a".repeat(32), id = "b".repeat(32);
-  const open = fn => openApproval(vault, "fixture", id, fn);
-  assert.equal(await open(async () => "verified"), "verified");
-  for (const message of ["Invalid vault signing record", "Invalid vault verifier",
-    "Incorrect master password or damaged vault", "Vault is locked", "WASM failure"]) {
-    const error = new Error(message);
-    await assert.rejects(open(async () => { throw error; }), e => e === error);
-  }
-  assert.equal(calls.length, 0);
-  const forged = new Error("Could not authenticate the encrypted remote request");
-  await assert.rejects(open(async () => { throw forged; }), e => e === forged);
-  assert.deepEqual(calls, [[`/v1/vaults/${vault}/approvals/${id}/request`, "DELETE", "Bearer fixture"]]);
-});
-
-test("queueItem skips outbox and blob scans on pure creates while preserving update/delete paths", async () => {
-  const vault = "c".repeat(32);
-  const store = memoryStore([
-    [[vault, "sync", "clock"], bytes("10")],
-    [[vault, "sync", "cursor"], bytes("4")],
-    [[vault, "outbox", 1], bytes(JSON.stringify({ mutations: [] }))],
-  ]);
-  let outboxScans = 0;
-  let blobKeyScans = 0;
-  const countingStore = {
-    readEncryptedRecord: (db, key) => store.readEncryptedRecord(db, key),
-    listEncryptedRecords: (db, prefix) => {
-      if (prefix[1] === "outbox") outboxScans++;
-      return store.listEncryptedRecords(db, prefix);
-    },
-    listEncryptedKeys: (db, prefix) => {
-      if (prefix[1] === "blobs") blobKeyScans++;
-      return store.listEncryptedKeys(db, prefix);
-    },
-    commitEncryptedRecords: (db, changes) => store.commitEncryptedRecords(db, changes),
-  };
-  const seenRequests = [];
-  const useService = async (op, req) => {
-    assert.equal(op, "plan_indexed_outbox");
-    seenRequests.push(req);
-    const nextClock = Math.max(req.clock + 1, req.now);
-    return [
-      { key: [vault, "sync", "clock"], value: encodeBase64(bytes(String(nextClock))) },
-      { key: [vault, "outbox", nextClock], value: encodeBase64(bytes(JSON.stringify({ item: req.item, after: req.cursor, mutations: [] }))) },
-    ];
-  };
-
-  // Pure create loop (N = 50) must perform zero full outbox enumerations and zero blob key scans.
-  for (let i = 0; i < 50; i++) {
-    const itemId = i.toString(16).padStart(32, "0");
-    const changes = [{ key: [vault, "items", itemId], value: bytes("enc") }];
-    await queueItem(null, { id: vault, cloud: true }, itemId, changes, useService, ["blob-new"], {
-      isCreate: true, store: countingStore,
-    });
-    await countingStore.commitEncryptedRecords(null, changes);
-    assert.ok(changes.some(c => c.key[1] === "outbox"), "outbox mutation queued in same transaction");
-    assert.ok(changes.some(c => c.key[1] === "sync" && c.key[2] === "clock"), "clock updated in same transaction");
-  }
-  assert.equal(outboxScans, 0, "pure create path must not enumerate outbox");
-  assert.equal(blobKeyScans, 0, "pure create path must not enumerate existing blobs");
-  assert.equal(seenRequests[0].clock, 10);
-  assert.equal(seenRequests[0].cursor, 4);
-  assert.deepEqual(seenRequests[0].outbox, []);
-
-  // Update path (isCreate: false) still scans outbox and obsolete blobs.
-  const existingId = "0".repeat(32);
-  await countingStore.commitEncryptedRecords(null, [{ key: [vault, "blobs", existingId, "stale"], value: bytes("b") }]);
-  const updateChanges = [{ key: [vault, "items", existingId], value: bytes("enc-v2") }];
-  await queueItem(null, { id: vault, cloud: true }, existingId, updateChanges, useService, ["kept"], {
-    isCreate: false, store: countingStore,
-  });
-  assert.equal(outboxScans, 1, "update path enumerates outbox");
-  assert.equal(blobKeyScans, 1, "update path enumerates blobs");
-  assert.ok(updateChanges.some(c => c.key[1] === "blobs" && c.key[3] === "stale" && c.value === null), "obsolete blob removed");
-});
-
 test("fieldReadReply echoes request_id, vault_id, item and key for clipboard reads", () => {
   const clipboard = fieldReadReply(
     { id: "item-1", field: "totp", destination: "clipboard", request_id: 7 },
@@ -326,30 +171,6 @@ test("fieldReadReply echoes request_id, vault_id, item and key for clipboard rea
   assert.equal("request_id" in detail, false);
 });
 
-test("pullVault rejects snapshot and cursor rollback before committing", async () => {
-  const vault = "d".repeat(32);
-  const store = memoryStore([[[vault, "sync", "cursor"], bytes("5")]]);
-  let replayCalls = 0;
-  await assert.rejects(
-    pullVault(null, { id: vault, bearer: "" }, async () => { replayCalls++; return { through: 4, complete: true, edits: [] }; }, {
-      store,
-      request: async () => ({ head: 5, through: 4, changes: [], snapshot: { through: 4, records: [], tombstones: {} } }),
-    }),
-    /rolls back/,
-  );
-  assert.equal(replayCalls, 0);
-  assert.equal(store.commits.length, 0);
-
-  await assert.rejects(
-    pullVault(null, { id: vault, bearer: "" }, async () => ({ through: 4, complete: true, edits: [] }), {
-      store,
-      request: async () => ({ head: 6, through: 6, changes: [], snapshot: null }),
-    }),
-    /moved backward/,
-  );
-  assert.equal(store.commits.length, 0);
-});
-
 test("submitApprovalResponse wins CAS before committing and drops on 409", async () => {
   const lossOrder = [];
   const loss = await submitApprovalResponse({
@@ -371,4 +192,108 @@ test("submitApprovalResponse wins CAS before committing and drops on 409", async
   });
   assert.deepEqual(win, { won: true });
   assert.deepEqual(winOrder, ["submit", "onWin"]);
+});
+
+test("Profile 4 coalesces edits and commits remote tombstone, lease erasure and watermark together", async () => {
+  const id = "a".repeat(32), item = "b".repeat(32), peer = "c".repeat(32);
+  const store = memoryStore([[[id, "items", peer], bytes("old")]]);
+  const changes = [{ key: [id, "items", item], value: bytes("local") }];
+  await queueItem(null, { id, cloud: true }, item, changes, null, [], { store, isCreate: true });
+  await store.commitEncryptedRecords(null, changes);
+  const run = async (op, { writes, watermark }) => {
+    assert.equal(op, "sync");
+    if (writes.length) {
+      assert.equal(watermark, btoa("first"));
+      assert.deepEqual(writes, [{ item, value: btoa("local") }]);
+      return { watermark: btoa("second"), edits: [] };
+    }
+    return { watermark: btoa("first"), edits: [{ item: peer, value: null }] };
+  };
+  await syncVault(null, { id }, null, async items => {
+    assert.deepEqual(items, [peer]);
+    return [{ key: [id, "lease-outbox", peer], value: bytes("delete") }];
+  }, store, run);
+  assert.deepEqual(store.commits[1].map(x => x.key[1]), ["p4", "items", "lease-outbox"]);
+  assert.equal(await store.readEncryptedRecord(null, [id, "pending", item]), null);
+  assert.deepEqual(await store.readEncryptedRecord(null, [id, "items", item]), bytes("local"));
+});
+
+test("Profile 4 rejects off-origin effects and preserves pending edits on rollback", async () => {
+  await assert.rejects(profile4("sync", {}, async () => ({ http: { url: "https://other.example/v4/vaults" } }),
+    "https://sync.example"), /Invalid Profile 4/);
+  const id = "a".repeat(32);
+  const store = memoryStore([[[id, "pending", "draft"], bytes("marker")]]);
+  await assert.rejects(syncVault(null, { id }, null, null, store, async () => { throw Error("rollback"); }), /rollback/);
+  assert.equal(store.commits.length, 0);
+});
+
+test("a concurrent remote edit forks local metadata and blobs once", async () => {
+  const id = "a".repeat(32), item = "b".repeat(32), blob = "c".repeat(32);
+  const store = memoryStore([[[id, "pending", item], bytes("marker")],
+    [[id, "items", item], bytes("local")], [[id, "blobs", item, blob], bytes("secret")]]);
+  let copy, next;
+  await syncVault(null, { id }, null, async () => [], store, async (op, args) => {
+    if (op === "fork") {
+      assert.equal(args.value, btoa("local"));
+      assert.equal(args.blobs[0].value, btoa("secret"));
+      copy = args.copy;
+      next = args.blobs[0].next;
+      return { value: btoa("copy"), blobs: [{ blob: next, value: btoa("resealed") }] };
+    }
+    if (!args.writes.length) return { watermark: btoa("first"), edits: [
+      { item, blob, value: null }, { item, value: btoa("peer") }] };
+    assert.notEqual(item, copy);
+    assert.notEqual(blob, next);
+    assert.deepEqual(args.writes, [{ item: copy, blob: next, value: btoa("resealed") }, { item: copy, value: btoa("copy") }]);
+    return { watermark: btoa("done"), edits: [] };
+  });
+  assert.deepEqual(await store.readEncryptedRecord(null, [id, "items", item]), bytes("peer"));
+  assert.deepEqual(await store.readEncryptedRecord(null, [id, "items", copy]), bytes("copy"));
+  assert.equal(store.commits.length, 2);
+  assert.equal((await store.listEncryptedKeys(null, [id, "pending"])).length, 0);
+});
+
+test("succession saves records, alert and watermark together before acknowledgement", async () => {
+  const id = "a".repeat(32), transport = { id }, store = memoryStore();
+  await assert.rejects(syncVault(null, transport, null, async () => [], store, async () => ({
+    watermark: btoa("after"), succession: true, edits: [{ item: "x", value: btoa("peer") }],
+  })), /SuccessionDetected/);
+  assert.equal(store.commits.length, 1);
+  assert.deepEqual(await store.readEncryptedRecord(null, [id, "items", "x"]), bytes("peer"));
+  await acknowledgeSuccession(null, transport, store);
+  await syncVault(null, transport, null, null, store, async (_, args) => {
+    assert.equal(args.watermark, btoa("after"));
+    return { watermark: btoa("next"), edits: [] };
+  });
+});
+
+test("stale confirmation and resync cannot clear pinned or rollback alerts", async () => {
+  for (const alert of ["pinned_key_mismatch", "rollback_detected"]) {
+    const id = "a".repeat(32), key = [id, "p4", "security_alert"];
+    const store = memoryStore([[key, bytes(alert)]]);
+    await assert.rejects(acknowledgeSuccession(null, { id, alert: "SuccessionDetected" }, store));
+    await assert.rejects(syncVault(null, { id }, null, null, store, assert.fail), /blocks sync/);
+    assert.equal(store.commits.length, 0);
+  }
+});
+
+test("a new local marker survives completion of an earlier write", async () => {
+  const id = "a".repeat(32), item = "b".repeat(32), key = [id, "pending", item];
+  const store = memoryStore([[key, bytes("pending")]]);
+  await syncVault(null, { id }, null, null, store, async (_, { writes }) => {
+    if (writes.length) await store.commitEncryptedRecords(null, [{ key, value: bytes("new") }]);
+    return { watermark: btoa("next"), edits: [] };
+  });
+  assert.deepEqual(await store.readEncryptedRecord(null, key), bytes("new"));
+});
+
+test("entropy refill keeps replay deterministic beyond 64 KiB", async () => {
+  let prefix;
+  await profile4("sync", {}, async (_, { entropy }) => {
+    const data = decodeBase64(entropy);
+    if (!prefix) { prefix = data; return { moreEntropy: true }; }
+    assert.deepEqual(data.slice(0, prefix.length), prefix);
+    assert.ok(data.length > 65536);
+    return { result: {} };
+  }, "https://sync.example.com");
 });

@@ -1,9 +1,8 @@
+import "droppass_profile4_client" as p4c
 import "droppass_local_ipc" as lease_ipc
-import "base64"
 import "cbor"
 import "droppass_core" as core
 import "fs"
-import "json"
 import "rand"
 
 // Remote leases live beside the agent identity. Each file holds the
@@ -51,46 +50,38 @@ fn stored_leases(world : World, dir : String, vault : String, agent : String) ->
   Ok(found)
 }
 
-// Only the service's own answers that the half is gone end a lease. A 404
-// or 410 without one of these codes may come from a proxy.
-fn lease_gone(status : Int, raw : String) -> Bool {
-  let code = match remote_json_text(raw, "error") { Ok(code) => code; Err(_) => return false }
-  match status {
-    410 => code == "lease_expired" || code == "lease_unavailable" || code == "vault_deleted"
-    404 => code == "lease_unavailable" || code == "vault_not_found"
-    _ => false,
-  }
-}
-
-fn claim_lease_share(world : World, target : RemoteTarget, lease : core::CliLease, token : Bytes) -> Result[LeaseClaim, CliError] {
-  let endpoint = target.backend + "/v1/vaults/" + target.vault + "/leases/" + lease.lease_id + "/claim"
-  let body = json::stringify(.JObj([json::field("claim_token", .JStr(base64::encode(token)))]))
-  let (status, raw) = relay_http(world, "POST", endpoint, body)?
-  if status == 200 {
-    return match base64::decode(remote_json_text(raw, "share")?) {
-      Ok(share) if share.length() == core::LEASE_KEY_BYTES => Ok(.Share(share))
-      Ok(share) => { core::zero_bytes(share); Err(cli_error("Invalid remote lease response")) }
-      Err(_) => Err(cli_error("Invalid remote lease response")),
+fn claim_lease_share(client : p4c::P4Client, vault : String, lease : String, token : Bytes) -> Result[LeaseClaim, CliError] {
+  let checked = p4c::HttpTransport::{ send: fn(req) -> Result[p4c::HttpResponse, p4c::ClientError] {
+    let reply = (client.transport.send)(req)?
+    if reply.status == 410 || reply.status == 404 {
+      let code = relay_error_code(reply.body.to_string())
+      if code == "lease_expired" || code == "lease_unavailable" { return Err(.RequestExpired) }
+      return Err(.TransportError("Unverified lease response"))
     }
-  }
-  // Revoked, expired, edited or deleted. The local copy can never open again.
-  if lease_gone(status, raw) { return Ok(.Gone) }
-  match status {
-    502 | 503 | 504 => Err(cli_error("Could not reach the remote approval relay", code=3))
-    _ => Err(cli_error("Remote lease claim returned HTTP " + status.to_string(), code=3)),
+    Ok(reply)
+  } }
+  match p4c::claim_lease_remote(p4c::P4Client::{ ..client, transport: checked }, vault, lease, token) {
+    Ok(result) => Ok(.Share(result.share))
+    Err(.RequestExpired) => Ok(.Gone)
+    Err(_) => Err(cli_error("Could not claim the remote lease", code=3))
   }
 }
 
 fn open_stored_lease(
   world : World, target : RemoteTarget, stored : StoredLease, secrets : core::CliLeaseSecrets,
 ) -> Result[Option[cbor::CborValue], CliError] {
-  let claimed = claim_lease_share(world, target, stored.lease, secrets.claim_token)
+  guard p4c::new_native_client(world, target.backend) is Ok(client) else { return Err(cli_error("Invalid sync server")) }
+  let claimed = claim_lease_share(client, target.vault, stored.lease.lease_id, secrets.claim_token)
   let share = match claimed {
     Ok(.Share(share)) => share
     Ok(.Gone) => { remove_lease_file(world, stored.path); return Ok(None) }
     Err(error) => return Err(error),
   }
-  let opened = core::open_cli_lease(stored.lease, secrets, share)
+  let opened = p4c::open_lease_bundle(p4c::LeaseBundle::{
+    vault_id: target.vault, lease_id: stored.lease.lease_id, item_id: "", field_key: "",
+    local_half: secrets.k_cli, claim_token: secrets.claim_token, nonce: stored.lease.nonce,
+    ciphertext: stored.lease.ciphertext,
+  }, share)
   core::zero_bytes(share)
   let plain = match opened {
     Ok(plain) => plain
@@ -98,10 +89,14 @@ fn open_stored_lease(
   }
   let decoded = core::local_wire_decode(plain)
   core::zero_bytes(plain)
-  match decoded {
-    Ok(value) => Ok(Some(value))
-    Err(_) => { remove_lease_file(world, stored.path); Ok(None) },
-  }
+  guard decoded is Ok(.Array(parts)) && parts.length() == 4 &&
+    parts[0] is .Text(agent) && agent == stored.lease.agent &&
+    parts[1] is .Text(expiry) && expiry == (match stored.lease.expires_at { Some(t) => t.to_string(); None => "" }) &&
+    core::lease_scope_from_value(parts[2]) is Ok(bound_scope) && core::same_lease_scope(bound_scope, secrets.access_scope) &&
+    parts[3] is .Bytes(payload) else { remove_lease_file(world, stored.path); return Ok(None) }
+  let result = core::local_wire_decode(payload)
+  core::zero_bytes(payload)
+  match result { Ok(value) => Ok(Some(value)); Err(_) => Ok(None) }
 }
 
 // Answers a remote request from a stored lease without the approving

@@ -1,0 +1,102 @@
+import "droppass_core" as core
+import "droppass_profile4" as p4
+import "droppass_profile4_client" as p4c
+
+fn p4_fixture_store(world : World, seed : Int) -> P4LocalStore {
+  guard core::import_vault_keys(bridge_pattern(core::VAULT_KEY_BUNDLE_BYTES, seed)) is Ok(keys) else { panic("keys") }
+  P4LocalStore::{ world, vault: UnlockedVault::{ id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", keys } }
+}
+
+test "Profile 4 SQLite peers merge edits and tombstones with independent local keys" (world : World) {
+  with_temp_sqlite_dir(world, "dp-peer-a-*", fn(a : String) -> Unit {
+    with_temp_sqlite_dir(world, "dp-peer-b-*", fn(b : String) -> Unit {
+      let st = new_bridge_mock()
+      let base = bridge_ok(p4_injected_client("https://sync.example.com", bridge_mock_transport(st), bridge_det_rng(20)), "client")
+      let (_, ca) = bridge_ok(p4_exchange_afk_token(base, "fixture-a", "dev_a"), "exchange A")
+      let (_, cb) = bridge_ok(p4_exchange_afk_token(base, "fixture-b", "dev_b"), "exchange B")
+      let keys = bridge_p4_ok(p4::p4_derive_user_keys_from_root(bridge_pattern(32, 200)), "keys")
+      let (pk, _) = bridge_p4_ok(p4::p4_derive_recovery_sign_key(bridge_pattern(32, 201)), "recovery")
+      let (head, _, _, initial) = bridge_ok(p4_create_vault(ca, None, "usr_alice", keys.user_enc_key.share,
+        keys.user_sign_pk, keys.user_sign_sk, pk, bridge_pattern(32, 202), Some(1UL)), "create")
+      let sa = p4_new_session(head.vault_id, "usr_alice", ca.base_url, "tok_1", initial)
+      let sb = p4_new_session(head.vault_id, "usr_alice", cb.base_url, "tok_2", p4c::new_vault_sync_state(head.vault_id))
+      let la = p4_fixture_store(world, 1)
+      let lb = p4_fixture_store(world, 2)
+      let run = fn() -> Result[Unit, String] {
+        let binding = P4Binding::{ remote: head.vault_id, sub: "usr_alice", server: ca.base_url, bearer: "tok_1", root: bridge_pattern(32, 200) }
+        p4_attach_local(world, a, la.vault, binding)?
+        p4_attach_local(world, b, lb.vault, P4Binding::{ ..binding, bearer: "tok_2" })?
+        let first = save_item(world, a, la.vault, ItemDraft::{ name: "first", url: "", tags: [], auth_method: None,
+          fields: [FieldDraft::{ key: "password", kind: "password", label: "Password", value: .Text("fixture") }] }, None)?
+        let id = first.id
+        let sync_a = fn() { with_db(world, a, fn(db : Database) { p4_exchange_local(db, la, ca, sa, keys) }) }
+        let sync_b = fn() { with_db(world, b, fn(db : Database) { p4_exchange_local(db, lb, cb, sb, keys) }) }
+        let _ = sync_a()?
+        let _ = sync_b()?
+        guard get_item(world, b, lb.vault, id)? is Some(remote) else { return Err("missing peer entry") }
+        debug_assert(remote.name == "first" && read_field(world, b, lb.vault, remote, "password") is Ok(_), "created")
+        update_item(world, b, lb.vault, core::SecretEntry::{ ..remote, name: "second", favorite: true })?
+        let _ = sync_b()?
+        let _ = sync_a()?
+        guard get_item(world, a, la.vault, id)? is Some(updated) else { return Err("missing edit") }
+        debug_assert(updated.name == "second" && updated.favorite, "edit and favorite")
+        delete_item(world, a, la.vault, core::SecretEntry::{ ..updated, trashed: true })?
+        let _ = sync_a()?
+        let _ = sync_b()?
+        debug_assert(get_item(world, b, lb.vault, id)?.is_none() && get_item(world, a, la.vault, id)?.is_none(), "deleted on both devices")
+        let fork = save_item(world, a, la.vault, ItemDraft::{ name: "base", url: "", tags: [], auth_method: None,
+          fields: [FieldDraft::{ key: "password", kind: "password", label: "Password", value: .Text("fixture") }] }, None)?
+        let _ = sync_a()?
+        let _ = sync_b()?
+        let before = sb.state.watermark.max_seq
+        guard get_item(world, b, lb.vault, fork.id)? is Some(peer) else { return Err("missing base") }
+        update_item(world, a, la.vault, core::SecretEntry::{ ..fork, name: "theirs" })?
+        update_item(world, b, lb.vault, core::SecretEntry::{ ..peer, name: "ours" })?
+        let _ = sync_a()?
+        let _ = sync_b()?
+        debug_assert(sb.state.watermark.max_seq > before, "collision advances after preserving local copy")
+        debug_assert(get_item(world, b, lb.vault, fork.id)? is Some(other) && other.name == "theirs", "remote wins original id")
+        let _ = sync_a()?
+        let rows = with_db(world, a, fn(db : Database) { all_records(db, "entries") })?
+        debug_assert(rows.length() == 2, "one conflict copy")
+        for row in rows {
+          if row.0 != fork.id {
+            let copy = decode_entry(la.vault, row.0, row.1)?
+            debug_assert(copy.name.starts_with("ours") && read_field(world, a, la.vault, copy, "password") is Ok(_), "copy and resealed attachment sync")
+          }
+        }
+        save_pending_words(world, b, lb.vault, "fixture words")?
+        debug_assert(pending_words(world, b, lb.vault)? == "fixture words", "backup survives reopen")
+        Ok(())
+      }
+      if run() is Err(message) { panic(message) }
+      p4::p4_zeroize_derived_keys(keys)
+    })
+  })
+}
+
+test "a push receipt skips only the item being pushed" (world : World) {
+  with_temp_sqlite_dir(world, "dp-fork-*", fn(dir : String) {
+    let local = p4_fixture_store(world, 17)
+    let run = fn() -> Result[Unit, String] {
+      let draft = ItemDraft::{ name: "pending", url: "", tags: [], auth_method: None,
+        fields: [FieldDraft::{ key: "password", kind: "password", label: "Password", value: .Text("fixture") }] }
+      let a = save_item(world, dir, local.vault, draft, None)?
+      let b = save_item(world, dir, local.vault, draft, None)?
+      with_db(world, dir, fn(db : Database) {
+        transaction(db, fn() -> Result[Unit, String] {
+          insert_record(db, "local", "p4-device", "fixture".to_bytes())?
+          let _ = p4_queue_local(world, db, a.id)?
+          let _ = p4_queue_local(world, db, b.id)?
+          let gone = p4c::DecodedRecord::{ seq: 1UL, epoch: 1UL, item_id: a.id, field_key: "__entry__",
+            ver: 2UL, base_ver: 1UL, kind: .Tombstone, payload: Bytes::new(0), author_sub: "fixture" }
+          p4_merge_records(db, local, [gone, p4c::DecodedRecord::{ ..gone, item_id: b.id }], pushed_item=Some(a.id))?
+          debug_assert(read_record(db, "entries", a.id)?.is_some() && read_record(db, "entries", b.id)?.is_none(), "only A skipped")
+          debug_assert(read_record(db, "p4_pending", b.id)?.is_none() && all_records(db, "p4_pending")?.length() == 2, "B fork queued")
+          Ok(())
+        })
+      })
+    }
+    if run() is Err(error) { panic(error) }
+  })
+}

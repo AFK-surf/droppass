@@ -312,8 +312,6 @@ jobs:
           test -s "$PION_WASM_RT_PATH" || { echo "Missing Invar runtime: $PION_WASM_RT_PATH"; exit 1; }
           node --test apps/web/web/*.test.mjs
           for module in apps/web/web/*.mjs scripts/web-*.mjs scripts/acceptance/final-packaged-web-idle-reset.mjs; do node --check "$module"; done
-      - name: Test Mist routes with local and Redis coordination
-        run: docker exec droppass-ci-beam sh -ec 'python3 test/hardening.py && python3 test/hardening.py --redis-url redis://127.0.0.1:6379'
       - name: Test S3 recovery and run full native vault tests
         run: |
           set -euo pipefail
@@ -341,7 +339,7 @@ jobs:
             sleep 0.5
           done
           curl -fsS http://127.0.0.1:9000/minio/health/ready >/dev/null
-          docker exec droppass-ci-beam sh -ec 'python3 test/s3_sync.py --server-dir . --s3-endpoint http://127.0.0.1:9000 --s3-access-key droppass-ci --s3-secret-key droppass-ci-password --redis-url redis://127.0.0.1:6379'
+          docker exec droppass-ci-beam sh -ec 'python3 test/v4_s3_hardening.py --server-dir . --s3-endpoint http://127.0.0.1:9000 --s3-access-key droppass-ci --s3-secret-key droppass-ci-password --redis-url redis://127.0.0.1:6379'
 
           curl -fsS --aws-sigv4 "aws:amz:us-east-1:s3" --user "droppass-ci:droppass-ci-password" \
             -X PUT http://127.0.0.1:9000/droppass-ci

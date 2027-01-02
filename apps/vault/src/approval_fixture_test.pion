@@ -1,0 +1,100 @@
+import "droppass_vault_service" as vault_service
+import "base64"
+import "cbor"
+import "droppass_core" as core
+import "droppass_local_ipc" as ipc
+import "json"
+
+fn remote_request_ciphertext(value : json::JsonValue) -> Result[Bytes, String] {
+  let encoded = match vault_service::sync_key(value, "packet") {
+    .JStr(value) => value
+    _ => return Err("Missing signed remote packet"),
+  }
+  match base64::decode(encoded) {
+    Ok(bytes) => Ok(bytes)
+    Err(_) => Err("Invalid remote packet"),
+  }
+}
+
+fn read_remote_signing_seed(world : World, dir : String, vault : UnlockedVault) -> Result[Bytes, String] {
+  let bootstrap = match bootstrap_record(world, dir)? {
+    Some(raw) => match decode(raw)? {
+      .Array(parts) if parts.length() == 6 => parts
+      _ => return Err("Invalid vault signing record"),
+    }
+    None => return Err("Missing vault signing record"),
+  }
+  open_signing_seed(vault, bootstrap[4])
+}
+
+fn authenticate_remote_request(
+  vault : String, id : String, incoming : json::JsonValue, seed : Bytes,
+) -> Result[(core::RemotePacket, core::RemoteTranscript), String] {
+  let expires = match vault_service::sync_key(incoming, "expires") {
+    .JInt(seconds) if seconds > 0L => seconds as UInt64
+    _ => return Err("Invalid remote request expiry"),
+  }
+  if !remote_request_live(expires) { return Err("Remote approval expired") }
+  let encrypted = remote_request_ciphertext(incoming)?
+  let plain = match core::open_remote_packet(vault, id, expires, seed, encrypted) {
+    Ok(bytes) => bytes
+    Err(_) => return Err("Could not authenticate the encrypted remote request"),
+  }
+  let packet = match core::decode_remote_packet(plain) {
+    Ok(packet) => packet
+    Err(_) => return Err("Invalid signed remote request"),
+  }
+  let signed = match core::verify_remote_transcript(packet.transcript, packet.signature, packet.agent_key) {
+    Ok(signed) => signed
+    Err(_) => return Err("Invalid signed remote approval"),
+  }
+  if signed.vault_id != vault || signed.request_id != id || signed.expires_at != expires || !remote_request_live(signed.expires_at) {
+    return Err("Remote approval has expired or targets a different vault")
+  }
+  Ok((packet, signed))
+}
+
+fn handle_remote_request(
+  world : World, root : String, target : ActiveSync, id : String, state : Mutex[Session],
+  answers : Mutex[vault_service::ApprovalInbox[DecisionMailbox]], events : AppEvents,
+  relay : (World, SyncClient, String, String, Option[json::JsonValue]) -> Result[json::JsonValue, SyncFailure],
+  sync_wake~ : Option[(Channel[Unit], Mutex[ActiveSyncStream])] = None,
+) -> Result[Unit, String] {
+  if !valid_approval_id(id) { return Err("Invalid remote approval ID") }
+  let path = "/approvals/" + id
+  let incoming = match relay(world, target.client, "GET", path + "/request", None) {
+    Ok(value) => value
+    Err(failure) => return Err(failure.message),
+  }
+  // Only a CLI that announced lease support receives the three-element reply.
+  let accepts_lease = vault_service::sync_key(incoming, "lease") is .JBool(true)
+  // Local failures cannot establish that another device should drop this request.
+  let checked = state.with_lock(fn(session : Session) -> Result[Result[(core::RemotePacket, core::RemoteTranscript), String], String] {
+    if session.runtime.generation != target.epoch { return Err("Remote approval is no longer current") }
+    let vault = match session.runtime.current { Some(vault) => vault; None => return Err("Vault is locked") }
+    if vault.id != target.client.vault { return Err("Remote approval is no longer current") }
+    let seed = read_remote_signing_seed(world, target.dir, vault)?
+    let result = authenticate_remote_request(vault.id, id, incoming, seed)
+    core::zero_bytes(seed)
+    Ok(result)
+  })?
+  let (packet, signed) = match checked {
+    Ok(pair) => pair
+    Err(error) => {
+      let _ = relay(world, target.client, "DELETE", path + "/request", None)
+      return Err(error)
+    }
+  }
+  let agent = core::agent_fingerprint(packet.agent_key)
+  let decide = fn(_plain : Bytes, _allow : Bool) -> Result[Unit, SyncFailure] {
+    match relay(world, target.client, "PUT", path + "/response", Some(.JNull)) {
+      Ok(_) => Ok(())
+      Err(error) => {
+        if error.status == 409 { let _ = relay(world, target.client, "GET", path + "/request", None) }
+        Err(error)
+      }
+    }
+  }
+  process_remote_approval(world, root, target, id, state, answers, events, relay, signed.request,
+    agent, signed.device_name, signed.expires_at, accepts_lease, decide, sync_wake=sync_wake)
+}

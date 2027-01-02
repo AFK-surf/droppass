@@ -587,7 +587,7 @@ test "setup agent dialog shows registration code button only when cloud sync is 
     setup_agent_view(root, "8c44b96a8c44b96a8c44b96a8c44b96a", fn() {})
   }, w=640.0, h=700.0, theme=fn() { legacy_theme(false) })
   settle(local_t)
-  debug_assert(local_t.query(.Button, label="生成一次性连接码").is_none(), "hidden for local-only vault")
+  debug_assert(local_t.query(.Button, label="生成设备连接码").is_none(), "hidden for local-only vault")
   debug_assert(local_t.find("droppass connect local --agent-name \"My Agent\" --agent-description \"Coding assistant\"").is_some(), "local connect command displayed")
   local_t.dispose()
 
@@ -601,27 +601,27 @@ test "setup agent dialog shows registration code button only when cloud sync is 
       sync_status=fn() { ("SYNCED", "") },
       sync_server=fn() { "https://default.example.com" },
       agent_code=code_state,
-      on_issue_code=fn() { issued.set(issued.untracked() + 1) },
+      on_issue_code=fn(_) { issued.set(issued.untracked() + 1) },
       runtime=VaultViewRuntime::{ ..desktop_view_runtime(), now_seconds: fn() { now_sig.get() } },
     )
   }, w=640.0, h=700.0, theme=fn() { legacy_theme(false) })
   settle(cloud_t)
-  debug_assert(cloud_t.query(.Button, label="生成一次性连接码").is_some(), "button visible for cloud vault")
-  debug_assert(cloud_t.find("请先生成有效的一次性连接码，生成后将在此显示完整连接命令。").is_some(), "cloud connect command gated before code issued")
-  debug_assert(cloud_t.find("droppass connect 8c44b96a8c44b96a8c44b96a8c44b96a").is_none(), "broken command without --code must not be shown")
-  cloud_t.click(.Button, label="生成一次性连接码")
+  debug_assert(cloud_t.query(.Button, label="生成设备连接码").is_some(), "button visible for cloud vault")
+  debug_assert(cloud_t.find("先复制下方命令到终端，粘贴返回的公钥，再生成连接码。").is_some(), "pairing instructions")
+  debug_assert(cloud_t.find("droppass connect 8c44b96a8c44b96a8c44b96a8c44b96a --backend https://default.example.com --agent-name \"My Agent\" --agent-description \"Coding assistant\"").is_some(), "initial command prints device public keys")
+  cloud_t.click(.Button, label="生成设备连接码")
   settle(cloud_t)
   debug_assert(issued.untracked() == 1, "clicking emits issue callback")
   debug_assert(cloud_t.query(.Button, label="正在生成…").is_some(), "loading state shown while issuing")
   code_state.set(.Ready("K7M9P2QX4R8W", 1300L, "https://bound.example.com"))
   settle(cloud_t)
   debug_assert(cloud_t.find("K7M9P2QX4R8W").is_some(), "12-char registration code displayed")
-  debug_assert(cloud_t.find("5 分钟后过期，单次有效。").is_some(), "expiry displayed")
+  debug_assert(cloud_t.find("5 分钟后过期，仅限此设备。").is_some(), "expiry displayed")
   debug_assert(cloud_t.find("droppass connect 8c44b96a8c44b96a8c44b96a8c44b96a --backend https://bound.example.com --code K7M9P2QX4R8W --agent-name \"My Agent\" --agent-description \"Coding assistant\"").is_some(), "connect command displayed")
   now_sig.set(1400L)
   settle(cloud_t)
   debug_assert(cloud_t.find("连接码已过期").is_some(), "expired code state displayed")
-  debug_assert(cloud_t.find("droppass connect 8c44b96a8c44b96a8c44b96a8c44b96a").is_none(), "expired code command hidden")
+  debug_assert(cloud_t.find("K7M9P2QX4R8W").is_none(), "expired code hidden")
   cloud_t.assert_idle()
   now_sig.set(1000L)
   settle(cloud_t)

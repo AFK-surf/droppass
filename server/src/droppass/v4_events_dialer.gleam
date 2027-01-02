@@ -19,8 +19,10 @@ import gleam/otp/actor
 import gleam/otp/supervision
 import open_loop/storage/port.{type Storage}
 
-const reconnect_delay_ms = 5_000
-const sse_poll_timeout_ms = 5_000
+const reconnect_delay_ms = 5000
+
+const sse_poll_timeout_ms = 5000
+
 pub const sse_liveness_timeout_seconds = 90
 
 @external(erlang, "droppass_v4_sse_ffi", "monotonic_seconds")
@@ -88,14 +90,27 @@ fn stream_once(
   last_seq: Int,
   last_drain_at: Int,
 ) -> Nil {
-  case open_sse_stream(config.events_url, config.bearer_token, int.to_string(last_seq)) {
+  case
+    open_sse_stream(
+      config.events_url,
+      config.bearer_token,
+      int.to_string(last_seq),
+    )
+  {
     Error(reason) -> {
       io.println_error("droppass-v4: SSE connect failed: " <> reason)
       Nil
     }
     Ok(req_id) -> {
       let now = monotonic_seconds()
-      consume(storage, bus, req_id, v4_afk_events.new_sse_parser(), now, last_drain_at)
+      consume(
+        storage,
+        bus,
+        req_id,
+        v4_afk_events.new_sse_parser(),
+        now,
+        last_drain_at,
+      )
     }
   }
 }
@@ -115,9 +130,12 @@ fn consume(
       case should_reconnect_sse(now, last_activity_at) {
         True -> {
           cancel_sse_stream(req_id)
-          io.println_error("droppass-v4: SSE liveness timeout (reconnecting from saved cursor)")
+          io.println_error(
+            "droppass-v4: SSE liveness timeout (reconnecting from saved cursor)",
+          )
         }
-        False -> consume(storage, bus, req_id, parser, last_activity_at, next_drain)
+        False ->
+          consume(storage, bus, req_id, parser, last_activity_at, next_drain)
       }
     }
     SseChunk(bytes) -> {
@@ -127,17 +145,28 @@ fn consume(
       case v4_afk_events.feed_sse_bytes(parser, bytes) {
         Error(reason) -> {
           cancel_sse_stream(req_id)
-          io.println_error("droppass-v4: SSE parse error (cursor preserved): " <> reason)
+          io.println_error(
+            "droppass-v4: SSE parse error (cursor preserved): " <> reason,
+          )
         }
         Ok(#(events, next_parser)) ->
           case apply_all(storage, bus, events) {
             Ok(_) -> {
               let next_drain = maybe_drain_retries(storage, bus, last_drain_at)
-              consume(storage, bus, req_id, next_parser, next_activity, next_drain)
+              consume(
+                storage,
+                bus,
+                req_id,
+                next_parser,
+                next_activity,
+                next_drain,
+              )
             }
             Error(reason) -> {
               cancel_sse_stream(req_id)
-              io.println_error("droppass-v4: SSE apply failed (cursor preserved): " <> reason)
+              io.println_error(
+                "droppass-v4: SSE apply failed (cursor preserved): " <> reason,
+              )
             }
           }
       }
@@ -146,7 +175,11 @@ fn consume(
   }
 }
 
-fn apply_all(storage: Storage, bus: Bus, events: List(v4_afk_events.AfkEvent)) -> Result(Nil, String) {
+fn apply_all(
+  storage: Storage,
+  bus: Bus,
+  events: List(v4_afk_events.AfkEvent),
+) -> Result(Nil, String) {
   case events {
     [] -> Ok(Nil)
     [evt, ..rest] ->
@@ -175,7 +208,11 @@ type SseMsg {
 }
 
 @external(erlang, "droppass_v4_sse_ffi", "open")
-fn open_sse_stream(url: String, bearer: String, last_event_id: String) -> Result(HttpReqId, String)
+fn open_sse_stream(
+  url: String,
+  bearer: String,
+  last_event_id: String,
+) -> Result(HttpReqId, String)
 
 @external(erlang, "droppass_v4_sse_ffi", "next")
 fn next_sse_chunk(req_id: HttpReqId, timeout_ms: Int) -> SseMsg

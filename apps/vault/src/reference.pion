@@ -309,7 +309,7 @@ fn reference_page(root : view::View, page : String, compact : Bool, runtime : Va
           }} />
       }} />
     }
-    "agents" | "agents-populated" | "settings" | "danger-zone" | "vault-manager" | "create-form" | "connect-form" => {
+    "agents" | "agents-populated" | "settings" | "settings-backup" | "danger-zone" | "vault-manager" | "create-form" => {
       let pending_for_view : signals::Signal[ImmArray[Prompt]] = if page == "agents-populated" { sample_pending } else { signals::signal([]) }
       let count_for_view = fn() { pending_for_view.get().length() }
       <ui::Row in={root} fill>
@@ -327,12 +327,15 @@ fn reference_page(root : view::View, page : String, compact : Bool, runtime : Va
           } else {
             settings_view(pane, worker, signals::signal(desktop_defaults()), id, "个人",
               sample_vaults, true, fn() {}, fn() {}, local_sync,
+              recovery_words=signals::signal(if page == "settings-backup" {
+                "sample01 sample02 sample03 sample04 sample05 sample06 sample07 sample08 sample09 sample10 sample11 sample12 sample13 sample14 sample15 sample16 sample17 sample18 sample19 sample20 sample21 sample22 sample23 sample24"
+              } else { "" }),
               touch_id=fn() { true }, agents=records,
               update_state=update_avail_state, app_version=fn() { "0.1.0" })
           }
         }} />
       </ui::Row>
-      if page == "vault-manager" || page == "create-form" || page == "connect-form" {
+      if page == "vault-manager" || page == "create-form" {
         manage_vaults(root, worker, sample_vaults, signals::signal(id),
           fn() { DEFAULT_TIMEOUT_MINUTES }, fn() {}, signals::signal(""))
       }

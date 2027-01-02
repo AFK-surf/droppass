@@ -1,0 +1,62 @@
+import "base64"
+import "droppass_core" as core
+import "droppass_profile4" as p4
+import "droppass_profile4_client" as p4c
+
+fn p4_caller_registration(world : World, state : Mutex[Session], root : String, request : String,
+  epoch : Int64,
+) -> Result[(String, Int64, String), String] {
+  guard base64::url_decode_no_pad(request.trim()) is Ok(raw) && decode(raw) is Ok(.Array(fields)) &&
+    fields.length() == 2 && fields[0] is .Bytes(pk) && fields[1] is .Bytes(disk) &&
+    pk.length() == p4::P4_MLDSA87_PK_BYTES && disk.length() == p4::P4_HYBRID_CLIENT_SHARE_BYTES else {
+    return Err("请粘贴 CLI 生成的设备公钥")
+  }
+  let (dir, vault) = state.with_lock(fn(session : Session) -> Result[(String, UnlockedVault), String] {
+    guard session.runtime.generation == epoch && session.runtime.current is Some(vault) &&
+      session.p4_session is Some(view) && view.security_alert.is_none() else { return Err("请先开启同步") }
+    Ok((active_directory(root, session)?, vault))
+  })?
+  guard with_db(world, dir, fn(db : Database) -> Result[Option[P4Binding], String] {
+    let binding = p4_load_binding(db, vault)?
+    if binding is Some(value) {
+      match p4_load_alert_db(db, value.remote) {
+        Ok(None) => ()
+        _ => { core::zero_bytes(value.root); return Err("Security alert blocks caller registration") }
+      }
+    }
+    Ok(binding)
+  })? is Some(account) else {
+    return Err("请先登录 AFK ID")
+  }
+  let derived = p4::p4_derive_user_keys_from_root(account.root)
+  core::zero_bytes(account.root)
+  guard derived is Ok(keys) else { return Err("Invalid account key") }
+  let result = p4_register_tool(world, account, keys, pk, disk)
+  p4::p4_zeroize_derived_keys(keys)
+  result
+}
+
+fn p4_register_tool(world : World, account : P4Binding, keys : p4::DerivedUserKeys, pk : Bytes, disk : Bytes)
+  -> Result[(String, Int64, String), String] {
+  let client = p4_with_bearer(desktop_p4(p4_default_client(world, account.server))?, account.bearer)
+  let caller = core::agent_fingerprint(pk)
+  let (_, token) = desktop_p4(p4c::register_caller_remote(client, account.remote, caller, p4::p4_pk_hash(disk), pk,
+    account.sub, keys.user_sign_sk))?
+  let expires = unsafe { unix_seconds() } + (core::REMOTE_APPROVAL_SECONDS as Int64)
+  let aad = ("droppass/p4-caller-pairing/v4:" + account.server + "/" + account.remote + "/" + caller).to_bytes()
+  let nonce = random_bytes(world, 12)?
+  let noise = random_bytes(world, 64)?
+  let kem = noise.slice(0,32)
+  let x = noise.slice(32,64)
+  core::zero_bytes(noise)
+  let encoded = encode(.Array([.Text(token), .Bytes(keys.user_enc_key.share), .Bytes(keys.user_sign_pk), .Unsigned(expires as UInt64)]))
+  if encoded is Err(_) { core::zero_bytes(kem); core::zero_bytes(x) }
+  let plain = encoded?
+  let sealed = p4::p4_seal_hybrid(disk, aad, plain, kem, x, nonce)
+  core::zero_bytes(plain)
+  core::zero_bytes(kem)
+  core::zero_bytes(x)
+  guard sealed is Ok(boxed) else { return Err("Could not encrypt pairing code") }
+  let code = base64::url_encode_no_pad(encode(p4::hybrid_box_value(boxed))?)
+  Ok((code, expires, account.server))
+}

@@ -9,7 +9,7 @@ import gleam/string
 import mist
 
 const content_security_policy =
-  "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; worker-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+  "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' https://auth.afk.surf; worker-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
 
 pub fn serve(
   root: String,
@@ -65,7 +65,8 @@ pub fn serve(
 
 fn asset(path: List(String)) -> Option(#(String, String)) {
   case path {
-    [] | ["index.html"] -> Some(#("index.html", "text/html; charset=utf-8"))
+    [] | ["index.html"] | ["auth", "callback"] ->
+      Some(#("index.html", "text/html; charset=utf-8"))
     ["host.js"] -> Some(#("host.js", "text/javascript; charset=utf-8"))
     ["boot.mjs"] -> Some(#("boot.mjs", "text/javascript; charset=utf-8"))
     ["browser-host.mjs"] ->

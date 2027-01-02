@@ -32,35 +32,25 @@ Set these environment variables before launching the service.
 | `DROPPASS_WEB_ROOT` | Optional absolute directory of the built Invar web bundle. The same listener serves both the web app and the vault API. |
 | `DROPPASS_BIND`, `DROPPASS_PORT` | Listen address and port. Defaults to `127.0.0.1:8080`. |
 
-Expose the service behind HTTPS with WebSocket Upgrade forwarded. The native client also permits plaintext HTTP for local loopback fixtures. Desktop Settings specifies the service URL. Create with **Enable Sync** or enable it on an existing unlocked vault. Copy the full Vault ID and use **Connect Vault** with the original master password on the second device.
+Expose the service behind HTTPS with WebSocket Upgrade forwarded. Use an
+unversioned bucket without retention or backup copies of lease objects.
+Expiry blocks a new claim even if the issuing device is offline. A verified claim or
+valid member patch of an expired lease deletes its object. Listing leases
+also filters expired entries and attempts to delete them. Revocation cannot erase a
+share already returned to a client.
 
 ## Integration checks
 
-The test creates an isolated MinIO data directory and starts two native servers. It gates real conditional writes to reproduce an interrupted data upload, head CAS conflicts, and concurrent append and snapshot publication. It also verifies tombstone enforcement for offline metadata and blob writes.
-
-```sh
-python3 test/s3_sync.py build/native/droppass-server /path/to/minio
-```
-
-The harness uses only the Python standard library. To reuse a local MinIO instance and compiled BEAM modules, run the following from `server/`. Use a disposable Redis instance because the disconnect test kills its Pub/Sub connections.
+Run from this directory with a disposable MinIO and Redis. The harness
+creates an isolated bucket and uses two server processes to verify vault
+discovery, cross-instance events and lease lifecycle.
 
 ```sh
 gleam build
-python3 test/s3_sync.py --server-dir . --s3-endpoint http://127.0.0.1:9000 \
+python3 test/v4_s3_hardening.py --server-dir . --s3-endpoint http://127.0.0.1:9000 \
   --s3-access-key "$MINIO_ROOT_USER" --s3-secret-key "$MINIO_ROOT_PASSWORD" \
   --redis-url redis://127.0.0.1:6379
 ```
-
-Add `--native-vault-repo /path/to/droppass --redis-url redis://127.0.0.1:6379` with an isolated Redis instance to run the bidirectional sync check using two desktop workers, two service instances and distinct SQLite directories. Set `PIONC` to the repository's pinned compiler. The check waits for both subscriptions, decrypts the peer’s field from SQLite, and tests catching up after one device locks and reconnects. Add `--large-blob` to exercise a streamed object larger than the buffered metadata adapter can read.
-
-To validate the single-instance deployment against real MinIO, add
-`--single-instance --native-vault-repo /path/to/droppass`. This runs with Redis
-unset and exercises a JSON request above the old Wisp cap, bidirectional
-desktop sync, native CLI approval, and registration and unlock with customized
-Argon2 costs.
-
-Use an unversioned bucket without object retention for permanent blob deletion. Blob transfers use immutable item-scoped keys and a verified SHA-256 digest. The service submits a checkpoint when replay data exceeds the encoded checkpoint. Pulls end at one durable snapshot or segment so a client can store its cursor atomically with the received records.
-
 
 ## Web vault
 
