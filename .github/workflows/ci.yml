@@ -61,14 +61,18 @@ jobs:
       - name: Bootstrap Pion
         if: steps.prebuilt.outputs.toolchain-hit != 'true' && steps.pion.outputs.cache-hit != 'true'
         run: bash scripts/bootstrap-pion.sh .pion
-      # Pull requests restore the CAS only; main pushes save it (cache/save below), so a pull
-      # request never evicts the default branch's entry.
+      # Pull requests restore caches only; main pushes save them (cache/save below), so a pull
+      # request never evicts the default branch's entries.
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: pion-git
+        with:
+          path: ~/.cache/pion/git
+          key: pion-git-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pion.lock') }}
+          restore-keys: pion-git-${{ runner.os }}-${{ runner.arch }}-
       - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         id: pion-cas
         with:
-          path: |
-            ${{ runner.temp }}/droppass-pion-cas
-            ~/.cache/pion/git
+          path: ${{ runner.temp }}/droppass-pion-cas
           key: pion-cas-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-${{ hashFiles('pion.lock', '**/pion.toml', '**/*.pion', '**/*.c') }}
           restore-keys: pion-cas-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-
       - name: Check constants register and configure Pion
@@ -291,6 +295,7 @@ jobs:
           export DROPPASS_UNIFIED_VERIFIER="$fixture/droppass-unified-verifier"
           "$PIONC" build scripts/release/unified-verifier -o "$DROPPASS_UNIFIED_VERIFIER"
           python3 -m unittest scripts/release/test_publish_unified.py
+          python3 -m unittest scripts/test_prune_caches.py
           export DROPPASS_WEB_CRYPTO_WASM="$fixture/droppass_web_crypto.wasm"
           "$PIONC" build --release --target wasm32 --wasm-plugin apps/web/crypto -o "$DROPPASS_WEB_CRYPTO_WASM"
           invar=$(python3 - <<'PY'
@@ -392,13 +397,17 @@ jobs:
         with:
           path: ${{ runner.temp }}/apt-debs
           key: ${{ env.APT_KEY }}
+      - name: Save Pion git dependencies (main pushes only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.pion-git.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/pion/git
+          key: ${{ steps.pion-git.outputs.cache-primary-key }}
       - name: Save Pion CAS (main pushes only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
-          path: |
-            ${{ runner.temp }}/droppass-pion-cas
-            ~/.cache/pion/git
+          path: ${{ runner.temp }}/droppass-pion-cas
           key: ${{ steps.pion-cas.outputs.cache-primary-key }}
       - name: Clean up BEAM toolchain container
         if: always()
