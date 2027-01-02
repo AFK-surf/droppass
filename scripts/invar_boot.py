@@ -1,8 +1,69 @@
+from __future__ import annotations
+
+import json
 import re
 from pathlib import Path
 
 
-def externalize_bootstrap(output: Path, setup: str) -> None:
+def resolve_relative_asset_urls(code: str) -> str:
+    """Resolve runtime ./asset URLs against import.meta.url for nested routes like /auth/callback."""
+    code = re.sub(
+        r'(\bw&&/(?:\\/|[^/])+/\.test\(w\)\?w:"\./[^"]+\.wasm")',
+        r"new URL(\1,import.meta.url).href",
+        code,
+    )
+    code = re.sub(
+        r'(\bo\?\.u\|\|)("\./[^"]+\.wasm")',
+        r"\1new URL(\2,import.meta.url).href",
+        code,
+    )
+    code = re.sub(
+        r'(faceAddAsync(?:\?\.)?\([^,]+,\s*)("\./[^"]+")',
+        r"\1new URL(\2,import.meta.url).href",
+        code,
+    )
+    code = re.sub(
+        r'\bfetch\(("\./[^"]+")\)',
+        r"fetch(new URL(\1,import.meta.url).href)",
+        code,
+    )
+    return code
+
+
+def apply_boot_text(html: str, module_js: str, boot_text: dict[str, str]) -> tuple[str, str]:
+    lang = boot_text.get("lang")
+    if lang:
+        html = re.sub(r'<html\s+lang="[^"]*"', f'<html lang="{lang}"', html, count=1)
+    aria_label = boot_text.get("ariaLabel")
+    if aria_label:
+        html = html.replace('aria-label="Loading"', f'aria-label="{aria_label}"')
+    loading = boot_text.get("loading")
+    if loading:
+        html = html.replace('aria-valuetext="Loading runtime…"', f'aria-valuetext="{loading}"')
+        html = html.replace('<div id="boot-s">Loading runtime…</div>', f'<div id="boot-s">{loading}</div>')
+        module_js = module_js.replace('loading:"Loading runtime…"', f'loading:{json.dumps(loading, ensure_ascii=False)}')
+    starting = boot_text.get("starting")
+    if starting:
+        module_js = module_js.replace('starting:"Starting app…"', f'starting:{json.dumps(starting, ensure_ascii=False)}')
+    error_title = boot_text.get("errorTitle")
+    if error_title:
+        module_js = module_js.replace('errorTitle:"Failed to load"', f'errorTitle:{json.dumps(error_title, ensure_ascii=False)}')
+    stopped_title = boot_text.get("stoppedTitle")
+    if stopped_title:
+        module_js = module_js.replace('stoppedTitle:"This page stopped after an error."', f'stoppedTitle:{json.dumps(stopped_title, ensure_ascii=False)}')
+    retry_text = boot_text.get("retryText")
+    if retry_text:
+        html = html.replace('<button id="boot-r" type="button">Reload</button>', f'<button id="boot-r" type="button">{retry_text}</button>')
+    noscript_text = boot_text.get("noscriptText")
+    if noscript_text:
+        html = re.sub(r"<noscript>.*?</noscript>", f"<noscript>{noscript_text}</noscript>", html, count=1, flags=re.DOTALL)
+    init_host_error = boot_text.get("initHostError")
+    if init_host_error:
+        module_js = module_js.replace('"Failed to initialize host.js"', json.dumps(init_host_error, ensure_ascii=False))
+    return html, module_js
+
+
+def externalize_bootstrap(output: Path, setup: str, boot_text: dict[str, str] | None = None) -> None:
     index = output / "index.html"
     html = index.read_text()
     # The pinned Invar template starts Wasm compilation in a classic script.
@@ -20,5 +81,9 @@ def externalize_bootstrap(output: Path, setup: str) -> None:
     for attrs in re.findall(r"<script\b([^>]*)>", html, flags=re.IGNORECASE):
         if not re.search(r"\bsrc\s*=", attrs, flags=re.IGNORECASE):
             raise ValueError("The web bundle contains an inline script")
-    (output / "boot.mjs").write_text(preload[0] + "\n" + setup + modules[0].strip() + "\n")
+    preload_js = resolve_relative_asset_urls(preload[0])
+    module_js = resolve_relative_asset_urls(modules[0].strip())
+    if boot_text:
+        html, module_js = apply_boot_text(html, module_js, boot_text)
+    (output / "boot.mjs").write_text(preload_js + "\n" + setup + module_js + "\n")
     index.write_text(html)

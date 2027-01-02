@@ -35,7 +35,21 @@ def main() -> None:
             cwd=root,
             check=True,
         )
-        externalize_bootstrap(stage, 'import "./browser-host.mjs";\n')
+        externalize_bootstrap(
+            stage,
+            'import "./browser-host.mjs";\n',
+            boot_text={
+                "lang": "zh-CN",
+                "ariaLabel": "正在加载",
+                "loading": "正在加载运行环境…",
+                "starting": "正在启动 DropPass…",
+                "errorTitle": "加载失败",
+                "stoppedTitle": "页面遇到错误已停止运行。",
+                "retryText": "重新加载",
+                "noscriptText": "DropPass 需要启用 JavaScript 和 WebGL2 才能运行。",
+                "initHostError": "初始化运行环境失败，请重新加载。",
+            },
+        )
         for module in ("browser-host.mjs", "vault-worker.mjs", "encrypted-store.mjs", "vault-sync.mjs"):
             shutil.copyfile(root / "apps/web/web" / module, stage / module)
         for asset in sorted(stage.rglob("*")):

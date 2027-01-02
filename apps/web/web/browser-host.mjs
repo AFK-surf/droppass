@@ -55,7 +55,7 @@ function failWorker(message = WORKER_FAULT_MESSAGE) {
 }
 
 try {
-  worker = new SharedWorker("/vault-worker.mjs", { type: "module" });
+  worker = new SharedWorker(new URL("./vault-worker.mjs", import.meta.url), { type: "module" });
   port = worker.port;
   port.onmessage = ({ data }) => {
     if (data.event === "ping") { port.postMessage({ pong: true }); return; }
