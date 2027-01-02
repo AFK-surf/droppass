@@ -193,7 +193,7 @@ fn with_local_app_with_listener(
     Err(error) => { ipc::close_listener(world, listener); return Err(error) }
   }
   let answers : Mutex[vault_service::ApprovalInbox[DecisionMailbox]] = Mutex::new(vault_service::ApprovalInbox::new())
-  let session = Session::{ answers, catalog, settings, runtime: vault_service::VaultSession::new(), access: [], capture: None, capture_generation: 0L, capture_cancel: -1, pending_import: None, leases: Map::new(), lease_changes: false }
+  let session = Session::{ answers, catalog, settings, runtime: vault_service::VaultSession::new(), access: [], capture: None, capture_generation: 0L, capture_cancel: -1, pending_import: None, leases: Map::new(), lease_changes: false, p4_session: None }
   let state = Mutex::new(move session)
   let vault_pending = Mutex::new(PendingOperation::{ active: false })
   let checking_update = Mutex::new(PendingOperation::{ active: false })
@@ -480,6 +480,127 @@ fn with_local_app_with_listener(
               }),
             }
           }
+          .RevokeGrant(id) if p4_plugin_grant_id_from_summary(id).is_some() => {
+            let grant_id = p4_plugin_grant_id_from_summary(id).unwrap_or("")
+            let target = state.with_lock(fn(session : Session) -> Result[(Int64, String, String, String), String] {
+              guard_worker_command_after_lock_loss(lock_lost)?
+              guard session.p4_session is Some(p4s) else { return Err("Profile 4 session is not active") }
+              if p4s.base_url == "" || p4s.bearer_token == "" {
+                return Err("Profile 4 session is missing relay credentials")
+              }
+              Ok((session.runtime.generation, p4s.vault_id, p4s.base_url, p4s.bearer_token))
+            })
+            match target {
+              Err(error) => emit(.Error(error))
+              Ok((epoch, vault_id, base_url, bearer_token)) => spawn(tasks, fn() -> Unit {
+                match p4_default_client(world, base_url) {
+                  Err(err) => ctx.emit(.Error(p4_error_message(err)))
+                  Ok(raw_client) => {
+                    let authed = p4_with_bearer(raw_client, bearer_token)
+                    match p4_revoke_plugin_grant_by_id(authed, vault_id, grant_id) {
+                      Err(err) => ctx.emit(.Error(p4_error_message(err)))
+                      Ok(()) => state.with_lock(fn(session : Session) -> Unit {
+                        if session.runtime.generation == epoch {
+                          if session.p4_session is Some(cur) && cur.vault_id == vault_id {
+                            session.p4_session = Some(p4_view_without_plugin_grant(cur, grant_id))
+                          }
+                          ctx.emit(.Agents(all_agent_summaries(session)))
+                        }
+                      })
+                    }
+                  }
+                }
+              })
+            }
+          }
+          .RevokeAgent(agent) if p4_plugin_grant_id_from_summary(agent).is_some() => {
+            let target = state.with_lock(fn(session : Session) -> Result[(Int64, String, String, String, ImmArray[String]), String] {
+              guard_worker_command_after_lock_loss(lock_lost)?
+              guard session.p4_session is Some(p4s) else { return Err("Profile 4 session is not active") }
+              if p4s.base_url == "" || p4s.bearer_token == "" {
+                return Err("Profile 4 session is missing relay credentials")
+              }
+              let ids = p4_plugin_grant_ids_for_agent(p4s, agent)
+              if ids.is_empty() { return Err("No active plugin grants found for agent") }
+              Ok((session.runtime.generation, p4s.vault_id, p4s.base_url, p4s.bearer_token, ids.to_imm()))
+            })
+            match target {
+              Err(error) => emit(.Error(error))
+              Ok((epoch, vault_id, base_url, bearer_token, ids)) => spawn(tasks, fn() -> Unit {
+                match p4_default_client(world, base_url) {
+                  Err(err) => ctx.emit(.Error(p4_error_message(err)))
+                  Ok(raw_client) => {
+                    let authed = p4_with_bearer(raw_client, bearer_token)
+                    let (revoked, first_err) = p4_revoke_plugin_grants_batch(authed, vault_id, ids.to_array())
+                    state.with_lock(fn(session : Session) -> Unit {
+                      if session.runtime.generation == epoch {
+                        if !revoked.is_empty() {
+                          if session.p4_session is Some(cur) && cur.vault_id == vault_id {
+                            session.p4_session = Some(p4_view_without_plugin_grants(cur, revoked))
+                          }
+                          ctx.emit(.Agents(all_agent_summaries(session)))
+                        }
+                        if first_err is Some(msg) { ctx.emit(.Error(msg)) }
+                      }
+                    })
+                  }
+                }
+              })
+            }
+          }
+          .RevokeAllGrants => {
+            let mut local_committed = false
+            let outcome = state.with_lock(fn(session : Session) -> Result[Option[(Int64, String, String, String, ImmArray[String])], String] {
+              guard_worker_command_after_lock_loss(lock_lost)?
+              let vault = match session.runtime.current { Some(vault) => vault; None => return Err("Vault locked") }
+              let folder = active_directory(dir, session)?
+              let now = unsafe { unix_seconds() }
+              if now < 0L { return Err("Could not read the system clock") }
+              let _ = commit_grants(world, folder, vault, session, [], now)?
+              local_committed = true
+              emit(.Agents(all_agent_summaries(session)))
+              match session.p4_session {
+                Some(p4s) => {
+                  let ids = p4_plugin_grant_ids_from_view(p4s)
+                  if ids.is_empty() {
+                    Ok(None)
+                  } else if p4s.base_url == "" || p4s.bearer_token == "" {
+                    Err("Profile 4 session is missing relay credentials; remote plugin grants remain active")
+                  } else {
+                    Ok(Some((session.runtime.generation, p4s.vault_id, p4s.base_url, p4s.bearer_token, ids.to_imm())))
+                  }
+                }
+                None => Ok(None)
+              }
+            })
+            if local_committed {
+              signal_sync_change(world, sync_changed, sync_stream)
+            }
+            match outcome {
+              Ok(None) => ()
+              Err(error) => emit(.Error(error))
+              Ok(Some((epoch, vault_id, base_url, bearer_token, ids))) => spawn(tasks, fn() -> Unit {
+                match p4_default_client(world, base_url) {
+                  Err(err) => ctx.emit(.Error(p4_error_message(err)))
+                  Ok(raw_client) => {
+                    let authed = p4_with_bearer(raw_client, bearer_token)
+                    let (revoked, first_err) = p4_revoke_plugin_grants_batch(authed, vault_id, ids.to_array())
+                    state.with_lock(fn(session : Session) -> Unit {
+                      if session.runtime.generation == epoch {
+                        if !revoked.is_empty() {
+                          if session.p4_session is Some(cur) && cur.vault_id == vault_id {
+                            session.p4_session = Some(p4_view_without_plugin_grants(cur, revoked))
+                          }
+                          ctx.emit(.Agents(all_agent_summaries(session)))
+                        }
+                        if first_err is Some(msg) { ctx.emit(.Error(msg)) }
+                      }
+                    })
+                  }
+                }
+              })
+            }
+          }
           .Decide(decision) => {
             if !send_decision(world, answers, decision) { emit(.Error("Could not send the approval answer")) }
           }
@@ -510,7 +631,7 @@ fn with_local_app_with_listener(
             match run_worker_command_locked(world, dir, state, lock_lost, command, emit) {
               Ok(_) => match command {
                 .Create(_, _) | .Unlock(_) | .SwitchVault(_) | .RemoveVault(_) | .Settings(_) | .Lock => { let _ = lock_changed.send(()); signal_sync_change(world, sync_changed, sync_stream) }
-                .Save(_) | .SaveCapture(_) | .ModifyItem(_, _) | .ApplyImport | .RevokeAgent(_) | .RevokeGrant(_) | .RevokeAllGrants | .ExpireGrant(_, _) => {
+                .Save(_) | .SaveCapture(_) | .ModifyItem(_, _) | .ApplyImport | .RevokeAgent(_) | .RevokeGrant(_) | .ExpireGrant(_, _) => {
                   signal_sync_change(world, sync_changed, sync_stream)
                 }
                 _ => ()

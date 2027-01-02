@@ -91,7 +91,7 @@ test "hardening lock wakes local approval and finishes prompt" (world : World) {
   let answers : Mutex[service::ApprovalInbox[DecisionMailbox]] = Mutex::new(service::ApprovalInbox::new())
   let state = Mutex::new(Session::{ answers, catalog: VaultCatalog::{ active: "", vaults: [] },
     settings: desktop_defaults(), runtime: service::VaultSession::new(), access: [], capture: None,
-    capture_generation: 0L, capture_cancel: -1, pending_import: None, leases: Map::new(), lease_changes: false })
+    capture_generation: 0L, capture_cancel: -1, pending_import: None, leases: Map::new(), lease_changes: false, p4_session: None })
   let (worker, raw) : (ui::Worker[AppCommand, AppEvent], ui::WorkerCtx[AppCommand, AppEvent]) = ui::Worker::pair()
   let notify : Channel[Unit] = Channel::new()
   let events = AppEvents::{ ctx: raw, notify: Some(notify) }
@@ -148,7 +148,7 @@ test "hardening discard only unauthentic remote packets from the current unlocke
   let answers : Mutex[service::ApprovalInbox[DecisionMailbox]] = Mutex::new(service::ApprovalInbox::new())
   let state = Mutex::new(Session::{ answers, catalog: VaultCatalog::{ active: "", vaults: [] },
     settings: desktop_defaults(), runtime: service::VaultSession::new(), access: [], capture: None,
-    capture_generation: 0L, capture_cancel: -1, pending_import: None, leases: Map::new(), lease_changes: false })
+    capture_generation: 0L, capture_cancel: -1, pending_import: None, leases: Map::new(), lease_changes: false, p4_session: None })
   let (worker, raw) : (ui::Worker[AppCommand, AppEvent], ui::WorkerCtx[AppCommand, AppEvent]) = ui::Worker::pair()
   let events = AppEvents::{ ctx: raw, notify: None }
   let client = SyncClient::{ base: "", vault: id, bearer: "fixture" }
@@ -210,7 +210,7 @@ test "hardening remote approval wins CAS before committing grants audit or lease
   let answers : Mutex[service::ApprovalInbox[DecisionMailbox]] = Mutex::new(service::ApprovalInbox::new())
   let state = Mutex::new(Session::{ answers, catalog: VaultCatalog::{ active: id, vaults: [LocalVault::{ id, name: "CAS", legacy_dir: true }] },
     settings: desktop_defaults(), runtime: service::VaultSession::new(), access: [], capture: None,
-    capture_generation: 0L, capture_cancel: -1, pending_import: None, leases: Map::new(), lease_changes: false })
+    capture_generation: 0L, capture_cancel: -1, pending_import: None, leases: Map::new(), lease_changes: false, p4_session: None })
   state.with_lock(fn(session : Session) -> Unit { session.runtime.install(vault, clock_monotonic_us()) })
   let (worker, raw) : (ui::Worker[AppCommand, AppEvent], ui::WorkerCtx[AppCommand, AppEvent]) = ui::Worker::pair()
   let notify : Channel[Unit] = Channel::new()

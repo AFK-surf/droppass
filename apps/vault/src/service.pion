@@ -39,6 +39,8 @@ struct Session {
   mut leases : Map[String, LeaseCandidate]
   // Set when a grant change queued lease changes that no sync has sent yet.
   mut lease_changes : Bool
+  // Active Profile 4 immutable UI snapshot (pure Send; zero mut Array/Bytes).
+  mut p4_session : Option[P4SessionView]
 }
 
 #derive(Eq)
@@ -191,6 +193,7 @@ pub enum AppEvent {
   VaultReady(Bool, Bool)
   VaultOpened(String, ImmArray[(String, String, Bool)], ImmArray[ItemSummary], ImmArray[AgentSummary], String)
   SyncStatus(String, String)
+  SecurityAlert(Option[P4SecurityAlert])
   AgentCodeIssued(Result[(String, Int64, String), String])
   AppVersion(String)
   UpdateAvailable(DesktopUpdate)
@@ -335,8 +338,11 @@ fn installed_session(
   session.pending_import = None
   session.runtime.install(vault, clock_monotonic_us())
   session.access = grants
+  session.leases = Map::new()
+  session.p4_session = None
   emit(.VaultOpened(session.catalog.active, catalog, items,
-    summarize_agents(grants), if synced { "SYNCING" } else { "LOCAL ONLY" }))
+    all_agent_summaries(session), if synced { "SYNCING" } else { "LOCAL ONLY" }))
+  emit(.SecurityAlert(None))
   Ok(())
 }
 
@@ -392,8 +398,10 @@ fn clear_session(world : World, session : Session, emit : (AppEvent) -> Unit) ->
   session.runtime.clear()
   session.access = []
   session.leases = Map::new()
+  session.p4_session = None
   emit(.Items([]))
   emit(.Agents([]))
+  emit(.SecurityAlert(None))
   emit(.SyncStatus("LOCAL ONLY", ""))
   emit(.VaultReady(session.catalog.active != "", false))
 }
@@ -677,16 +685,29 @@ fn apply_command(
         emit(.ActivityLoaded(item, load_activity(world, dir, vault, item)?))
       }
     }
-    .LoadAgents => emit(.Agents(summarize_agents(session.access))),
-    .RevokeAgent(agent) => change_grants(world, root, session, emit, .RevokeAgent(agent))?
-    .RevokeGrant(id) => change_grants(world, root, session, emit, .RevokeGrant(id))?
+    .LoadAgents => emit(.Agents(all_agent_summaries(session))),
+    .RevokeAgent(agent) => {
+      if p4_plugin_grant_id_from_summary(agent).is_some() {
+        return Err("Plugin grant revocation requires the sync worker")
+      }
+      change_grants(world, root, session, emit, .RevokeAgent(agent))?
+    }
+    .RevokeGrant(id) => {
+      if p4_plugin_grant_id_from_summary(id).is_some() {
+        return Err("Plugin grant revocation requires the sync worker")
+      }
+      change_grants(world, root, session, emit, .RevokeGrant(id))?
+    }
     .RevokeAllGrants => {
+      if session.p4_session is Some(p4s) && !p4_plugin_grant_ids_from_view(p4s).is_empty() {
+        return Err("Plugin grant revocation requires the sync worker")
+      }
       let vault = match session.runtime.current { Some(vault) => vault; None => return Err("Vault locked") }
       let dir = active_directory(root, session)?
       let now = unsafe { unix_seconds() }
       if now < 0L { return Err("Could not read the system clock") }
-      let kept = commit_grants(world, dir, vault, session, [], now)?
-      emit(.Agents(summarize_agents(kept)))
+      let _ = commit_grants(world, dir, vault, session, [], now)?
+      emit(.Agents(all_agent_summaries(session)))
     }
     .ExpireGrant(id, choice) => {
       let now = unsafe { unix_seconds() }
@@ -844,9 +865,24 @@ fn change_grants(
   let dir = active_directory(root, session)?
   let now = unsafe { unix_seconds() }
   if now < 0L { return Err("Could not read the system clock") }
-  let kept = commit_grants(world, dir, vault, session, vault_service::edit_grants(session.access, change), now)?
-  emit(.Agents(summarize_agents(kept)))
+  let _ = commit_grants(world, dir, vault, session, vault_service::edit_grants(session.access, change), now)?
+  emit(.Agents(all_agent_summaries(session)))
   Ok(())
+}
+
+fn all_agent_summaries(session : Session) -> ImmArray[AgentSummary] {
+  let base = summarize_agents(session.access)
+  match session.p4_session {
+    Some(p4s) => {
+      if p4s.plugin_grants.is_empty() { return base }
+      let merged = base.to_array()
+      for pg in p4s.plugin_grants {
+        merged.push(pg)
+      }
+      merged.to_imm()
+    }
+    None => base
+  }
 }
 
 pub fn summarize_agents(access : Array[core::AuthorizationRecord]) -> ImmArray[AgentSummary] {
@@ -959,7 +995,7 @@ fn begin_request(
         return Ok(.Staged(StagedApproval::{ payload, has_grants: true, base: session.access.to_imm(), grants: updated.to_imm(), activity: None, lease: None }))
       }
       let renewed = commit_grants(world, dir, vault, session, updated, now)?
-      events.emit(.Agents(summarize_agents(renewed)))
+      events.emit(.Agents(all_agent_summaries(session)))
       return Ok(.Result(payload))
     }
   }
@@ -1019,7 +1055,7 @@ fn begin_request(
         lease_candidate(world, dir, grants[renewed], item, request.operation, now)? is Some(candidate) {
         session.leases.set(id, candidate)
       }
-      events.emit(.Agents(summarize_agents(grants)))
+      events.emit(.Agents(all_agent_summaries(session)))
       return Ok(.Result(payload))
     }
     .Prompt(options) => {
@@ -1093,7 +1129,7 @@ fn complete_request_mode(
       return Ok(StagedApproval::{ payload, has_grants: true, base: session.access.to_imm(), grants: grants.to_imm(), activity: None, lease: None })
     }
     let grants = commit_grants(world, dir, vault, session, grants, now)?
-    events.emit(.Agents(summarize_agents(grants)))
+    events.emit(.Agents(all_agent_summaries(session)))
     return Ok(StagedApproval::{ payload, has_grants: false, base: [], grants: [], activity: None, lease: None })
   }
   let fields = approval.fields.to_array()
@@ -1149,7 +1185,7 @@ fn complete_request_mode(
     lease_candidate(world, dir, grants[index], granted[0], approved_operation(approval), now)? is Some(candidate) {
     session.leases.set(pending.request_id, candidate)
   }
-  events.emit(.Agents(summarize_agents(grants)))
+  events.emit(.Agents(all_agent_summaries(session)))
   Ok(StagedApproval::{ payload, has_grants: false, base: [], grants: [], activity: None, lease: None })
 }
 

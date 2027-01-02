@@ -1,0 +1,1229 @@
+import "cbor"
+import "droppass_core" as core
+import "droppass_profile4" as p4
+import "droppass_profile4_client" as p4c
+import "fetch"
+import "mlkem768"
+import "rand"
+
+// Independent SQLite record keys inside the existing "sync" collection so
+// Profile 4 state never collides with Profile 1/2/3 keys ("server", "cursor", "clock").
+pub let P4_WATERMARK_KEY_PREFIX : String = "p4_watermark:"
+pub let P4_ALERT_KEY_PREFIX : String = "p4_alert:"
+pub let P4_PLUGIN_GRANT_PREFIX : String = "p4-plugin:"
+pub let P4_APPROVAL_TTL_MAX_SECS : UInt64 = p4::P4_APPROVAL_MAX_TTL_SECS
+
+let P4_ALERT_TAG : String = "droppass/p4-alert/v4"
+
+#derive(Eq)
+pub enum P4SecurityAlert {
+  PinnedKeyMismatch(String)
+  SuccessionDetected(String)
+  RollbackBlocked
+}
+
+pub fn p4_alert_title(alert : P4SecurityAlert) -> String {
+  match alert {
+    .PinnedKeyMismatch(_) => "成员公钥异常，已停止同步"
+    .SuccessionDetected(_) => "检测到组织负责人变更，已暂停写入"
+    .RollbackBlocked => "检测到远端回滚风险，已停止同步"
+  }
+}
+
+pub fn p4_alert_message(alert : P4SecurityAlert) -> String {
+  match alert {
+    .PinnedKeyMismatch(sub) =>
+      "成员 " + sub + " 的加密或签名公钥与本机已固定的记录不一致。系统已阻止同步与写入，不会自动覆盖旧公钥，请先线下核实身份。"
+    .SuccessionDetected(vault_id) =>
+      "共享密钥库 " + vault_id + " 发生了负责人继任或成员移除变更。系统已暂停自动写入，请在「授权管理」核对当前成员后继续。"
+    .RollbackBlocked =>
+      "服务端返回的密钥库水位低于或冲突于本机已验证记录。系统已阻止同步与写入，请检查服务端状态或网络环境。"
+  }
+}
+
+pub fn p4_alert_encode(alert : P4SecurityAlert) -> Result[Bytes, String] {
+  let payload : cbor::CborValue = match alert {
+    .PinnedKeyMismatch(sub) => .Array([.Unsigned(p4::PROFILE4_VERSION), .Text(P4_ALERT_TAG), .Text("pinned_key_mismatch"), .Text(sub)])
+    .SuccessionDetected(vid) => .Array([.Unsigned(p4::PROFILE4_VERSION), .Text(P4_ALERT_TAG), .Text("succession_detected"), .Text(vid)])
+    .RollbackBlocked => .Array([.Unsigned(p4::PROFILE4_VERSION), .Text(P4_ALERT_TAG), .Text("rollback_blocked"), .Text("")])
+  }
+  match p4::p4_cbor_encode(payload) {
+    Ok(b) => Ok(b)
+    Err(_) => Err("Could not encode Profile 4 security alert")
+  }
+}
+
+pub fn p4_alert_decode(raw : Bytes) -> Result[P4SecurityAlert, String] {
+  let decoded = match p4::p4_cbor_decode(raw) {
+    Ok(v) => v
+    Err(_) => return Err("Could not decode Profile 4 security alert")
+  }
+  let parts = match p4::p4_expect_array(decoded, 4) {
+    Ok(p) => p
+    Err(_) => return Err("Invalid Profile 4 security alert layout")
+  }
+  let ver = match p4::p4_expect_u64(parts[0]) { Ok(v) => v; Err(_) => return Err("Invalid alert version") }
+  let tag = match p4::p4_expect_text(parts[1]) { Ok(v) => v; Err(_) => return Err("Invalid alert tag") }
+  let kind = match p4::p4_expect_text(parts[2]) { Ok(v) => v; Err(_) => return Err("Invalid alert kind") }
+  let detail = match p4::p4_expect_text(parts[3]) { Ok(v) => v; Err(_) => return Err("Invalid alert detail") }
+  if ver != p4::PROFILE4_VERSION || tag != P4_ALERT_TAG {
+    return Err("Unsupported Profile 4 security alert format")
+  }
+  match kind {
+    "pinned_key_mismatch" => Ok(.PinnedKeyMismatch(detail))
+    "succession_detected" => Ok(.SuccessionDetected(detail))
+    "rollback_blocked" => Ok(.RollbackBlocked)
+    _ => Err("Unknown Profile 4 security alert kind")
+  }
+}
+
+// Pure Send session metadata (no HttpTransport / RandomSource closures).
+// Use `P4SessionView` when storing active Profile 4 UI state inside `Mutex[Session]`.
+pub struct P4VaultSession {
+  pub vault_id : String
+  pub my_sub : String
+  pub base_url : String
+  pub bearer_token : String
+  pub mut state : p4c::VaultSyncState
+  pub mut last_head : Option[p4c::VaultHeadDto]
+  pub mut last_manifest : Option[p4::VaultManifest]
+  pub mut security_alert : Option[P4SecurityAlert]
+  pub mut pending_approvals : Array[p4c::ApprovalRecordDto]
+  pub mut terminal_approvals : Map[String, p4c::ApprovalRecordDto]
+  pub mut plugin_grants : Array[p4c::PluginGrantDto]
+}
+
+pub struct P4SyncResult {
+  pub head : p4c::VaultHeadDto
+  pub manifest : p4::VaultManifest
+  pub records : Array[p4c::DecodedRecord]
+  pub succession_seen : Bool
+  pub security_alert : Option[P4SecurityAlert]
+}
+
+pub struct P4WriteResult {
+  pub head : p4c::VaultHeadDto
+  pub records : Array[p4c::DecodedRecord]
+  pub succession_seen : Bool
+  pub security_alert : Option[P4SecurityAlert]
+}
+
+pub fn p4_new_session(
+  vault_id : String,
+  my_sub : String,
+  base_url : String,
+  bearer_token : String,
+  state : p4c::VaultSyncState,
+) -> P4VaultSession {
+  P4VaultSession::{
+    vault_id,
+    my_sub,
+    base_url,
+    bearer_token,
+    state,
+    last_head: None,
+    last_manifest: None,
+    security_alert: None,
+    pending_approvals: [],
+    terminal_approvals: Map::new(),
+    plugin_grants: [],
+  }
+}
+
+fn p4_watermark_key(vault_id : String) -> String {
+  P4_WATERMARK_KEY_PREFIX + vault_id
+}
+
+fn p4_alert_key(vault_id : String) -> String {
+  P4_ALERT_KEY_PREFIX + vault_id
+}
+
+fn p4_record_ver_key(entry : p4::RecordVerEntry) -> String {
+  entry.item_id + "\0" + entry.field_key
+}
+
+fn p4_record_ver_subset_monotonic(
+  existing : Array[p4::RecordVerEntry],
+  incoming : Array[p4::RecordVerEntry],
+) -> Bool {
+  if existing.is_empty() { return true }
+  let inc_map : Map[String, UInt64] = Map::new()
+  for item in incoming {
+    let k = p4_record_ver_key(item)
+    match inc_map.get(k) {
+      Some(prev) if prev >= item.ver => ()
+      _ => inc_map.set(k, item.ver)
+    }
+  }
+  for prev in existing {
+    match inc_map.get(p4_record_ver_key(prev)) {
+      Some(next_ver) if next_ver >= prev.ver => ()
+      _ => return false
+    }
+  }
+  true
+}
+
+fn p4_check_watermark_monotonic(
+  existing : p4::ClientWatermark,
+  incoming : p4::ClientWatermark,
+) -> Result[Unit, p4c::ClientError] {
+  if existing.vault_id != incoming.vault_id {
+    return Err(.InvalidInput("watermark_vault_mismatch"))
+  }
+  if incoming.max_seq < existing.max_seq ||
+     incoming.max_epoch < existing.max_epoch ||
+     incoming.max_manifest_rev < existing.max_manifest_rev {
+    return Err(.RollbackDetected)
+  }
+  if existing.max_manifest_rev > 0UL && incoming.last_generation != existing.last_generation {
+    return Err(.RollbackDetected)
+  }
+  if existing.max_manifest_rev > 0UL &&
+     incoming.max_manifest_rev == existing.max_manifest_rev &&
+     incoming.last_manifest_hash != existing.last_manifest_hash {
+    return Err(.RollbackDetected)
+  }
+  let prev_unset = existing.last_log_refs_hash == "" || existing.last_log_refs_hash == p4::P4_EMPTY_REFS_HASH
+  let next_unset = incoming.last_log_refs_hash == "" || incoming.last_log_refs_hash == p4::P4_EMPTY_REFS_HASH
+  let log_refs_conflict = !prev_unset &&
+    (next_unset || incoming.last_log_refs_hash != existing.last_log_refs_hash)
+  if existing.max_manifest_rev > 0UL &&
+     incoming.max_seq == existing.max_seq &&
+     (incoming.max_epoch != existing.max_epoch ||
+      incoming.max_manifest_rev != existing.max_manifest_rev ||
+      log_refs_conflict) {
+    return Err(.RollbackDetected)
+  }
+  if !p4_record_ver_subset_monotonic(existing.seen_versions, incoming.seen_versions) ||
+     !p4_record_ver_subset_monotonic(existing.seen_tombstones, incoming.seen_tombstones) ||
+     !p4_record_ver_subset_monotonic(existing.seen_epochs, incoming.seen_epochs) {
+    return Err(.RollbackDetected)
+  }
+  Ok(())
+}
+
+fn p4_zero_records(records : Array[p4c::DecodedRecord]) -> Unit {
+  for rec in records {
+    p4::p4_zero_bytes(rec.payload)
+  }
+}
+
+// --- Client & AccountKeyset Lifecycle ---
+
+pub fn p4_with_bearer(client : p4c::P4Client, token : String) -> p4c::P4Client {
+  p4c::with_bearer(client, token)
+}
+
+pub fn p4_error_message(err : p4c::ClientError) -> String {
+  p4c::client_error_message(err)
+}
+
+let P4_RESPONSE_HEADERS : Array[String] = [
+  "etag",
+  "content-type",
+  "cache-control",
+  "retry-after",
+  "x-manifest-hash",
+  "x-manifest-author",
+  "x-manifest-signature",
+  "x-manifest-succession",
+  "x-manifest-rotation-proof",
+]
+
+fn p4_fetch_transport(world : World, default_timeout_ms : Int) -> p4c::HttpTransport {
+  p4c::HttpTransport::{
+    send: fn(req : p4c::HttpRequest) -> Result[p4c::HttpResponse, p4c::ClientError] {
+      let origin_check = p4c::normalize_origin(req.url)
+      let _ = origin_check?
+      let frec = fetch::minimal(req.method, req.url)
+      if p4c::ascii_lower(req.url).starts_with("http://") {
+        fetch::allow_http(frec)
+      }
+      fetch::no_redirects(frec)
+      let eff_timeout = if req.timeout_ms > 0 { req.timeout_ms } else { default_timeout_ms }
+      frec.connect_timeout_ms = eff_timeout
+      frec.read_timeout_ms = eff_timeout
+      frec.timeout_ms = eff_timeout
+      frec.max_body_bytes = p4c::P4_CLIENT_MAX_BODY_BYTES
+      for h in req.headers {
+        match fetch::set_header(frec, h.name, h.value) {
+          Ok(_) => ()
+          Err(_) => return Err(.InvalidInput("invalid_header: " + h.name))
+        }
+      }
+      if req.body.length() > 0 {
+        fetch::set_body(frec, req.body)
+      }
+      let resp = match fetch::send(world, frec) {
+        Ok(r) => r
+        Err(e) => return Err(.TransportError(fetch::kind_name(e.kind) + ": " + e.message))
+      }
+      let headers : Array[p4c::HttpHeader] = []
+      for name in P4_RESPONSE_HEADERS {
+        if fetch::header(resp, name) is Some(value) {
+          headers.push(p4c::HttpHeader::{ name, value })
+        }
+      }
+      Ok(p4c::HttpResponse::{ status: resp.status, headers, body: resp.body })
+    },
+  }
+}
+
+fn p4_random_source(world : World) -> p4c::RandomSource {
+  p4c::RandomSource::{
+    fill: fn(len : Int) -> Result[Bytes, p4c::ClientError] {
+      match rand::random_bytes(world, len) {
+        Ok(b) => Ok(b)
+        Err(_) => Err(.CryptoFailed)
+      }
+    },
+  }
+}
+
+pub fn p4_default_client(world : World, base_url : String) -> Result[p4c::P4Client, p4c::ClientError] {
+  let rng = p4_random_source(world)
+  let transport = p4_fetch_transport(world, p4c::P4_CLIENT_HTTP_TIMEOUT_MS)
+  p4c::new_p4_client(base_url, transport, rng)
+}
+
+pub fn p4_injected_client(
+  base_url : String,
+  transport : p4c::HttpTransport,
+  rng : p4c::RandomSource,
+) -> Result[p4c::P4Client, p4c::ClientError] {
+  p4c::new_p4_client(base_url, transport, rng)
+}
+
+pub fn p4_exchange_afk_token(
+  client : p4c::P4Client,
+  afk_token : String,
+  device_id : String,
+) -> Result[(p4c::SessionDto, p4c::P4Client), p4c::ClientError] {
+  p4c::exchange_afk_token(client, afk_token, device_id)
+}
+
+pub fn p4_create_account_keyset(
+  client : p4c::P4Client,
+  sub : String,
+  root_key : Bytes,
+  recovery_pub : String,
+  recovery_sign_pk : Bytes,
+  recovery_sign_sk : Bytes,
+  devices : Array[p4::DeviceTarget],
+  updated_by_device : String,
+) -> Result[(p4::AccountKeyset, String), p4c::ClientError] {
+  p4c::create_account_keyset_remote(
+    client, sub, root_key, recovery_pub, recovery_sign_pk, recovery_sign_sk, devices, updated_by_device,
+  )
+}
+
+pub fn p4_enroll_device_with_recovery(
+  client : p4c::P4Client,
+  sub : String,
+  recovery_priv_key : Bytes,
+  expected_recovery_sign_pk : Bytes,
+  recovery_sign_sk_opt : Option[Bytes],
+  new_device : p4::DeviceTarget,
+  existing_device_targets : Array[p4::DeviceTarget],
+) -> Result[(p4::AccountKeyset, String, Bytes), p4c::ClientError] {
+  p4c::enroll_device_with_recovery(
+    client, sub, recovery_priv_key, expected_recovery_sign_pk, recovery_sign_sk_opt,
+    new_device, existing_device_targets,
+  )
+}
+
+pub fn p4_rotate_root_for_lost_device(
+  client : p4c::P4Client,
+  sub : String,
+  revoked_device_ids : Array[String],
+  new_root_key : Bytes,
+  recovery_sign_sk : Bytes,
+  new_recovery_pub : String,
+  new_recovery_sign_pk : Bytes,
+  new_recovery_sign_sk_opt : Option[Bytes],
+  remaining_devices : Array[p4::DeviceTarget],
+  updated_by_device : String,
+) -> Result[(p4::AccountKeyset, String), p4c::ClientError] {
+  p4c::rotate_root_for_lost_device_remote(
+    client, sub, revoked_device_ids, new_root_key, recovery_sign_sk,
+    new_recovery_pub, new_recovery_sign_pk, new_recovery_sign_sk_opt,
+    remaining_devices, updated_by_device,
+  )
+}
+
+pub fn p4_create_vault(
+  client : p4c::P4Client,
+  org_id : Option[String],
+  creator_sub : String,
+  creator_enc_pk : Bytes,
+  creator_sign_pk : Bytes,
+  creator_sign_sk : Bytes,
+  creator_recovery_sign_pk : Bytes,
+  initial_epoch_key : Bytes,
+  creator_key_version : Option[UInt64],
+) -> Result[(p4c::VaultHeadDto, p4::VaultManifest, String, p4c::VaultSyncState), p4c::ClientError] {
+  p4c::create_vault_remote(
+    client, org_id, creator_sub, creator_enc_pk, creator_sign_pk, creator_sign_sk,
+    creator_recovery_sign_pk, initial_epoch_key, creator_key_version,
+  )
+}
+
+// --- SQLite Persistence (independent keys in "sync" collection) ---
+
+fn p4_load_watermark_db(db : Database, vault_id : String) -> Result[Option[p4c::VaultSyncState], p4c::ClientError] {
+  let raw_opt = match read_record(db, "sync", p4_watermark_key(vault_id)) {
+    Ok(v) => v
+    Err(msg) => return Err(.TransportError(msg))
+  }
+  match raw_opt {
+    None => Ok(None)
+    Some(raw) => {
+      let state = p4c::decode_watermark_state(raw)?
+      if state.watermark.vault_id != vault_id {
+        return Err(.InvalidInput("watermark_vault_mismatch"))
+      }
+      Ok(Some(state))
+    }
+  }
+}
+
+fn p4_save_watermark_db(db : Database, state : p4c::VaultSyncState) -> Result[Unit, p4c::ClientError] {
+  let vault_id = state.watermark.vault_id
+  let mut typed_err : Option[p4c::ClientError] = None
+  let res = transaction(db, fn() -> Result[Unit, String] {
+    match p4_load_watermark_db(db, vault_id) {
+      Err(err) => {
+        typed_err = Some(err)
+        return Err(p4c::client_error_message(err))
+      }
+      Ok(Some(existing)) => {
+        match p4_check_watermark_monotonic(existing.watermark, state.watermark) {
+          Ok(()) => ()
+          Err(err) => {
+            typed_err = Some(err)
+            return Err(p4c::client_error_message(err))
+          }
+        }
+      }
+      Ok(None) => ()
+    }
+    let encoded = match p4c::encode_watermark_state(state) {
+      Ok(b) => b
+      Err(err) => {
+        typed_err = Some(err)
+        return Err(p4c::client_error_message(err))
+      }
+    }
+    replace_record(db, "sync", p4_watermark_key(vault_id), encoded)
+  })
+  match res {
+    Ok(()) => Ok(())
+    Err(msg) => Err(match typed_err { Some(e) => e; None => .TransportError(msg) }),
+  }
+}
+
+pub fn p4_save_watermark(world : World, dir : String, state : p4c::VaultSyncState) -> Result[Unit, p4c::ClientError] {
+  match with_db(world, dir, fn(db : Database) -> Result[Unit, String] {
+    match p4_save_watermark_db(db, state) {
+      Ok(()) => Ok(())
+      Err(.RollbackDetected) => Err("p4:rollback_detected")
+      Err(e) => Err(p4c::client_error_message(e))
+    }
+  }) {
+    Ok(()) => Ok(())
+    Err("p4:rollback_detected") => Err(.RollbackDetected)
+    Err(msg) => Err(.TransportError(msg))
+  }
+}
+
+pub fn p4_load_watermark(world : World, dir : String, vault_id : String) -> Result[Option[p4c::VaultSyncState], p4c::ClientError] {
+  match with_db(world, dir, fn(db : Database) -> Result[Option[p4c::VaultSyncState], String] {
+    match p4_load_watermark_db(db, vault_id) {
+      Ok(v) => Ok(v)
+      Err(e) => Err(p4c::client_error_message(e))
+    }
+  }) {
+    Ok(v) => Ok(v)
+    Err(msg) => Err(.InvalidFormat(msg))
+  }
+}
+
+fn p4_save_alert_db(db : Database, vault_id : String, alert : Option[P4SecurityAlert]) -> Result[Unit, p4c::ClientError] {
+  let key = p4_alert_key(vault_id)
+  match alert {
+    None => match remove_record(db, "sync", key) {
+      Ok(()) => Ok(())
+      Err(msg) => Err(.TransportError(msg))
+    }
+    Some(value) => {
+      let encoded = match p4_alert_encode(value) {
+        Ok(b) => b
+        Err(msg) => return Err(.InvalidFormat(msg))
+      }
+      match replace_record(db, "sync", key, encoded) {
+        Ok(()) => Ok(())
+        Err(msg) => Err(.TransportError(msg))
+      }
+    }
+  }
+}
+
+fn p4_load_alert_db(db : Database, vault_id : String) -> Result[Option[P4SecurityAlert], p4c::ClientError] {
+  let raw_opt = match read_record(db, "sync", p4_alert_key(vault_id)) {
+    Ok(v) => v
+    Err(msg) => return Err(.TransportError(msg))
+  }
+  match raw_opt {
+    None => Ok(None)
+    Some(raw) => match p4_alert_decode(raw) {
+      Ok(alert) => Ok(Some(alert))
+      Err(msg) => Err(.InvalidFormat(msg))
+    },
+  }
+}
+
+fn p4_record_alert_db(db : Database, session : P4VaultSession, alert : P4SecurityAlert) -> Result[Unit, p4c::ClientError] {
+  session.security_alert = Some(alert)
+  p4_save_alert_db(db, session.vault_id, Some(alert))
+}
+
+fn p4_alert_to_error(alert : P4SecurityAlert) -> p4c::ClientError {
+  match alert {
+    .PinnedKeyMismatch(sub) => .PinnedKeyMismatch(sub)
+    .SuccessionDetected(_) => .Forbidden("succession_alert_pending")
+    .RollbackBlocked => .RollbackDetected
+  }
+}
+
+fn p4_ensure_unblocked_db(db : Database, session : P4VaultSession) -> Result[Unit, p4c::ClientError] {
+  if session.security_alert is Some(active) {
+    return Err(p4_alert_to_error(active))
+  }
+  if p4_load_alert_db(db, session.vault_id)? is Some(persisted) {
+    session.security_alert = Some(persisted)
+    return Err(p4_alert_to_error(persisted))
+  }
+  Ok(())
+}
+
+fn p4_reload_higher_watermark_db(db : Database, session : P4VaultSession) -> Result[Unit, p4c::ClientError] {
+  match p4_load_watermark_db(db, session.vault_id)? {
+    None => Ok(())
+    Some(disk) => {
+      let mem = session.state.watermark
+      let disk_wm = disk.watermark
+      let disk_dom_mem = p4_check_watermark_monotonic(mem, disk_wm) is Ok(())
+      let mem_dom_disk = p4_check_watermark_monotonic(disk_wm, mem) is Ok(())
+      if disk_dom_mem && !mem_dom_disk {
+        session.state = disk
+        return Ok(())
+      }
+      if mem_dom_disk {
+        return Ok(())
+      }
+      let _ = p4_record_alert_db(db, session, .RollbackBlocked)
+      Err(.RollbackDetected)
+    }
+  }
+}
+
+fn p4_open_session_db(
+  db : Database,
+  vault_id : String,
+  my_sub : String,
+  base_url : String,
+  bearer_token : String,
+) -> Result[P4VaultSession, p4c::ClientError] {
+  let state = match p4_load_watermark_db(db, vault_id)? {
+    Some(saved) => saved
+    None => p4c::new_vault_sync_state(vault_id)
+  }
+  let session = p4_new_session(vault_id, my_sub, base_url, bearer_token, state)
+  session.security_alert = p4_load_alert_db(db, vault_id)?
+  Ok(session)
+}
+
+pub fn p4_open_session(
+  world : World,
+  dir : String,
+  vault_id : String,
+  my_sub : String,
+  base_url : String,
+  bearer_token : String,
+) -> Result[P4VaultSession, p4c::ClientError] {
+  match open_db(world, dir) {
+    Ok(raw) => {
+      let db = Database::{ raw }
+      let res = p4_open_session_db(db, vault_id, my_sub, base_url, bearer_token)
+      unsafe { release_db(raw) }
+      res
+    }
+    Err(msg) => Err(.TransportError(msg)),
+  }
+}
+
+// Clears an active security alert only inside an immediate SQLite transaction
+// when the persisted alert exists and strictly matches `expected` (and any
+// in-memory alert also matches `expected`). Never mutates pinned member keys.
+fn p4_acknowledge_alert_db(
+  db : Database,
+  session : P4VaultSession,
+  expected : P4SecurityAlert,
+) -> Result[Bool, p4c::ClientError] {
+  let mut typed_err : Option[p4c::ClientError] = None
+  let mut observed_disk : Option[P4SecurityAlert] = None
+  let res = transaction(db, fn() -> Result[Bool, String] {
+    let disk_alert = match p4_load_alert_db(db, session.vault_id) {
+      Ok(a) => a
+      Err(err) => {
+        typed_err = Some(err)
+        return Err(p4c::client_error_message(err))
+      }
+    }
+    observed_disk = disk_alert
+    match disk_alert {
+      Some(active) if active == expected => {
+        if session.security_alert is Some(mem) && mem != expected {
+          typed_err = Some(.Forbidden("alert_mismatch"))
+          return Err("alert_mismatch")
+        }
+        match p4_save_alert_db(db, session.vault_id, None) {
+          Ok(()) => Ok(true)
+          Err(err) => {
+            typed_err = Some(err)
+            Err(p4c::client_error_message(err))
+          }
+        }
+      }
+      _ => {
+        typed_err = Some(.Forbidden("alert_mismatch"))
+        Err("alert_mismatch")
+      }
+    }
+  })
+  match res {
+    Ok(cleared) => {
+      session.security_alert = None
+      Ok(cleared)
+    }
+    Err(msg) => {
+      if observed_disk is Some(_) {
+        session.security_alert = observed_disk
+      }
+      Err(match typed_err { Some(e) => e; None => .TransportError(msg) })
+    }
+  }
+}
+
+// --- Sync, Write, Blob Overflow & Tombstone ---
+
+fn p4_capture_error_alert_db(db : Database, session : P4VaultSession, err : p4c::ClientError) -> p4c::ClientError {
+  match err {
+    .PinnedKeyMismatch(sub) => {
+      let _ = p4_record_alert_db(db, session, .PinnedKeyMismatch(sub))
+      .PinnedKeyMismatch(sub)
+    }
+    .RollbackDetected => {
+      let _ = p4_record_alert_db(db, session, .RollbackBlocked)
+      .RollbackDetected
+    }
+    other => other,
+  }
+}
+
+fn p4_sync_vault_db(
+  db : Database,
+  client : p4c::P4Client,
+  session : P4VaultSession,
+  my_enc_key : mlkem768::X25519MlKem768ClientKey,
+) -> Result[P4SyncResult, p4c::ClientError] {
+  p4_ensure_unblocked_db(db, session)?
+  p4_reload_higher_watermark_db(db, session)?
+  let outcome = match p4c::sync_vault(client, session.vault_id, session.state, session.my_sub, my_enc_key) {
+    Ok(v) => v
+    Err(err) => return Err(p4_capture_error_alert_db(db, session, err)),
+  }
+  p4c::zero_epoch_keys(outcome.epoch_keys)
+  if p4_save_watermark_db(db, outcome.state) is Err(err) {
+    p4_zero_records(outcome.records)
+    return Err(p4_capture_error_alert_db(db, session, err))
+  }
+  session.state = outcome.state
+  session.last_head = Some(outcome.head)
+  session.last_manifest = Some(outcome.manifest)
+  let mut alert : Option[P4SecurityAlert] = None
+  if outcome.succession_seen {
+    let succ = P4SecurityAlert::SuccessionDetected(session.vault_id)
+    if p4_record_alert_db(db, session, succ) is Err(err) {
+      p4_zero_records(outcome.records)
+      return Err(err)
+    }
+    alert = Some(succ)
+  }
+  Ok(P4SyncResult::{
+    head: outcome.head,
+    manifest: outcome.manifest,
+    records: outcome.records,
+    succession_seen: outcome.succession_seen,
+    security_alert: alert,
+  })
+}
+
+fn p4_finish_commit_db(
+  db : Database,
+  session : P4VaultSession,
+  outcome : p4c::CommitOutcome,
+) -> Result[P4WriteResult, p4c::ClientError] {
+  if p4_save_watermark_db(db, outcome.state) is Err(err) {
+    p4_zero_records(outcome.records)
+    return Err(p4_capture_error_alert_db(db, session, err))
+  }
+  session.state = outcome.state
+  session.last_head = Some(outcome.head)
+  let mut alert : Option[P4SecurityAlert] = None
+  if outcome.succession_seen {
+    let succ = P4SecurityAlert::SuccessionDetected(session.vault_id)
+    if p4_record_alert_db(db, session, succ) is Err(err) {
+      p4_zero_records(outcome.records)
+      return Err(err)
+    }
+    alert = Some(succ)
+  }
+  Ok(P4WriteResult::{
+    head: outcome.head,
+    records: outcome.records,
+    succession_seen: outcome.succession_seen,
+    security_alert: alert,
+  })
+}
+
+fn p4_write_field_db(
+  db : Database,
+  client : p4c::P4Client,
+  session : P4VaultSession,
+  my_enc_key : mlkem768::X25519MlKem768ClientKey,
+  my_sign_sk : Bytes,
+  item_id : String,
+  field_key : String,
+  plaintext : Bytes,
+) -> Result[P4WriteResult, p4c::ClientError] {
+  p4_ensure_unblocked_db(db, session)?
+  p4_reload_higher_watermark_db(db, session)?
+  let outcome = match p4c::write_field(
+    client, session.vault_id, session.state, session.my_sub, my_enc_key, my_sign_sk,
+    item_id, field_key, plaintext,
+  ) {
+    Ok(v) => v
+    Err(err) => return Err(p4_capture_error_alert_db(db, session, err)),
+  }
+  p4_finish_commit_db(db, session, outcome)
+}
+
+fn p4_write_attachment_or_inline_db(
+  db : Database,
+  client : p4c::P4Client,
+  session : P4VaultSession,
+  my_enc_key : mlkem768::X25519MlKem768ClientKey,
+  my_sign_sk : Bytes,
+  item_id : String,
+  field_key : String,
+  payload : Bytes,
+) -> Result[P4WriteResult, p4c::ClientError] {
+  p4_ensure_unblocked_db(db, session)?
+  p4_reload_higher_watermark_db(db, session)?
+  let outcome = match p4c::write_attachment_or_inline(
+    client, session.vault_id, session.state, session.my_sub, my_enc_key, my_sign_sk,
+    item_id, field_key, payload,
+  ) {
+    Ok(v) => v
+    Err(err) => return Err(p4_capture_error_alert_db(db, session, err)),
+  }
+  p4_finish_commit_db(db, session, outcome)
+}
+
+fn p4_delete_field_tombstone_db(
+  db : Database,
+  client : p4c::P4Client,
+  session : P4VaultSession,
+  my_enc_key : mlkem768::X25519MlKem768ClientKey,
+  my_sign_sk : Bytes,
+  item_id : String,
+  field_key : String,
+) -> Result[P4WriteResult, p4c::ClientError] {
+  p4_ensure_unblocked_db(db, session)?
+  p4_reload_higher_watermark_db(db, session)?
+  let outcome = match p4c::delete_field_tombstone(
+    client, session.vault_id, session.state, session.my_sub, my_enc_key, my_sign_sk,
+    item_id, field_key,
+  ) {
+    Ok(v) => v
+    Err(err) => return Err(p4_capture_error_alert_db(db, session, err)),
+  }
+  p4_finish_commit_db(db, session, outcome)
+}
+
+// --- Team Shared Vault Membership & Hard Alerts ---
+
+pub fn p4_fetch_members(
+  client : p4c::P4Client,
+  vault_id : String,
+) -> Result[p4c::VaultDirectoryDto, p4c::ClientError] {
+  p4c::fetch_members(client, vault_id)
+}
+
+pub struct P4MembershipResult {
+  pub head : p4c::VaultHeadDto
+  pub manifest : p4::VaultManifest
+  pub records : Array[p4c::DecodedRecord]
+  pub succession : Bool
+  pub security_alert : Option[P4SecurityAlert]
+}
+
+fn p4_sync_after_manifest_update_db(
+  db : Database,
+  client : p4c::P4Client,
+  session : P4VaultSession,
+  my_enc_key : mlkem768::X25519MlKem768ClientKey,
+  res : p4c::ManifestUpdateResult,
+) -> Result[P4MembershipResult, p4c::ClientError] {
+  if res.head.vault_id != session.vault_id {
+    return Err(.InvalidInput("manifest_vault_mismatch"))
+  }
+  // Never fast-forward `max_seq` over unverified intervening commits: run a
+  // full sync through `res.head.seq` so every concurrent log entry and the new
+  // manifest marker are verified and merged before advancing the watermark.
+  let synced = p4_sync_vault_db(db, client, session, my_enc_key)?
+  if synced.head.manifest_rev < res.head.manifest_rev ||
+     synced.head.seq < res.head.seq ||
+     (synced.head.manifest_rev == res.head.manifest_rev && synced.head.manifest_hash != res.head.manifest_hash) ||
+     synced.head.generation != res.head.generation {
+    p4_zero_records(synced.records)
+    let _ = p4_record_alert_db(db, session, .RollbackBlocked)
+    return Err(.RollbackDetected)
+  }
+  let mut alert = synced.security_alert
+  if res.succession && alert.is_none() {
+    let existing = match p4_load_alert_db(db, session.vault_id) {
+      Ok(v) => v
+      Err(err) => {
+        p4_zero_records(synced.records)
+        return Err(err)
+      }
+    }
+    match existing {
+      Some(active) => {
+        session.security_alert = Some(active)
+        alert = Some(active)
+      }
+      None => {
+        let succ = P4SecurityAlert::SuccessionDetected(session.vault_id)
+        if p4_record_alert_db(db, session, succ) is Err(err) {
+          p4_zero_records(synced.records)
+          return Err(err)
+        }
+        alert = Some(succ)
+      }
+    }
+  }
+  Ok(P4MembershipResult::{
+    head: synced.head,
+    manifest: synced.manifest,
+    records: synced.records,
+    succession: res.succession || synced.succession_seen,
+    security_alert: alert,
+  })
+}
+
+fn p4_auto_join_org_member_db(
+  db : Database,
+  client : p4c::P4Client,
+  session : P4VaultSession,
+  my_enc_key : mlkem768::X25519MlKem768ClientKey,
+  head : p4c::VaultHeadDto,
+  manifest : p4::VaultManifest,
+  admin_sign_sk : Bytes,
+  current_epoch_key : Bytes,
+  historical_keys : Array[p4::HistoricalEpochKey],
+  new_sub : String,
+  new_role : p4::MemberRole,
+  new_enc_pk : Bytes,
+  new_sign_pk : Bytes,
+  new_recovery_sign_pk : Bytes,
+  new_key_version : Option[UInt64],
+  rejoin_proof : Option[p4::MemberKeyRotationProof],
+  rejoin_new_recovery_sign_pk : Option[Bytes],
+) -> Result[P4MembershipResult, p4c::ClientError] {
+  if head.vault_id != session.vault_id {
+    return Err(.InvalidInput("manifest_vault_mismatch"))
+  }
+  p4_ensure_unblocked_db(db, session)?
+  p4_reload_higher_watermark_db(db, session)?
+  let res = match p4c::auto_join_org_member_remote(
+    client, head, manifest, session.state.pins, session.my_sub, admin_sign_sk,
+    current_epoch_key, historical_keys, new_sub, new_role,
+    new_enc_pk, new_sign_pk, new_recovery_sign_pk,
+    new_key_version, rejoin_proof, rejoin_new_recovery_sign_pk,
+  ) {
+    Ok(v) => v
+    Err(err) => return Err(p4_capture_error_alert_db(db, session, err)),
+  }
+  p4_sync_after_manifest_update_db(db, client, session, my_enc_key, res)
+}
+
+fn p4_remove_member_and_rekey_db(
+  db : Database,
+  client : p4c::P4Client,
+  session : P4VaultSession,
+  my_enc_key : mlkem768::X25519MlKem768ClientKey,
+  head : p4c::VaultHeadDto,
+  manifest : p4::VaultManifest,
+  actor_sign_sk : Bytes,
+  target_subs : Array[String],
+  promote_owner_sub : Option[String],
+  new_epoch_key : Bytes,
+  min_retained_epoch : Option[UInt64],
+) -> Result[P4MembershipResult, p4c::ClientError] {
+  if head.vault_id != session.vault_id {
+    return Err(.InvalidInput("manifest_vault_mismatch"))
+  }
+  p4_ensure_unblocked_db(db, session)?
+  p4_reload_higher_watermark_db(db, session)?
+  // Pruning floor MUST come from tracked client state + server live counts so
+  // historical epochs referenced by any live record are never dropped early.
+  let min_live = p4c::min_live_epoch_from_state(session.state, head)
+  let res = match p4c::remove_member_and_rekey_remote(
+    client, head, manifest, session.state.pins, session.my_sub, actor_sign_sk,
+    target_subs, promote_owner_sub, new_epoch_key,
+    min_retained_epoch, Some(min_live),
+  ) {
+    Ok(v) => v
+    Err(err) => return Err(p4_capture_error_alert_db(db, session, err)),
+  }
+  p4_sync_after_manifest_update_db(db, client, session, my_enc_key, res)
+}
+
+// --- Dual-End Approval CAS & Standing Plugin Grants (Q2 + Q3) ---
+
+pub fn p4_approval_ttl_valid(ttl_secs : UInt64) -> Bool {
+  ttl_secs > 0UL && ttl_secs <= P4_APPROVAL_TTL_MAX_SECS
+}
+
+fn p4_remove_pending_approval(session : P4VaultSession, req_id : String) -> Unit {
+  let kept : Array[p4c::ApprovalRecordDto] = []
+  for item in session.pending_approvals {
+    if item.req_id != req_id {
+      kept.push(item)
+    }
+  }
+  session.pending_approvals = kept
+}
+
+pub fn p4_apply_approval_outcome(
+  session : P4VaultSession,
+  req_id : String,
+  outcome : p4c::ApprovalDecisionOutcome,
+) -> p4c::ApprovalRecordDto {
+  let terminal = match outcome {
+    .Resolved(dto) => dto
+    .AlreadyDecided(dto) => dto
+  }
+  p4_remove_pending_approval(session, req_id)
+  session.terminal_approvals.set(req_id, terminal)
+  terminal
+}
+
+pub fn p4_list_pending_approvals(
+  client : p4c::P4Client,
+  session : P4VaultSession,
+) -> Result[Array[p4c::ApprovalRecordDto], p4c::ClientError] {
+  let fetched = p4c::list_pending_approvals_remote(client, session.vault_id)?
+  let live : Array[p4c::ApprovalRecordDto] = []
+  for item in fetched {
+    if item.status == "pending" && session.terminal_approvals.get(item.req_id).is_none() {
+      live.push(item)
+    }
+  }
+  session.pending_approvals = live
+  Ok(live)
+}
+
+fn p4_decide_approval_checked_db(
+  db : Database,
+  client : p4c::P4Client,
+  session : P4VaultSession,
+  approval : p4c::ApprovalRecordDto,
+  caller_record : p4c::CallerRecordDto,
+  head : p4c::VaultHeadDto,
+  manifest : p4::VaultManifest,
+  decision : p4::ApprovalDecisionP4,
+  approver_sign_sk : Bytes,
+  now_unix : UInt64,
+  revoked_callers : Array[String],
+  revoked_grants : Array[String],
+  plugin_grant_opt : Option[p4c::PluginGrantDto],
+  payload_plain : Bytes,
+) -> Result[(p4c::ApprovalDecisionOutcome, p4c::ApprovalRecordDto), p4c::ClientError] {
+  if approval.vault_id != session.vault_id {
+    return Err(.InvalidInput("approval_vault_mismatch"))
+  }
+  if !p4_approval_ttl_valid(approval.ttl_secs) {
+    return Err(.RequestExpired)
+  }
+  // Never issue credentials or leases while a memory OR persisted security alert is active.
+  if decision == .Approved {
+    p4_ensure_unblocked_db(db, session)?
+  }
+  let outcome = p4c::decide_approval_checked_remote(
+    client, approval, caller_record, head, manifest, session.state.pins,
+    decision, session.my_sub, approver_sign_sk, now_unix,
+    revoked_callers, revoked_grants, plugin_grant_opt, payload_plain,
+  )?
+  let terminal = p4_apply_approval_outcome(session, approval.req_id, outcome)
+  Ok((outcome, terminal))
+}
+
+pub fn p4_list_plugin_grants(
+  client : p4c::P4Client,
+  session : P4VaultSession,
+) -> Result[Array[p4c::PluginGrantDto], p4c::ClientError] {
+  let grants = p4c::list_plugin_grants_remote(client, session.vault_id)?
+  session.plugin_grants = grants
+  Ok(grants)
+}
+
+fn p4_create_plugin_grant_db(
+  db : Database,
+  client : p4c::P4Client,
+  session : P4VaultSession,
+  grant_id : String,
+  plugin_id : String,
+  grant_scope : String,
+  author_sign_sk : Bytes,
+) -> Result[p4c::PluginGrantDto, p4c::ClientError] {
+  p4_ensure_unblocked_db(db, session)?
+  let created = p4c::create_plugin_grant_remote(
+    client, grant_id, session.vault_id, plugin_id, grant_scope, session.my_sub, author_sign_sk,
+  )?
+  let next : Array[p4c::PluginGrantDto] = []
+  for existing in session.plugin_grants {
+    if existing.grant_id != created.grant_id {
+      next.push(existing)
+    }
+  }
+  next.push(created)
+  session.plugin_grants = next
+  Ok(created)
+}
+
+pub fn p4_revoke_plugin_grant(
+  client : p4c::P4Client,
+  session : P4VaultSession,
+  grant_id : String,
+) -> Result[Unit, p4c::ClientError] {
+  p4c::revoke_plugin_grant_remote(client, session.vault_id, grant_id)?
+  let next : Array[p4c::PluginGrantDto] = []
+  for existing in session.plugin_grants {
+    if existing.grant_id == grant_id {
+      next.push(p4c::PluginGrantDto::{ ..existing, revoked: true })
+    } else {
+      next.push(existing)
+    }
+  }
+  session.plugin_grants = next
+  Ok(())
+}
+
+// --- UI Projection Helpers (Zero Extra Top-Level Tabs) ---
+
+pub fn p4_plugin_grant_summary_id(grant_id : String) -> String {
+  P4_PLUGIN_GRANT_PREFIX + grant_id
+}
+
+pub fn p4_plugin_grant_id_from_summary(summary_id : String) -> Option[String] {
+  if summary_id.starts_with(P4_PLUGIN_GRANT_PREFIX) {
+    let id = summary_id.slice(P4_PLUGIN_GRANT_PREFIX.length(), summary_id.length())
+    if id != "" { return Some(id) }
+  }
+  None
+}
+
+pub fn p4_plugin_grants_as_agents(grants : Array[p4c::PluginGrantDto]) -> Array[AgentSummary] {
+  let out : Array[AgentSummary] = []
+  let seen : Map[String, Int] = Map::new()
+  for g in grants {
+    if g.revoked { continue }
+    let fingerprint = p4_plugin_grant_summary_id(g.plugin_id)
+    let summary = GrantSummary::{
+      id: p4_plugin_grant_summary_id(g.grant_id),
+      name: g.plugin_id,
+      item_id: "",
+      item_name: g.grant_scope,
+      reason: "",
+      fields: "",
+      expires_at: None,
+      last_used_at: g.created_at as Int64,
+      remote: true,
+      requester: g.granted_by,
+      scope_label: "插件长期授权",
+    }
+    match seen.get(fingerprint) {
+      Some(i) => {
+        let current = out[i]
+        let appended = current.grants.to_array()
+        appended.push(summary)
+        out[i] = AgentSummary::{ ..current, grants: appended.to_imm() }
+      }
+      None => {
+        seen.set(fingerprint, out.length())
+        out.push(AgentSummary::{
+          fingerprint,
+          name: g.plugin_id,
+          description: "插件长期授权",
+          device: "",
+          caller: g.granted_by,
+          grants: [summary],
+        })
+      }
+    }
+  }
+  out
+}
+
+// Immutable Send snapshot stored inside `Mutex[Session]` so other modules'
+// `with_lock` returns stay strictly `Send` without mutable `Array`/`Bytes`.
+pub struct P4SessionView {
+  pub vault_id : String
+  pub base_url : String
+  pub bearer_token : String
+  pub security_alert : Option[P4SecurityAlert]
+  pub plugin_grants : ImmArray[AgentSummary]
+}
+
+pub fn p4_session_view(session : P4VaultSession) -> P4SessionView {
+  P4SessionView::{
+    vault_id: session.vault_id,
+    base_url: session.base_url,
+    bearer_token: session.bearer_token,
+    security_alert: session.security_alert,
+    plugin_grants: p4_plugin_grants_as_agents(session.plugin_grants).to_imm(),
+  }
+}
+
+pub fn p4_plugin_grant_ids_from_view(view : P4SessionView) -> Array[String] {
+  let ids : Array[String] = []
+  for agent in view.plugin_grants {
+    for g in agent.grants {
+      if p4_plugin_grant_id_from_summary(g.id) is Some(gid) {
+        ids.push(gid)
+      }
+    }
+  }
+  ids
+}
+
+pub fn p4_plugin_grant_ids_for_agent(view : P4SessionView, agent_fingerprint : String) -> Array[String] {
+  let ids : Array[String] = []
+  for agent in view.plugin_grants {
+    if agent.fingerprint == agent_fingerprint {
+      for g in agent.grants {
+        if p4_plugin_grant_id_from_summary(g.id) is Some(gid) {
+          ids.push(gid)
+        }
+      }
+    }
+  }
+  ids
+}
+
+pub fn p4_revoke_plugin_grant_by_id(
+  client : p4c::P4Client,
+  vault_id : String,
+  grant_id : String,
+) -> Result[Unit, p4c::ClientError] {
+  p4c::revoke_plugin_grant_remote(client, vault_id, grant_id)
+}
+
+pub fn p4_revoke_plugin_grants_batch(
+  client : p4c::P4Client,
+  vault_id : String,
+  grant_ids : Array[String],
+) -> (Array[String], Option[String]) {
+  let revoked : Array[String] = []
+  let mut first_error : Option[String] = None
+  for gid in grant_ids {
+    match p4_revoke_plugin_grant_by_id(client, vault_id, gid) {
+      Ok(()) => revoked.push(gid)
+      Err(err) => {
+        if first_error.is_none() {
+          first_error = Some(p4_error_message(err))
+        }
+      }
+    }
+  }
+  (revoked, first_error)
+}
+
+pub fn p4_view_without_plugin_grants(view : P4SessionView, grant_ids : Array[String]) -> P4SessionView {
+  let drop_targets : Map[String, Bool] = Map::new()
+  for gid in grant_ids {
+    drop_targets.set(p4_plugin_grant_summary_id(gid), true)
+  }
+  let kept : Array[AgentSummary] = []
+  for agent in view.plugin_grants {
+    let grants : Array[GrantSummary] = []
+    for g in agent.grants {
+      if drop_targets.get(g.id).is_none() {
+        grants.push(g)
+      }
+    }
+    if !grants.is_empty() {
+      kept.push(AgentSummary::{ ..agent, grants: grants.to_imm() })
+    }
+  }
+  P4SessionView::{ ..view, plugin_grants: kept.to_imm() }
+}
+
+pub fn p4_view_without_plugin_grant(view : P4SessionView, grant_id : String) -> P4SessionView {
+  p4_view_without_plugin_grants(view, [grant_id])
+}
+
+pub fn p4_merge_agents_with_plugin_grants(
+  base : ImmArray[AgentSummary],
+  grants : Array[p4c::PluginGrantDto],
+) -> ImmArray[AgentSummary] {
+  let merged = base.to_array()
+  for pg in p4_plugin_grants_as_agents(grants) {
+    merged.push(pg)
+  }
+  merged.to_imm()
+}
+
+pub fn p4_pending_approval_as_prompt(
+  dto : p4c::ApprovalRecordDto,
+  device_name : String,
+  item_name : String,
+  field_names : String,
+) -> Prompt {
+  let source_label = if dto.source == "monoid_chat" { "Monoid 聊天" } else { "DropPass CLI" }
+  Prompt::{
+    request_id: dto.req_id,
+    agent: dto.caller_id,
+    agent_fingerprint: dto.req_eph_pk_hash,
+    first_seen: false,
+    device_name: if device_name == "" { source_label } else { device_name },
+    remote: true,
+    caller_pid: -1,
+    caller_executable: "",
+    description: source_label,
+    reason: "",
+    field_names,
+    requested: item_name,
+    selection: .Fixed,
+    options: if item_name == "" {
+      []
+    } else {
+      [PromptItem::{ id: item_name, name: item_name, icon: "Key", caption: "" }]
+    },
+  }
+}
