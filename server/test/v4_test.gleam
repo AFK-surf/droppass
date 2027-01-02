@@ -448,6 +448,30 @@ fn afk_id_jwt_sessions_and_sidless_revoked_before() {
       jwks,
     )
 
+  // Valid signatures must not bypass strict JSON or header policy.
+  let header = "{\"alg\":\"ML-DSA-87\",\"typ\":\"JWT\",\"kid\":\"k1\"}"
+  let claims =
+    "{\"iss\":\""
+    <> cfg.issuer
+    <> "\",\"aud\":\""
+    <> cfg.audience
+    <> "\",\"sub\":\"usr_a\",\"jti\":\"j1\",\"iat\":1000,\"exp\":1300}"
+  let assert Ok(_) =
+    v4_afk_auth.verify_afk_token(cfg, sign_jwt(header, claims, sk), 1005)
+  list.each(
+    [
+      #(string.replace(header, "{", "{\"kid\":\"k1\","), claims),
+      #(header, string.replace(claims, "{", "{\"exp\":1300,")),
+      #(string.replace(header, "{", "{\"crit\":[],"), claims),
+      #(string.replace(header, "JWT", "other"), claims),
+    ],
+    fn(pair) {
+      let assert Error(v4_afk_auth.InvalidToken) =
+        v4_afk_auth.verify_afk_token(cfg, sign_jwt(pair.0, pair.1, sk), 1005)
+      Nil
+    },
+  )
+
   // Future nbf rejected.
   let future_nbf =
     sign_jwt(

@@ -31,7 +31,7 @@ pub fn main() -> Nil {
 }
 
 fn init() -> Result(Nil, String) {
-  use _ <- result.try(case supported() {
+  use _ <- result.try(case result.is_ok(v4_afk_auth.mldsa87_generate_key()) {
     True -> Ok(Nil)
     False ->
       Error("OTP crypto does not support mldsa87 (OpenSSL >= 3.5 required)")
@@ -135,9 +135,6 @@ fn init() -> Result(Nil, String) {
   )
   Nil
 }
-
-@external(erlang, "droppass_v4_crypto_ffi", "mldsa87_supported")
-fn supported() -> Bool
 
 @external(erlang, "erlang", "halt")
 fn halt(status: Int) -> Nil

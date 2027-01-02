@@ -18,6 +18,7 @@ import gleam/option.{None, Some}
 import gleam/otp/actor
 import gleam/otp/supervision
 import open_loop/storage/port.{type Storage}
+import utc_time
 
 const reconnect_delay_ms = 5000
 
@@ -25,8 +26,11 @@ const sse_poll_timeout_ms = 5000
 
 pub const sse_liveness_timeout_seconds = 90
 
-@external(erlang, "droppass_v4_sse_ffi", "monotonic_seconds")
-fn monotonic_seconds() -> Int
+fn monotonic_seconds() -> Int {
+  // OTP rounds down even when its monotonic clock is negative.
+  let assert Ok(seconds) = int.floor_divide(utc_time.monotonic_ms(), 1000)
+  seconds
+}
 
 pub type DialerConfig {
   DialerConfig(events_url: String, bearer_token: String)
@@ -49,7 +53,7 @@ pub fn supervised(
 
 fn drain_retries(storage: Storage, bus: Bus) -> Int {
   let now = monotonic_seconds()
-  case v4_afk_events.process_retry_vaults(storage, now_unix_wall()) {
+  case v4_afk_events.process_retry_vaults(storage, utc_time.now_seconds()) {
     Ok(#(_, disconnected)) ->
       list.each(disconnected, fn(pair) {
         v4_approvals.broadcast_disconnect(bus, pair.0, pair.1)
@@ -59,9 +63,6 @@ fn drain_retries(storage: Storage, bus: Bus) -> Int {
   }
   now
 }
-
-@external(erlang, "droppass_remote_clock", "unix_seconds")
-fn now_unix_wall() -> Int
 
 fn maybe_drain_retries(storage: Storage, bus: Bus, last_drain_at: Int) -> Int {
   let now = monotonic_seconds()

@@ -1,10 +1,5 @@
 -module(open_loop_s3_ffi).
--export([amz_date/0, request/6, log_failure/1]).
-
-amz_date() ->
-    {{Y, M, D}, {H, Min, S}} = calendar:universal_time(),
-    iolist_to_binary(io_lib:format("~4..0B~2..0B~2..0BT~2..0B~2..0B~2..0BZ",
-                                  [Y, M, D, H, Min, S])).
+-export([request/6, log_failure/1]).
 
 request(Method, Url, Headers, Body, ConnectMs, RequestMs) ->
     Deadline = erlang:monotonic_time(millisecond) + RequestMs,

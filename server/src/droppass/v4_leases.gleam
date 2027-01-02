@@ -1,9 +1,9 @@
 //// The S3 prefix is the index. Use an unversioned bucket so DELETE erases the share.
 
+import crypto_kit
 import droppass/json_http.{empty, error, reply}
 import droppass/v4_afk_auth as auth
 import gleam/bit_array
-import gleam/crypto
 import gleam/dynamic/decode
 import gleam/http.{Delete, Get, Patch, Post, Put}
 import gleam/http/response
@@ -245,7 +245,7 @@ pub fn handle(
             Ok(token) -> {
               let missing = error(410, "lease_unavailable")
               use l, _, _ <- existing(storage, path, clock, missing, fn(l) {
-                auth.ct_equal(crypto.hash(crypto.Sha256, token), l.verifier)
+                auth.ct_equal(crypto_kit.sha256(token), l.verifier)
               })
               reply(
                 200,

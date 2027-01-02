@@ -9,11 +9,11 @@
 ////   requires `expected_blob_sha256` with `blob_ref`, and preserves `OutcomeUnknown -> 504`.
 //// - Idempotent `create_plugin_grant` retry re-indexes without clearing `revoked`.
 
-import droppass/sync_events.{type Bus, Local, Redis}
+import crypto_kit
+import droppass/sync_events.{type Bus}
 import droppass/v4_afk_auth
 import droppass/v4_store
 import gleam/bit_array
-import gleam/crypto
 import gleam/dynamic/decode
 import gleam/int
 import gleam/json.{type Json}
@@ -147,15 +147,7 @@ pub fn approval_channel(vault_id: String) -> String {
 }
 
 pub fn broadcast(bus: Bus, vault_id: String, payload: String) -> Nil {
-  let ch = approval_channel(vault_id)
-  case bit_array.byte_size(bit_array.from_string(payload)) <= 4096 {
-    False -> Nil
-    True ->
-      case bus {
-        Local -> publish_local(ch, payload)
-        Redis -> redis_cast(redis_client(), ["PUBLISH", ch, payload])
-      }
-  }
+  sync_events.publish(bus, approval_channel(vault_id), payload)
 }
 
 pub fn broadcast_disconnect(bus: Bus, vault_id: String, sub: String) -> Nil {
@@ -359,7 +351,7 @@ pub fn register_caller(
       {
         False -> Error(CallerUnauthorized)
         True -> {
-          let token_bytes = crypto.strong_random_bytes(32)
+          let assert Ok(token_bytes) = crypto_kit.random_bytes(32)
           let token = v4_afk_auth.b64url_encode(token_bytes)
           let token_hash = v4_afk_auth.sha256_hex(token_bytes)
           let caller =
@@ -1783,12 +1775,3 @@ fn decode_plugin_grant(raw: BitArray) -> Result(PluginGrant, ApprovalError) {
     created_at:,
   ))
 }
-
-@external(erlang, "droppass_bus_ffi", "publish")
-fn publish_local(channel: String, payload: String) -> Nil
-
-@external(erlang, "open_loop_redis_ffi", "named")
-fn redis_client() -> sync_events.RedisClient
-
-@external(erlang, "open_loop_redis_ffi", "cast_command")
-fn redis_cast(client: sync_events.RedisClient, args: List(String)) -> Nil
