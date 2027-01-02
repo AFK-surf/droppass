@@ -61,12 +61,34 @@ pub fn create_private_file(world : World, path : String, exclusive~ : Bool = fal
   } else { Err("Could not create or open a private regular file: " + path) }
 }
 
+fn sun_path_capacity() -> Option[Int] {
+  match os::os_name() {
+    "macos" => Some(104)
+    "linux" => Some(108)
+    _ => None
+  }
+}
+
+fn validate_unix_socket_path(path : String, capacity_opt : Option[Int]) -> Result[Unit, String] {
+  let byte_len = path.to_bytes().length()
+  match capacity_opt {
+    Some(capacity) if byte_len >= capacity => Err(
+      "Local socket path is too long (" + byte_len.to_string() +
+      " bytes; platform sun_path capacity is " + capacity.to_string() +
+      " bytes, max " + (capacity - 1).to_string() + " usable bytes): " + path +
+      ". Shorten DROPPASS_DATA_DIR or TMPDIR and retry."
+    )
+    _ => Ok(())
+  }
+}
+
 pub fn listen_local(world : World, dir : String) -> Result[Listener, String] {
   let _ = world
+  let path = socket_path(dir)
+  validate_unix_socket_path(path, sun_path_capacity())?
   let file = dir + "/vault.lock"
   let lock = unsafe { c_instance_lock(str_data_ptr(file), file.to_bytes().length()) }
   if lock < 0 { return Err("Could not acquire the vault instance lock. Another instance may hold it, or the lock file is not private to this user: " + file) }
-  let path = socket_path(dir)
   let socket = unsafe { c_listen(str_data_ptr(path), path.to_bytes().length()) }
   if socket < 0 {
     unsafe { c_lock_close(lock) }
@@ -92,6 +114,7 @@ pub fn connect_local(world : World, dir : String) -> Result[Int, String] {
 
 pub fn connect_local_path(world : World, path : String) -> Result[Int, String] {
   let _ = world
+  validate_unix_socket_path(path, sun_path_capacity())?
   let fd = unsafe { c_connect(str_data_ptr(path), path.to_bytes().length()) }
   if fd < 0 { Err("Could not connect to the local vault") } else { Ok(fd) }
 }
@@ -227,4 +250,40 @@ test "hardening same user IPC rejects excess length before payload" (world : Wor
   close_peer(world, server)
   close_listener(world, listener)
   let _ = fs::remove_all(world, dir)
+}
+
+test "unix socket path length guard reports sun_path capacity and env hints" (world : World) {
+  let mut p103 = "/"
+  while p103.to_bytes().length() < 103 { p103 += "a" }
+  let p104 = p103 + "b"
+  let mut p107 = p104
+  while p107.to_bytes().length() < 107 { p107 += "c" }
+  let p108 = p107 + "d"
+
+  debug_assert(validate_unix_socket_path(p103, Some(104)) is Ok(_), "macOS 103B allowed")
+  guard validate_unix_socket_path(p104, Some(104)) is Err(mac_err) else { panic("macOS 104B rejected") }
+  debug_assert(
+    mac_err.contains("104 bytes") && mac_err.contains("sun_path") &&
+    mac_err.contains("DROPPASS_DATA_DIR") && mac_err.contains("TMPDIR"),
+    "macOS error explains capacity and env vars: " + mac_err,
+  )
+
+  debug_assert(validate_unix_socket_path(p107, Some(108)) is Ok(_), "Linux 107B allowed")
+  guard validate_unix_socket_path(p108, Some(108)) is Err(lin_err) else { panic("Linux 108B rejected") }
+  debug_assert(
+    lin_err.contains("108 bytes") && lin_err.contains("DROPPASS_DATA_DIR") && lin_err.contains("TMPDIR"),
+    "Linux error explains capacity and env vars: " + lin_err,
+  )
+
+  if os::os_name() == "macos" {
+    guard connect_local_path(world, p104) is Err(c_err) else { panic("connect rejects 104B on macOS") }
+    debug_assert(c_err.contains("too long") && c_err.contains("DROPPASS_DATA_DIR"), c_err)
+    guard listen_local(world, p103) is Err(l_err) else { panic("listen rejects overlong socket dir on macOS") }
+    debug_assert(l_err.contains("too long") && l_err.contains("TMPDIR"), l_err)
+  } else if os::os_name() == "linux" {
+    guard connect_local_path(world, p108) is Err(c_err) else { panic("connect rejects 108B on Linux") }
+    debug_assert(c_err.contains("too long") && c_err.contains("DROPPASS_DATA_DIR"), c_err)
+    guard listen_local(world, p107) is Err(l_err) else { panic("listen rejects overlong socket dir on Linux") }
+    debug_assert(l_err.contains("too long") && l_err.contains("TMPDIR"), l_err)
+  }
 }

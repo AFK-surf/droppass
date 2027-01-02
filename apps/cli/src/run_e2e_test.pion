@@ -10,6 +10,7 @@ import "rand"
 struct MockVaultState {
   metadata_calls : Array[String]
   blob_calls : Array[String]
+  reasons : Array[String]
   mut deny_all : Bool
   mut missing_field : Bool
   mut return_binary : Bool
@@ -48,6 +49,7 @@ fn serve_mock_peer(
       let mut denied = false
       state.with_lock(fn(s) {
         s.metadata_calls.push(target)
+        s.reasons.push(request.reason)
         denied = s.deny_all
       })
       if denied {
@@ -69,6 +71,7 @@ fn serve_mock_peer(
       let mut binary = false
       state.with_lock(fn(s) {
         s.blob_calls.push(item_id + ":" + fields.join(","))
+        s.reasons.push(request.reason)
         denied = s.deny_all
         missing = s.missing_field
         binary = s.return_binary
@@ -178,7 +181,7 @@ fn with_mock_vault(world : World, dir : String, run_body : (String, Mutex[MockVa
   guard ipc::listen_local(world, dir) is Ok(listener) else { panic("listen") }
 
   let state = Mutex::new(MockVaultState::{
-    metadata_calls: [], blob_calls: [], deny_all: false, missing_field: false, return_binary: false,
+    metadata_calls: [], blob_calls: [], reasons: [], deny_all: false, missing_field: false, return_binary: false,
   })
   let sock = dir + "/vault.sock"
   scope(world, fn(tasks : Scope) -> Unit {
@@ -243,8 +246,13 @@ test "run E2E batching masking no-masking exit code denial and zero-IPC" (world 
       debug_assert(s.metadata_calls.length() == 3, "one Metadata call per unique item name")
       debug_assert(s.blob_calls.length() == 3, "one batched Blob call per unique item")
       debug_assert(s.blob_calls.contains("item-db:password,username"), "batched ProdDB call recorded")
+      debug_assert(!s.reasons.is_empty(), "approval reasons recorded")
+      for r in s.reasons {
+        debug_assert(r.contains("cmd: /bin/sh -c <redacted>") && r.contains("cwd: ") && !r.contains("SuperSecretPass"), "reason includes redacted cmd and cwd: " + r)
+      }
       s.metadata_calls.clear()
       s.blob_calls.clear()
+      s.reasons.clear()
     })
 
     // 2. id:<item_id> skips Metadata and merges into 1 Blob call.
@@ -261,14 +269,14 @@ test "run E2E batching masking no-masking exit code denial and zero-IPC" (world 
       s.blob_calls.clear()
     })
 
-    // 3. Inline + Blob mixed item: Inline comes from Metadata, only Blob field fetched; Inline not masked.
+    // 3. Inline + Blob mixed item: Inline comes from Metadata, only Blob field fetched; both masked (>= 4 bytes).
     let env_mix = dir + "/mix.env"
     write_env_fixture(world, env_mix, "U=dp://Mixed/user\nP=dp://Mixed/pass\n")
     guard parse_run_args(["droppass", "run", "--env-file", env_mix, "--socket-path", sock, "--", "/bin/sh", "-c", "printf '%s:%s' \"$U\" \"$P\""]) is Ok(mix_flags) else { panic("mix parse") }
     let mix_out : Mutex[Array[Byte]] = Mutex::new([])
     let mix_err : Mutex[Array[Byte]] = Mutex::new([])
     guard execute_run_with_env(world, base_env, mix_flags, false, .Capture(mix_out), .Capture(mix_err), false) is Ok(0) else { panic("mix run") }
-    debug_assert(buffer_string(mix_out) == "svc_plain_user:<concealed by DropPass>", "inline kept, blob masked")
+    debug_assert(buffer_string(mix_out) == "<concealed by DropPass>:<concealed by DropPass>", "inline and blob both masked")
     state.with_lock(fn(s) {
       debug_assert(s.metadata_calls == ["Mixed"] && s.blob_calls == ["item-mix:pass"], "inline excluded from Blob")
       s.metadata_calls.clear()
@@ -333,11 +341,14 @@ test "run E2E batching masking no-masking exit code denial and zero-IPC" (world 
       s.blob_calls.clear()
     })
 
-    // 11. Parent env ref is resolved when not overridden, and overridden cleanly by --env-file.
+    // 11. Parent env ref is resolved when not overridden, overridden cleanly by --env-file,
+    //     and unrelated parent env vars containing dp:// substrings are ignored without IPC or error.
     let parent_env : Array[(String, String)] = [
       ("DROPPASS_DATA_DIR", dir), ("PATH", "/usr/bin:/bin"),
       ("DP_TEST_PARENT_REF", "dp://id:item-db/password"),
       ("DP_TEST_PARENT_OVERRIDE", "dp://Missing/never"),
+      ("ANTIGRAVITY_SOURCE_METADATA", "{\"note\":\"not a ref dp://\"}"),
+      ("RANDOM_NOTE", "docs mention dp://BadRef and droppass://"),
     ]
     let env_override = dir + "/override.env"
     write_env_fixture(world, env_override, "DP_TEST_PARENT_OVERRIDE=safe_value\n")
@@ -345,7 +356,25 @@ test "run E2E batching masking no-masking exit code denial and zero-IPC" (world 
     let par_out : Mutex[Array[Byte]] = Mutex::new([])
     let par_err : Mutex[Array[Byte]] = Mutex::new([])
     guard execute_run_with_env(world, parent_env, par_flags, false, .Capture(par_out), .Capture(par_err), false) is Ok(0) else { panic("par run") }
-    debug_assert(buffer_string(par_out) == "safe_value|<concealed by DropPass>", "parent override and ref resolved")
+    debug_assert(buffer_string(par_out) == "safe_value|<concealed by DropPass>", "parent override, ref resolved, and unrelated substrings ignored")
+
+    // 11b. Zero-IPC succeeds even with unrelated parent env vars containing dp:// substrings.
+    let noisy_env : Array[(String, String)] = [
+      ("DROPPASS_DATA_DIR", dir), ("PATH", "/usr/bin:/bin"),
+      ("ANTIGRAVITY_SOURCE_METADATA", "{\"hint\":\"dp://\"}"),
+      ("RANDOM_NOTE", "not a ref dp://"),
+    ]
+    guard parse_run_args(["droppass", "run", "--socket-path", dir + "/nonexistent.sock", "--", "/usr/bin/true"]) is Ok(noisy_flags) else { panic("noisy parse") }
+    guard execute_run_with_env(world, noisy_env, noisy_flags, false, .Stdout, .Stderr, true) is Ok(0) else { panic("noisy parent env must not abort") }
+
+    // 11c. --no-masking prints both inline and blob values verbatim.
+    let env_mix_raw = dir + "/mix-raw.env"
+    write_env_fixture(world, env_mix_raw, "U=dp://Mixed/user\nP=dp://Mixed/pass\n")
+    guard parse_run_args(["droppass", "run", "--env-file", env_mix_raw, "--no-masking", "--socket-path", sock, "--", "/bin/sh", "-c", "printf '%s:%s' \"$U\" \"$P\""]) is Ok(mix_raw_flags) else { panic("mix raw parse") }
+    let mix_raw_out : Mutex[Array[Byte]] = Mutex::new([])
+    let mix_raw_err : Mutex[Array[Byte]] = Mutex::new([])
+    guard execute_run_with_env(world, base_env, mix_raw_flags, false, .Capture(mix_raw_out), .Capture(mix_raw_err), false) is Ok(0) else { panic("mix raw run") }
+    debug_assert(buffer_string(mix_raw_out) == "svc_plain_user:MixedSecret#42", "no-masking outputs inline and blob plaintext")
 
     // 12. Oversized env-file (> ENV_FILE_MAX_BYTES) rejected before spawn.
     let huge = dir + "/huge.env"
@@ -366,7 +395,7 @@ test "run E2E batching masking no-masking exit code denial and zero-IPC" (world 
     let ii_out : Mutex[Array[Byte]] = Mutex::new([])
     let ii_err : Mutex[Array[Byte]] = Mutex::new([])
     guard execute_run_with_env(world, base_env, id_inline_flags, false, .Capture(ii_out), .Capture(ii_err), false) is Ok(0) else { panic("id inline run") }
-    debug_assert(buffer_string(ii_out) == "svc_plain_user:<concealed by DropPass>", "id inline resolved from Metadata")
+    debug_assert(buffer_string(ii_out) == "<concealed by DropPass>:<concealed by DropPass>", "id inline resolved from Metadata and masked")
     state.with_lock(fn(s) {
       debug_assert(s.metadata_calls == ["Mixed"] && s.blob_calls == ["item-mix:pass"], "id inline excluded from Blob")
       s.metadata_calls.clear()

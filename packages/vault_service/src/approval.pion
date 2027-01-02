@@ -23,11 +23,55 @@ pub fn requested_item(operation : core::LocalOperation) -> Option[RequestedItem]
   }
 }
 
-pub fn resolve_item(entries : Array[core::SecretEntry], filter : String, by_id : Bool) -> Option[core::SecretEntry] {
-  for entry in entries {
-    if (by_id && entry.id == filter) || (!by_id && entry.name == filter) { return Some(entry) }
+fn format_ambiguous_ids(matches : Array[core::SecretEntry]) -> String {
+  let shown : Array[String] = []
+  let mut i = 0
+  while i < matches.length() && i < 5 {
+    shown.push(matches[i].id)
+    i += 1
   }
-  None
+  let joined = shown.join(", ")
+  if matches.length() > 5 { joined + ", …" } else { joined }
+}
+
+pub fn resolve_item_unique(entries : Array[core::SecretEntry], filter : String, by_id : Bool) -> Result[core::SecretEntry, String] {
+  if by_id {
+    let matches : Array[core::SecretEntry] = []
+    for entry in entries {
+      if entry.id == filter { matches.push(entry) }
+    }
+    if matches.is_empty() { return Err("Item not found") }
+    if matches.length() > 1 {
+      return Err("Ambiguous item ID \"" + filter + "\": " + matches.length().to_string() + " items match.")
+    }
+    if matches[0].trashed { return Err("Item not found") }
+    return Ok(matches[0])
+  }
+  let matches : Array[core::SecretEntry] = []
+  for entry in entries {
+    if !entry.trashed && entry.name == filter { matches.push(entry) }
+  }
+  if matches.is_empty() { return Err("Item not found") }
+  if matches.length() > 1 {
+    return Err(
+      "Ambiguous item name \"" + filter + "\": " + matches.length().to_string() +
+      " items match (IDs: " + format_ambiguous_ids(matches) +
+      "). Use --id <ID> or dp://id:<ID>/<field> to disambiguate."
+    )
+  }
+  Ok(matches[0])
+}
+
+pub fn resolve_item(entries : Array[core::SecretEntry], filter : String, by_id : Bool) -> Option[core::SecretEntry] {
+  let mut found : Option[core::SecretEntry] = None
+  for entry in entries {
+    let matched = if by_id { entry.id == filter } else { !entry.trashed && entry.name == filter }
+    if matched {
+      if found.is_some() { return None }
+      found = Some(entry)
+    }
+  }
+  found
 }
 
 pub fn has_blob_fields(entry : core::SecretEntry, fields : Array[String]) -> Bool {
@@ -180,7 +224,7 @@ pub fn plan_approval(
   agent : String, now_seconds : Int64, allow_alternates : (Option[String]) -> Bool,
 ) -> Result[ApprovalPlan, String] {
   guard requested_item(operation) is Some(target) else { return Err("Invalid approval request") }
-  guard resolve_item(entries, target.filter, target.by_id) is Some(item) else { return Err("Item not found") }
+  let item = resolve_item_unique(entries, target.filter, target.by_id)?
   if item.trashed { return Err("Item not found") }
   if !has_blob_fields(item, target.fields) { return Err("Requested field does not exist") }
   if now_seconds < 0L { return Err("Could not read the system clock") }
@@ -266,4 +310,56 @@ test "renew_approval preserves original grant expiry instead of extending with g
   let browse_renewed = renew_browse_grants([browse_record], "fp", .All, now + 120L, 0)
   debug_assert(browse_renewed[0].grant.expires_at == Some(original_deadline), "browse renewal preserves original expiry")
   debug_assert(browse_renewed[0].grant.last_used_at == now + 120L, "browse renewal updates last_used_at")
+}
+
+fn test_entry(id : String, name : String, trashed : Bool, blob_key : String) -> core::SecretEntry {
+  core::SecretEntry::{
+    wire_tail: None, id, name, auth_method: None,
+    fields: [core::Field::{ wire_tail: None, key: blob_key, label: blob_key, kind: "password", value: .BlobReference("b-" + id), preview: "••••" }],
+    url: "", tags: [], favorite: false, trashed, created_at: 1L, updated_at: 1L,
+  }
+}
+
+test "resolve_item and plan_approval reject duplicate names and allow disambiguation by ID" {
+  let personal = test_entry("item-personal-1", "演示服务", false, "token")
+  let team = test_entry("item-team-2", "演示服务", false, "token")
+  let trashed_dup = test_entry("item-old-3", "演示服务", true, "token")
+  let unique_item = test_entry("item-unique-4", "唯一服务", false, "token")
+  let entries = [personal, team, trashed_dup, unique_item]
+
+  // Duplicate active names must never blindly return the first entry.
+  debug_assert(resolve_item(entries, "演示服务", false).is_none(), "resolve_item refuses ambiguous duplicate name")
+  guard resolve_item_unique(entries, "演示服务", false) is Err(dup_err) else { panic("expected ambiguity error") }
+  debug_assert(
+    dup_err.contains("Ambiguous item name") &&
+    dup_err.contains("item-personal-1") && dup_err.contains("item-team-2") &&
+    !dup_err.contains("item-old-3") &&
+    dup_err.contains("--id") && dup_err.contains("dp://id:"),
+    "ambiguity error lists active IDs and hints: " + dup_err,
+  )
+  let no_alt = fn(_ : Option[String]) -> Bool { false }
+  guard plan_approval(.Metadata("演示服务", false), entries, [], "agent", 100L, no_alt) is Err(plan_err) else {
+    panic("plan_approval must reject ambiguous name")
+  }
+  debug_assert(plan_err == dup_err, "plan_approval surfaces ambiguity error")
+
+  // Lookup by ID and unique name still work identically.
+  guard resolve_item(entries, "item-team-2", true) is Some(by_id) && by_id.id == "item-team-2" else { panic("resolve by ID") }
+  guard resolve_item_unique(entries, "item-team-2", true) is Ok(u_by_id) && u_by_id.id == "item-team-2" else { panic("unique by ID") }
+  guard resolve_item(entries, "唯一服务", false) is Some(u_name) && u_name.id == "item-unique-4" else { panic("unique name") }
+  guard plan_approval(.Blob("item-team-2", ["token"]), entries, [], "agent", 100L, no_alt) is Ok(plan_ok) &&
+    plan_ok.item.id == "item-team-2" else { panic("plan_approval by ID succeeds") }
+
+  // One active + one trashed entry sharing a name resolves cleanly to the active entry.
+  let one_active_entries = [trashed_dup, team]
+  guard resolve_item(one_active_entries, "演示服务", false) is Some(active_only) && active_only.id == "item-team-2" else {
+    panic("trashed duplicate does not shadow or conflict with single active entry")
+  }
+  guard resolve_item_unique(one_active_entries, "演示服务", false) is Ok(u_active) && u_active.id == "item-team-2" else {
+    panic("resolve_item_unique ignores trashed duplicate")
+  }
+
+  // Only trashed entries report not found.
+  guard resolve_item_unique([trashed_dup], "演示服务", false) is Err("Item not found") else { panic("only trashed is not found") }
+  guard resolve_item_unique([trashed_dup], "item-old-3", true) is Err("Item not found") else { panic("trashed by id is not found") }
 }
