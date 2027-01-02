@@ -147,6 +147,8 @@ test "main pages pass the UI craft audit in both layouts and themes and rest wit
       audit_page(world, "update-banner", compact, dark, none)
       audit_page(world, "item-detail", compact, dark, fn(t) { t.click(.Button, label="GitHub 工作账号") })
       audit_page(world, "settings", compact, dark, none)
+      audit_page(world, "settings-backup", compact, dark, none)
+      audit_page(world, "settings-recover", compact, dark, none)
       audit_page(world, "agents-populated", compact, dark, none)
       audit_page(world, "setup-agent", compact, dark, fn(t) { if compact { t.click(.Button, label="分类"); t.click(.Button, label="授权管理") } })
       audit_page(world, "setup-agent-code", compact, dark, fn(t) { if compact { t.click(.Button, label="分类"); t.click(.Button, label="授权管理") } }, check_idle=false)
@@ -719,4 +721,72 @@ test "agents view displays fixed request scope and web hides software update" {
   debug_assert(empty_auth.find("谁有权访问").is_none(), "empty 谁有权访问 section hidden")
   debug_assert(empty_auth.find("暂无工具或插件访问此条目。").is_none(), "empty access placeholder hidden")
   empty_auth.dispose()
+}
+
+test "recovery backup modal renders 24 words, dismisses to reopen entry, and confirms backup" {
+  let words = signals::signal("abandon ability able about above absent absorb abstract absurd abuse access accident account accuse achieve acid acoustic acquire across act action actor actress actual")
+  let backup_open = signals::signal(true)
+  let confirmed = signals::signal(0)
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+    provide_droppass_suite(root, fn() { false }, zoom_keys=false)
+    let worker : ui::Worker[AppCommand, AppEvent] = ui::Worker::inline(fn(_, _) {})
+    settings_view(root, worker, signals::signal(desktop_defaults()), "id", "个人",
+      signals::signal([("id", "个人", false)]), true, fn() {}, fn() {}, fn() { ("SYNCED", "") },
+      recovery_words=words,
+      backup_modal_open=fn() { backup_open.get() },
+      on_open_backup=fn() { backup_open.set(true) })
+    <ModalShow in={root} when=>{ words.get() != "" && backup_open.get() } children={fn(modal : view::View) -> Unit {
+      recovery_backup_modal(
+        modal, words,
+        close=fn() { backup_open.set(false) },
+        on_confirm=fn() { confirmed.set(confirmed.untracked() + 1); backup_open.set(false); words.set("") },
+      )
+    }} />
+  }, w=1280.0, h=900.0, theme=fn() { legacy_theme(false) })
+  settle(t)
+  debug_assert(t.query(.Dialog, label="保存恢复词").is_some(), "backup dialog opens when recovery words exist")
+  debug_assert(t.find("abandon").is_some() && t.find("actual").is_some(), "first and last recovery words visible")
+  debug_assert(t.find("退出同步").is_some() && t.find("退出 AFK ID").is_none(), "shortened sync sign-out label")
+  debug_assert(t.find("01").is_none() && t.find("09").is_none(), "no zero-padded indices")
+  t.click(.Button, label="关闭")
+  settle(t)
+  debug_assert(t.query(.Dialog, label="保存恢复词").is_none(), "backup dialog closes without confirming")
+  debug_assert(t.query(.Button, label="查看恢复词").is_some(), "light reopen entry shown when unconfirmed")
+  t.click(.Button, label="查看恢复词")
+  settle(t)
+  debug_assert(t.query(.Dialog, label="保存恢复词").is_some(), "backup dialog reopens from light entry")
+  t.click(.Button, label="我已离线保存")
+  settle(t)
+  debug_assert(confirmed.get() == 1 && words.get() == "", "confirm clears recovery words")
+  debug_assert(t.query(.Dialog, label="保存恢复词").is_none(), "backup dialog dismissed after confirm")
+  debug_assert(t.query(.Button, label="查看恢复词").is_none(), "reopen entry hidden after confirm")
+  t.dispose()
+}
+
+test "recover words modal uses short AFK ID login button and dispatches RecoverWithWords" {
+  let sent : Array[String] = []
+  let open = signals::signal(false)
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+    provide_droppass_suite(root, fn() { false }, zoom_keys=false)
+    let worker : ui::Worker[AppCommand, AppEvent] = ui::Worker::inline(fn(cmd, _) {
+      match cmd {
+        .RecoverWithWords(w) => sent.push(w)
+        _ => ()
+      }
+    })
+    settings_view(root, worker, signals::signal(desktop_defaults()), "id", "个人",
+      signals::signal([("id", "个人", false)]), true, fn() {}, fn() {}, fn() { ("LOCAL ONLY", "") },
+      on_open_recover=fn() { open.set(true) })
+    <ModalShow in={root} when=>{ open.get() } children={fn(modal : view::View) -> Unit {
+      recover_words_modal(modal, worker, fn() { open.set(false) })
+    }} />
+  }, w=1280.0, h=900.0, theme=fn() { legacy_theme(false) })
+  settle(t)
+  debug_assert(t.query(.Button, label="AFK ID 登录").is_some(), "short AFK ID login label shown")
+  debug_assert(t.query(.Button, label="用 AFK ID 登录开启同步").is_none(), "old long sync label removed")
+  t.click(.Button, label="24 词恢复")
+  settle(t)
+  debug_assert(t.query(.Dialog, label="用 24 词恢复").is_some(), "recover dialog opens")
+  debug_assert(t.query(.Button, label="登录并恢复").is_some(), "submit button shown")
+  t.dispose()
 }

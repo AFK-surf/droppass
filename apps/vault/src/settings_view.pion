@@ -282,6 +282,221 @@ fn settings_row(
   })
 }
 
+fn split_recovery_words(raw : String) -> Array[String] {
+  let words : Array[String] = []
+  let mut start = -1
+  let n = raw.length()
+  for i in 0..<n {
+    let ch = raw.slice(i, i + 1)
+    let is_ws = ch == " " || ch == "\t" || ch == "\n" || ch == "\r"
+    if is_ws {
+      if start >= 0 {
+        words.push(raw.slice(start, i))
+        start = -1
+      }
+    } else if start < 0 {
+      start = i
+    }
+  }
+  if start >= 0 {
+    words.push(raw.slice(start, n))
+  }
+  words
+}
+
+#render_thread
+fn modal_sheet_grabber(parent : view::View) -> Unit {
+  let _ = parent.box(fn(bar : view::View) -> Unit {
+    let _ = bar.row(view::Live::Is(true)).lies_along(view::Live::Is(.Middle)).presses(view::Live::Is(false))
+    let _ = bar.box(fn(handle : view::View) -> Unit {
+      let _ = handle.fixed(36.0, 4.0).radius(view::Live::Is(2.0))
+        .ground(view::Live::By(fn() { desktop_tokens::theme(handle).ink3 }))
+    })
+  })
+}
+
+// Standalone centered dialog (compact bottom sheet) displaying the one-time 24-word recovery phrase.
+#render_thread
+fn recovery_backup_modal(
+  parent : view::View, recovery_words : signals::Signal[String],
+  close~ : () -> Unit, on_confirm~ : () -> Unit,
+) -> Unit {
+  let compact = fn() -> Bool { touch_layout(parent) }
+  let copied = signals::signal(false)
+  desktop_modal(parent, "保存恢复词", close, compact, fn(overlay : view::View) -> Unit {
+    let _ = desktop_ui::Surface(overlay, kind=.Dialog, lift=.Overlay, radius=.Keep, children=fn(shell : view::View) -> Unit {
+      let _ = shell.gap(view::Live::Is(desktop_tokens::sp_16))
+        .width(view::Live::By(fn() {
+          Some(if compact() { parent.window_w() } else { min_d(520.0, parent.window_w() - 2.0 * desktop_tokens::sp_24) })
+        }))
+        .corners(view::Live::By(fn() {
+          Some(if compact() { (desktop_tokens::r_xl, desktop_tokens::r_xl, 0.0, 0.0) }
+            else { (desktop_tokens::r_xl, desktop_tokens::r_xl, desktop_tokens::r_xl, desktop_tokens::r_xl) })
+        }))
+        .padding(view::Live::By(fn() {
+          if compact() { (desktop_tokens::sp_16, desktop_tokens::sp_10, desktop_tokens::sp_16, desktop_tokens::sp_24) }
+          else { (desktop_tokens::sp_24, desktop_tokens::sp_20, desktop_tokens::sp_24, desktop_tokens::sp_24) }
+        }))
+        .says(view::Live::Is(Some(view::said(.Dialog, label="保存恢复词"))))
+        .on_press(fn() {})
+      shell.reacts(fn() { recovery_words.get() }, at_start=false, fn(_) { copied.set(false) })
+      <ui::Show in={shell} when={compact} children={modal_sheet_grabber} />
+      let _ = shell.box(fn(head : view::View) -> Unit {
+        let _ = head.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_16)).align_items(.Middle)
+        let _ = head.box(fn(title_slot : view::View) -> Unit {
+          let _ = title_slot.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+          let _ = desktop_ui::Label(title_slot, text=fn() { "保存恢复词" }, style=.Title3, weight=desktop_tokens::w_semibold, lines=.Wrap)
+        })
+        let _ = desktop_ui::IconButton(head, icon=invar_icons::close(), label=fn() { "关闭" }, on_press=close, kind=.Ghost, size=.Compact)
+      })
+      let _ = desktop_ui::Label(shell,
+        text=fn() { "仅显示这一次。更换设备或重装时用于恢复密钥库，请离线抄写，切勿分享。" },
+        style=.Footnote, ink=.Secondary, lines=.Wrap)
+      let _ = desktop_ui::Surface(shell, kind=.Well, radius=.Step(.Md), children=fn(well : view::View) -> Unit {
+        let _ = well.padding(view::Live::Is((desktop_tokens::sp_16, desktop_tokens::sp_16, desktop_tokens::sp_16, desktop_tokens::sp_16)))
+        well.switch_by(fn() -> (String, Bool) { (recovery_words.get(), compact()) }, fn(grid : view::View, pair : (String, Bool)) -> Unit {
+          let (raw, is_compact) = pair
+          let words = split_recovery_words(raw)
+          let cols = if is_compact { 3 } else { 4 }
+          let row_gap = if is_compact { desktop_tokens::sp_8 } else { desktop_tokens::sp_10 }
+          let col_gap = if is_compact { desktop_tokens::sp_8 } else { desktop_tokens::sp_12 }
+          let row_count = if words.is_empty() { 0 } else { (words.length() + cols - 1) / cols }
+          let _ = grid.gap(view::Live::Is(row_gap))
+          for r in 0..<row_count {
+            let _ = grid.box(fn(line : view::View) -> Unit {
+              let _ = line.row(view::Live::Is(true)).gap(view::Live::Is(col_gap)).align_items(.Middle)
+              for c in 0..<cols {
+                let idx = r * cols + c
+                let _ = line.box(fn(cell : view::View) -> Unit {
+                  let _ = cell.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+                  if idx < words.length() {
+                    let num_text = (idx + 1).to_string()
+                    let word = words[idx]
+                    let _ = cell.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_6)).align_items(.Middle)
+                    let _ = cell.box(fn(num_slot : view::View) -> Unit {
+                      let _ = num_slot.width(view::Live::Is(Some(18.0))).shrink(view::Live::Is(0.0)).align_items(.End)
+                      let _ = desktop_ui::Label(num_slot, text=fn() { num_text },
+                        style=if is_compact { .Caption } else { .Footnote },
+                        ink=.Tertiary, tabular=true, lines=.One)
+                    })
+                    let _ = cell.box(fn(word_slot : view::View) -> Unit {
+                      let _ = word_slot.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                      let _ = desktop_ui::Label(word_slot, text=fn() { word },
+                        style=if is_compact { .Footnote } else { .Body },
+                        weight=desktop_tokens::w_medium, face=hostapi::face_code,
+                        ink=.Primary, lines=.One)
+                    })
+                  }
+                })
+              }
+            })
+          }
+        })
+      })
+      let copy_words = fn() -> Unit {
+        let joined = split_recovery_words(recovery_words.untracked()).join(" ")
+        if joined == "" { return }
+        ui::clipboard_set_then(joined, fn(ok) { copied.set(ok) })
+      }
+      let _ = shell.box(fn(footer : view::View) -> Unit {
+        footer.switch_by(compact, fn(bar : view::View, is_compact : Bool) -> Unit {
+          if is_compact {
+            let _ = bar.gap(view::Live::Is(desktop_tokens::sp_8))
+            let _ = desktop_ui::Button(bar,
+              label=fn() { if copied.get() { "已复制" } else { "复制全部" } },
+              icon=invar_icons::copy(), style=outline_button_style(), size=.M, fill=true,
+              on_press=copy_words)
+            let _ = desktop_ui::Button(bar,
+              label=fn() { "我已离线保存" }, kind=.Ink, size=.M, fill=true,
+              on_press=on_confirm)
+          } else {
+            let _ = bar.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_8)).align_items(.Middle)
+            <ui::Spacer in={bar} />
+            let _ = desktop_ui::Button(bar,
+              label=fn() { if copied.get() { "已复制" } else { "复制全部" } },
+              icon=invar_icons::copy(), style=outline_button_style(), size=.S,
+              on_press=copy_words)
+            let _ = desktop_ui::Button(bar,
+              label=fn() { "我已离线保存" }, kind=.Ink, size=.S,
+              on_press=on_confirm)
+          }
+        })
+      })
+    })
+  })
+}
+
+// Standalone centered dialog (compact bottom sheet) for entering 24 recovery words.
+#render_thread
+fn recover_words_modal(
+  parent : view::View, worker : ui::Worker[AppCommand, AppEvent], close : () -> Unit,
+) -> Unit {
+  let input_words = ui::Field::new()
+  let compact = fn() -> Bool { touch_layout(parent) }
+  let dismiss = fn() -> Unit {
+    input_words.set("")
+    close()
+  }
+  let submit = fn(raw : String) -> Unit {
+    let words = raw.trim()
+    if words == "" { return }
+    let _ = worker.send(.RecoverWithWords(words))
+    input_words.set("")
+    close()
+  }
+  desktop_modal(parent, "用 24 词恢复", dismiss, compact, fn(overlay : view::View) -> Unit {
+    let _ = desktop_ui::Surface(overlay, kind=.Dialog, lift=.Overlay, radius=.Keep, children=fn(shell : view::View) -> Unit {
+      let _ = shell.gap(view::Live::Is(desktop_tokens::sp_16))
+        .width(view::Live::By(fn() {
+          Some(if compact() { parent.window_w() } else { min_d(480.0, parent.window_w() - 2.0 * desktop_tokens::sp_24) })
+        }))
+        .corners(view::Live::By(fn() {
+          Some(if compact() { (desktop_tokens::r_xl, desktop_tokens::r_xl, 0.0, 0.0) }
+            else { (desktop_tokens::r_xl, desktop_tokens::r_xl, desktop_tokens::r_xl, desktop_tokens::r_xl) })
+        }))
+        .padding(view::Live::By(fn() {
+          if compact() { (desktop_tokens::sp_16, desktop_tokens::sp_10, desktop_tokens::sp_16, desktop_tokens::sp_24) }
+          else { (desktop_tokens::sp_24, desktop_tokens::sp_20, desktop_tokens::sp_24, desktop_tokens::sp_24) }
+        }))
+        .says(view::Live::Is(Some(view::said(.Dialog, label="用 24 词恢复"))))
+        .on_press(fn() {})
+      <ui::Show in={shell} when={compact} children={modal_sheet_grabber} />
+      let _ = shell.box(fn(head : view::View) -> Unit {
+        let _ = head.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_16)).align_items(.Middle)
+        let _ = head.box(fn(title_slot : view::View) -> Unit {
+          let _ = title_slot.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+          let _ = desktop_ui::Label(title_slot, text=fn() { "用 24 词恢复" }, style=.Title3, weight=desktop_tokens::w_semibold, lines=.Wrap)
+        })
+        let _ = desktop_ui::IconButton(head, icon=invar_icons::close(), label=fn() { "关闭" }, on_press=dismiss, kind=.Ghost, size=.Compact)
+      })
+      let _ = desktop_ui::Field(shell, label=fn() { "恢复词" }, children=fn(slot : view::View) -> Unit {
+        settings_input(slot, input_words, "按顺序输入 24 个英文单词，以空格分隔", submit)
+      })
+      let _ = input_words.focus()
+      let _ = shell.box(fn(footer : view::View) -> Unit {
+        footer.switch_by(compact, fn(bar : view::View, is_compact : Bool) -> Unit {
+          if is_compact {
+            let _ = bar.gap(view::Live::Is(desktop_tokens::sp_8))
+            let _ = desktop_ui::Button(bar, label=fn() { "取消" }, style=outline_button_style(), size=.M, fill=true,
+              on_press=dismiss)
+            let _ = desktop_ui::Button(bar, label=fn() { "登录并恢复" }, kind=.Ink, size=.M, fill=true,
+              disabled=fn() { input_words.text().trim() == "" },
+              on_press=fn() { submit(input_words.text()) })
+          } else {
+            let _ = bar.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_8)).align_items(.Middle)
+            <ui::Spacer in={bar} />
+            let _ = desktop_ui::Button(bar, label=fn() { "取消" }, style=outline_button_style(), size=.S,
+              on_press=dismiss)
+            let _ = desktop_ui::Button(bar, label=fn() { "登录并恢复" }, kind=.Ink, size=.S,
+              disabled=fn() { input_words.text().trim() == "" },
+              on_press=fn() { submit(input_words.text()) })
+          }
+        })
+      })
+    })
+  })
+}
+
 // Slim 1-screen settings page (actionable controls only) + collapsed「高级选项」.
 #render_thread
 fn settings_view(
@@ -293,6 +508,9 @@ fn settings_view(
   sync_status : () -> (String, String),
   security_alert~ : signals::Signal[Option[P4SecurityAlert]] = signals::signal(None),
   recovery_words~ : signals::Signal[String] = signals::signal(""),
+  backup_modal_open~ : () -> Bool = fn() { true },
+  on_open_backup~ : () -> Unit = fn() {},
+  on_open_recover~ : () -> Unit = fn() {},
   touch_id~ : () -> Bool = fn() { false },
   agents~ : signals::Signal[ImmArray[AgentSummary]] = signals::signal([]),
   update_state~ : signals::Signal[UpdateCheckState] = signals::signal(.Idle),
@@ -304,8 +522,6 @@ fn settings_view(
   let _ = vaults
   let _ = agents
   let _ = touch_id
-  let input_words = ui::Field::new()
-  let recovering = signals::signal(false)
   let confirmation = ui::Field::new()
   let server = ui::Field::new()
   server.set(settings.untracked().sync_server)
@@ -380,15 +596,15 @@ fn settings_view(
               let _ = slot.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_8))
               <ui::Show in={slot} when=>{ sync_status().0 == "LOCAL ONLY" } children={fn(actions : view::View) -> Unit {
                 let _ = desktop_ui::Button(actions, label=fn() { "24 词恢复" }, style=outline_button_style(), size=.S,
-                  on_press=fn() { recovering.set(!recovering.untracked()); input_words.set("") })
+                  on_press=on_open_recover)
               }} />
               <ui::Show in={slot} when=>{ sync_status().0 != "LOCAL ONLY" } children={fn(actions : view::View) -> Unit {
-                let _ = desktop_ui::Button(actions, label=fn() { "退出 AFK ID" }, style=outline_button_style(), size=.S,
+                let _ = desktop_ui::Button(actions, label=fn() { "退出同步" }, style=outline_button_style(), size=.S,
                   on_press=fn() { let _ = worker.send(.SignOutAfkId) })
               }} />
               let label = fn() {
                 match sync_status().0 {
-                  "LOCAL ONLY" => "用 AFK ID 登录开启同步"
+                  "LOCAL ONLY" => "AFK ID 登录"
                   "OFFLINE" => "重试"
                   "SYNCING" => "同步中…"
                   _ => "立即同步"
@@ -404,28 +620,19 @@ fn settings_view(
             }
           }, icon=invar_icons::users())
         if unlocked {
-          <ui::Show in={card} when=>{ recovering.get() && sync_status().0 == "LOCAL ONLY" } children={fn(box : view::View) -> Unit {
-            let submit_words = fn(words : String) -> Unit {
-              if words.trim() == "" { return }
-              let _ = worker.send(.RecoverWithWords(words))
-              input_words.set("")
-              recovering.set(false)
-            }
-            settings_input(box, input_words, "依次输入 24 个英文恢复词", submit_words)
-            let _ = desktop_ui::Button(box, label=fn() { "登录并恢复" }, style=outline_button_style(), size=.S,
-              on_press=fn() { submit_words(input_words.text()) })
-          }} />
           if !runtime.native_approval_window {
             <ui::Show in={card} when=>{ security_alert.get().is_some() } children={fn(box : view::View) -> Unit {
               let _ = desktop_ui::Button(box, label=fn() { "已核实安全告警，重新验证" }, style=outline_button_style(), size=.S,
                 on_press=fn() { let _ = worker.send(.ConfirmWebSecurityAlert) })
             }} />
           }
-          <ui::Show in={card} when=>{ recovery_words.get() != "" } children={fn(box : view::View) -> Unit {
-            let _ = desktop_ui::Label(box, text=fn() { "请离线保存这 24 个恢复词，切勿分享" }, style=.Body)
-            let _ = desktop_ui::Label(box, text=fn() { recovery_words.get() }, style=.Body, lines=.Wrap)
-            let _ = desktop_ui::Button(box, label=fn() { "已保存" }, style=outline_button_style(), size=.S,
-              on_press=fn() { if runtime.native_approval_window { let _ = worker.send(.ConfirmRecoveryBackup) } else { recovery_words.set("") } })
+          <ui::Show in={card} when=>{ recovery_words.get() != "" && !backup_modal_open() } children={fn(backup_slot : view::View) -> Unit {
+            settings_row(backup_slot, "恢复词待保存",
+              fn() { "尚未确认离线备份" },
+              fn(slot) {
+                let _ = desktop_ui::Button(slot, label=fn() { "查看恢复词" }, style=outline_button_style(), size=.S,
+                  on_press=on_open_backup)
+              }, icon=invar_icons::key())
           }} />
         }
         if runtime.native_approval_window {

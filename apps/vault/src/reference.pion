@@ -135,6 +135,7 @@ fn reference_page(root : view::View, page : String, compact : Bool, runtime : Va
   let active_vault = fn() { id }
   let vault_name = fn() { "个人" }
   let local_sync = fn() { ("LOCAL ONLY", "") }
+  let synced_sync = fn() { ("SYNCED", "") }
   let search = ui::Field::new()
   let pending_zero = fn() { 0 }
   let sample_pending : signals::Signal[ImmArray[Prompt]] = signals::signal([
@@ -309,9 +310,13 @@ fn reference_page(root : view::View, page : String, compact : Bool, runtime : Va
           }} />
       }} />
     }
-    "agents" | "agents-populated" | "settings" | "settings-backup" | "danger-zone" | "vault-manager" | "create-form" => {
+    "agents" | "agents-populated" | "settings" | "settings-backup" | "settings-recover" | "danger-zone" | "vault-manager" | "create-form" => {
       let pending_for_view : signals::Signal[ImmArray[Prompt]] = if page == "agents-populated" { sample_pending } else { signals::signal([]) }
       let count_for_view = fn() { pending_for_view.get().length() }
+      let backup_words = signals::signal(if page == "settings-backup" {
+        "abandon ability able about above absent absorb abstract absurd abuse access accident account accuse achieve acid acoustic acquire across act action actor actress actual"
+      } else { "" })
+      let backup_open = signals::signal(page == "settings-backup")
       <ui::Row in={root} fill>
         <ui::Show when=>{ root.window_w() > COMPACT_WIDTH }>
           <ui::Col ref_view={fn(sidebar : view::View) -> Unit {
@@ -326,15 +331,29 @@ fn reference_page(root : view::View, page : String, compact : Bool, runtime : Va
               show_connect=fn() { page == "agents-populated" }, runtime=runtime)
           } else {
             settings_view(pane, worker, signals::signal(desktop_defaults()), id, "个人",
-              sample_vaults, true, fn() {}, fn() {}, local_sync,
-              recovery_words=signals::signal(if page == "settings-backup" {
-                "sample01 sample02 sample03 sample04 sample05 sample06 sample07 sample08 sample09 sample10 sample11 sample12 sample13 sample14 sample15 sample16 sample17 sample18 sample19 sample20 sample21 sample22 sample23 sample24"
-              } else { "" }),
+              sample_vaults, true, fn() {}, fn() {},
+              if page == "settings-backup" { synced_sync } else { local_sync },
+              recovery_words=backup_words,
+              backup_modal_open=fn() { backup_open.get() },
+              on_open_backup=fn() { backup_open.set(true) },
               touch_id=fn() { true }, agents=records,
               update_state=update_avail_state, app_version=fn() { "0.1.0" })
           }
         }} />
       </ui::Row>
+      if page == "settings-backup" {
+        <ui::Show in={root} when=>{ backup_open.get() && backup_words.get() != "" } children={fn(modal : view::View) -> Unit {
+          let _ = modal.over(view::Live::Is(true))
+          recovery_backup_modal(
+            modal, backup_words,
+            close=fn() { backup_open.set(false) },
+            on_confirm=fn() { backup_open.set(false); backup_words.set("") },
+          )
+        }} />
+      }
+      if page == "settings-recover" {
+        recover_words_modal(root, worker, fn() {})
+      }
       if page == "vault-manager" || page == "create-form" {
         manage_vaults(root, worker, sample_vaults, signals::signal(id),
           fn() { DEFAULT_TIMEOUT_MINUTES }, fn() {}, signals::signal(""))
@@ -412,6 +431,7 @@ fn reference_interaction(
   let active = signals::signal("")
   let search = ui::Field::new()
   let local_sync = fn() { ("LOCAL ONLY", "") }
+  let synced_sync = fn() { ("SYNCED", "") }
   let open_settings = fn() { settings_open.set(true) }
   let open_manager = fn() { managing.set(true) }
   let active_vault = fn() { id }

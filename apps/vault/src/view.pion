@@ -1770,6 +1770,8 @@ pub fn build_view(
   let remote_id = signals::signal("")
   let remote_server = signals::signal("")
   let recovery_words = signals::signal("")
+  let backup_modal_open = signals::signal(false)
+  let recover_modal_open = signals::signal(false)
   let sync_status = signals::signal(("LOCAL ONLY", ""))
   let security_alert : signals::Signal[Option[P4SecurityAlert]] = signals::signal(None)
   let current_sync = fn() { sync_status.get() }
@@ -1807,6 +1809,8 @@ pub fn build_view(
     touch()
     if key.code != ui::key_escape || key.mods != 0 { return false }
     if update_details_open.untracked() { update_details_open.set(false); return true }
+    if backup_modal_open.untracked() && recovery_words.untracked() != "" { backup_modal_open.set(false); return true }
+    if recover_modal_open.untracked() { recover_modal_open.set(false); return true }
     if setup_open.untracked() { setup_open.set(false); return true }
     if managing.untracked() { managing.set(false); return true }
     if settings_open.untracked() { settings_open.set(false); return true }
@@ -1934,6 +1938,8 @@ pub fn build_view(
     settings_open.set(false)
     agents_open.set(false)
     setup_open.set(false)
+    backup_modal_open.set(false)
+    recover_modal_open.set(false)
     agent_code.set(.Idle)
     managing.set(false)
     connections.importing.set(.Choose)
@@ -1950,7 +1956,7 @@ pub fn build_view(
         .VaultReady(initialized, locked_open) => {
           exists.set(initialized)
           unlocked.set(locked_open)
-          if !locked_open { recovery_words.set(""); reset_session_view() }
+          if !locked_open { recovery_words.set(""); backup_modal_open.set(false); reset_session_view() }
           ready.set(true)
           error.set("")
         }
@@ -1965,6 +1971,8 @@ pub fn build_view(
           reconcile_open_item(entries)
           agents.set(grants)
           recovery_words.set("")
+          backup_modal_open.set(false)
+          recover_modal_open.set(false)
           sync_status.set((sync, ""))
           exists.set(true)
           unlocked.set(true)
@@ -2018,7 +2026,15 @@ pub fn build_view(
           error.set("")
         }
         .RemoteVaultId(id, server) => { remote_id.set(id); remote_server.set(server); if id == "" { agent_code.set(.Idle) } }
-        .RecoveryWords(words) => { recovery_words.set(words); if words != "" { settings_open.set(true) } }
+        .RecoveryWords(words) => {
+          recovery_words.set(words)
+          if words != "" {
+            settings_open.set(true)
+            backup_modal_open.set(true)
+          } else {
+            backup_modal_open.set(false)
+          }
+        }
         .SyncStatus(status, message) => sync_status.set((status, message))
         .SecurityAlert(alert) => security_alert.set(alert)
         .AgentCodeIssued(result) => match result {
@@ -2142,7 +2158,11 @@ pub fn build_view(
                     if stage_name == "settings" {
                       settings_view(body_slot, worker, settings, active_vault.untracked(),
                         signals::untracked(vault_name), vaults, is_unlocked, open_manager, close_settings,
-                        current_sync, security_alert=security_alert, recovery_words=recovery_words, touch_id=fn() { touch_id.get() }, agents=agents,
+                        current_sync, security_alert=security_alert, recovery_words=recovery_words,
+                        backup_modal_open=fn() { backup_modal_open.get() },
+                        on_open_backup=fn() { backup_modal_open.set(true) },
+                        on_open_recover=fn() { recover_modal_open.set(true) },
+                        touch_id=fn() { touch_id.get() }, agents=agents,
                         update_state=update_state, app_version=fn() { app_version.get() },
                         on_open_import=fn() {
                           active_item.set("")
@@ -2181,6 +2201,20 @@ pub fn build_view(
       }} />
       <ModalShow when=>{ managing.get() } children={fn(modal : view::View) -> Unit {
         manage_vaults(modal, worker, vaults, active_vault, fn() { settings.get().auto_lock_minutes }, close_manager, error)
+      }} />
+      <ModalShow when=>{ recovery_words.get() != "" && backup_modal_open.get() } children={fn(modal : view::View) -> Unit {
+        recovery_backup_modal(
+          modal, recovery_words,
+          close=fn() { backup_modal_open.set(false) },
+          on_confirm=fn() {
+            backup_modal_open.set(false)
+            if runtime.native_approval_window { let _ = worker.send(.ConfirmRecoveryBackup) }
+            else { recovery_words.set("") }
+          },
+        )
+      }} />
+      <ModalShow when=>{ recover_modal_open.get() && current_sync().0 == "LOCAL ONLY" } children={fn(modal : view::View) -> Unit {
+        recover_words_modal(modal, worker, fn() { recover_modal_open.set(false) })
       }} />
       <ModalShow when=>{ setup_open.get() } children={fn(modal : view::View) -> Unit {
         setup_agent_view(
