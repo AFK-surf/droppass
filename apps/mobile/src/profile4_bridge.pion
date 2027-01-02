@@ -4433,11 +4433,12 @@ pub fn MobileState::enqueue_pending_mutation(
         kept_target = m.target_vault_id
       }
       if m.dispatched {
-        let bumped = m.base_ver + 2UL
-        min_ver = if m.min_ver > bumped { m.min_ver } else { bumped }
+        let bumped = m.min_ver + 1UL
+        min_ver = if bumped > min_ver { bumped } else { min_ver }
       } else {
         let floor = kept_base + 1UL
-        min_ver = if m.min_ver > floor { m.min_ver } else { floor }
+        let candidate = if m.min_ver > floor { m.min_ver } else { floor }
+        min_ver = if candidate > min_ver { candidate } else { min_ver }
       }
     } else {
       next.push(m)

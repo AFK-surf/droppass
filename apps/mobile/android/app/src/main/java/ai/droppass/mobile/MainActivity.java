@@ -37,6 +37,7 @@ public class MainActivity extends dev.invar.MainActivity {
 
     @Override
     protected void onNewIntent(Intent intent) {
+        setIntent(intent);
         DropPassBridge.handleOAuthIntent(intent);
         super.onNewIntent(intent);
     }

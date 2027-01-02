@@ -734,7 +734,7 @@ test "r2 older mutation acknowledgement cannot drop a newer local edit" {
   }
 }
 
-test "r2 extra: normal single save clears outbox and A->B->C survives ack A then clears on ack 2" {
+test "r2 extra: normal single save clears outbox and A->B->C survives ack A and B then clears on ack 3" {
   // Normal single save A -> ack(1) -> SyncResult(A, ver=1) clears outbox cleanly.
   let saved1 = signals::ref_new(None)
   let s1 = reg_load_client(saved1, [])
@@ -749,7 +749,7 @@ test "r2 extra: normal single save clears outbox and A->B->C survives ack A then
   s1.worker.drain(fn(ev) { s1.apply_event(ev) })
   debug_assert(s1.pending_mutations.v.is_empty(), "normal single save cleared by ack(1)")
 
-  // Rapid A -> B -> C before ack(A, 1): ack(1) + SyncResult(A) keeps C with base_ver=1; ack(2) clears C.
+  // Rapid A -> B -> C before ack(A, 1): ack(1) + SyncResult(A) keeps C with base_ver=1; ack(2) keeps C with base_ver=2; ack(3) clears C.
   let saved2 = signals::ref_new(None)
   let calls2 : Array[String] = []
   let s2 = reg_load_client(saved2, calls2)
@@ -793,7 +793,10 @@ test "r2 extra: normal single save clears outbox and A->B->C survives ack A then
 
   s2.apply_p4_event(.MutationCommitted(s2.p4_vault_id.v, item_a.id, 2UL, Ok(())))
   s2.worker.drain(fn(ev) { s2.apply_event(ev) })
-  debug_assert(s2.pending_mutations.v.is_empty(), "ack(2) clears C cleanly")
+  debug_assert(s2.pending_mutations.v.length() == 1 && s2.pending_mutations.v[0].base_ver == 2UL && s2.pending_mutations.v[0].min_ver == 3UL, "ack(2) must keep C with base_ver=2, min_ver=3")
+  s2.apply_p4_event(.MutationCommitted(s2.p4_vault_id.v, item_a.id, 3UL, Ok(())))
+  s2.worker.drain(fn(ev) { s2.apply_event(ev) })
+  debug_assert(s2.pending_mutations.v.is_empty(), "ack(3) clears C cleanly")
   debug_assert(s2.entries.untracked()[0].name == "ver-C", "C remains in entries")
 }
 
@@ -1475,4 +1478,139 @@ test "M25: should_create_standing_plugin_grant obeys duration_idx and refuses si
   debug_assert(create_pg_calls.v == 0, "no plugin grant minted on duration 0 or 1")
   debug_assert(st.build_p4_approval_context(ps_dto, .Approved, 2) is Ok(_), "PluginStanding + 2 allowed")
   debug_assert(create_pg_calls.v == 1, "plugin grant minted only on duration 2")
+}
+
+test "M23 A->B->C: dispatched A and B followed by undispatched C preserves C across ack(1) and ack(2) until ver=3" {
+  let saved = signals::ref_new(None)
+  let calls : Array[String] = []
+  let s = reg_load_client(saved, calls)
+  reg_connect_account(s)
+
+  // Save A (dispatched, min_ver=1) and B (dispatched, min_ver=2).
+  s.open_create_sheet()
+  s.editor_name.set("Edit A")
+  s.editor_secret.set("sec-a")
+  guard s.save_editor_item() else { panic("save A") }
+  s.worker.drain(fn(ev) { s.apply_event(ev) })
+  let item_a = s.entries.untracked()[0]
+  debug_assert(s.pending_mutations.v.length() == 1 && s.pending_mutations.v[0].min_ver == 1UL && s.pending_mutations.v[0].dispatched, "A dispatched with min_ver=1")
+
+  s.open_edit_sheet(item_a)
+  s.editor_name.set("Edit B")
+  s.editor_secret.set("sec-b")
+  guard s.save_editor_item() else { panic("save B") }
+  s.worker.drain(fn(ev) { s.apply_event(ev) })
+  let item_b = s.entries.untracked()[0]
+  debug_assert(s.pending_mutations.v.length() == 1 && s.pending_mutations.v[0].min_ver == 2UL && s.pending_mutations.v[0].dispatched, "B dispatched with min_ver=2")
+  debug_assert(calls.length() == 2, "A and B dispatched")
+
+  // Stage C without dispatching it yet (e.g. connection dropped / send failed on C).
+  let item_c = core::SecretEntry::{ ..item_b, name: "Edit C" }
+  guard core::local_wire_encode(core::entry_value(item_c)) is Ok(raw_c) else { panic("encode C") }
+  s.enqueue_pending_mutation(item_c.id, .Write, raw_c, 0UL, s.p4_vault_id.v)
+  s.entries.set([item_c])
+  s.persist_silent()
+  s.worker.drain(fn(ev) { s.apply_event(ev) })
+  debug_assert(s.pending_mutations.v.length() == 1 && s.pending_mutations.v[0].min_ver == 3UL && !s.pending_mutations.v[0].dispatched, "undispatched C must bump min_ver to 3")
+
+  // Deliver A(1) then B(2): C must remain the entry and stay pending (and re-dispatched) after both acks.
+  calls.clear()
+  s.apply_p4_event(.MutationCommitted(s.p4_vault_id.v, item_a.id, 1UL, Ok(())))
+  s.worker.drain(fn(ev) { s.apply_event(ev) })
+  debug_assert(s.entries.untracked().length() == 1 && s.entries.untracked()[0].name == "Edit C", "entry stays C after A(1)")
+  debug_assert(s.pending_mutations.v.length() == 1 && s.pending_mutations.v[0].base_ver == 1UL && s.pending_mutations.v[0].min_ver == 3UL, "pending C kept after A(1)")
+  debug_assert(calls.contains("write"), "A(1) re-dispatched C against base_ver=1")
+
+  calls.clear()
+  s.apply_p4_event(.MutationCommitted(s.p4_vault_id.v, item_a.id, 2UL, Ok(())))
+  s.worker.drain(fn(ev) { s.apply_event(ev) })
+  debug_assert(s.entries.untracked().length() == 1 && s.entries.untracked()[0].name == "Edit C", "entry stays C after B(2)")
+  debug_assert(s.pending_mutations.v.length() == 1 && s.pending_mutations.v[0].base_ver == 2UL && s.pending_mutations.v[0].min_ver == 3UL, "pending C kept after B(2)")
+  debug_assert(calls.contains("write"), "B(2) re-dispatched C against base_ver=2")
+
+  // Reopen right after B(2): C and its pending mutation with min_ver=3 survive reload.
+  let mid = reg_load_client(saved, [])
+  debug_assert(mid.entries.untracked().length() == 1 && mid.entries.untracked()[0].name == "Edit C", "mid reopen keeps C")
+  debug_assert(mid.pending_mutations.v.length() == 1 && mid.pending_mutations.v[0].base_ver == 2UL && mid.pending_mutations.v[0].min_ver == 3UL, "mid reopen keeps pending C min_ver=3")
+
+  // Deliver C(3): outbox clears and reopen still shows C.
+  s.apply_p4_event(.MutationCommitted(s.p4_vault_id.v, item_a.id, 3UL, Ok(())))
+  s.worker.drain(fn(ev) { s.apply_event(ev) })
+  let done = reg_load_client(saved, [])
+  debug_assert(done.pending_mutations.v.is_empty(), "C(3) clears outbox cleanly")
+  debug_assert(done.entries.untracked().length() == 1 && done.entries.untracked()[0].name == "Edit C", "reopen after C(3) still shows C")
+}
+
+test "M23 A->B->C->D: out-of-order SyncResult and MutationCommitted preserve latest pending edit until ver=4" {
+  let saved = signals::ref_new(None)
+  let calls : Array[String] = []
+  let s = reg_load_client(saved, calls)
+  reg_connect_account(s)
+
+  // Dispatch A(min=1), B(min=2), C(min=3), D(min=4).
+  s.open_create_sheet()
+  s.editor_name.set("Step A")
+  s.editor_secret.set("sa")
+  guard s.save_editor_item() else { panic("save A") }
+  s.worker.drain(fn(ev) { s.apply_event(ev) })
+  let item_a = s.entries.untracked()[0]
+
+  s.open_edit_sheet(item_a)
+  s.editor_name.set("Step B")
+  s.editor_secret.set("sb")
+  guard s.save_editor_item() else { panic("save B") }
+  s.worker.drain(fn(ev) { s.apply_event(ev) })
+  let item_b = s.entries.untracked()[0]
+
+  s.open_edit_sheet(item_b)
+  s.editor_name.set("Step C")
+  s.editor_secret.set("sc")
+  guard s.save_editor_item() else { panic("save C") }
+  s.worker.drain(fn(ev) { s.apply_event(ev) })
+  let item_c = s.entries.untracked()[0]
+
+  s.open_edit_sheet(item_c)
+  s.editor_name.set("Step D")
+  s.editor_secret.set("sd")
+  guard s.save_editor_item() else { panic("save D") }
+  s.worker.drain(fn(ev) { s.apply_event(ev) })
+  debug_assert(s.pending_mutations.v.length() == 1 && s.pending_mutations.v[0].min_ver == 4UL, "D pending with min_ver=4")
+
+  // Interleave SyncResult(A, 1), SyncResult(B, 2) BEFORE MutationCommitted(1..3).
+  guard core::local_wire_encode(core::entry_value(item_a)) is Ok(raw_a) else { panic("enc A") }
+  guard core::local_wire_encode(core::entry_value(item_b)) is Ok(raw_b) else { panic("enc B") }
+  guard core::local_wire_encode(.Array([.Array([
+    .Unsigned(1UL), .Unsigned(1UL), .Text(item_a.id), .Text("__entry__"), .Unsigned(1UL), .Unsigned(0UL), .Unsigned(0UL), .Bytes(raw_a), .Text("review"),
+  ])])) is Ok(pkt_a) else { panic("pkt A") }
+  guard core::local_wire_encode(.Array([.Array([
+    .Unsigned(1UL), .Unsigned(1UL), .Text(item_a.id), .Text("__entry__"), .Unsigned(2UL), .Unsigned(0UL), .Unsigned(0UL), .Bytes(raw_b), .Text("review"),
+  ])])) is Ok(pkt_b) else { panic("pkt B") }
+  let base = p4c::new_vault_sync_state(s.p4_vault_id.v)
+  guard p4c::encode_watermark_state(p4c::VaultSyncState::{ ..base, versions: [p4::RecordVerEntry::{ item_id: item_a.id, field_key: "__entry__", ver: 1UL }] }) is Ok(wm1) else { panic("wm1") }
+  guard p4c::encode_watermark_state(p4c::VaultSyncState::{ ..base, versions: [p4::RecordVerEntry::{ item_id: item_a.id, field_key: "__entry__", ver: 2UL }] }) is Ok(wm2) else { panic("wm2") }
+
+  s.apply_p4_event(.SyncResult(Ok(P4SyncEventData::{
+    vault_id: s.p4_vault_id.v, sub: "review", server_url: "https://sync.example.com",
+    manifest_rev: 1UL, watermark_cbor: wm1.to_imm(), records_cbor: pkt_a.to_imm(), succession_seen: false,
+  })))
+  s.apply_p4_event(.SyncResult(Ok(P4SyncEventData::{
+    vault_id: s.p4_vault_id.v, sub: "review", server_url: "https://sync.example.com",
+    manifest_rev: 2UL, watermark_cbor: wm2.to_imm(), records_cbor: pkt_b.to_imm(), succession_seen: false,
+  })))
+  s.worker.drain(fn(ev) { s.apply_event(ev) })
+  debug_assert(s.entries.untracked().length() == 1 && s.entries.untracked()[0].name == "Step D", "no fork or rollback after SyncResult A & B")
+  debug_assert(s.pending_mutations.v.length() == 1 && s.pending_mutations.v[0].base_ver == 2UL && s.pending_mutations.v[0].min_ver == 4UL, "D base_ver=2, min_ver=4")
+
+  s.apply_p4_event(.MutationCommitted(s.p4_vault_id.v, item_a.id, 1UL, Ok(())))
+  s.apply_p4_event(.MutationCommitted(s.p4_vault_id.v, item_a.id, 2UL, Ok(())))
+  s.apply_p4_event(.MutationCommitted(s.p4_vault_id.v, item_a.id, 3UL, Ok(())))
+  s.worker.drain(fn(ev) { s.apply_event(ev) })
+  debug_assert(s.pending_mutations.v.length() == 1 && s.pending_mutations.v[0].base_ver == 3UL && s.pending_mutations.v[0].min_ver == 4UL, "D kept after ack 1, 2, 3")
+  debug_assert(s.entries.untracked()[0].name == "Step D", "entry stays D")
+
+  s.apply_p4_event(.MutationCommitted(s.p4_vault_id.v, item_a.id, 4UL, Ok(())))
+  s.worker.drain(fn(ev) { s.apply_event(ev) })
+  let done = reg_load_client(saved, [])
+  debug_assert(done.pending_mutations.v.is_empty(), "D(4) clears outbox cleanly")
+  debug_assert(done.entries.untracked().length() == 1 && done.entries.untracked()[0].name == "Step D", "reopen keeps D")
 }
