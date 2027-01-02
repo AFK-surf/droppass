@@ -148,8 +148,10 @@ pub struct MobileState {
   pub afk_issuer : String
   pub afk_open : (String) -> Bool
   pub recovery_input : ui::Field
-  pub recovery_open : signals::Signal[Bool]
+  pub recovery_sheet : mobile_ui::SheetHost
   pub backup_words : signals::Signal[String]
+  pub backup_sheet : mobile_ui::SheetHost
+  pub backup_copied : signals::Signal[Bool]
   pub device_seed : signals::Ref[Option[Bytes]]
   pub editor_secret : ui::Field
   pub editor_totp : ui::Field
@@ -263,7 +265,8 @@ pub fn MobileState::new(
     editor_username: ui::Field::new(),
     afk_wait_save: signals::ref_new(false), afk_pending: signals::ref_new(None), afk_busy: signals::signal(false),
     afk_issuer, afk_open, recovery_input: ui::Field::new(),
-    recovery_open: signals::signal(false), backup_words: signals::signal(""),
+    recovery_sheet: mobile_ui::SheetHost::new(), backup_words: signals::signal(""),
+    backup_sheet: mobile_ui::SheetHost::new(), backup_copied: signals::signal(false),
     device_seed: signals::ref_new(None),
     editor_secret: ui::Field::new(),
     editor_totp: ui::Field::new(),
@@ -1316,9 +1319,14 @@ pub fn MobileState::lock_vault(self : MobileState) -> Unit {
   self.afk_pending.v = None
   self.afk_wait_save.v = false
   self.afk_busy.set(false)
-  self.recovery_open.set(false)
+  self.recovery_sheet.close()
   self.recovery_input.set("")
+  self.backup_sheet.close()
   self.backup_words.set("")
+  if self.backup_copied.untracked() {
+    hostapi::clipboard_set("")
+  }
+  self.backup_copied.set(false)
   if self.device_seed.v is Some(seed) { p4::p4_zero_bytes(seed) }
   self.device_seed.v = None
   self.p4_watermark_cbor.v = None

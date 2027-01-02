@@ -1866,16 +1866,22 @@ fn MobileState::apply_current_p4_event(self : MobileState, ev : P4WorkerEvent) -
     }
     .LoginFailure(recovery) => {
       self.afk_busy.set(false)
-      if recovery { self.recovery_open.set(true) }
+      if recovery { self.recovery_sheet.open(detent=.Medium) }
       self.notify(.Failure, if recovery { "新设备请填写 24 词后再次登录" } else { "登录失败，请检查账号和恢复信息" })
     }
-    .BackupWords(phrase) => self.backup_words.set(phrase)
+    .BackupWords(phrase) => {
+      self.backup_copied.set(false)
+      self.backup_words.set(phrase)
+      if phrase != "" {
+        self.backup_sheet.open(detent=.Large)
+      }
+    }
     .LoginReady(payload, seed) => {
       if self.device_seed.v is Some(old) { p4::p4_zero_bytes(old) }
       self.device_seed.v = Some(seed.to_bytes())
       self.p4_sub.v = payload.expected_sub
       self.p4_server_url.v = payload.server_url
-      self.recovery_open.set(false)
+      self.recovery_sheet.close()
       self.persist_silent()
       if !self.connect_p4_worker(payload) { self.afk_busy.set(false) }
     }
@@ -2104,9 +2110,11 @@ pub fn MobileState::disconnect_p4_worker(self : MobileState) -> Unit {
   self.afk_pending.v = None
   self.afk_busy.set(false)
   self.afk_wait_save.v = false
+  self.backup_sheet.close()
   self.backup_words.set("")
+  self.backup_copied.set(false)
   self.recovery_input.set("")
-  self.recovery_open.set(false)
+  self.recovery_sheet.close()
   self.p4_pending_dtos.v = Map::new()
   if self.p4_pending_succession.v is Some(old) { zeroize_sync_outcome(old) }
   self.p4_pending_succession.v = None

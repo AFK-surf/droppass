@@ -1036,8 +1036,88 @@ test "audit iOS 44pt + idle 2000ms: all 7 primary screens" {
   audit_view("ios-item-detail-light", false, false, fn(s) { s.open_item("stripe") }, max_idle=2)
   audit_view("ios-approvals-tab-light", false, false, fn(s) { s.selected_tab.set(1) })
   audit_view("ios-account-connected", false, false, fn(s) { s.selected_tab.set(2); s.p4_connected.set(true) })
-  audit_view("android-account-recovery", false, true, fn(s) { s.selected_tab.set(2); s.recovery_open.set(true) })
+  audit_view("ios-account-connected-dark", true, false, fn(s) { s.selected_tab.set(2); s.p4_connected.set(true) })
+  audit_view("ios-account-backup-light", false, false, fn(s) {
+    s.selected_tab.set(2)
+    s.p4_connected.set(true)
+    s.backup_words.set("abandon ability able about above absent absorb abstract absurd abuse access accident account accuse achieve acid acoustic acquire across act action actor actress actual")
+    s.backup_sheet.open(detent=.Large)
+  })
+  audit_view("ios-account-backup-dark", true, false, fn(s) {
+    s.selected_tab.set(2)
+    s.p4_connected.set(true)
+    s.backup_words.set("abandon ability able about above absent absorb abstract absurd abuse access accident account accuse achieve acid acoustic acquire across act action actor actress actual")
+    s.backup_sheet.open(detent=.Large)
+  })
+  audit_view("ios-account-recovery", false, false, fn(s) { s.selected_tab.set(2); s.recovery_sheet.open(detent=.Medium) })
+  audit_view("android-account-recovery", false, true, fn(s) { s.selected_tab.set(2); s.recovery_sheet.open(detent=.Medium) })
+  audit_view("android-account-backup", false, true, fn(s) {
+    s.selected_tab.set(2)
+    s.p4_connected.set(true)
+    s.backup_words.set("abandon ability able about above absent absorb abstract absurd abuse access accident account accuse achieve acid acoustic acquire across act action actor actress actual")
+    s.backup_sheet.open(detent=.Large)
+  })
   audit_view("ios-account-tab-light", false, false, fn(s) { s.selected_tab.set(2) })
+  audit_view("ios-account-tab-dark", true, false, fn(s) { s.selected_tab.set(2) })
+}
+
+test "backup words sheet and recovery input sheet interactive flows" {
+  let words = "abandon ability able about above absent absorb abstract absurd abuse access accident account accuse achieve acid acoustic acquire across act action actor actress actual"
+  let (state, _, _) = test_state(initial_tab=2)
+  let t = ui::Tester::tree(fn(root : view::View) { mobile_app_view(root, state) }, w=dp_phone_w, h=dp_phone_h, dark=false, platform=1)
+  mobile_audit::walk_on(t, 20)
+
+  // Open recovery sheet from native WellGroup row
+  t.click(.Button, label="用 24 词恢复")
+  mobile_audit::walk_on(t, 30)
+  debug_assert(state.recovery_sheet.is_open(), "recovery sheet opened")
+  state.recovery_input.set(words)
+  t.click(.Button, label="取消")
+  mobile_audit::walk_on(t, 20)
+  debug_assert(!state.recovery_sheet.is_open(), "recovery sheet closed on cancel")
+
+  // Backup words event opens backup sheet automatically
+  state.p4_connected.set(true)
+  state.apply_p4_event(.BackupWords(words))
+  mobile_audit::walk_on(t, 40)
+  debug_assert(state.backup_sheet.is_open(), "backup sheet auto-opened on BackupWords")
+  debug_assert(t.find("abandon").is_some() && t.find("actual").is_some(), "all 24 BIP-39 words rendered")
+  debug_assert(t.find("24").is_some() && t.find("1").is_some(), "1..24 indices rendered")
+
+  // Copy toggles to 已复制 and resets when sheet closes
+  t.click(.Button, label="复制恢复词")
+  mobile_audit::walk_on(t, 6)
+  debug_assert(state.backup_copied.untracked(), "backup_copied set after clipboard write")
+  debug_assert(t.find("已复制").is_some(), "copy button shows 已复制")
+  state.backup_sheet.close()
+  mobile_audit::walk_on(t, 40)
+  debug_assert(!state.backup_copied.untracked(), "backup_copied resets when sheet closes")
+
+  // Reopen via pending row on account tab and confirm saved
+  t.click(.Button, label="保存 24 位恢复词")
+  mobile_audit::walk_on(t, 30)
+  debug_assert(state.backup_sheet.is_open(), "backup sheet reopened from account row")
+  t.click(.Button, label="我已离线保存")
+  mobile_audit::walk_on(t, 30)
+  debug_assert(!state.backup_sheet.is_open(), "backup sheet closed on confirm")
+  debug_assert(state.backup_words.untracked() == "", "backup_words cleared on confirm")
+  debug_assert(state.last_notice.untracked() == "已确认备份恢复词", "confirm toast emitted")
+  t.dispose()
+}
+
+test "login failure recovery=true auto-opens recovery sheet and 登录并恢复 keeps input" {
+  let (state, _, _) = test_state(initial_tab=2)
+  let t = ui::Tester::tree(fn(root : view::View) { mobile_app_view(root, state) }, w=dp_phone_w, h=dp_phone_h, dark=false, platform=1)
+  mobile_audit::walk_on(t, 20)
+  state.apply_p4_event(.LoginFailure(true))
+  mobile_audit::walk_on(t, 30)
+  debug_assert(state.recovery_sheet.is_open(), "recovery sheet auto-opened on LoginFailure(true)")
+  state.recovery_input.set("abandon ability")
+  t.click(.Button, label="登录并恢复")
+  mobile_audit::walk_on(t, 20)
+  debug_assert(!state.recovery_sheet.is_open(), "recovery sheet closed on submit")
+  debug_assert(state.recovery_input.text() == "abandon ability", "recovery_input kept for OAuth callback")
+  t.dispose()
 }
 
 test "audit Android 48dp + idle 2000ms: all 7 primary screens" {
