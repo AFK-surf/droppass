@@ -35,7 +35,7 @@ const LEASE_RETRY_MAX_MS = 300_000;
 const database = openEncryptedStore();
 database.catch(() => {});
 const runtime = createPionRuntime();
-const cryptoModule = WebAssembly.instantiateStreaming(fetch("/droppass_web_crypto.wasm"), runtime.imports)
+const cryptoModule = WebAssembly.instantiateStreaming(fetch(new URL("./droppass_web_crypto.wasm", import.meta.url)), runtime.imports)
   .then(({ instance }) => {
     runtime.bindExports(instance.exports);
     wasmExports = instance.exports;
@@ -77,8 +77,49 @@ function sessionEffect(kind, data = {}) {
 
 let connected;
 let selectedOrgVaultId = "";
-let alertVaultId = "";
+const alertsByVault = new Map();
 const orgVaultsKey = (id) => [id, "p4", "org_vaults"];
+
+function alertForVault(orgId = "") {
+  return alertsByVault.get(orgId || "") ?? "";
+}
+
+function syncLegacyAlertField() {
+  if (!connected) return;
+  connected.alert = alertForVault(activeOrgVaultId(connected));
+}
+
+function setAlertForVault(orgId = "", detail = "") {
+  const key = orgId || "";
+  const next = String(detail ?? "").trim();
+  if (next) alertsByVault.set(key, next);
+  else alertsByVault.delete(key);
+  syncLegacyAlertField();
+}
+
+function clearAllAlerts() {
+  alertsByVault.clear();
+  syncLegacyAlertField();
+}
+
+function resolveAlertTargetOrg(transport, requestedVaultId = "") {
+  if (!transport) return "";
+  if (requestedVaultId) {
+    if (requestedVaultId === transport.id) return "";
+    if (transport.orgVaults?.some(row => row.vault_id === requestedVaultId)) return requestedVaultId;
+  }
+  return activeOrgVaultId(transport);
+}
+
+function alertMatchesOtherVault(activeOrg, message) {
+  const msg = String(message ?? "").trim();
+  if (!msg) return false;
+  const activeKey = activeOrg || "";
+  for (const [key, detail] of alertsByVault) {
+    if (key !== activeKey && detail && msg.includes(detail)) return true;
+  }
+  return false;
+}
 const hexIdPattern = /^[0-9a-f]{32}$/;
 
 function normalizeOrgVaults(rows) {
@@ -162,20 +203,21 @@ async function restoreProfile(db, id) {
   const binding = encodeBase64(raw);
   const account = await profile4("restore", { binding, backup: backup ? encodeBase64(backup) : "" }, useService);
   const personalAlert = await readEncryptedRecord(db, [id, "p4", "security_alert"]);
-  let activeAlert = personalAlert ? text.decode(personalAlert) : "";
-  alertVaultId = "";
-  if (!activeAlert) {
-    for (const ov of orgVaults) {
-      const orgAlert = await readEncryptedRecord(db, scopePaths(id, ov.vault_id).alert);
-      if (orgAlert) {
-        activeAlert = text.decode(orgAlert);
-        alertVaultId = ov.vault_id;
-        break;
-      }
+  alertsByVault.clear();
+  if (personalAlert) {
+    const decoded = text.decode(personalAlert).trim();
+    if (decoded) alertsByVault.set("", decoded);
+  }
+  for (const ov of orgVaults) {
+    const orgAlert = await readEncryptedRecord(db, scopePaths(id, ov.vault_id).alert);
+    if (orgAlert) {
+      const decoded = text.decode(orgAlert).trim();
+      if (decoded) alertsByVault.set(ov.vault_id, decoded);
     }
   }
-  connected = { ...account, id, binding, phrase: account.phrase || "", alert: activeAlert, orgVaults };
-  if (activeAlert) publish({ event: "security-alert", detail: connected.alert });
+  connected = { ...account, id, binding, phrase: account.phrase || "", alert: "", orgVaults };
+  syncLegacyAlertField();
+  if (connected.alert) publish({ event: "security-alert", detail: connected.alert });
 }
 
 async function loginProfile(db, id, command) {
@@ -249,15 +291,19 @@ async function status(db) {
       role: row.role,
     }))
     : [];
+  const activeAlert = selected ? alertForVault(orgId) : "";
+  const rawSyncError = selected?.syncError ?? "";
+  const syncError = rawSyncError && alertMatchesOtherVault(orgId, rawSyncError) ? "" : rawSyncError;
   return {
     id: orgId || catalog.active || null,
     unlocked: Boolean(selected),
     cloud: Boolean(selected?.cloud),
     remote: orgId || selected?.remote || "",
     server: self.location.origin,
-    securityAlert: selected?.alert ?? "",
+    securityAlert: activeAlert,
+    securityAlertVaultId: activeAlert ? (orgId || catalog.active || "") : "",
     phrase: selected?.phrase ?? "",
-    syncError: selected?.syncError ?? "",
+    syncError,
     vaults: [...localVaults, ...orgVaults],
     settings: catalog.settings,
   };
@@ -597,7 +643,7 @@ async function useService(operation, request) {
 
 let polling = false;
 setInterval(() => {
-  if (!connected || polling || connected.alert) return;
+  if (!connected || polling) return;
   polling = true;
   queueHostEffect(async () => {
     try {
@@ -612,65 +658,84 @@ setInterval(() => {
 
 async function blockProfile(db, transport, message, orgId = "") {
   const alert = normalizeSecurityAlert(message);
-  transport.alert = alert;
-  alertVaultId = orgId;
-  publish({ event: "security-alert", detail: alert });
+  setAlertForVault(orgId, alert);
+  if (activeOrgVaultId(transport) === (orgId || "")) {
+    publish({ event: "security-alert", detail: alert });
+  }
   const key = scopePaths(transport.id, orgId).alert;
   await commitEncryptedRecords(db, [{ key, value: utf8.encode(alert) }]);
 }
 
 async function synchronize(db) {
   const transport = currentTransport();
-  if (!transport || transport.alert) return;
+  if (!transport) return;
+  const activeOrg = activeOrgVaultId(transport);
+  const personalBlocked = Boolean(alertForVault(""));
+  const initialOrgs = transport.orgVaults ?? [];
+  if (personalBlocked && initialOrgs.every(ov => Boolean(alertForVault(ov.vault_id)))) return;
   publish({ event: "sync-status", status: "SYNCING" });
-  let activeOrg = "";
-  try {
-    // Lease erasures queued while offline go out first; a failure keeps
-    // them queued without blocking item synchronization.
-    await flushLeaseOutbox(db);
-    // Content changed elsewhere ends its leases with the page that changed it.
+  let activeError = "";
+  if (!personalBlocked) {
     try {
-      await syncVault(db, transport, useService, items => forgetItemLeases(db, items));
-    } finally {
-      // Erasures queued by committed pages go out even when a later page
-      // failed, before reporting SYNCED.
+      // Lease erasures queued while offline go out first; a failure keeps
+      // them queued without blocking item synchronization.
       await flushLeaseOutbox(db);
-    }
-    try {
-      const directory = await profile4("directory", { binding: transport.binding }, useService);
-      const nextOrgVaults = normalizeOrgVaults(directory?.vaults);
-      if (Array.isArray(directory?.vaults)) {
-        transport.orgVaults = nextOrgVaults;
-        await commitEncryptedRecords(db, [{ key: orgVaultsKey(transport.id), value: utf8.encode(JSON.stringify(nextOrgVaults)) }]);
+      // Content changed elsewhere ends its leases with the page that changed it.
+      try {
+        const personalTransport = { ...transport, alert: "" };
+        await syncVault(db, personalTransport, useService, items => forgetItemLeases(db, items));
+        if (personalTransport.alert) {
+          await blockProfile(db, transport, personalTransport.alert, "");
+          if (activeOrg === "") activeError = personalTransport.alert;
+        }
+      } finally {
+        // Erasures queued by committed pages go out even when a later page
+        // failed, before reporting SYNCED.
+        await flushLeaseOutbox(db);
       }
-    } catch {
-      // Keep cached org vaults when directory refresh is unavailable offline.
+      try {
+        const directory = await profile4("directory", { binding: transport.binding }, useService);
+        const nextOrgVaults = normalizeOrgVaults(directory?.vaults);
+        if (Array.isArray(directory?.vaults)) {
+          transport.orgVaults = nextOrgVaults;
+          await commitEncryptedRecords(db, [{ key: orgVaultsKey(transport.id), value: utf8.encode(JSON.stringify(nextOrgVaults)) }]);
+        }
+      } catch {
+        // Keep cached org vaults when directory refresh is unavailable offline.
+      }
+    } catch (error) {
+      if (/rollback_detected|pinned_key_mismatch|SuccessionDetected|invalid_transition/.test(error.message)) {
+        await blockProfile(db, transport, error.message, "");
+      }
+      if (activeOrg === "") activeError = error.message;
     }
-    for (const ov of transport.orgVaults ?? []) {
-      activeOrg = ov.vault_id;
+  }
+  for (const ov of transport.orgVaults ?? []) {
+    if (alertForVault(ov.vault_id)) continue;
+    try {
       const orgTransport = scopedTransport(transport, ov.vault_id);
       orgTransport.alert = "";
       await syncVault(db, orgTransport, useService, async () => []);
       if (orgTransport.alert) {
-        transport.alert = orgTransport.alert;
-        alertVaultId = ov.vault_id;
-        throw new Error(orgTransport.alert);
+        await blockProfile(db, transport, orgTransport.alert, ov.vault_id);
+        if (activeOrg === ov.vault_id) activeError = orgTransport.alert;
       }
+    } catch (error) {
+      if (/rollback_detected|pinned_key_mismatch|SuccessionDetected|invalid_transition/.test(error.message)) {
+        await blockProfile(db, transport, error.message, ov.vault_id);
+      }
+      if (activeOrg === ov.vault_id) activeError = error.message;
     }
-    activeOrg = "";
+  }
+  syncLegacyAlertField();
+  const activeAlert = alertForVault(activeOrg);
+  if (activeError || activeAlert) {
+    const detail = activeError || activeAlert;
+    sessionEffect("sync_result", { error: detail });
+    publish({ event: "sync-status", status: "OFFLINE", detail });
+  } else {
     sessionEffect("sync_result", { error: "" });
     publish({ event: "sync-status", status: "SYNCED" });
-  } catch (error) {
-    if (/rollback_detected|pinned_key_mismatch|SuccessionDetected|invalid_transition/.test(error.message)) {
-      if (transport.alert) {
-        alertVaultId = activeOrg;
-        publish({ event: "security-alert", detail: transport.alert });
-      } else {
-        await blockProfile(db, transport, error.message, activeOrg);
-      }
-    }
-    sessionEffect("sync_result", { error: error.message });
-    publish({ event: "sync-status", status: "OFFLINE", detail: error.message });
   }
 }
 
@@ -700,14 +765,14 @@ async function replaceSession(cloud = null, id) {
   for (const pendingId of await approvalInbox("clear")) finishApproval(pendingId);
   connected = null;
   selectedOrgVaultId = "";
-  alertVaultId = "";
+  clearAllAlerts();
   if (cloud !== null) sessionEffect("commit", { cloud });
   if (cloud) {
     try { await restoreProfile(await database, id); }
     catch (error) {
       connected = null;
       selectedOrgVaultId = "";
-      alertVaultId = "";
+      clearAllAlerts();
       wasmExports.lock_vault();
       throw error;
     }
@@ -732,7 +797,7 @@ function queueHostEffect(effect) {
 
 async function backfillApprovals(db) {
   const transport = currentTransport();
-  if (!transport || transport.alert || !transport.remote || !transport.bearer) return;
+  if (!transport || alertForVault("") || !transport.remote || !transport.bearer) return;
   try {
     const res = await requestVault(transport.remote, "/approvals", { bearer: transport.bearer });
     const list = Array.isArray(res) ? res : Array.isArray(res?.approvals) ? res.approvals : [];
@@ -844,7 +909,7 @@ function finishApproval(id) {
 }
 
 async function receiveApproval(db, id) {
-  if (!currentSession()?.binding || connected?.alert) return;
+  if (!currentSession()?.binding || alertForVault("")) return;
   const { id: vaultId, bearer } = currentSession();
   if (!await approvalInbox("can_fetch", { id })) return;
   const incoming = await profile4("approval", { binding: currentSession().binding, request_id: id, now: now() }, useService);
@@ -908,15 +973,16 @@ async function answerApproval(db, command, reuse = false) {
     const auditWrite = audit ? await activityMutation(audit.item, audit.action, audit.fields) : null;
     const outcome = await submitApprovalResponse({
       submit: async () => {
-        if (connected?.alert || !session.binding) throw new Error("Approval blocked");
+        if (alertForVault("") || !session.binding) throw new Error("Approval blocked");
         const decision = await profile4("decide", { ...args, binding: session.binding,
           watermark: state ? encodeBase64(state) : "", lease: offer }, useService).catch(async error => {
           if (/Sync before approving|SuccessionDetected|invalid_transition|pinned_key_mismatch|rollback_detected/.test(error.message)) {
-            if (!error.message.includes("Sync before approving")) await blockProfile(db, connected, error.message);
+            if (!error.message.includes("Sync before approving")) await blockProfile(db, connected, error.message, "");
             else await synchronize(db);
-            if (connected?.alert) throw new Error(connected.alert);
+            const personalAlert = alertForVault("");
+            if (personalAlert) throw new Error(personalAlert);
             error.status = 409;
-            if (!connected?.alert && error.message.includes("Sync before approving")) {
+            if (!personalAlert && error.message.includes("Sync before approving")) {
               const next = await readEncryptedRecord(db, [session.id, "p4", "watermark"]);
               const fresh = effect.read_records ? await listEncryptedRecords(db, [session.id, "items"]) : [];
               const grants = await readEncryptedRecord(db, [session.id, "grants"]);
@@ -1019,56 +1085,74 @@ async function handle(command, onProgress) {
   }
   if (command.kind === "ack-security") {
     const transport = currentTransport();
-    if (!transport?.alert) throw new Error("No active security alert");
-    const target = scopedTransport(transport, alertVaultId);
-    target.alert = transport.alert;
+    const targetOrg = resolveAlertTargetOrg(transport, command.vault_id);
+    const currentAlert = alertForVault(targetOrg);
+    if (!transport || !currentAlert) throw new Error("No active security alert");
+    const target = scopedTransport(transport, targetOrg);
+    target.alert = currentAlert;
     await acknowledgeSuccession(db, target);
-    transport.alert = "";
-    alertVaultId = "";
+    setAlertForVault(targetOrg, "");
+    if (activeOrgVaultId(transport) === targetOrg) {
+      publish({ event: "security-alert", detail: "" });
+    }
     await synchronize(db);
     return openedVaultState(db, await status(db));
   }
   if (command.kind === "trust-member") {
     const transport = currentTransport();
-    if (!transport?.alert) throw new Error("No active security alert");
-    const target = scopedTransport(transport, alertVaultId);
-    target.alert = transport.alert;
+    const targetOrg = resolveAlertTargetOrg(transport, command.vault_id);
+    const currentAlert = alertForVault(targetOrg);
+    if (!transport || !currentAlert) throw new Error("No active security alert");
+    const target = scopedTransport(transport, targetOrg);
+    target.alert = currentAlert;
     await trustMemberIdentity(db, target, command.id, useService);
-    transport.alert = "";
-    alertVaultId = "";
+    setAlertForVault(targetOrg, "");
+    if (activeOrgVaultId(transport) === targetOrg) {
+      publish({ event: "security-alert", detail: "" });
+    }
     await synchronize(db);
     return openedVaultState(db, await status(db));
   }
   if (command.kind === "recheck-alert") {
     const transport = currentTransport();
-    if (!transport?.alert) throw new Error("No active security alert");
-    const target = scopedTransport(transport, alertVaultId);
-    target.alert = transport.alert;
-    const targetOrg = alertVaultId;
+    const targetOrg = resolveAlertTargetOrg(transport, command.vault_id);
+    const currentAlert = alertForVault(targetOrg);
+    if (!transport || !currentAlert) throw new Error("No active security alert");
+    const target = scopedTransport(transport, targetOrg);
+    target.alert = currentAlert;
+    const isViewingTarget = activeOrgVaultId(transport) === targetOrg;
     try {
       await recheckSecurityAlert(db, target, useService, targetOrg ? async () => [] : items => forgetItemLeases(db, items));
-      transport.alert = "";
-      alertVaultId = "";
-      sessionEffect("sync_result", { error: "" });
-      publish({ event: "security-alert", detail: "" });
-      publish({ event: "sync-status", status: "SYNCED" });
+      setAlertForVault(targetOrg, "");
+      if (isViewingTarget) {
+        sessionEffect("sync_result", { error: "" });
+        publish({ event: "security-alert", detail: "" });
+        publish({ event: "sync-status", status: "SYNCED" });
+      }
     } catch (error) {
       if (/rollback_detected|pinned_key_mismatch|SuccessionDetected|invalid_transition/.test(error.message)) {
         if (target.alert) {
-          transport.alert = target.alert;
-          publish({ event: "security-alert", detail: transport.alert });
+          setAlertForVault(targetOrg, target.alert);
+          if (isViewingTarget) publish({ event: "security-alert", detail: target.alert });
         } else {
           await blockProfile(db, transport, error.message, targetOrg);
         }
       }
-      sessionEffect("sync_result", { error: error.message });
-      publish({ event: "sync-status", status: "OFFLINE", detail: error.message });
+      if (isViewingTarget) {
+        sessionEffect("sync_result", { error: error.message });
+        publish({ event: "sync-status", status: "OFFLINE", detail: error.message });
+      }
     }
     return { ...(await openedVaultState(db, await status(db))), items: await listItems(db) };
   }
   const effect = await useService("vault_command_effect", { kind: command.kind });
-  if (connected?.alert && (command.kind === "grant-expire" || ["write", "erase", "import-apply", "respond", "agent-code"].includes(effect)))
-    throw new Error(connected.alert);
+  const activeSession = currentSession();
+  const activeOrg = activeSession ? activeOrgVaultId(activeSession) : "";
+  if (connected) {
+    const scopedAlert = (effect === "write" || effect === "erase") ? alertForVault(activeOrg)
+      : (command.kind === "grant-expire" || ["import-apply", "respond", "agent-code"].includes(effect)) ? alertForVault("") : "";
+    if (scopedAlert) throw new Error(scopedAlert);
+  }
   switch (effect) {
     case "touch":
       await idleEffect({ kind: "touch" });
@@ -1084,13 +1168,15 @@ async function handle(command, onProgress) {
     case "remove": {
       if (effect === "switch") {
         const session = currentSession();
-        if (session && connected?.id === session.id) {
-          if (connected.orgVaults?.some(row => row.vault_id === command.id)) {
-            selectedOrgVaultId = command.id;
+        if (session) {
+          if (command.id === session.id) {
+            selectedOrgVaultId = "";
+            syncLegacyAlertField();
             return openedVaultState(db, await status(db));
           }
-          if (selectedOrgVaultId && command.id === session.id) {
-            selectedOrgVaultId = "";
+          if (connected?.id === session.id && connected.orgVaults?.some(row => row.vault_id === command.id)) {
+            selectedOrgVaultId = command.id;
+            syncLegacyAlertField();
             return openedVaultState(db, await status(db));
           }
         }
@@ -1127,7 +1213,7 @@ async function handle(command, onProgress) {
       await commitEncryptedRecords(db, [{ key: [id, "cloud"], value: null }, { key: [id, "p4", "binding"], value: null }]);
       connected = null;
       selectedOrgVaultId = "";
-      alertVaultId = "";
+      clearAllAlerts();
       sessionEffect("offline");
       void profile4("logout", { binding }, useService).catch(() => {});
       await notificationEffect({ kind: "disable" });
@@ -1201,8 +1287,8 @@ self.onconnect = ({ ports: [port] }) => {
           const db = await database;
           const state = Object.hasOwn(result, "unlocked") ? result : await status(db);
           const items = result.items ?? (state.unlocked ? await listItems(db) : []);
-          const { id, unlocked, cloud, syncError, vaults, settings, remote, server, securityAlert } = state;
-          publishState({ id, unlocked, cloud, syncError, vaults, settings, remote, server, securityAlert, items, authorizations: state.authorizations }, port);
+          const { id, unlocked, cloud, syncError, vaults, settings, remote, server, securityAlert, securityAlertVaultId } = state;
+          publishState({ id, unlocked, cloud, syncError, vaults, settings, remote, server, securityAlert, securityAlertVaultId, items, authorizations: state.authorizations }, port);
         }
         ports.send(port, { request: data.request, result });
         if (data.kind === "load" && presence !== "rejoined") {

@@ -457,7 +457,7 @@ fn editor(
               if method.service == stage.0 && available(method) {
                 <ui::Col in={methods} shrink={0.0} ref_view={fn(cell : view::View) -> Unit {
                   let _ = cell.width(view::Live::By(fn() { Some(method_width()) }))
-                  service_picker_card(cell, DesktopService::{ ..provider, name: method.name },
+                  service_picker_card(cell, DesktopService::{ ..provider, name: desktop_method_display_name(method.id, method.name) },
                     fn() { choose_method(method) }, description=method.description)
                 }} />
               }
@@ -782,7 +782,7 @@ fn service_picker_card(
   parent : view::View, service : DesktopService, choose : () -> Unit,
   description~ : String = "选择接入方式或保存普通账号密码", unavailable~ : Bool = false,
 ) -> Unit {
-  let name = service.name
+  let name = desktop_service_display_name(service.name)
   let _ = headless::button(parent, fn() { name }, fn(_) { choose() }, fn(card : view::View, state : headless::Button) -> Unit {
     let _ = card.min_height(view::Live::By(fn() { Some(if touch_layout(card) { 56.0 } else { 68.0 }) }))
       .padding(view::Live::By(fn() {
@@ -820,8 +820,8 @@ fn method_choice(parent : view::View, method : DesktopAuthMethod, choose : () ->
       <ui::Row in={button} gap={SPACE_2} align={.Middle} ref_view={fn(row : view::View) -> Unit {
         let provider = desktop_service_named(method.service)
         desktop_icon(row, provider.icon, 16.0, fn() { desktop_service_color(provider, 255) })
-        <DesktopText in={row} text={method.name} size={TYPE_BODY} weight={500} />
-        <DesktopText in={row} text={method.service} size={TYPE_CAPTION} color_by={tone_muted} />
+        <DesktopText in={row} text={desktop_method_display_name(method.id, method.name)} size={TYPE_BODY} weight={500} />
+        <DesktopText in={row} text={desktop_service_display_name(method.service)} size={TYPE_CAPTION} color_by={tone_muted} />
       }} />
     }, disabled=disabled)
 }

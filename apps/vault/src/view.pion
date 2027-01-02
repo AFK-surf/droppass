@@ -799,7 +799,7 @@ fn item_detail(
 ) -> Unit {
   let service = item_icon_service(item)
   let codex_icon = codex_item_icon(item)
-  let kind_subtitle = if service.name != "Custom" { service.name } else { item_kind_label(item) }
+  let kind_subtitle = if service.name != "Custom" { desktop_service_display_name(service.name) } else { item_kind_label(item) }
   let inspect = !item.trashed && runtime.privileged_http && match desktop_auth_method(item.auth_method) {
     Some(method) => provider_probe_endpoint(method.id).is_some()
     None => false
@@ -2372,7 +2372,14 @@ pub fn build_view(
           }
         })
       }} />
-      <ui::Show when=>{ error.get() != "" && !managing.get() && (unlocked.get() || settings_open.get()) }>
+      <ui::Show when=>{
+        let msg = error.get()
+        let dup_alert = match security_alert.get() {
+          Some(alert) => msg == p4_alert_message(alert)
+          None => false
+        }
+        msg != "" && !dup_alert && !managing.get() && (unlocked.get() || settings_open.get())
+      }>
         <ui::Col pad={SPACE_2} ref_view={fn(slot : view::View) -> Unit {
           let _ = desktop_ui::Alert(slot, tone=.Danger, title=fn() { error.get() })
         }} />
