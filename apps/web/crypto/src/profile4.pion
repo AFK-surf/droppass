@@ -587,24 +587,16 @@ fn monoid_web_dedup_fields(pairs : Array[(String, String)]) -> Array[json::JsonF
   out
 }
 
-fn monoid_web_lease_json(origin : String, wire : Bytes) -> Result[json::JsonValue, String] {
-  let bundle = match core::decode_lease_bundle(wire) {
-    Ok(b) => b
-    Err(_) => return Err("Invalid lease bundle"),
-  }
-  let obj : json::JsonValue = .JObj([
-    json::field("vault", .JStr(bundle.vault_id)),
-    json::field("lease_id", .JStr(bundle.lease_id)),
+fn monoid_web_v4_lease_json(origin : String, bundle : client::LeaseBundle) -> json::JsonValue {
+  .JObj([
     json::field("origin", .JStr(origin)),
-    json::field("claim_token", .JStr(base64::url_encode_no_pad(bundle.claim_token))),
-    json::field("k_cli", .JStr(base64::url_encode_no_pad(bundle.k_cli))),
+    json::field("vault", .JStr(bundle.vault_id)),
+    json::field("id", .JStr(bundle.lease_id)),
+    json::field("local_half", .JStr(base64::url_encode_no_pad(bundle.local_half))),
+    json::field("token", .JStr(base64::url_encode_no_pad(bundle.claim_token))),
     json::field("nonce", .JStr(base64::url_encode_no_pad(bundle.nonce))),
     json::field("ciphertext", .JStr(base64::url_encode_no_pad(bundle.ciphertext))),
-    json::field("agent", .JStr(bundle.agent)),
-    json::field("expires_at", match bundle.expires_at { Some(t) => .JInt(t); None => .JNull }),
   ])
-  core::zero_lease_bundle(bundle)
-  Ok(obj)
 }
 
 fn monoid_web_approval_payload(
@@ -747,20 +739,9 @@ fn web_approval(id : String, keys : core::VaultKeys, c : client::P4Client, reque
   let mut leased = false
   let value = if allow {
     if signed.source is .MonoidChat {
-      let data_res = approved_value(id, keys, request, local.operation)
-      let lease_obj : Option[json::JsonValue] = match data_res {
-        Ok(data) => match browser_lease(id, keys, request, remote, caller.caller_sign_pk, local, data)? {
-          Some(bundle) => {
-            leased = true
-            let obj = monoid_web_lease_json(c.base_url, bundle)
-            core::zero_bytes(bundle)
-            Some(obj?)
-          }
-          None => None
-        }
-        Err(_) => None
-      }
-      monoid_web_approval_payload(id, keys, request, local.operation, req_kind, req_name, lease_obj)
+      // MonoidChat never uses CLI browser_lease (droppass/lease-key/v1 + CBOR);
+      // emit strict UTF-8 JSON direct fields matching host_vault/src/sealed.pion.
+      monoid_web_approval_payload(id, keys, request, local.operation, req_kind, req_name, None)
     } else {
       let data = approved_value(id,keys,request,local.operation)?
       let parts : Array[cbor::CborValue] = [.Text("ok"), data]
@@ -858,20 +839,21 @@ test "W7-Fix-1 web: MonoidChat JSON response format (inline, blob, lease) and me
     json::obj_get(.JObj(fm), "user") is Some(.JStr("lin")) else {
     panic("direct meta mismatch: " + direct_meta.to_string())
   }
-  // Lease JSON has strictly 3 top-level keys: kind, name, lease.
-  let bundle = core::RemoteLeaseBundle::{
-    lease_id: "22222222222222222222222222222222",
-    vault_id: "11111111111111111111111111111111",
-    agent: "agent-web",
-    access_scope: .Blob(entry.id, ["api_key"]),
-    expires_at: None,
-    k_cli: Bytes::new(32),
-    claim_token: Bytes::new(32),
-    nonce: Bytes::new(12),
-    ciphertext: "ct".to_bytes(),
+  // Lease JSON uses v4 droppass/v4-lease/v1: protocol over UTF-8 plaintext and
+  // has strictly 3 top-level keys (kind, name, lease) and exact 7 lease keys.
+  let rng = client::RandomSource::{
+    fill: fn(len : Int) -> Result[Bytes, client::ClientError] {
+      let out = Bytes::new(len)
+      for i in 0 ..< len { out[i] = ((i * 7 + 19) % 256) as Byte }
+      Ok(out)
+    },
   }
-  guard core::encode_lease_bundle(bundle) is Ok(wire) else { panic("encode lease") }
-  guard monoid_web_lease_json("https://vault.example", wire) is Ok(lobj) else { panic("lease json") }
+  let secret_plain = "ghp_v4_lease_utf8_secret"
+  guard client::seal_lease_bundle(
+    rng, "11111111111111111111111111111111", "22222222222222222222222222222222",
+    entry.id, "api_key", secret_plain.to_bytes(),
+  ) is Ok((v4_bundle, _, server_half)) else { panic("seal v4 lease") }
+  let lobj = monoid_web_v4_lease_json("https://vault.example", v4_bundle)
   guard monoid_web_approval_payload("v", keys, req_json, .Blob(entry.id, ["api_key"]), "api_key", "gh", Some(lobj)) is Ok(lease_bytes) else {
     panic("lease payload")
   }
@@ -880,12 +862,32 @@ test "W7-Fix-1 web: MonoidChat JSON response format (inline, blob, lease) and me
   for pair in top_l {
     debug_assert(pair.key == "kind" || pair.key == "name" || pair.key == "lease", "unexpected key: " + pair.key)
   }
-  guard json::obj_get(.JObj(top_l), "lease") is Some(.JObj(lo)) &&
+  guard json::obj_get(.JObj(top_l), "lease") is Some(.JObj(lo)) else { panic("lease object missing") }
+  debug_assert(lo.length() == 7, "monoid lease object must have exact 7 keys")
+  for pair in lo {
+    debug_assert(
+      pair.key == "origin" || pair.key == "vault" || pair.key == "id" ||
+        pair.key == "local_half" || pair.key == "token" || pair.key == "nonce" || pair.key == "ciphertext",
+      "unexpected lease key: " + pair.key,
+    )
+  }
+  debug_assert(json::obj_get(.JObj(lo), "lease_id").is_none(), "no CLI lease_id")
+  debug_assert(json::obj_get(.JObj(lo), "k_cli").is_none(), "no CLI k_cli")
+  debug_assert(json::obj_get(.JObj(lo), "claim_token").is_none(), "no CLI claim_token")
+  debug_assert(json::obj_get(.JObj(lo), "agent").is_none(), "no CLI agent")
+  debug_assert(json::obj_get(.JObj(lo), "expires_at").is_none(), "no CLI expires_at")
+  guard json::obj_get(.JObj(lo), "origin") is Some(.JStr("https://vault.example")) &&
     json::obj_get(.JObj(lo), "vault") is Some(.JStr("11111111111111111111111111111111")) &&
-    json::obj_get(.JObj(lo), "lease_id") is Some(.JStr("22222222222222222222222222222222")) &&
-    json::obj_get(.JObj(lo), "origin") is Some(.JStr("https://vault.example")) &&
-    json::obj_get(.JObj(lo), "claim_token") is Some(.JStr(_)) &&
-    json::obj_get(.JObj(lo), "expires_at") is Some(.JNull) else {
+    json::obj_get(.JObj(lo), "id") is Some(.JStr("22222222222222222222222222222222")) &&
+    json::obj_get(.JObj(lo), "local_half") is Some(.JStr(_)) &&
+    json::obj_get(.JObj(lo), "token") is Some(.JStr(_)) &&
+    json::obj_get(.JObj(lo), "nonce") is Some(.JStr(_)) &&
+    json::obj_get(.JObj(lo), "ciphertext") is Some(.JStr(_)) else {
     panic("lease object invalid: " + lease_bytes.to_string())
   }
+  guard client::open_lease_bundle(v4_bundle, server_half) is Ok(opened_plain) else { panic("open v4 lease") }
+  debug_assert(opened_plain.to_string() == secret_plain, "v4 lease decrypts back to original UTF-8 secret")
+  core::zero_bytes(opened_plain)
+  client::zero_lease_bundle(v4_bundle)
+  core::zero_bytes(server_half)
 }

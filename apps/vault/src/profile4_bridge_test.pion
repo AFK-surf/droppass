@@ -2029,16 +2029,15 @@ test "W7-Fix-1: MonoidChat JSON response format and cross-member approval verifi
     panic("blob json mismatch: " + blob_json.to_string())
   }
 
-  // 3. Lease authorization JSON has strictly 3 top-level keys: kind, name, lease.
+  // 3. Lease authorization JSON uses v4 droppass/v4-lease/v1: protocol over UTF-8 plaintext,
+  // with strictly 3 top-level keys (kind, name, lease) and exact 7 Monoid Station lease keys.
   let vid = "11111111111111111111111111111111"
   let lid = "22222222222222222222222222222222"
-  let bundle = core::RemoteLeaseBundle::{
-    lease_id: lid, vault_id: vid, agent: "agent-fp", access_scope: .Blob("item-1", ["api_key"]),
-    expires_at: Some(1799000000L), k_cli: bridge_pattern(32, 11), claim_token: bridge_pattern(32, 12),
-    nonce: bridge_pattern(12, 13), ciphertext: bridge_pattern(40, 14),
+  let secret_utf8 = "sk-v4-lease-utf8-plaintext"
+  guard p4c::seal_lease_bundle(bridge_det_rng(42), vid, lid, "item-1", "api_key", secret_utf8.to_bytes()) is Ok((v4_bundle, _, server_half)) else {
+    panic("seal v4 lease")
   }
-  let wire = match core::encode_lease_bundle(bundle) { Ok(b) => b; Err(_) => panic("encode lease") }
-  let lease_obj = match monoid_lease_json_from_wire("https://vault.example", wire) { Ok(v) => v; Err(e) => panic(e) }
+  let lease_obj = monoid_v4_lease_json("https://vault.example", v4_bundle)
   let lease_bytes = match encode_monoid_approval_json("api_key", "OpenAI API", [], Some(lease_obj)) { Ok(b) => b; Err(e) => panic(e) }
   guard json::parse(lease_bytes.to_string()) is Ok(.JObj(top_lease)) else { panic("lease json must parse") }
   debug_assert(top_lease.length() == 3, "lease json must have strictly 3 top-level keys")
@@ -2046,29 +2045,53 @@ test "W7-Fix-1: MonoidChat JSON response format and cross-member approval verifi
     debug_assert(pair.key == "kind" || pair.key == "name" || pair.key == "lease", "unexpected top-level key: " + pair.key)
   }
   guard json::obj_get(.JObj(top_lease), "lease") is Some(.JObj(lentries)) else { panic("lease must be object") }
-  guard json::obj_get(.JObj(lentries), "vault") is Some(.JStr(v)) && v == vid &&
-    json::obj_get(.JObj(lentries), "lease_id") is Some(.JStr(l)) && l == lid &&
-    json::obj_get(.JObj(lentries), "origin") is Some(.JStr("https://vault.example")) &&
-    json::obj_get(.JObj(lentries), "claim_token") is Some(.JStr(_)) &&
-    json::obj_get(.JObj(lentries), "expires_at") is Some(.JInt(1799000000L)) else {
-    panic("lease object missing required claim fields: " + lease_bytes.to_string())
+  debug_assert(lentries.length() == 7, "monoid lease object must have exact 7 keys")
+  for pair in lentries {
+    debug_assert(
+      pair.key == "origin" || pair.key == "vault" || pair.key == "id" ||
+        pair.key == "local_half" || pair.key == "token" || pair.key == "nonce" || pair.key == "ciphertext",
+      "unexpected lease key: " + pair.key,
+    )
   }
-  core::zero_bytes(wire)
+  debug_assert(json::obj_get(.JObj(lentries), "lease_id").is_none(), "no CLI lease_id")
+  debug_assert(json::obj_get(.JObj(lentries), "k_cli").is_none(), "no CLI k_cli")
+  debug_assert(json::obj_get(.JObj(lentries), "claim_token").is_none(), "no CLI claim_token")
+  debug_assert(json::obj_get(.JObj(lentries), "agent").is_none(), "no CLI agent")
+  debug_assert(json::obj_get(.JObj(lentries), "expires_at").is_none(), "no CLI expires_at")
+  guard json::obj_get(.JObj(lentries), "origin") is Some(.JStr("https://vault.example")) &&
+    json::obj_get(.JObj(lentries), "vault") is Some(.JStr(v)) && v == vid &&
+    json::obj_get(.JObj(lentries), "id") is Some(.JStr(l)) && l == lid &&
+    json::obj_get(.JObj(lentries), "local_half") is Some(.JStr(_)) &&
+    json::obj_get(.JObj(lentries), "token") is Some(.JStr(_)) &&
+    json::obj_get(.JObj(lentries), "nonce") is Some(.JStr(_)) &&
+    json::obj_get(.JObj(lentries), "ciphertext") is Some(.JStr(_)) else {
+    panic("lease object missing required v4 claim fields: " + lease_bytes.to_string())
+  }
+  guard p4c::open_lease_bundle(v4_bundle, server_half) is Ok(opened_utf8) else {
+    panic("open v4 lease")
+  }
+  debug_assert(opened_utf8.to_string() == secret_utf8, "v4 lease decrypts to original UTF-8 secret")
+  core::zero_bytes(opened_utf8)
+  p4c::zero_lease_bundle(v4_bundle)
+  core::zero_bytes(server_half)
   core::zero_bytes(lease_bytes)
 
-  // 4. Cross-member verification: Bob approves Alice-registered MonoidChat multi-recipient request.
+  // 4. Secondary team vault (team_vault_id != personal_vault_id) cross-member verification:
+  // Bob approves Alice-registered MonoidChat multi-recipient request scoped to team_vault_id.
   let alice = bridge_p4_ok(p4::p4_derive_user_keys_from_root(bridge_pattern(32, 81)), "alice keys")
   let bob = bridge_p4_ok(p4::p4_derive_user_keys_from_root(bridge_pattern(32, 82)), "bob keys")
   let (alice_rec_pk, _) = bridge_p4_ok(p4::p4_derive_recovery_sign_key(bridge_pattern(32, 83)), "alice rec")
   let (bob_rec_pk, _) = bridge_p4_ok(p4::p4_derive_recovery_sign_key(bridge_pattern(32, 84)), "bob rec")
   let (caller_pk, _) = bridge_p4_ok(p4::p4_mldsa87_keygen(bridge_pattern(32, 85)), "caller key")
   let ek = bridge_pattern(32, 86)
+  let personal_vault_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
   let gen_v = "11111111111111111111111111111111"
   let (m0, h0) = bridge_p4_ok(p4::p4_create_vault(
     Some("org_t"), "usr_alice", alice.user_enc_key.share, alice.user_sign_pk, alice_rec_pk, gen_v, ek,
     bridge_pattern(32, 87), bridge_pattern(32, 88), bridge_pattern(12, 89),
   ), "m0")
-  let vid = h0.vault_id
+  let team_vault_id = h0.vault_id
+  debug_assert(team_vault_id != personal_vault_id, "secondary team vault differs from personal vault")
   let p0 : Array[p4::PinnedMemberKey] = [p4::PinnedMemberKey::{
     sub: "usr_alice",
     enc_pk_hash: p4::p4_pk_hash(alice.user_enc_key.share),
@@ -2082,24 +2105,35 @@ test "W7-Fix-1: MonoidChat JSON response format and cross-member approval verifi
     [bridge_pattern(32, 90)], [bridge_pattern(32, 91)], [bridge_pattern(12, 92)],
   ), "m1")
   let cred = bridge_p4_ok(p4::p4_sign_caller_registration(
-    vid, "monoid-alice", p4::p4_pk_hash(bridge_pattern(32, 93)), caller_pk, "usr_alice", alice.user_sign_sk,
+    team_vault_id, "monoid-alice", p4::p4_pk_hash(bridge_pattern(32, 93)), caller_pk, "usr_alice", alice.user_sign_sk,
   ), "cred")
   let multi_env = bridge_p4_ok(p4::p4_seal_approval_request_envelope_for_members(
-    "req-team-1", vid, "monoid-alice",
+    "req-team-1", team_vault_id, "monoid-alice",
     [("usr_alice", alice.user_enc_key.share), ("usr_bob", bob.user_enc_key.share)],
     "{\"kind\":\"api_key\",\"name\":\"openai\"}".to_bytes(),
     [bridge_pattern(32, 94), bridge_pattern(32, 95)],
     [bridge_pattern(32, 96), bridge_pattern(32, 97)],
     [bridge_pattern(12, 98), bridge_pattern(12, 99)],
   ), "multi env")
-  debug_assert(p4::p4_verify_caller_against_manifest(cred, m1, p1, vid, "monoid-alice") is Ok(_), "bob verifies alice caller")
   debug_assert(
-    p4::p4_open_approval_request_envelope_for_member("req-team-1", vid, "monoid-alice", "usr_bob", bob.user_enc_key, multi_env) is Ok(_),
-    "bob opens multi-recipient envelope",
+    p4::p4_verify_caller_against_manifest(cred, m1, p1, personal_vault_id, "monoid-alice") is Err(.InvalidFormat),
+    "verifying team caller against personal vault_id must fail closed",
+  )
+  debug_assert(
+    p4::p4_verify_caller_against_manifest(cred, m1, p1, team_vault_id, "monoid-alice") is Ok(_),
+    "bob verifies alice caller using active team_vault_id",
+  )
+  debug_assert(
+    p4::p4_open_approval_request_envelope_for_member("req-team-1", team_vault_id, "monoid-alice", "usr_bob", bob.user_enc_key, multi_env) is Ok(_),
+    "bob opens multi-recipient envelope using active team_vault_id",
+  )
+  debug_assert(
+    p4::p4_open_approval_request_envelope_for_member("req-team-1", personal_vault_id, "monoid-alice", "usr_bob", bob.user_enc_key, multi_env) is Err(_),
+    "opening team envelope with personal vault_id must fail closed",
   )
   let without_alice = p4::VaultManifest::{ ..m1, members: [m1.members[1]] }
   debug_assert(
-    p4::p4_verify_caller_against_manifest(cred, without_alice, p1, vid, "monoid-alice") is Err(.Unauthorized),
+    p4::p4_verify_caller_against_manifest(cred, without_alice, p1, team_vault_id, "monoid-alice") is Err(.Unauthorized),
     "removed alice registrar fails closed",
   )
   p4::p4_zeroize_derived_keys(alice)

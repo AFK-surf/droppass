@@ -159,24 +159,16 @@ fn monoid_secret_fields_from_cbor(payload : ImmBytes) -> Result[(String, String,
   }
 }
 
-fn monoid_lease_json_from_wire(origin : String, wire : Bytes) -> Result[json::JsonValue, String] {
-  let bundle = match core::decode_lease_bundle(wire) {
-    Ok(b) => b
-    Err(_) => return Err("Invalid lease bundle"),
-  }
-  let obj : json::JsonValue = .JObj([
-    json::field("vault", .JStr(bundle.vault_id)),
-    json::field("lease_id", .JStr(bundle.lease_id)),
+fn monoid_v4_lease_json(origin : String, bundle : p4c::LeaseBundle) -> json::JsonValue {
+  .JObj([
     json::field("origin", .JStr(origin)),
-    json::field("claim_token", .JStr(p4c::b64url_encode(bundle.claim_token))),
-    json::field("k_cli", .JStr(p4c::b64url_encode(bundle.k_cli))),
+    json::field("vault", .JStr(bundle.vault_id)),
+    json::field("id", .JStr(bundle.lease_id)),
+    json::field("local_half", .JStr(p4c::b64url_encode(bundle.local_half))),
+    json::field("token", .JStr(p4c::b64url_encode(bundle.claim_token))),
     json::field("nonce", .JStr(p4c::b64url_encode(bundle.nonce))),
     json::field("ciphertext", .JStr(p4c::b64url_encode(bundle.ciphertext))),
-    json::field("agent", .JStr(bundle.agent)),
-    json::field("expires_at", match bundle.expires_at { Some(t) => .JInt(t); None => .JNull }),
   ])
-  core::zero_lease_bundle(bundle)
-  Ok(obj)
 }
 
 fn encode_monoid_approval_json(
@@ -227,10 +219,12 @@ fn p4_handle_remote(world : World, root : String, target : ActiveSync, id : Stri
   let derived = p4::p4_derive_user_keys_from_root(account.root)
   core::zero_bytes(account.root)
   guard derived is Ok(keys) else { return Err("Invalid account key") }
+  let active_vault_id = target.client.vault
+  let scoped_remote : Option[String] = if active_vault_id != account.remote { Some(active_vault_id) } else { None }
   let result = fn() -> Result[Unit, String] {
-    let pre_remote = desktop_p4(p4_open_session(world, target.dir, account.remote, account.sub, account.server, account.bearer))?
+    let pre_remote = desktop_p4(p4_open_session(world, target.dir, active_vault_id, account.sub, account.server, account.bearer))?
     let pre_sync = with_db(world, target.dir, fn(db : Database) -> Result[(p4::VaultManifest, Array[p4::PinnedMemberKey]), String] {
-      let synced = desktop_p4(p4_sync_vault_db(db, client, pre_remote, keys.user_enc_key, store=Some(P4LocalStore::{ world, vault, remote_vault_id: None })))?
+      let synced = desktop_p4(p4_sync_vault_db(db, client, pre_remote, keys.user_enc_key, store=Some(P4LocalStore::{ world, vault, remote_vault_id: scoped_remote })))?
       p4_zero_records(synced.records)
       Ok((synced.manifest, pre_remote.state.pins))
     })
@@ -245,10 +239,10 @@ fn p4_handle_remote(world : World, root : String, target : ActiveSync, id : Stri
     }
     let (pre_manifest, pre_pins) = pre_sync?
     let caller_cred = p4c::caller_dto_to_p4(caller)
-    guard p4::p4_verify_caller_against_manifest(caller_cred, pre_manifest, pre_pins, account.remote, approval.caller_id) is Ok(_) else {
+    guard p4::p4_verify_caller_against_manifest(caller_cred, pre_manifest, pre_pins, active_vault_id, approval.caller_id) is Ok(_) else {
       return Err("Untrusted caller")
     }
-    guard p4::p4_open_approval_request_envelope_for_member(id, account.remote, caller.caller_id, account.sub,
+    guard p4::p4_open_approval_request_envelope_for_member(id, active_vault_id, caller.caller_id, account.sub,
       keys.user_enc_key, approval.request_envelope) is Ok(plain) else { return Err("Invalid encrypted approval") }
     let monoid_req : Option[(String, String)] = if request.source is .MonoidChat {
       Some(monoid_request_meta(plain))
@@ -261,7 +255,7 @@ fn p4_handle_remote(world : World, root : String, target : ActiveSync, id : Stri
     let device_label = if request.source is .MonoidChat { "Monoid 聊天" } else { "CLI" }
     let (plugin_id, grant_scope) = remote_plugin_grant_spec(request.grant_kind, approval.caller_id, local_request)
     let decide = fn(payload : Bytes, allow : Bool, always_allow : Bool) -> Result[Unit, SyncFailure] {
-      let remote = match p4_open_session(world, target.dir, account.remote, account.sub, account.server, account.bearer) {
+      let remote = match p4_open_session(world, target.dir, active_vault_id, account.sub, account.server, account.bearer) {
         Ok(value) => value
         Err(_) => return Err(protocol_failure("Cannot load approval state"))
       }
@@ -273,13 +267,13 @@ fn p4_handle_remote(world : World, root : String, target : ActiveSync, id : Stri
         }
       } else { None }
       let result = with_db(world, target.dir, fn(db : Database) -> Result[(Bool, Option[p4c::PluginGrantDto]), String] {
-        let synced = desktop_p4(p4_sync_vault_db(db, client, remote, keys.user_enc_key, store=Some(P4LocalStore::{ world, vault, remote_vault_id: None })))?
+        let synced = desktop_p4(p4_sync_vault_db(db, client, remote, keys.user_enc_key, store=Some(P4LocalStore::{ world, vault, remote_vault_id: scoped_remote })))?
         p4_zero_records(synced.records)
         if !state.with_lock(fn(session : Session) {
           session.runtime.generation == target.epoch && session.p4_session is Some(view) &&
             view.security_alert.is_none() && view.bearer_token == account.bearer
         }) { return Err("Approval session changed") }
-        guard p4::p4_verify_caller_against_manifest(caller_cred, synced.manifest, remote.state.pins, account.remote, approval.caller_id) is Ok(_) else {
+        guard p4::p4_verify_caller_against_manifest(caller_cred, synced.manifest, remote.state.pins, active_vault_id, approval.caller_id) is Ok(_) else {
           return Err("Untrusted caller")
         }
         let plugin_grant_opt : Option[p4c::PluginGrantDto] = match grant_id_opt {
@@ -328,7 +322,7 @@ fn p4_handle_remote(world : World, root : String, target : ActiveSync, id : Stri
     }
     process_remote_approval(world, root, target, id, state, answers, events, sync_request, local_request,
       core::agent_fingerprint(caller.caller_sign_pk), device_label, approval.created_at + approval.ttl_secs, true, decide,
-      sync_wake=sync_wake, monoid_req=monoid_req)
+      sync_wake=sync_wake, monoid_req=monoid_req, scoped_remote=scoped_remote)
   }
   let done = result()
   p4::p4_zeroize_derived_keys(keys)
@@ -343,6 +337,7 @@ fn process_remote_approval(
   decide : (Bytes, Bool, Bool) -> Result[Unit, SyncFailure],
   sync_wake~ : Option[(Channel[Unit], Mutex[ActiveSyncStream])] = None,
   monoid_req~ : Option[(String, String)] = None,
+  scoped_remote~ : Option[String] = None,
 ) -> Result[Unit, String] {
   let initial = state.with_lock(fn(session : Session) -> Result[Result[RequestStage, String], String] {
     if session.runtime.generation != target.epoch || !remote_request_live(expires) { return Err("Remote approval is no longer current") }
@@ -364,7 +359,9 @@ fn process_remote_approval(
   }
   let mut prepared : Option[PreparedLease] = None
   let mut bundle_wire : Option[Bytes] = None
-  if staged is Ok(stage) && accepts_lease && stage.lease is Some(candidate) {
+  // MonoidChat never uses CLI RemoteLeaseBundle (droppass/lease-key/v1 + CBOR);
+  // Monoid Station only accepts direct JSON fields or v4 droppass/v4-lease/v1: leases.
+  if monoid_req.is_none() && staged is Ok(stage) && accepts_lease && stage.lease is Some(candidate) {
     if prepare_remote_lease(world, target.client.vault, candidate, stage.payload) is Some((lease, wire)) {
       prepared = Some(lease)
       bundle_wire = Some(wire)
@@ -374,48 +371,39 @@ fn process_remote_approval(
     match monoid_req {
       Some((req_kind, req_name)) => match staged {
         Ok(stage) => {
-          let mut entry_kind = ""
-          let mut entry_name = ""
           let lookup_entry_meta = fn() -> (String, String) {
             if stage.activity is Some((item_id, _)) {
               state.with_lock(fn(session : Session) -> (String, String) {
                 match sync_epoch(session, target) {
-                  Ok(vault) => match get_item(world, target.dir, vault, item_id) {
-                    Ok(Some(item)) => (match item.auth_method { Some(m) => m; None => "" }, item.name)
-                    _ => ("", item_id)
+                  Ok(vault) => {
+                    let found = match scoped_remote {
+                      Some(rv) => p4_get_scoped_item(world, target.dir, vault, rv, item_id)
+                      None => get_item(world, target.dir, vault, item_id)
+                    }
+                    match found {
+                      Ok(Some(item)) => (match item.auth_method { Some(m) => m; None => "" }, item.name)
+                      _ => ("", item_id)
+                    }
                   }
                   Err(_) => ("", item_id)
                 }
               })
             } else { ("", "") }
           }
-          if with_lease && bundle_wire is Some(bundle) {
-            let lease_obj = monoid_lease_json_from_wire(target.client.base, bundle)?
-            let (ek, en) = lookup_entry_meta()
-            entry_kind = ek
-            entry_name = en
-            encode_monoid_approval_json(
-              if req_kind != "" { req_kind } else { entry_kind },
-              if req_name != "" { req_name } else { entry_name },
-              [],
-              Some(lease_obj),
-            )
-          } else {
-            let (ek, en, fields) = monoid_secret_fields_from_cbor(stage.payload)?
-            entry_kind = ek
-            entry_name = en
-            if entry_kind == "" || entry_name == "" {
-              let (lk, ln) = lookup_entry_meta()
-              if entry_kind == "" { entry_kind = lk }
-              if entry_name == "" { entry_name = ln }
-            }
-            encode_monoid_approval_json(
-              if req_kind != "" { req_kind } else { entry_kind },
-              if req_name != "" { req_name } else { entry_name },
-              fields,
-              None,
-            )
+          let (ek, en, fields) = monoid_secret_fields_from_cbor(stage.payload)?
+          let mut entry_kind = ek
+          let mut entry_name = en
+          if entry_kind == "" || entry_name == "" {
+            let (lk, ln) = lookup_entry_meta()
+            if entry_kind == "" { entry_kind = lk }
+            if entry_name == "" { entry_name = ln }
           }
+          encode_monoid_approval_json(
+            if req_kind != "" { req_kind } else { entry_kind },
+            if req_name != "" { req_name } else { entry_name },
+            fields,
+            None,
+          )
         }
         Err(_) => Ok(Bytes::new(0)),
       }
