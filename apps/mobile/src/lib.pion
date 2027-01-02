@@ -2,10 +2,12 @@
 ///| Production initializes empty, `Loading`, and locked — never seeding demo entries or demo keys.
 
 import "droppass_core" as core
+import "hostapi"
 import "invar_icons"
 import "mobile_tokens"
 import "mobile_ui"
 import "signals"
+import "thread"
 import "ui"
 import "ui_svg"
 import "view"
@@ -236,6 +238,60 @@ pub fn run_mobile(
 ) -> Int {
   if key_bundle.length() != core::VAULT_KEY_BUNDLE_BYTES {
     return 1
+  }
+  if hostapi::platform() == 2 {
+    // Android's `mb_host_run` returns immediately after registering callbacks instead of blocking.
+    // Start workers on detached OS threads so `run_mobile` returns to `Native.start()` without
+    // locking the vault, closing workers, or blocking on `scope` exit (which would ANR).
+    let (worker, file_ctx) : (ui::Worker[MobileCommand, MobileEvent], ui::WorkerCtx[MobileCommand, MobileEvent]) = ui::Worker::pair()
+    let (p4_worker, p4_ctx) : (ui::Worker[P4WorkerCmd, P4WorkerEvent], ui::WorkerCtx[P4WorkerCmd, P4WorkerEvent]) = ui::Worker::pair()
+    let sp = storage_path
+    let file_fn = fn() -> Unit {
+      run_file_worker_loop(world, sp, MOBILE_VAULT_ID, file_ctx)
+    }
+    let file_th = match thread::start(move file_fn) {
+      Ok(t) => t
+      Err(_) => {
+        p4_worker.close()
+        worker.close()
+        return 1
+      }
+    }
+    let p4_fn = fn() -> Unit {
+      run_native_p4_worker_loop(world, p4_ctx)
+    }
+    let p4_th = match thread::start(move p4_fn) {
+      Ok(t) => t
+      Err(_) => {
+        file_th.detach()
+        p4_worker.close()
+        worker.close()
+        return 1
+      }
+    }
+    file_th.detach()
+    p4_th.detach()
+    let platform = mobile_tokens::detect_platform()
+    let dark = ui::system_dark_now()
+    let state = MobileState::new(
+      worker,
+      platform~,
+      system_dark=dark,
+      show_system_bars=false,
+      clock_sec=real_unix_seconds,
+      afk_issuer~, afk_open~,
+      auth_check~,
+      unlock_key_provider~,
+      p4_worker~,
+    )
+    bind_oauth_callback(fn(target) { state.handle_oauth_callback_url(target) })
+    let _ = state.worker.send(.Load(key_bundle))
+    ui::run(
+      "DropPass",
+      fn(root : view::View) -> Unit { mobile_app_view(root, state) },
+      theme=fn() { if ui::system_dark_now() { ui::Theme::ios_dark() } else { ui::Theme::ios_light() } },
+    )
+    return 0
   }
   scope(world, fn(tasks : Scope) -> Unit {
     let worker = spawn_file_worker(world, tasks, storage_path, MOBILE_VAULT_ID)

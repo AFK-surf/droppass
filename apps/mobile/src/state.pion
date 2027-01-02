@@ -193,6 +193,10 @@ pub struct MobileState {
   pub p4_connected : signals::Signal[Bool]
   pub p4_connecting : signals::Ref[Bool]
   pub p4_watermark_cbor : signals::Ref[Option[Bytes]]
+  pub p4_secondary_watermarks : signals::Ref[Map[String, Bytes]]
+  pub p4_secondary_states : signals::Ref[Map[String, p4c::VaultSyncState]]
+  pub p4_alert_vault_id : signals::Ref[String]
+  pub in_flight_writes : signals::Ref[Array[InFlightWrite]]
   pub p4_vault_id : signals::Ref[String]
   pub p4_sub : signals::Ref[String]
   pub p4_server_url : signals::Ref[String]
@@ -243,9 +247,11 @@ pub fn MobileState::new(
   let p4_pending_succ_ref : signals::Ref[Option[p4c::SyncOutcome]] = signals::ref_new(None)
   let p4_pending_dtos_ref : signals::Ref[Map[String, p4c::ApprovalRecordDto]] = signals::ref_new(Map::new())
   let p4_worker_blocked_ref : signals::Ref[Bool] = signals::ref_new(false)
+  let p4_secondary_states_ref : signals::Ref[Map[String, p4c::VaultSyncState]] = signals::ref_new(Map::new())
+  let p4_alert_vault_ref : signals::Ref[String] = signals::ref_new("")
   let net_worker = match p4_worker {
     Some(w) => w
-    None => inline_state_p4_worker(p4_session_ref, p4_pending_succ_ref, p4_pending_dtos_ref, p4_worker_blocked_ref)
+    None => inline_state_p4_worker(p4_session_ref, p4_pending_succ_ref, p4_pending_dtos_ref, p4_worker_blocked_ref, secondary_states=p4_secondary_states_ref, alert_vault=p4_alert_vault_ref)
   }
   let state = MobileState::{
     platform,
@@ -328,6 +334,10 @@ pub fn MobileState::new(
     p4_connected: signals::signal(false),
     p4_connecting: signals::ref_new(false),
     p4_watermark_cbor: signals::ref_new(None),
+    p4_secondary_watermarks: signals::ref_new(Map::new()),
+    p4_secondary_states: p4_secondary_states_ref,
+    p4_alert_vault_id: p4_alert_vault_ref,
+    in_flight_writes: signals::ref_new([]),
     p4_vault_id: signals::ref_new(""),
     p4_sub: signals::ref_new(""),
     p4_server_url: signals::ref_new(""),
@@ -643,6 +653,12 @@ pub fn MobileState::snapshot(self : MobileState) -> MobileSnapshot {
       blobs_copy.push((bid, raw))
     }
   }
+  let sec_wms_copy : Array[(String, Bytes)] = []
+  for vid in self.p4_secondary_watermarks.v.keys() {
+    if self.p4_secondary_watermarks.v.get(vid) is Some(raw) {
+      sec_wms_copy.push((vid, raw))
+    }
+  }
   MobileSnapshot::{
     entries: self.entries.untracked(),
     grants: self.grants.untracked(),
@@ -662,6 +678,8 @@ pub fn MobileState::snapshot(self : MobileState) -> MobileSnapshot {
     p4_session_expires_at: self.p4_session_expires_at.v,
     p4_applied_vers: vers_copy,
     p4_blobs: blobs_copy,
+    p4_secondary_watermarks: sec_wms_copy,
+    p4_alert_vault_id: self.p4_alert_vault_id.v,
   }
 }
 
@@ -786,6 +804,18 @@ pub fn MobileState::apply_event(self : MobileState, ev : MobileEvent) -> Unit {
               for pair in snap.p4_blobs {
                 self.p4_blobs.v.set(pair.0, pair.1)
               }
+              self.p4_secondary_watermarks.v = Map::new()
+              self.p4_secondary_states.v = Map::new()
+              let sec_wm_imm : Array[(String, ImmBytes)] = []
+              for pair in snap.p4_secondary_watermarks {
+                self.p4_secondary_watermarks.v.set(pair.0, pair.1)
+                if p4_decode_session_watermark(pair.1, pair.0) is Ok(st) {
+                  self.p4_secondary_states.v.set(pair.0, st)
+                  sec_wm_imm.push((pair.0, pair.1.to_imm()))
+                }
+              }
+              self.in_flight_writes.v = []
+              self.p4_alert_vault_id.v = snap.p4_alert_vault_id
               self.p4_vault_id.v = snap.p4_vault_id
               self.p4_sub.v = snap.p4_sub
               self.p4_server_url.v = snap.p4_server_url
@@ -795,13 +825,22 @@ pub fn MobileState::apply_event(self : MobileState, ev : MobileEvent) -> Unit {
               self.pending_mutations.v = snap.pending_mutations
               self.pending_recovery_phrase.v = snap.pending_recovery_phrase
               self.backup_words.set(snap.pending_recovery_phrase)
+              if !sec_wm_imm.is_empty() {
+                let _ = self.send_p4(.SetSecondaryWatermarks(sec_wm_imm.to_imm()))
+              }
               match security_alert_from_fields(snap.p4_alert_kind, snap.p4_alert_detail) {
                 Ok(alert_opt) => {
                   self.p4_security_alert.set(alert_opt)
                   self.p4_sync_blocked.set(alert_opt.is_some())
                   let _ = self.send_p4(.SetBlocked(alert_opt.is_some(), snap.p4_alert_kind, snap.p4_alert_detail))
+                  if alert_opt.is_some() && snap.p4_alert_vault_id != "" {
+                    let _ = self.send_p4(.SetAlertVault(snap.p4_alert_vault_id))
+                  } else {
+                    self.p4_alert_vault_id.v = ""
+                  }
                 }
                 Err(_) => {
+                  self.p4_alert_vault_id.v = ""
                   self.p4_security_alert.set(None)
                   self.p4_sync_blocked.set(false)
                   let _ = self.send_p4(.SetBlocked(false, "", ""))
@@ -1161,6 +1200,7 @@ pub fn MobileState::save_editor_item(self : MobileState) -> Bool {
           self.send_p4(.WriteEntry(saved_id, raw.to_imm(), base_ver))
         }
         if sent {
+          self.record_in_flight_write(target_vault_id, saved_id, false, raw)
           self.mark_pending_mutation_dispatched(saved_id, target_vault_id)
         } else {
           self.notify(.Failure, "已保存在本机，恢复同步后将自动上传")
@@ -1191,6 +1231,10 @@ pub fn MobileState::delete_item(self : MobileState, item_id : String) -> Unit {
   if !removed { return }
   let base_ver = self.entry_base_ver(item_id)
   let missing_team_vault = removed_scope == .Team && self.team_vault_id().is_none() && (self.p4_vault_id.v != "" || self.p4_connected.untracked() || !self.p4_vaults.v.is_empty())
+  if missing_team_vault {
+    self.notify(.Failure, "当前还没有可用的团队库，无法删除团队条目")
+    return
+  }
   let target_vault_id = if removed_scope == .Team {
     match self.team_vault_id() {
       Some(tid) => tid
@@ -1199,9 +1243,7 @@ pub fn MobileState::delete_item(self : MobileState, item_id : String) -> Unit {
   } else {
     self.p4_vault_id.v
   }
-  if !missing_team_vault {
-    self.enqueue_pending_mutation(item_id, .Delete, Bytes::new(0), base_ver, target_vault_id)
-  }
+  self.enqueue_pending_mutation(item_id, .Delete, Bytes::new(0), base_ver, target_vault_id)
   self.entries.set(kept_entries)
   let kept_grants : Array[core::AuthorizationRecord] = []
   for gr in self.grants.untracked() {
@@ -1214,13 +1256,14 @@ pub fn MobileState::delete_item(self : MobileState, item_id : String) -> Unit {
     let _ = self.vault_nav.pop()
   }
   let saved = self.persist_with_notice(Some((mobile_ui::ToastKind::Note, "已删除条目")))
-  if saved && !missing_team_vault && self.p4_connected.untracked() && !self.p4_sync_blocked.untracked() {
+  if saved && self.p4_connected.untracked() && !self.p4_sync_blocked.untracked() {
     let sent = if target_vault_id != "" && target_vault_id != self.p4_vault_id.v {
       self.send_p4(.DeleteEntryInVault(target_vault_id, item_id, base_ver))
     } else {
       self.send_p4(.DeleteEntry(item_id, base_ver))
     }
     if sent {
+      self.record_in_flight_write(target_vault_id, item_id, true, Bytes::new(0))
       self.mark_pending_mutation_dispatched(item_id, target_vault_id)
     } else {
       self.notify(.Failure, "已保存在本机，恢复同步后将自动上传")
@@ -1496,6 +1539,11 @@ pub fn MobileState::lock_vault(self : MobileState) -> Unit {
   if self.p4_watermark_cbor.v is Some(wm_bytes) {
     p4::p4_zero_bytes(wm_bytes)
   }
+  for vid in self.p4_secondary_watermarks.v.keys() {
+    if self.p4_secondary_watermarks.v.get(vid) is Some(swm) {
+      p4::p4_zero_bytes(swm)
+    }
+  }
   if self.p4_pending_succession.v is Some(succ_out) {
     zeroize_sync_outcome(succ_out)
   }
@@ -1520,6 +1568,10 @@ pub fn MobileState::lock_vault(self : MobileState) -> Unit {
   if self.device_seed.v is Some(seed) { p4::p4_zero_bytes(seed) }
   self.device_seed.v = None
   self.p4_watermark_cbor.v = None
+  self.p4_secondary_watermarks.v = Map::new()
+  self.p4_secondary_states.v = Map::new()
+  self.p4_alert_vault_id.v = ""
+  self.in_flight_writes.v = []
   self.p4_vault_id.v = ""
   self.p4_sub.v = ""
   self.p4_server_url.v = ""
@@ -1768,13 +1820,14 @@ pub fn MobileState::poll_backup_keep(self : MobileState) -> Bool {
     Some((k, _name, _data)) => {
       match k.kept() {
         hostapi::Kept::Keeping => true
-        hostapi::Kept::KeptAt(_) => {
+        hostapi::Kept::KeptAt(where) => {
           k.end()
           self.backup_keep_handle.v = None
           self.backup_keep_waiting.set(false)
           self.backup_saved_photo.set(true)
-          self.backup_save_status.set("photos")
-          self.notify(.Success, "已保存恢复卡片到相册")
+          let saved_file = !kept_is_photos(where)
+          self.backup_save_status.set(if saved_file { "file" } else { "photos" })
+          self.notify(.Success, if saved_file { "已保存恢复卡片文件" } else { "已保存恢复卡片到相册" })
           false
         }
         hostapi::Kept::CalledOff => {
@@ -1798,6 +1851,13 @@ pub fn MobileState::poll_backup_keep(self : MobileState) -> Bool {
       }
     }
   }
+}
+
+fn kept_is_photos(where : String) -> Bool {
+  // iOS Photos returns "Photos"; Android MediaStore gallery returns "Pictures/..." or "Movies/...";
+  // hostapi's unit-test mock returns "Download/<name>" regardless of KeepWay.
+  // iOS Files fallback returns a bare filename (e.g. "droppass-recovery-kit.png") and desktop paths start with "/".
+  where == "Photos" || where.starts_with("Pictures/") || where.starts_with("Movies/") || where.starts_with("Download/")
 }
 
 ///| Render the current backup phrase as a crisp 960×1280 PNG card with embedded `tEXt` metadata
@@ -1826,11 +1886,12 @@ pub fn MobileState::save_backup_photo(self : MobileState) -> Bool {
       }
       k.finish()
       match k.kept() {
-        hostapi::Kept::KeptAt(_) => {
+        hostapi::Kept::KeptAt(where) => {
           k.end()
           self.backup_saved_photo.set(true)
-          self.backup_save_status.set("photos")
-          self.notify(.Success, "已保存恢复卡片到相册")
+          let saved_file = !kept_is_photos(where)
+          self.backup_save_status.set(if saved_file { "file" } else { "photos" })
+          self.notify(.Success, if saved_file { "已保存恢复卡片文件" } else { "已保存恢复卡片到相册" })
           true
         }
         hostapi::Kept::Keeping => {

@@ -1518,6 +1518,7 @@ test "R2 P2-1/P2-2/P2-3: __entry__ mismatch rejected, kind inferred, tombstones 
     pending_mutations: [], pending_recovery_phrase: "", p4_vaults: [],
     p4_session_token: "", p4_session_expires_at: 0UL,
     p4_applied_vers: [], p4_blobs: [],
+    p4_secondary_watermarks: [], p4_alert_vault_id: "",
   }
   let bad_url_bytes = match encode_snapshot_cbor(bad_url_snap) { Ok(b) => b; Err(e) => panic(e) }
   debug_assert(decode_snapshot_cbor(bad_url_bytes) is Err(_), "invalid p4_server_url rejected")
@@ -2338,4 +2339,192 @@ test "p4_user_error_message maps ClientError variants without leaking raw codes"
   }
   debug_assert(p4_user_error_message(.HttpError(502, "x", "")) == "无法连接同步服务，请检查网络后重试", "5xx maps to network retry")
   debug_assert(p4_user_error_message(.PreconditionRequired) == "数据需要刷新，请重试", "PreconditionRequired maps plainly")
+}
+
+test "M19/M20: OAuth error=access_denied and error callbacks consume matching state without leaking params" {
+  let (st, _, _) = test_state()
+  guard afk_request(bridge_rng(601), "https://auth.afk.surf", "https://sync.droppass.ai") is Ok(req) else { panic("req") }
+
+  // Without pending login, stray deep link is ignored cleanly.
+  debug_assert(!st.handle_oauth_callback_url("droppass://auth/callback?error=access_denied"), "no pending ignores callback")
+
+  // With pending login, mismatched/missing state MUST NOT abort pending login (CSRF guard).
+  st.afk_pending.v = Some(req)
+  st.afk_busy.set(true)
+  debug_assert(!st.handle_oauth_callback_url("droppass://auth/callback?error=access_denied"), "missing state rejected")
+  debug_assert(st.afk_pending.v.is_some() && st.afk_busy.untracked(), "pending login intact after missing state")
+  debug_assert(!st.handle_oauth_callback_url("droppass://auth/callback?error=access_denied&state=wrong"), "wrong state rejected")
+  debug_assert(st.afk_pending.v.is_some(), "pending login intact after wrong state")
+
+  // Matching state with error=access_denied consumes callback, clears pending & busy, shows cancel notice.
+  debug_assert(st.handle_oauth_callback_url("droppass://auth/callback?error=access_denied&state=" + req.state), "access_denied consumed")
+  debug_assert(st.afk_pending.v.is_none() && !st.afk_busy.untracked(), "pending and busy cleared")
+  debug_assert(st.last_notice.untracked() == "已取消登录，可随时重新登录", "cancel toast shown")
+
+  // Matching state with generic error consumes callback and never leaks untrusted query parameters.
+  st.afk_pending.v = Some(req)
+  st.afk_busy.set(true)
+  debug_assert(st.handle_oauth_callback_url("droppass://auth/callback?error=server_error&error_description=secret_leak_token&state=" + req.state), "error consumed")
+  debug_assert(st.afk_pending.v.is_none() && !st.afk_busy.untracked(), "pending and busy cleared on generic error")
+  debug_assert(st.last_notice.untracked() == "登录未完成，请重试", "generic failure toast shown")
+  debug_assert(!st.last_notice.untracked().contains("secret_leak_token"), "raw query param not leaked")
+}
+
+test "M24b: secondary team vault persists pins, surfaces PinnedKeyMismatch, and resolves scoped to team vault" {
+  let personal = setup_test_vault("alice", 940)
+  // Alice uses the same user keys across both personal and team vaults.
+  let team_srv = new_bridge_mock("alice")
+  let team_deps = MobileP4Deps::{ transport: bridge_mock_transport(team_srv), rng: bridge_rng(945) }
+  let team_gen = "aabbccddeeff11223344556677889900"
+  let team_epoch = bridge_pattern(32, 946)
+  let (team_manifest, team_head_sum) = match p4::p4_create_vault(
+    Some("org-team-sec"), "alice", personal.enc_key.share, personal.sign_pk, personal.rec_pk,
+    team_gen, team_epoch, bridge_pattern(32, 947), bridge_pattern(32, 948), bridge_pattern(12, 949),
+  ) {
+    Ok(v) => v
+    Err(_) => panic("create team vault")
+  }
+  let tm_cbor = match p4::encode_manifest(team_manifest) { Ok(b) => b; Err(_) => panic("tm cbor") }
+  let tm_sig = match p4::p4_sign_manifest(team_manifest, personal.sign_sk) { Ok(b) => b; Err(_) => panic("tm sig") }
+  team_srv.vault_id = team_head_sum.vault_id
+  let team_head = bridge_head_from_manifest(team_head_sum.vault_id, 0UL, team_manifest, team_gen, [])
+  team_srv.head = Some(team_head)
+  team_srv.manifests.set(1UL, (tm_cbor, "alice", tm_sig, false, None))
+  let team = TestVaultSetup::{
+    srv: team_srv, deps: team_deps, vault_id: team_head_sum.vault_id, generation: team_gen,
+    sub: "alice", enc_key: personal.enc_key, sign_pk: personal.sign_pk, sign_sk: personal.sign_sk,
+    rec_pk: personal.rec_pk, rec_sk: personal.rec_sk, manifest: team_manifest, epoch_key: team_epoch, head: team_head,
+  }
+  let bob_enc = bridge_hybrid(951)
+  let (bob_pk, _) = bridge_mldsa(952)
+  let (bob_rec_pk, _) = bridge_mldsa(953)
+  let bob_enc2 = bridge_hybrid(961)
+  let (bob_pk2, _) = bridge_mldsa(962)
+  let (bob_rec_pk2, _) = bridge_mldsa(963)
+  let alice_pin = p4::PinnedMemberKey::{
+    sub: "alice",
+    enc_pk_hash: p4::p4_pk_hash(team.enc_key.share),
+    sign_pk_hash: p4::p4_pk_hash(team.sign_pk),
+    recovery_sign_pk_hash: p4::p4_pk_hash(team.rec_pk),
+    key_version: 1UL,
+  }
+  let m1_head = p4c::vault_head_summary(team.head, "")
+  let (m2, h2, pins2) = match p4::p4_auto_join_org_member(
+    team.manifest, m1_head, [alice_pin], "alice", team.epoch_key, [],
+    "bob", .Member, bob_enc.share, bob_pk, bob_rec_pk,
+    [bridge_pattern(32, 954)], [bridge_pattern(32, 955)], [bridge_pattern(12, 956)],
+  ) {
+    Ok(v) => v
+    Err(_) => panic("add bob to team")
+  }
+  let m2_cbor = match p4::encode_manifest(m2) { Ok(b) => b; Err(_) => panic("m2 cbor") }
+  let m2_sig = match p4::p4_sign_manifest(m2, team.sign_sk) { Ok(b) => b; Err(_) => panic("m2 sig") }
+  let _ = append_manifest_marker(team, m2, m2_cbor, "alice", m2_sig, false, [])
+  let team_base_transport = bridge_mock_transport(team.srv)
+  let personal_base_transport = bridge_mock_transport(personal.srv)
+  let combined_transport = p4c::HttpTransport::{
+    send: fn(req : p4c::HttpRequest) -> Result[p4c::HttpResponse, p4c::ClientError] {
+      if req.url.contains(team.vault_id) {
+        (team_base_transport.send)(req)
+      } else {
+        (personal_base_transport.send)(req)
+      }
+    },
+  }
+  let combined_deps = MobileP4Deps::{ transport: combined_transport, rng: personal.deps.rng }
+  let saved = signals::ref_new(None)
+  let w_session : signals::Ref[Option[MobileP4Session]] = signals::ref_new(None)
+  let w_succ : signals::Ref[Option[p4c::SyncOutcome]] = signals::ref_new(None)
+  let w_dtos : signals::Ref[Map[String, p4c::ApprovalRecordDto]] = signals::ref_new(Map::new())
+  let w_blocked : signals::Ref[Bool] = signals::ref_new(false)
+  let w_sec : signals::Ref[Map[String, p4c::VaultSyncState]] = signals::ref_new(Map::new())
+  let w_av : signals::Ref[String] = signals::ref_new("")
+  let worker : ui::Worker[P4WorkerCmd, P4WorkerEvent] = ui::Worker::inline(fn(cmd, emit) {
+    handle_p4_worker_cmd(cmd, w_session, w_succ, w_dtos, w_blocked, Some(combined_deps), emit, secondary_states=w_sec, alert_vault=w_av)
+  })
+  let st = MobileState::new(
+    inline_memory_worker(MOBILE_VAULT_ID, saved, signals::ref_new(0)),
+    clock_sec=fn() { 1798825100L },
+    auth_check=fn() { true },
+    p4_worker=worker,
+  )
+  let _ = st.worker.send(.Load(demo_key_bundle()))
+  st.worker.drain(fn(ev) { st.apply_event(ev) })
+  guard p4c::new_p4_client("https://sync.example.test", combined_transport, personal.deps.rng) is Ok(base_cli) else { panic("cli") }
+  let authed = p4c::with_bearer(base_cli, "tok")
+  w_session.v = Some(MobileP4Session::{
+    server_url: "https://sync.example.test", sub: "alice", device_id: "dev-1", vault_id: personal.vault_id,
+    session_token: "tok", expires_at: 1798828700UL, client: authed,
+    user_enc_key: personal.enc_key, user_sign_pk: personal.sign_pk, user_sign_sk: personal.sign_sk,
+    sync_state: p4c::new_vault_sync_state(personal.vault_id),
+    head: None, head_etag: "", manifest: None, succession_seen: false,
+  })
+  st.p4_vault_id.v = personal.vault_id
+  st.p4_connected.set(true)
+  st.p4_vaults.v = [
+    p4c::AccountVaultDto::{ vault_id: personal.vault_id, role: "owner", org_id: None },
+    p4c::AccountVaultDto::{ vault_id: team.vault_id, role: "owner", org_id: Some("org-team-sec") },
+  ]
+  // 1. First write to secondary team vault syncs and persists bob's pin inside p4_secondary_watermarks.
+  let team_entry = core::SecretEntry::{ ..seed_entries(MOBILE_DEFAULT_NOW_SEC)[0], id: "t-item-1", name: "TeamKey", tags: ["scope:team"] }
+  guard core::local_wire_encode(core::entry_value(team_entry)) is Ok(raw_entry) else { panic("encode team") }
+  let _ = st.send_p4(.WriteEntryToVault(team.vault_id, "t-item-1", raw_entry.to_imm(), 0UL))
+  st.p4_worker.drain(fn(ev) { st.apply_p4_event(ev) })
+  st.worker.drain(fn(ev) { st.apply_event(ev) })
+  debug_assert(st.p4_secondary_watermarks.v.get(team.vault_id).is_some(), "secondary team watermark persisted")
+  debug_assert(st.p4_vault_id.v == personal.vault_id, "personal vault_id unchanged")
+  // Confirm bob's pin was captured and persisted inside the snapshot.
+  guard st.p4_secondary_watermarks.v.get(team.vault_id) is Some(team_wm_raw) else { panic("team wm") }
+  guard p4_decode_session_watermark(team_wm_raw, team.vault_id) is Ok(team_st) else { panic("decode team wm") }
+  let mut saw_bob_pin = false
+  for p in team_st.pins { if p.sub == "bob" { saw_bob_pin = true } }
+  debug_assert(saw_bob_pin, "bob pin stored in secondary vault state")
+
+  // 2. Remove Bob (rev 3) and re-add Bob with new keys (rev 4) -> secondary write MUST trigger PinnedKeyMismatch("bob")!
+  let h2_synced = p4::VaultHeadP4::{ ..h2, seq: 1UL }
+  let (m3, h3, _) = match p4::p4_remove_member_and_rekey(
+    m2, h2_synced, pins2, "alice", ["bob"], None, bridge_pattern(32, 964),
+    [bridge_pattern(32, 965)], [bridge_pattern(32, 966)], [bridge_pattern(12, 967)],
+  ) {
+    Ok(v) => v
+    Err(_) => panic("remove bob from team")
+  }
+  let m3_cbor = match p4::encode_manifest(m3) { Ok(b) => b; Err(_) => panic("m3 cbor") }
+  let m3_sig = match p4::p4_sign_manifest(m3, team.sign_sk) { Ok(b) => b; Err(_) => panic("m3 sig") }
+  let _ = append_manifest_marker(team, m3, m3_cbor, "alice", m3_sig, false, [])
+  let (m4, _h4, _) = match p4::p4_auto_join_org_member(
+    m3, p4::VaultHeadP4::{ ..h3, seq: 2UL }, [alice_pin], "alice", bridge_pattern(32, 964), [],
+    "bob", .Member, bob_enc2.share, bob_pk2, bob_rec_pk2,
+    [bridge_pattern(32, 968)], [bridge_pattern(32, 969)], [bridge_pattern(12, 970)],
+  ) {
+    Ok(v) => v
+    Err(_) => panic("re-add bob to team")
+  }
+  let m4_cbor = match p4::encode_manifest(m4) { Ok(b) => b; Err(_) => panic("m4 cbor") }
+  let m4_sig = match p4::p4_sign_manifest(m4, team.sign_sk) { Ok(b) => b; Err(_) => panic("m4 sig") }
+  let _ = append_manifest_marker(team, m4, m4_cbor, "alice", m4_sig, false, [])
+  let _ = st.send_p4(.WriteEntryToVault(team.vault_id, "t-item-2", raw_entry.to_imm(), 0UL))
+  st.p4_worker.drain(fn(ev) { st.apply_p4_event(ev) })
+  st.worker.drain(fn(ev) { st.apply_event(ev) })
+  debug_assert(st.p4_security_alert.untracked() == Some(.PinnedKeyMismatch("bob")), "secondary vault PinnedKeyMismatch surfaced")
+  debug_assert(st.p4_sync_blocked.untracked(), "sync blocked on secondary vault pin mismatch")
+  debug_assert(st.p4_alert_vault_id.v == team.vault_id, "alert_vault_id bound to team vault")
+
+  // 3. TrustMemberKey("bob") resolves ONLY team vault, leaves personal vault_id untouched, clears alert!
+  st.dispatch_p4_trust_member_key("bob")
+  st.p4_worker.drain(fn(ev) { st.apply_p4_event(ev) })
+  st.worker.drain(fn(ev) { st.apply_event(ev) })
+  debug_assert(st.p4_security_alert.untracked().is_none() && !st.p4_sync_blocked.untracked(), "team alert cleared after TrustMemberKey")
+  debug_assert(st.p4_alert_vault_id.v == "", "alert_vault_id cleared")
+  debug_assert(st.p4_vault_id.v == personal.vault_id, "personal vault_id preserved after team TrustMemberKey")
+  guard st.p4_secondary_watermarks.v.get(team.vault_id) is Some(team_wm2) else { panic("team wm2") }
+  guard p4_decode_session_watermark(team_wm2, team.vault_id) is Ok(team_st2) else { panic("decode team wm2") }
+  let mut saw_bob_new = false
+  let mut saw_alice_v1 = false
+  let expected_bob_new_hash = p4::p4_pk_hash(bob_enc2.share)
+  for p in team_st2.pins {
+    if p.sub == "bob" && p.enc_pk_hash == expected_bob_new_hash { saw_bob_new = true }
+    if p.sub == "alice" && p.enc_pk_hash == alice_pin.enc_pk_hash { saw_alice_v1 = true }
+  }
+  debug_assert(saw_bob_new && saw_alice_v1, "bob updated to new keys while alice pin preserved in team vault")
 }

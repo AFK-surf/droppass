@@ -1267,3 +1267,212 @@ test "approval duration 0/1/2: build_p4_approval_context and DecideApprovalLive 
     }
   }
 }
+
+test "M23: rapid A->B handles SyncResult(A, ver=1) arriving before MutationCommitted(1) without forking or rollback" {
+  let saved = signals::ref_new(None)
+  let calls : Array[String] = []
+  let s = reg_load_client(saved, calls)
+  reg_connect_account(s)
+
+  // Save A (in flight), then quickly save B (still against base_ver=0, min_ver=2).
+  s.open_create_sheet()
+  s.editor_name.set("Version A")
+  s.editor_secret.set("fixture-a")
+  guard s.save_editor_item() else { panic("save A") }
+  s.worker.drain(fn(ev) { s.apply_event(ev) })
+  let item_a = s.entries.untracked()[0]
+
+  s.open_edit_sheet(item_a)
+  s.editor_name.set("Version B")
+  s.editor_secret.set("fixture-b")
+  guard s.save_editor_item() else { panic("save B") }
+  s.worker.drain(fn(ev) { s.apply_event(ev) })
+  debug_assert(s.pending_mutations.v.length() == 1 && s.pending_mutations.v[0].min_ver == 2UL, "B pending with min_ver=2")
+  debug_assert(calls.length() == 2, "A and B both dispatched")
+
+  // T3 probe order: SyncResult(A, ver=1) arrives BEFORE MutationCommitted(1)!
+  guard core::local_wire_encode(core::entry_value(item_a)) is Ok(raw_a) else { panic("encode A") }
+  guard core::local_wire_encode(.Array([.Array([
+    .Unsigned(1UL), .Unsigned(1UL), .Text(item_a.id), .Text("__entry__"), .Unsigned(1UL), .Unsigned(0UL), .Unsigned(0UL), .Bytes(raw_a), .Text("review"),
+  ])])) is Ok(packet_a) else { panic("packet A") }
+  let base = p4c::new_vault_sync_state(s.p4_vault_id.v)
+  guard p4c::encode_watermark_state(p4c::VaultSyncState::{ ..base, versions: [p4::RecordVerEntry::{ item_id: item_a.id, field_key: "__entry__", ver: 1UL }] }) is Ok(wm1) else { panic("wm1") }
+  s.apply_p4_event(.SyncResult(Ok(P4SyncEventData::{
+    vault_id: s.p4_vault_id.v, sub: "review", server_url: "https://sync.example.com",
+    manifest_rev: 1UL, watermark_cbor: wm1.to_imm(), records_cbor: packet_a.to_imm(), succession_seen: false,
+  })))
+  s.worker.drain(fn(ev) { s.apply_event(ev) })
+
+  // Must keep Version B, ZERO conflict copies, pending B stays queued with base_ver=1.
+  debug_assert(s.entries.untracked().length() == 1, "no conflict copy forked on self-echo A")
+  debug_assert(s.entries.untracked()[0].name == "Version B", "entry stays Version B, not rolled back to A")
+  debug_assert(s.pending_mutations.v.length() == 1, "pending B preserved")
+  debug_assert(s.pending_mutations.v[0].base_ver == 1UL && s.pending_mutations.v[0].min_ver == 2UL, "pending B base_ver advanced to 1")
+
+  // Reopen right between SyncResult(A, 1) and MutationCommitted(1): B still preserved with base_ver=1!
+  let mid_reloaded = reg_load_client(saved, [])
+  debug_assert(mid_reloaded.entries.untracked().length() == 1 && mid_reloaded.entries.untracked()[0].name == "Version B", "mid-race reopen keeps Version B")
+  debug_assert(mid_reloaded.pending_mutations.v.length() == 1 && mid_reloaded.pending_mutations.v[0].base_ver == 1UL, "mid-race reopen keeps pending B")
+
+  // Now deliver A's MutationCommitted(1): must re-dispatch B against base_ver=1!
+  calls.clear()
+  s.apply_p4_event(.MutationCommitted(s.p4_vault_id.v, item_a.id, 1UL, Ok(())))
+  s.worker.drain(fn(ev) { s.apply_event(ev) })
+  debug_assert(s.pending_mutations.v.length() == 1 && calls.contains("write"), "B re-dispatched after ack(1)")
+
+  // Deliver B's MutationCommitted(2): clears outbox and keeps Version B after reopen!
+  s.apply_p4_event(.MutationCommitted(s.p4_vault_id.v, item_a.id, 2UL, Ok(())))
+  s.worker.drain(fn(ev) { s.apply_event(ev) })
+  let reloaded = reg_load_client(saved, [])
+  debug_assert(reloaded.pending_mutations.v.is_empty(), "outbox empty after ack(2)")
+  debug_assert(reloaded.entries.untracked().length() == 1 && reloaded.entries.untracked()[0].name == "Version B", "Version B persisted after ack(2) and reopen")
+
+  // True remote conflict (different payload at ver=1) must still fork conflict copy.
+  let saved_c = signals::ref_new(None)
+  let sc = reg_load_client(saved_c, [])
+  reg_connect_account(sc)
+  sc.open_create_sheet()
+  sc.editor_name.set("Local A")
+  sc.editor_secret.set("local-a")
+  guard sc.save_editor_item() else { panic("save local A") }
+  sc.worker.drain(fn(ev) { sc.apply_event(ev) })
+  let loc_item = sc.entries.untracked()[0]
+  let remote_item = core::SecretEntry::{ ..loc_item, name: "Remote Z" }
+  guard core::local_wire_encode(core::entry_value(remote_item)) is Ok(raw_z) else { panic("encode Z") }
+  guard core::local_wire_encode(.Array([.Array([
+    .Unsigned(1UL), .Unsigned(1UL), .Text(loc_item.id), .Text("__entry__"), .Unsigned(1UL), .Unsigned(0UL), .Unsigned(0UL), .Bytes(raw_z), .Text("peer"),
+  ])])) is Ok(packet_z) else { panic("packet Z") }
+  sc.apply_p4_event(.SyncResult(Ok(P4SyncEventData::{
+    vault_id: sc.p4_vault_id.v, sub: "review", server_url: "https://sync.example.com",
+    manifest_rev: 1UL, watermark_cbor: wm1.to_imm(), records_cbor: packet_z.to_imm(), succession_seen: false,
+  })))
+  sc.worker.drain(fn(ev) { sc.apply_event(ev) })
+  debug_assert(sc.entries.untracked().length() == 2, "true remote conflict still forks copy")
+  let mut saw_fork = false
+  for e in sc.entries.untracked() {
+    if e.name == "Local A（冲突副本）" { saw_fork = true }
+  }
+  debug_assert(saw_fork, "conflict copy preserves Local A")
+}
+
+test "M24a: offline delete of team item with missing team vault is blocked and Delete targeting personal is rejected" {
+  let saved = signals::ref_new(None)
+  let save_count = signals::ref_new(0)
+  let s = MobileState::new(
+    inline_memory_worker(MOBILE_VAULT_ID, saved, save_count),
+    clock_sec=fn() { 1798825100L },
+    auth_check=fn() { true },
+  )
+  let _ = s.worker.send(.Load(demo_key_bundle()))
+  s.worker.drain(fn(ev) { s.apply_event(ev) })
+  let personal_id = "11111111111111111111111111111111"
+  s.p4_vault_id.v = personal_id
+  s.p4_vaults.v = [p4c::AccountVaultDto::{ vault_id: personal_id, role: "owner", org_id: None }]
+  s.p4_connected.set(false) // offline!
+
+  let team_entry = core::SecretEntry::{
+    ..seed_entries(MOBILE_DEFAULT_NOW_SEC)[0],
+    id: "team-secret-1",
+    name: "Team DB",
+    tags: ["scope:team", "kind:login"],
+  }
+  let team_grant = core::AuthorizationRecord::{
+    wire_tail: None,
+    id: "grant-team-1",
+    item_name: "Team DB",
+    reason: "test",
+    caller: "cli",
+    name: "agent",
+    description: "test",
+    device: "mac",
+    remote: false,
+    lease_id: None,
+    grant: core::Grant::{
+      wire_tail: None,
+      agent: "fp",
+      grant_scope: .Blob("team-secret-1", ["password"]),
+      expires_at: None,
+      last_used_at: MOBILE_DEFAULT_NOW_SEC,
+    },
+  }
+  s.entries.set([team_entry])
+  s.grants.set([team_grant])
+  let before_saves = save_count.v
+  s.delete_item("team-secret-1")
+  s.worker.drain(fn(ev) { s.apply_event(ev) })
+
+  debug_assert(s.entries.untracked().length() == 1 && s.entries.untracked()[0].id == "team-secret-1", "team entry must not be deleted offline without team vault")
+  debug_assert(s.grants.untracked().length() == 1, "team grant must remain intact")
+  debug_assert(save_count.v == before_saves, "must not persist snapshot when delete is blocked")
+  debug_assert(s.pending_mutations.v.is_empty(), "must not enqueue delete mutation")
+  debug_assert(s.last_notice.untracked() != "已删除条目", "must not report deleted toast")
+  debug_assert(s.last_notice.untracked().contains("团队库"), "toast explains missing team vault")
+
+  // Directly verify is_team_mutation_targeting_personal blocks .Delete against personal or empty target.
+  debug_assert(s.is_team_mutation_targeting_personal(.Delete, "team-secret-1", Bytes::new(0), personal_id), "blocks Delete targeting personal vault")
+  debug_assert(s.is_team_mutation_targeting_personal(.Delete, "team-secret-1", Bytes::new(0), ""), "blocks Delete targeting empty vault")
+  s.enqueue_pending_mutation("team-secret-1", .Delete, Bytes::new(0), 0UL, personal_id)
+  debug_assert(s.pending_mutations.v.is_empty(), "enqueue_pending_mutation drops team Delete targeting personal")
+}
+
+test "M25: should_create_standing_plugin_grant obeys duration_idx and refuses silent escalation for PluginStanding" {
+  debug_assert(!should_create_standing_plugin_grant(.PluginStanding("cli", "read:x"), 0), "PluginStanding + 仅本次 must NOT create permanent grant")
+  debug_assert(!should_create_standing_plugin_grant(.PluginStanding("cli", "read:x"), 1), "PluginStanding + 15m must NOT create permanent grant")
+  debug_assert(should_create_standing_plugin_grant(.PluginStanding("cli", "read:x"), 2), "PluginStanding + 始终允许 creates permanent grant")
+  debug_assert(!should_create_standing_plugin_grant(.Once, 0), "Once + 仅本次 omits grant")
+  debug_assert(!should_create_standing_plugin_grant(.Once, 1), "Once + 15m omits grant")
+  debug_assert(should_create_standing_plugin_grant(.Once, 2), "Once + 始终允许 creates grant")
+
+  // Verify build_p4_approval_context refuses PluginStanding with duration_idx=0/1 without minting a grant.
+  let (setup, base_dto, _, entry, create_pg_calls, _, _, deps) = duration_test_fixture("req-ps-deny", 311)
+  let ps_req = p4::ApprovalRequestP4::{
+    req_id: base_dto.req_id,
+    vault_id: base_dto.vault_id,
+    caller_id: base_dto.caller_id,
+    source: .MonoidChat,
+    grant_kind: .PluginStanding("cli-dur-1", "read:fixture-app"),
+    request_envelope: base_dto.request_envelope,
+    created_at: base_dto.created_at,
+    ttl_secs: base_dto.ttl_secs,
+    req_eph_pk: base_dto.req_eph_pk,
+    eph_is_memory_only: true,
+    caller_signature: Bytes::new(p4::P4_MLDSA87_SIG_BYTES),
+  }
+  let (_, caller_sk) = bridge_mldsa(311 * 10 + 1)
+  let signed_ps = match p4::p4_sign_approval_request(ps_req, caller_sk) { Ok(r) => r; Err(_) => panic("sign ps") }
+  let ps_dto = p4c::ApprovalRecordDto::{
+    ..base_dto,
+    grant_kind: p4c::format_grant_kind_text(signed_ps.grant_kind),
+    caller_signature: signed_ps.caller_signature,
+  }
+  let saved : signals::Ref[Option[ImmBytes]] = signals::ref_new(None)
+  let st = MobileState::new(
+    inline_memory_worker(MOBILE_VAULT_ID, saved, signals::ref_new(0)),
+    clock_sec=fn() { 1798825100L },
+    auth_check=fn() { true },
+  )
+  let _ = st.worker.send(.Load(demo_key_bundle()))
+  st.worker.drain(fn(ev) { st.apply_event(ev) })
+  st.entries.set([entry])
+  guard p4c::new_p4_client("https://sync.example.test", deps.transport, deps.rng) is Ok(base_client) else { panic("client") }
+  let client = p4c::with_bearer(base_client, "tok")
+  let wm = p4c::new_vault_sync_state(setup.vault_id)
+  st.attach_p4_session(MobileP4Session::{
+    client, vault_id: setup.vault_id, sub: "alice", device_id: "dev-ps", server_url: "https://sync.example.test",
+    session_token: "tok", expires_at: 1798828700UL,
+    user_enc_key: setup.enc_key, user_sign_pk: setup.sign_pk, user_sign_sk: setup.sign_sk,
+    sync_state: p4c::VaultSyncState::{ ..wm, pins: [p4::PinnedMemberKey::{
+      sub: "alice",
+      enc_pk_hash: p4::p4_pk_hash(setup.enc_key.share),
+      sign_pk_hash: p4::p4_pk_hash(setup.sign_pk),
+      recovery_sign_pk_hash: p4::p4_pk_hash(setup.rec_pk),
+      key_version: 1UL,
+    }] },
+    head: Some(setup.head), head_etag: "\"h-1\"", manifest: Some(setup.manifest), succession_seen: false,
+  })
+  debug_assert(st.build_p4_approval_context(ps_dto, .Approved, 0) is Err(_), "PluginStanding + 0 rejected")
+  debug_assert(st.build_p4_approval_context(ps_dto, .Approved, 1) is Err(_), "PluginStanding + 1 rejected")
+  debug_assert(create_pg_calls.v == 0, "no plugin grant minted on duration 0 or 1")
+  debug_assert(st.build_p4_approval_context(ps_dto, .Approved, 2) is Ok(_), "PluginStanding + 2 allowed")
+  debug_assert(create_pg_calls.v == 1, "plugin grant minted only on duration 2")
+}
