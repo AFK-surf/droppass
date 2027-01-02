@@ -100,7 +100,7 @@ pub fn encode_snapshot_cbor(snap : MobileSnapshot) -> Result[Bytes, String] {
   ])
   match core::local_wire_encode(root) {
     Ok(bytes) => Ok(bytes)
-    Err(_) => Err("无法编码本地保险库快照")
+    Err(_) => Err("无法编码本地数据")
   }
 }
 
@@ -109,11 +109,11 @@ pub fn encode_snapshot_cbor(snap : MobileSnapshot) -> Result[Bytes, String] {
 pub fn decode_snapshot_cbor(bytes : Bytes) -> Result[MobileSnapshot, String] {
   let root = match core::local_wire_decode(bytes) {
     Ok(.Array(parts)) if parts.length() == 6 => parts
-    _ => return Err("本地保险库快照格式无效")
+    _ => return Err("本地数据格式无效")
   }
   match root[0] {
     .Unsigned(v) if v == MOBILE_SNAPSHOT_VERSION => ()
-    _ => return Err("不支持的快照版本")
+    _ => return Err("不支持的数据版本")
   }
   let entries : Array[core::SecretEntry] = []
   let raw_entries = match root[1] { .Array(list) => list; _ => return Err("条目数据无效") }
@@ -172,7 +172,7 @@ pub fn decode_snapshot_cbor(bytes : Bytes) -> Result[MobileSnapshot, String] {
       let wm = match parts[0] {
         .Null => None
         .Bytes(b) => Some(b)
-        _ => return Err("同步水位格式无效")
+        _ => return Err("同步进度格式无效")
       }
       let (vid, sub, url, akind, adetail) = match (parts[1], parts[2], parts[3], parts[4], parts[5]) {
         (.Text(a), .Text(b), .Text(c), .Text(d), .Text(e)) => (a, b, c, d, e)
@@ -188,11 +188,11 @@ pub fn decode_snapshot_cbor(bytes : Bytes) -> Result[MobileSnapshot, String] {
       }
       if wm is Some(raw) {
         if vid == "" {
-          return Err("同步水位缺少保险库标识")
+          return Err("同步进度缺少密钥库标识")
         }
         match p4_decode_session_watermark(raw, vid) {
           Ok(_) => ()
-          Err(err) => return Err("同步水位校验失败：" + p4c::client_error_message(err))
+          Err(err) => return Err("同步进度校验失败：" + p4c::client_error_message(err))
         }
       }
       if security_alert_from_fields(akind, adetail) is Err(err) {
@@ -226,11 +226,11 @@ pub fn seal_snapshot_bytes(
 ) -> Result[ImmBytes, String] {
   let envelope = match core::seal_record(keys, vault_id, .Metadata, "mobile-snapshot", "v1", nonce, plain_cbor) {
     Ok(env) => env
-    Err(_) => return Err("加密本地快照失败")
+    Err(_) => return Err("加密本地数据失败")
   }
   match core::local_wire_encode(core::envelope_value(envelope)) {
     Ok(bytes) => Ok(bytes.to_imm())
-    Err(_) => Err("编码加密信封失败")
+    Err(_) => Err("编码加密数据失败")
   }
 }
 
@@ -242,15 +242,15 @@ pub fn open_snapshot_bytes(
 ) -> Result[Bytes, String] {
   let value = match core::local_wire_decode(sealed.to_bytes()) {
     Ok(v) => v
-    Err(_) => return Err("无法解析加密快照")
+    Err(_) => return Err("无法解析加密数据")
   }
   let envelope = match core::envelope_from_value(value) {
     Ok(env) => env
-    Err(_) => return Err("加密信封格式无效")
+    Err(_) => return Err("加密数据格式无效")
   }
   match core::open_record(keys, vault_id, .Metadata, "mobile-snapshot", "v1", envelope) {
     Ok(plain) => Ok(plain)
-    Err(_) => Err("快照校验失败")
+    Err(_) => Err("数据校验失败")
   }
 }
 
@@ -315,7 +315,7 @@ fn handle_worker_command(
     }
     .PersistSnapshot(seq, plain) => {
       guard active_keys.v is Some(keys) else {
-        emit(.Persisted(seq, Err("保险库已锁定")))
+        emit(.Persisted(seq, Err("密钥库已锁定")))
         return
       }
       let nonce = match next_nonce() {

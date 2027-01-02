@@ -278,8 +278,8 @@ test "P0-2: changing preferences before Loaded never overwrites existing vault o
 
   // Corrupt load must enter LoadFailed and permanently refuse writes
   guard emitter.v is None else { panic("expected no inline emit") }
-  state.apply_event(.Loaded(Err("快照校验失败"), "ent-corrupt"))
-  debug_assert(state.load_state.untracked() == LoadState::LoadFailed("快照校验失败"), "enters LoadFailed")
+  state.apply_event(.Loaded(Err("数据校验失败"), "ent-corrupt"))
+  debug_assert(state.load_state.untracked() == LoadState::LoadFailed("数据校验失败"), "enters LoadFailed")
   debug_assert(state.is_locked.untracked(), "stays locked on LoadFailed")
   state.set_appearance(.Light)
   state.persist()
@@ -1113,14 +1113,14 @@ test "backup words sheet and recovery input sheet interactive flows" {
   debug_assert(!state.backup_saved_photo.untracked(), "backup_saved_photo resets when sheet closes")
 
   // Reopen via pending row on account tab and confirm saved
-  t.click(.Button, label="保存 24 位恢复词")
+  t.click(.Button, label="保存恢复词")
   mobile_audit::walk_on(t, 30)
   debug_assert(state.backup_sheet.is_open(), "backup sheet reopened from account row")
   t.click(.Button, label="我已保存")
   mobile_audit::walk_on(t, 30)
   debug_assert(!state.backup_sheet.is_open(), "backup sheet closed on confirm")
   debug_assert(state.backup_words.untracked() == "", "backup_words cleared on confirm")
-  debug_assert(state.last_notice.untracked() == "已确认备份恢复词", "confirm toast emitted")
+  debug_assert(state.last_notice.untracked() == "已确认保存", "confirm toast emitted")
   t.dispose()
 }
 
@@ -1169,7 +1169,7 @@ test "recovery input sheet: import from photos, paste, and BIP-39 checksum gatin
   mobile_audit::walk_on(t, 4)
   debug_assert(!state.recovery_is_valid(), "bad checksum rejected")
   debug_assert(state.recovery_validation_error() != "", "validation error populated")
-  debug_assert(t.find("校验和未通过，请检查单词与顺序").is_some(), "checksum error visible")
+  debug_assert(t.find("恢复词有误，请检查拼写和顺序").is_some(), "checksum error visible")
 
   // Import from Photos restores exact 24 words from PNG tEXt chunk
   t.picks([("droppass-recovery-kit.png", png)])

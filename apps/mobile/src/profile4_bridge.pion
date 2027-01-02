@@ -88,7 +88,7 @@ pub fn security_alert_from_fields(
     "" => if detail == "" { Ok(None) } else { Err("安全告警字段不一致") }
     "pinned_key_mismatch" => {
       if detail == "" {
-        Err("密钥变更告警缺少成员标识")
+        Err("密钥变化告警缺少成员标识")
       } else {
         Ok(Some(.PinnedKeyMismatch(detail)))
       }
@@ -96,13 +96,13 @@ pub fn security_alert_from_fields(
     "emergency_succession" => {
       let rev = parse_u64_strict(detail)?
       if rev == 0UL {
-        return Err("紧急继任清单版本无效")
+        return Err("管理员变更信息无效")
       }
       Ok(Some(.EmergencySuccession(rev)))
     }
     "sync_blocked" => {
       if detail == "" {
-        Err("同步阻断告警缺少原因")
+        Err("同步暂停告警缺少原因")
       } else {
         Ok(Some(.SyncBlocked(detail)))
       }
@@ -926,7 +926,7 @@ pub fn handle_p4_worker_cmd(
         emit(.AckSuccessionResult(Err(P4WorkerErr::{
           alert_kind: "",
           alert_detail: "",
-          message: "请先重新连接远端同步后再确认继任",
+          message: "请先重新连接远程同步后再确认变更",
         })))
         return
       }
@@ -934,7 +934,7 @@ pub fn handle_p4_worker_cmd(
         emit(.AckSuccessionResult(Err(P4WorkerErr::{
           alert_kind: "",
           alert_detail: "",
-          message: "当前没有待确认的紧急继任",
+          message: "当前没有待确认的管理员变更",
         })))
         return
       }
@@ -947,7 +947,7 @@ pub fn handle_p4_worker_cmd(
           emit(.AckSuccessionResult(Err(P4WorkerErr::{
             alert_kind: "emergency_succession",
             alert_detail: new_rev.to_string(),
-            message: "检测到新的紧急继任（v" + new_rev.to_string() + "），请重新核实确认",
+            message: "管理员再次变更，请重新核实",
           })))
           return
         }
@@ -1004,7 +1004,7 @@ pub fn handle_p4_worker_cmd(
             emit(.AckSuccessionResult(Err(P4WorkerErr::{
               alert_kind: "emergency_succession",
               alert_detail: new_rev.to_string(),
-              message: "检测到新的紧急继任（v" + new_rev.to_string() + "），请重新核实确认",
+              message: "管理员再次变更，请重新核实",
             })))
             return
           }
@@ -1650,10 +1650,10 @@ pub fn p4_dto_to_pending_approval(dto : p4c::ApprovalRecordDto) -> Result[Pendin
     requester_name,
     requester_detail: dto.caller_id,
     item_id: dto.vault_id,
-    item_name: "远端保险库授权",
+    item_name: "远程密钥库授权",
     item_brand: "",
     usage_title,
-    device_name: "远端设备",
+    device_name: "远程设备",
     caller_label: dto.caller_id,
     when_label: p4_ttl_label(dto.ttl_secs),
     fields: ["secret"],
@@ -1732,9 +1732,9 @@ pub fn verify_plugin_grants_against_manifest(
 fn p4_security_alert_for_error(err : p4c::ClientError) -> Option[SecurityAlert] {
   match err {
     .PinnedKeyMismatch(sub) => Some(.PinnedKeyMismatch(sub))
-    .RollbackDetected => Some(.SyncBlocked("检测到服务端状态回滚，已硬阻断同步。"))
-    .StaleEpoch => Some(.SyncBlocked("检测到过期密钥纪元，已硬阻断同步。"))
-    .InvalidSignature => Some(.SyncBlocked("检测到无效签名，已硬阻断同步。"))
+    .RollbackDetected => Some(.SyncBlocked("服务器数据版本异常，已暂停同步。"))
+    .StaleEpoch => Some(.SyncBlocked("同步密钥已过期，已暂停同步，请重新登录。"))
+    .InvalidSignature => Some(.SyncBlocked("数据签名验证失败，已暂停同步。"))
     _ => None
   }
 }
@@ -1751,21 +1751,21 @@ pub fn security_alert_card(parent : view::View, state : MobileState) -> Unit {
         let (is_amber, title, body, action_label) = match alert {
           .PinnedKeyMismatch(member_sub) => (
             false,
-            "成员密钥异常变更",
-            "已阻断同步：「" + member_sub + "」的已钉公钥发生意外变更，本地信任记录未覆盖。",
-            "重试校验",
+            "成员安全密钥变化",
+            "已暂停同步：「" + member_sub + "」的安全密钥发生变化，未自动更新，请先向对方核实。",
+            "重新检查",
           )
-          .EmergencySuccession(rev) => (
+          .EmergencySuccession(_rev) => (
             true,
-            "检测到紧急继任",
-            "已暂停同步：清单 v" + rev.to_string() + " 发生紧急继任，请核实新负责人后再继续。",
-            "确认继任并继续",
+            "管理员已变更",
+            "已暂停同步：团队管理员已变更，请核实新管理员后再继续。",
+            "确认变更并继续",
           )
           .SyncBlocked(reason) => (
             false,
-            "同步已阻断",
+            "同步已暂停",
             reason,
-            "重试校验",
+            "重新检查",
           )
         }
         let _ = wrap
@@ -1867,7 +1867,7 @@ fn MobileState::apply_current_p4_event(self : MobileState, ev : P4WorkerEvent) -
     .LoginFailure(recovery) => {
       self.afk_busy.set(false)
       if recovery { self.recovery_sheet.open(detent=.Large) }
-      self.notify(.Failure, if recovery { "新设备请填写 24 词后再次登录" } else { "登录失败，请检查账号和恢复信息" })
+      self.notify(.Failure, if recovery { "新设备请先输入 24 个恢复词再登录" } else { "登录失败，请检查账号和恢复信息" })
     }
     .BackupWords(phrase) => {
       self.backup_copied.set(false)
@@ -1894,7 +1894,7 @@ fn MobileState::apply_current_p4_event(self : MobileState, ev : P4WorkerEvent) -
     .Connected(Err(err)) => {
       self.afk_busy.set(false)
       self.p4_connected.set(false)
-      self.notify(.Failure, "连接远端同步失败：" + err.message)
+      self.notify(.Failure, "连接远程同步失败：" + err.message)
     }
     .Connected(Ok(info)) => {
       self.p4_vault_id.v = info.vault_id
@@ -1923,7 +1923,7 @@ fn MobileState::apply_current_p4_event(self : MobileState, ev : P4WorkerEvent) -
         self.p4_sync_blocked.set(true)
         self.sync_p4_worker_blocked()
         self.persist_silent()
-        self.notify(.Note, "检测到紧急继任，已暂停同步")
+        self.notify(.Note, "管理员已变更，已暂停同步")
         return
       }
       if decode_decoded_records_cbor(data.records_cbor) is Ok(records) {
@@ -1981,7 +1981,7 @@ fn MobileState::apply_current_p4_event(self : MobileState, ev : P4WorkerEvent) -
       self.p4_sync_blocked.set(false)
       self.sync_p4_worker_blocked()
       self.persist_silent()
-      self.notify(.Success, "已确认紧急继任并恢复同步")
+      self.notify(.Success, "已确认管理员变更并恢复同步")
     }
     .ApprovalsResult(Err(err)) => {
       self.notify(.Failure, "拉取待审批失败：" + err.message)
@@ -2012,8 +2012,8 @@ fn MobileState::apply_current_p4_event(self : MobileState, ev : P4WorkerEvent) -
       for lease in rows { next.push(lease) }
       self.p4_leases.set(next)
     }
-    .Leases(Err(err)) => self.notify(.Failure, "拉取远端授权失败：" + err.message)
-    .LeaseResult(_, _, _, Err(err)) => self.notify(.Failure, "远端授权更新失败：" + err.message)
+    .Leases(Err(err)) => self.notify(.Failure, "拉取远程授权失败：" + err.message)
+    .LeaseResult(_, _, _, Err(err)) => self.notify(.Failure, "远程授权更新失败：" + err.message)
     .LeaseResult(_id, lease, edit, Ok(())) => {
       let next : Array[p4c::LeaseSummaryDto] = []
       for row in self.p4_leases.untracked() {
@@ -2059,7 +2059,7 @@ fn MobileState::apply_current_p4_event(self : MobileState, ev : P4WorkerEvent) -
     .DecideApprovalResult(req_id, decision_code, Ok(already_decided)) => {
       let _ = self.p4_remove_pending_local(req_id)
       if already_decided {
-        self.prepend_log(self.p4_vault_id.v, "远端设备", "已在其他设备处理", "刚刚")
+        self.prepend_log(self.p4_vault_id.v, "远程设备", "已在其他设备处理", "刚刚")
         self.persist_silent()
         self.notify(.Note, "已在其他设备处理")
       } else {
@@ -2150,7 +2150,7 @@ pub fn MobileState::dispatch_p4_acknowledge_succession(self : MobileState) -> Un
   let expected_rev = match self.p4_security_alert.untracked() {
     Some(.EmergencySuccession(rev)) => rev
     _ => {
-      self.notify(.Failure, "当前没有待确认的紧急继任")
+      self.notify(.Failure, "当前没有待确认的管理员变更")
       return
     }
   }
@@ -2185,12 +2185,12 @@ pub fn MobileState::dispatch_p4_decide_approval(
   // R2-P1-1: enforce hard-block parity with `p4_decide_approval_now`.
   if self.p4_sync_blocked.untracked() {
     p4::p4_zero_bytes(ctx.payload_plain)
-    self.notify(.Failure, "同步已阻断，暂不可提交审批")
+    self.notify(.Failure, "同步已暂停，暂无法提交审批")
     return false
   }
   if now_unix == 0UL {
     p4::p4_zero_bytes(ctx.payload_plain)
-    self.notify(.Failure, "系统时钟无效，已拒绝提交远端审批")
+    self.notify(.Failure, "系统时间异常，暂无法提交审批")
     return false
   }
   let ctx_cbor_res = encode_approval_ctx_cbor(ctx)
@@ -2199,7 +2199,7 @@ pub fn MobileState::dispatch_p4_decide_approval(
   let ctx_cbor = match ctx_cbor_res {
     Ok(b) => b
     Err(err) => {
-      self.notify(.Failure, "编码审批上下文失败：" + p4c::client_error_message(err))
+      self.notify(.Failure, "准备请求信息失败：" + p4c::client_error_message(err))
       return false
     }
   }
@@ -2244,9 +2244,9 @@ pub fn MobileState::p4_is_sync_blocked(self : MobileState) -> Bool {
 ///| Honest sync status label displayed on the `我` tab without placeholders.
 pub fn MobileState::p4_sync_status_label(self : MobileState) -> String {
   match self.p4_security_alert.get() {
-    Some(.PinnedKeyMismatch(_)) => "已阻断（密钥变更）"
-    Some(.EmergencySuccession(_)) => "已暂停（紧急继任）"
-    Some(.SyncBlocked(_)) => "已阻断"
+    Some(.PinnedKeyMismatch(_)) => "已暂停（密钥变化）"
+    Some(.EmergencySuccession(_)) => "已暂停（管理员变更）"
+    Some(.SyncBlocked(_)) => "已暂停"
     None => if self.p4_connected.get() { "已连接" } else { MOBILE_SYNC_STATUS_LABEL }
   }
 }
@@ -2280,8 +2280,8 @@ fn MobileState::p4_handle_error(self : MobileState, err : p4c::ClientError) -> U
         self.persist_silent()
       }
       let msg = match alert {
-        .PinnedKeyMismatch(sub) => "同步已阻断：成员「" + sub + "」公钥变更"
-        .EmergencySuccession(_) => "检测到紧急继任，已暂停同步"
+        .PinnedKeyMismatch(sub) => "同步已暂停：成员「" + sub + "」安全密钥变化"
+        .EmergencySuccession(_) => "管理员已变更，已暂停同步"
         .SyncBlocked(reason) => reason
       }
       self.notify(.Failure, msg)
@@ -2312,7 +2312,7 @@ fn MobileState::p4_apply_commit_outcome(
     self.p4_sync_blocked.set(true)
     self.sync_p4_worker_blocked()
     self.persist_silent()
-    self.notify(.Note, "检测到紧急继任，已暂停同步")
+    self.notify(.Note, "管理员已变更，已暂停同步")
     return Ok(())
   }
   let mut next_head = outcome.head
@@ -2339,7 +2339,7 @@ fn MobileState::p4_apply_commit_outcome(
       self.p4_sync_blocked.set(true)
       self.sync_p4_worker_blocked()
       self.persist_silent()
-      self.notify(.Note, "检测到紧急继任，已暂停同步")
+      self.notify(.Note, "管理员已变更，已暂停同步")
       return Ok(())
     }
     if refreshed.manifest.manifest_rev != refreshed.head.manifest_rev {
@@ -2406,7 +2406,7 @@ pub fn MobileState::p4_sync_now(self : MobileState) -> Result[p4c::SyncOutcome, 
         self.p4_sync_blocked.set(true)
         self.sync_p4_worker_blocked()
         self.persist_silent()
-        self.notify(.Note, "检测到紧急继任，已暂停同步")
+        self.notify(.Note, "管理员已变更，已暂停同步")
         return Ok(outcome)
       }
       let updated = MobileP4Session::{
@@ -2445,11 +2445,11 @@ pub fn MobileState::p4_acknowledge_succession(self : MobileState) -> Result[Unit
     return Err(.Unauthorized("vault_locked"))
   }
   guard self.p4_session.v is Some(session) else {
-    self.notify(.Failure, "请先重新连接远端同步后再确认继任")
+    self.notify(.Failure, "请先重新连接远程同步后再确认变更")
     return Err(.Unauthorized("p4_not_connected"))
   }
   guard self.p4_security_alert.untracked() is Some(.EmergencySuccession(expected_rev)) else {
-    self.notify(.Failure, "当前没有待确认的紧急继任")
+    self.notify(.Failure, "当前没有待确认的管理员变更")
     return Err(.InvalidTransition)
   }
   if self.p4_pending_succession.v is Some(outcome) {
@@ -2461,7 +2461,7 @@ pub fn MobileState::p4_acknowledge_succession(self : MobileState) -> Result[Unit
       self.p4_sync_blocked.set(true)
       self.sync_p4_worker_blocked()
       self.persist_silent()
-      self.notify(.Note, "检测到新的紧急继任（v" + new_rev.to_string() + "），请重新核实确认")
+      self.notify(.Note, "管理员再次变更，请重新核实")
       return Err(.InvalidTransition)
     }
     let updated = MobileP4Session::{
@@ -2492,18 +2492,18 @@ pub fn MobileState::p4_acknowledge_succession(self : MobileState) -> Result[Unit
     match self.p4_store_session_watermark(updated) {
       Ok(()) => ()
       Err(err) => {
-        self.notify(.Failure, "保存同步水位失败：" + p4c::client_error_message(err))
+        self.notify(.Failure, "保存同步进度失败：" + p4c::client_error_message(err))
         return Err(err)
       }
     }
-    self.notify(.Success, "已确认紧急继任并恢复同步")
+    self.notify(.Success, "已确认管理员变更并恢复同步")
     return Ok(())
   }
   // Post-lock or cold-restart path: re-sync once and bind strictly to `expected_rev` (R2-P1-2).
   match p4c::sync_vault(session.client, session.vault_id, session.sync_state, session.sub, session.user_enc_key) {
     Err(err) => {
       self.p4_handle_error(err)
-      self.notify(.Failure, "确认继任校验失败：" + p4c::client_error_message(err))
+      self.notify(.Failure, "确认变更校验失败：" + p4c::client_error_message(err))
       Err(err)
     }
     Ok(outcome) => {
@@ -2514,7 +2514,7 @@ pub fn MobileState::p4_acknowledge_succession(self : MobileState) -> Result[Unit
         self.p4_sync_blocked.set(true)
         self.sync_p4_worker_blocked()
         self.persist_silent()
-        self.notify(.Note, "检测到新的紧急继任（v" + new_rev.to_string() + "），请重新核实确认")
+        self.notify(.Note, "管理员再次变更，请重新核实")
         return Err(.InvalidTransition)
       }
       p4c::zero_epoch_keys(outcome.epoch_keys)
@@ -2545,11 +2545,11 @@ pub fn MobileState::p4_acknowledge_succession(self : MobileState) -> Result[Unit
       match self.p4_store_session_watermark(updated) {
         Ok(()) => ()
         Err(err) => {
-          self.notify(.Failure, "保存同步水位失败：" + p4c::client_error_message(err))
+          self.notify(.Failure, "保存同步进度失败：" + p4c::client_error_message(err))
           return Err(err)
         }
       }
-      self.notify(.Success, "已确认紧急继任并恢复同步")
+      self.notify(.Success, "已确认管理员变更并恢复同步")
       Ok(())
     }
   }
@@ -2715,15 +2715,15 @@ pub fn MobileState::p4_decide_approval_now(
     return Err(.Unauthorized("vault_locked"))
   }
   if now_unix == 0UL {
-    self.notify(.Failure, "系统时钟无效，已拒绝提交远端审批")
+    self.notify(.Failure, "系统时间异常，暂无法提交审批")
     return Err(.InvalidInput("invalid_clock"))
   }
   guard self.p4_session.v is Some(session) else {
-    self.notify(.Failure, "未连接远端同步")
+    self.notify(.Failure, "未连接远程同步")
     return Err(.Unauthorized("p4_not_connected"))
   }
   if self.p4_sync_blocked.untracked() {
-    self.notify(.Failure, "同步已阻断，暂不可提交审批")
+    self.notify(.Failure, "同步已暂停，暂无法提交审批")
     return Err(.InvalidTransition)
   }
   guard self.p4_pending_dtos.v.get(req_id) is Some(approval_dto) else {
@@ -2731,7 +2731,7 @@ pub fn MobileState::p4_decide_approval_now(
     return Err(.NotFound)
   }
   guard session.head is Some(head) && session.manifest is Some(manifest) else {
-    self.notify(.Failure, "请先同步远端清单后再审批")
+    self.notify(.Failure, "请先同步后再审批")
     return Err(.InvalidTransition)
   }
   match p4c::decide_approval_checked_remote(
@@ -2759,7 +2759,7 @@ pub fn MobileState::p4_decide_approval_now(
     }
     Ok(.AlreadyDecided(terminal)) => {
       let _ = self.p4_remove_pending_local(req_id)
-      self.prepend_log(approval_dto.vault_id, "远端设备", "已在其他设备处理", "刚刚")
+      self.prepend_log(approval_dto.vault_id, "远程设备", "已在其他设备处理", "刚刚")
       self.persist_silent()
       self.notify(.Note, "已在其他设备处理")
       Ok(.AlreadyDecided(terminal))
@@ -2812,7 +2812,7 @@ pub fn MobileState::p4_revoke_plugin_grant_now(
     return Err(.Unauthorized("vault_locked"))
   }
   guard self.p4_session.v is Some(session) else {
-    self.notify(.Failure, "未连接远端同步")
+    self.notify(.Failure, "未连接远程同步")
     return Err(.Unauthorized("p4_not_connected"))
   }
   match p4c::revoke_plugin_grant_remote(session.client, session.vault_id, grant_id) {

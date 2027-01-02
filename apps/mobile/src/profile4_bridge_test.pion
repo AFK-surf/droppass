@@ -897,7 +897,7 @@ test "p4 bridge: PinnedKeyMismatch hard-blocks without overwriting pin and audit
   // Verify alert card UI passes iOS 44pt + idle 0 frames
   let t = ui::Tester::tree(fn(root : view::View) { mobile_app_view(root, st) }, w=dp_phone_w, h=dp_phone_h, dark=false, platform=1)
   mobile_audit::walk_on(t, 20)
-  debug_assert(t.find("成员密钥异常变更").is_some(), "red alert title rendered")
+  debug_assert(t.find("成员安全密钥变化").is_some(), "red alert title rendered")
   mobile_audit::assert_mobile_native(t, label="ios-pinned-key-mismatch", allow_glass=false, android=false, sheet_buttons=true)
   mobile_audit::assert_idle_quiet(t, ms=2000.0, most=0, label="ios-pinned-key-mismatch")
   t.dispose()
@@ -977,7 +977,7 @@ test "p4 bridge: EmergencySuccession amber alert pauses sync, preserves pins unt
 
   let t = ui::Tester::tree(fn(root : view::View) { mobile_app_view(root, st) }, w=dp_phone_w, h=dp_phone_h, dark=false, platform=1)
   mobile_audit::walk_on(t, 20)
-  debug_assert(t.find("检测到紧急继任").is_some(), "amber alert title rendered")
+  debug_assert(t.find("管理员已变更").is_some(), "amber alert title rendered")
   mobile_audit::assert_mobile_native(t, label="ios-emergency-succession", allow_glass=false, android=false, sheet_buttons=true)
   mobile_audit::assert_idle_quiet(t, ms=2000.0, most=0, label="ios-emergency-succession")
   t.dispose()
@@ -1305,7 +1305,7 @@ test "R2 P1-1: alert persists across lock/unlock & cold restart, zeroizes waterm
   debug_assert(st.p4_is_sync_blocked(), "sync still paused after unlock")
   // Ack with no session gives clear error toast (no silent swallow)
   debug_assert(st.p4_acknowledge_succession() is Err(.Unauthorized(_)), "ack without session errors cleanly")
-  debug_assert(st.last_notice.untracked() == "请先重新连接远端同步后再确认继任", "honest error toast shown")
+  debug_assert(st.last_notice.untracked() == "请先重新连接远程同步后再确认变更", "honest error toast shown")
 
   // Reconnect with restored watermark and fresh keys reloaded from secure storage
   // (previous session's key buffers were zeroized on lock_vault()).
@@ -1806,7 +1806,7 @@ test "R3 R2-P1-1: blocked state mirrors into worker and blocks dispatch_p4_decid
     if secret_plain[i].to_int() != 0 { nonzero = true }
   }
   debug_assert(!nonzero, "payload_plain zeroized on blocked early return")
-  debug_assert(st.last_notice.untracked() == "同步已阻断，暂不可提交审批", "blocked failure toast shown")
+  debug_assert(st.last_notice.untracked() == "同步已暂停，暂无法提交审批", "blocked failure toast shown")
 
   // `approve_request` must fail before invoking `p4_approval_ctx_provider`.
   let provider_called : signals::Ref[Bool] = signals::ref_new(false)

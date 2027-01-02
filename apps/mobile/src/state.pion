@@ -219,7 +219,7 @@ pub fn MobileState::new(
   show_system_bars~ : Bool = false,
   clock_sec~ : () -> Int64 = real_unix_seconds,
   auth_check~ : () -> Bool = fn() { false },
-  unlock_key_provider~ : () -> Result[ImmBytes, String] = fn() { Err("原生密钥库认证桥接尚未接入") },
+  unlock_key_provider~ : () -> Result[ImmBytes, String] = fn() { Err("当前设备暂不支持系统解锁") },
   afk_issuer~ : String = "https://auth.afk.surf",
   afk_open~ : (String) -> Bool = fn(_) { false },
   p4_worker? : ui::Worker[P4WorkerCmd, P4WorkerEvent],
@@ -661,8 +661,8 @@ fn MobileState::persist_with_notice(
     self.sync_notice_count()
     if seq > self.last_failed_seq.v { self.last_failed_seq.v = seq }
     self.has_unsaved_changes.set(true)
-    self.last_save_error.set("后台存储未就绪")
-    self.notify_save_failure("保存失败：后台存储未就绪")
+    self.last_save_error.set("本地存储尚未就绪")
+    self.notify_save_failure("保存失败：本地存储尚未就绪")
     return false
   }
   true
@@ -747,7 +747,7 @@ pub fn MobileState::apply_event(self : MobileState, ev : MobileEvent) -> Unit {
             Err(err) => {
               self.load_state.set(LoadState::LoadFailed(err))
               self.is_locked.set(true)
-              self.notify(.Failure, "无法打开保险库：" + err)
+              self.notify(.Failure, "无法打开密钥库：" + err)
             }
           }
         }
@@ -770,7 +770,7 @@ pub fn MobileState::apply_event(self : MobileState, ev : MobileEvent) -> Unit {
         Err(err) => {
           self.load_state.set(LoadState::LoadFailed(err))
           self.is_locked.set(true)
-          self.notify(.Failure, "无法打开保险库：" + err)
+          self.notify(.Failure, "无法打开密钥库：" + err)
         }
       }
     }
@@ -984,7 +984,7 @@ pub fn MobileState::open_edit_sheet(self : MobileState, entry : core::SecretEntr
 pub fn MobileState::save_editor_item(self : MobileState) -> Bool {
   self.refresh_clock()
   if !self.can_mutate_vault() {
-    self.editor_error.set("保险库未就绪或已锁定")
+    self.editor_error.set("密钥库未就绪或已锁定")
     return false
   }
   let kind = item_kind_from_index(self.editor_kind_idx.untracked())
@@ -1115,17 +1115,17 @@ pub fn MobileState::approve_request(self : MobileState, req_id : String, duratio
   }
   if self.p4_pending_dtos.v.get(req_id) is Some(dto) {
     if self.p4_sync_blocked.untracked() {
-      self.notify(.Failure, "同步已阻断，暂不可提交审批")
+      self.notify(.Failure, "同步已暂停，暂无法提交审批")
       return false
     }
     self.touch_activity()
     let now = self.now_sec.untracked()
     if now <= 0L {
-      self.notify(.Failure, "系统时钟无效，已拒绝提交远端审批")
+      self.notify(.Failure, "系统时间异常，暂无法提交审批")
       return false
     }
     guard self.p4_approval_ctx_provider.v is Some(provider) else {
-      self.notify(.Failure, "缺少审批上下文，未提交远端决定")
+      self.notify(.Failure, "请求信息不完整，暂无法提交")
       return false
     }
     let ctx = match provider(dto, .Approved, duration_idx) {
@@ -1200,17 +1200,17 @@ pub fn MobileState::deny_request(self : MobileState, req_id : String) -> Bool {
   if !self.can_mutate_vault() { return false }
   if self.p4_pending_dtos.v.get(req_id) is Some(dto) {
     if self.p4_sync_blocked.untracked() {
-      self.notify(.Failure, "同步已阻断，暂不可提交审批")
+      self.notify(.Failure, "同步已暂停，暂无法提交审批")
       return false
     }
     self.touch_activity()
     let now = self.now_sec.untracked()
     if now <= 0L {
-      self.notify(.Failure, "系统时钟无效，已拒绝提交远端审批")
+      self.notify(.Failure, "系统时间异常，暂无法提交审批")
       return false
     }
     guard self.p4_approval_ctx_provider.v is Some(provider) else {
-      self.notify(.Failure, "缺少审批上下文，未提交远端决定")
+      self.notify(.Failure, "请求信息不完整，暂无法提交")
       return false
     }
     let ctx = match provider(dto, .Denied, 0) {
@@ -1252,7 +1252,7 @@ pub fn MobileState::dispatch_grant_edit(self : MobileState, grant_id : String, e
     if g.id == grant_id {
       if g.lease_id is Some(lease) {
         if !self.p4_connected.untracked() || self.p4_sync_blocked.untracked() || !self.send_p4(.EditLease(grant_id, lease, edit)) {
-          self.notify(.Failure, "请先恢复同步再修改远端授权")
+          self.notify(.Failure, "请先恢复同步再修改远程授权")
         }
       } else {
         self.apply_grant_edit(grant_id, edit)
@@ -1310,7 +1310,7 @@ pub fn MobileState::lock_vault(self : MobileState) -> Unit {
           self.save_in_flight_count.v = (self.save_in_flight_count.v - 1).max(0)
           self.save_in_flight.v = self.save_in_flight_count.v > 0
           if final_seq > self.last_failed_seq.v { self.last_failed_seq.v = final_seq }
-          self.last_save_error.set("锁定前保存未能送达后台存储")
+          self.last_save_error.set("锁定前有改动未能保存")
         }
       }
       Err(err) => {
@@ -1409,8 +1409,8 @@ pub fn MobileState::unlock_vault(self : MobileState) -> Bool {
   self.load_state.set(.Loading)
   let sent = self.worker.send(.Unlock(key_bundle))
   if !sent {
-    self.load_state.set(LoadState::LoadFailed("后台存储未就绪"))
-    self.notify(.Failure, "解锁失败：后台存储未就绪")
+    self.load_state.set(LoadState::LoadFailed("本地存储尚未就绪"))
+    self.notify(.Failure, "解锁失败：本地存储尚未就绪")
     return false
   }
   true
@@ -1551,8 +1551,8 @@ pub fn MobileState::recovery_validation_error(self : MobileState) -> String {
       p4::p4_zero_bytes(ent)
       ""
     }
-    Err(.InvalidInput("mnemonic_word")) => "存在无效英文单词，请核对拼写"
-    Err(_) => "校验和未通过，请检查单词与顺序"
+    Err(.InvalidInput("mnemonic_word")) => "有拼错的单词，请核对拼写"
+    Err(_) => "恢复词有误，请检查拼写和顺序"
   }
 }
 
