@@ -34,7 +34,19 @@ fn p4_restore_view(world : World, dir : String, vault : UnlockedVault) -> Result
     core::zero_bytes(binding.root)
     if binding.bearer == "" { return Ok(None) }
     let session = desktop_p4(p4_open_session_db(db, binding.remote, binding.sub, binding.server, binding.bearer))?
-    Ok(Some(p4_session_view(session)))
+    let mut view = p4_session_view(session)
+    if view.security_alert.is_none() {
+      for row in all_records(db, "sync")? {
+        if row.0.starts_with("p4_alert:") {
+          let vid = row.0.slice(9, row.0.length())
+          if vid != "" && p4_alert_decode(row.1) is Ok(alert) {
+            view = P4SessionView::{ ..view, security_alert: Some(alert), alert_vault_id: Some(vid) }
+            break
+          }
+        }
+      }
+    }
+    Ok(Some(view))
   })
 }
 
@@ -71,18 +83,27 @@ fn p4_queue_local(world : World, db : Database, id : String) -> Result[Bool, Str
 fn p4_push_local(db : Database, local : P4LocalStore, client : p4c::P4Client, session : P4VaultSession,
   keys : p4::DerivedUserKeys, id : String, marker : Bytes,
 ) -> Result[Unit, String] {
+  if local.remote_vault_id is Some(rv) && rv != session.vault_id {
+    return Err("本机同步记录与当前密钥库不匹配，请退出同步后重新登录。")
+  }
+  let entries_col = p4_store_entries_collection(local)
+  let blobs_col = p4_store_blobs_collection(local)
+  let pending_col = p4_store_pending_collection(local)
+  let is_scoped = local.remote_vault_id.is_some()
   let mutations : Array[p4c::FieldMutation] = []
   let payloads : Array[Bytes] = []
   let result = fn() -> Result[Unit, String] {
     let live : Array[String] = []
-    let intent : p4c::RecordWriteIntent = match read_record(db, "entries", id)? {
+    let intent : p4c::RecordWriteIntent = match read_record(db, entries_col, id)? {
       None => .Tombstone
       Some(raw) => {
-        let entry = decode_entry(local.vault, id, raw)?
+        let entry = p4_store_decode_entry(local, id, raw)?
         for field in entry.fields {
           if field.value is .BlobReference(blob) && !live.contains("__blob___" + blob) {
-            guard read_encrypted_blob(db, blob)? is Some(data) else { return Err("Missing attachment") }
-            let payload = open_envelope(local.vault, .Blob, id, blob, data)?
+            let blob_opt = if is_scoped { read_record(db, blobs_col, blob)? } else { read_encrypted_blob(db, blob)? }
+            guard blob_opt is Some(data) else { return Err("Missing attachment") }
+            let (b_aad, b_key) = p4_store_blob_aad(local, id, blob)
+            let payload = open_envelope(local.vault, .Blob, b_aad, b_key, data)?
             payloads.push(payload)
             live.push("__blob___" + blob)
             mutations.push(p4c::FieldMutation::{ item_id: id, field_key: "__blob___" + blob, intent: .AutoBlob(payload) })
@@ -116,7 +137,7 @@ fn p4_push_local(db : Database, local : P4LocalStore, client : p4c::P4Client, se
   }()
   for payload in payloads { core::zero_bytes(payload) }
   result?
-  write_record(db, "DELETE FROM records WHERE collection = ? AND id = ? AND value = ?", "p4_pending", id, marker)
+  write_record(db, "DELETE FROM records WHERE collection = ? AND id = ? AND value = ?", pending_col, id, marker)
 }
 
 fn p4_exchange_local(db : Database, local : P4LocalStore, client : p4c::P4Client, session : P4VaultSession,
@@ -141,20 +162,21 @@ fn p4_exchange_local(db : Database, local : P4LocalStore, client : p4c::P4Client
   } else {
     p4c::zero_epoch_keys(epoch_keys)
   }
-  for row in all_records(db, "p4_pending")? {
+  for row in all_records(db, p4_store_pending_collection(local))? {
     p4_push_local(db, local, client, session, keys, row.0, row.1)?
   }
   Ok(session.state.watermark.max_seq as Int64)
 }
 
 // Discovers all visible org shared vaults (bootstrapping the first team vault
-// for any newly joined org_id that lacks one), syncs their records into the
-// local store without dropping entries, auto-enrolls pending active org members
-// when the user is Owner/Admin, and surfaces single-vault errors/alerts.
+// for any newly joined org_id that lacks one), syncs their records into a
+// vault_id-scoped local store (never mixing into the personal flat `entries`
+// table), pushes scoped pending edits, auto-enrolls pending active org members
+// when the user is Owner/Admin, and returns `(vault_id, alert)` on alert.
 fn p4_sync_org_vaults(
   world : World, dir : String, local : P4LocalStore, client : p4c::P4Client, active_vault_id : String,
   sub : String, server : String, bearer : String, root_key : Bytes, keys : p4::DerivedUserKeys,
-) -> Result[Option[P4SecurityAlert], String] {
+) -> Result[Option[(String, P4SecurityAlert)], String] {
   let directory = desktop_p4(afk_account_directory(client))?
   let mut missing_org = false
   for org_id in directory.org_ids {
@@ -170,11 +192,12 @@ fn p4_sync_org_vaults(
   } else {
     directory.vaults
   }
-  let mut first_alert : Option[P4SecurityAlert] = None
+  let mut first_alert : Option[(String, P4SecurityAlert)] = None
   for row in vaults {
     if row.vault_id == active_vault_id || row.org_id.is_none() {
       continue
     }
+    let org_local = P4LocalStore::{ world, vault: local.vault, remote_vault_id: Some(row.vault_id) }
     let mut row_alert : Option[P4SecurityAlert] = None
     let synced_res = with_db(world, dir, fn(db : Database) -> Result[Unit, String] {
       let org_session = desktop_p4(p4_open_session_db(db, row.vault_id, sub, server, bearer))?
@@ -182,7 +205,7 @@ fn p4_sync_org_vaults(
         row_alert = Some(existing_alert)
         return Err(p4_alert_message(existing_alert))
       }
-      let (synced, epoch_keys) = match p4_sync_vault_with_keys_db(db, client, org_session, keys.user_enc_key, store=Some(local)) {
+      let (synced, epoch_keys) = match p4_sync_vault_with_keys_db(db, client, org_session, keys.user_enc_key, store=Some(org_local)) {
         Ok(pair) => pair
         Err(err) => {
           row_alert = org_session.security_alert
@@ -221,10 +244,13 @@ fn p4_sync_org_vaults(
       } else {
         p4c::zero_epoch_keys(epoch_keys)
       }
+      for pending_row in all_records(db, p4_store_pending_collection(org_local))? {
+        p4_push_local(db, org_local, client, org_session, keys, pending_row.0, pending_row.1)?
+      }
       Ok(())
     })
     if row_alert is Some(alert) {
-      first_alert = Some(alert)
+      first_alert = Some((row.vault_id, alert))
       return Ok(first_alert)
     }
     synced_res?
@@ -259,11 +285,11 @@ fn p4_run_exchange(world : World, state : Mutex[Session], target : ActiveSync, e
   }
   let client = p4_with_bearer(base?, account.bearer)
   let remote = opened?
-  let local = P4LocalStore::{ world, vault }
+  let local = P4LocalStore::{ world, vault, remote_vault_id: None }
   let exchanged = with_db(world, target.dir, fn(db : Database) -> Result[Int64, String] {
     p4_exchange_local(db, local, client, remote, keys)
   })
-  let mut org_alert : Option[P4SecurityAlert] = None
+  let mut org_alert : Option[(String, P4SecurityAlert)] = None
   let mut org_err : Option[String] = None
   if exchanged is Ok(_) && remote.security_alert.is_none() {
     let _ = p4_list_plugin_grants(client, remote)
@@ -279,14 +305,18 @@ fn p4_run_exchange(world : World, state : Mutex[Session], target : ActiveSync, e
     guard session.p4_session is Some(active) && active.bearer_token == account.bearer else {
       return Err("Profile 4 session changed")
     }
-    let effective_alert = match remote.security_alert {
-      Some(a) => Some(a)
-      None => org_alert
+    let (effective_alert, effective_alert_vid) = match remote.security_alert {
+      Some(a) => (Some(a), Some(remote.vault_id))
+      None => match org_alert {
+        Some((ov, a)) => (Some(a), Some(ov))
+        None => (None, None)
+      }
     }
     let updated_view = p4_session_view(remote)
     session.p4_session = Some(P4SessionView::{
       ..active,
       security_alert: effective_alert,
+      alert_vault_id: effective_alert_vid,
       plugin_grants: if exchanged is Ok(_) { updated_view.plugin_grants } else { active.plugin_grants },
     })
     events.emit(.SecurityAlert(effective_alert))
@@ -340,8 +370,9 @@ fn p4_trust_member_new_identity(
       session.p4_session is Some(active) else { return Err("密钥库已切换，请重试。") }
     Ok((active_directory(root, session)?, active))
   })?
+  let target_vault_id = p4_effective_alert_vault_id(active)
   let db_res = with_db(world, dir, fn(db : Database) -> Result[(Option[P4SecurityAlert], Option[String]), String] {
-    let remote = desktop_p4(p4_open_session_db(db, active.vault_id, "", active.base_url, active.bearer_token))?
+    let remote = desktop_p4(p4_open_session_db(db, target_vault_id, "", active.base_url, active.bearer_token))?
     match p4_trust_member_new_identity_db(db, remote, sub) {
       Ok(_) => Ok((remote.security_alert, None))
       Err(err) => Ok((remote.security_alert, Some(humanize_p4_client_error(err))))
@@ -350,7 +381,8 @@ fn p4_trust_member_new_identity(
   state.with_lock(fn(session : Session) -> Result[Unit, String] {
     guard session.runtime.generation == epoch && session.p4_session is Some(cur) &&
       cur.bearer_token == active.bearer_token else { return Err("密钥库已切换，请重试。") }
-    session.p4_session = Some(P4SessionView::{ ..cur, security_alert: db_res.0 })
+    let next_alert_vid = if db_res.0.is_some() { Some(target_vault_id) } else { None }
+    session.p4_session = Some(P4SessionView::{ ..cur, security_alert: db_res.0, alert_vault_id: next_alert_vid })
     emit(.SecurityAlert(db_res.0))
     match db_res.1 {
       Some(err_msg) => Err(err_msg)
@@ -371,9 +403,10 @@ fn p4_acknowledge_security_alert(
       session.p4_session is Some(active) else { return Err("密钥库已切换，请重试。") }
     Ok((active_directory(root, session)?, active))
   })?
-  let expected = P4SecurityAlert::SuccessionDetected(active.vault_id)
+  let target_vault_id = p4_effective_alert_vault_id(active)
+  let expected = P4SecurityAlert::SuccessionDetected(target_vault_id)
   let db_res = with_db(world, dir, fn(db : Database) -> Result[(Option[P4SecurityAlert], Option[String]), String] {
-    let remote = desktop_p4(p4_open_session_db(db, active.vault_id, "", active.base_url, active.bearer_token))?
+    let remote = desktop_p4(p4_open_session_db(db, target_vault_id, "", active.base_url, active.bearer_token))?
     match p4_acknowledge_alert_db(db, remote, expected) {
       Ok(_) => Ok((remote.security_alert, None))
       Err(err) => Ok((remote.security_alert, Some(humanize_p4_client_error(err))))
@@ -382,7 +415,8 @@ fn p4_acknowledge_security_alert(
   state.with_lock(fn(session : Session) -> Result[Unit, String] {
     guard session.runtime.generation == epoch && session.p4_session is Some(cur) &&
       cur.bearer_token == active.bearer_token else { return Err("密钥库已切换，请重试。") }
-    session.p4_session = Some(P4SessionView::{ ..cur, security_alert: db_res.0 })
+    let next_alert_vid = if db_res.0.is_some() { Some(target_vault_id) } else { None }
+    session.p4_session = Some(P4SessionView::{ ..cur, security_alert: db_res.0, alert_vault_id: next_alert_vid })
     emit(.SecurityAlert(db_res.0))
     match db_res.1 {
       Some(err_msg) => Err(err_msg)
@@ -403,6 +437,7 @@ fn p4_recheck_security_alert(
       session.p4_session is Some(active) else { return Err("密钥库已切换，请重试。") }
     Ok((active_directory(root, session)?, vault, active))
   })?
+  let target_vault_id = p4_effective_alert_vault_id(active)
   let binding = with_db(world, dir, fn(db : Database) { p4_load_binding(db, vault) })?
   guard binding is Some(account) else { return Err("尚未登录同步账号，请在设置中登录 AFK ID 后重试。") }
   if account.bearer != active.bearer_token || account.remote != active.vault_id || account.server != active.base_url {
@@ -413,12 +448,17 @@ fn p4_recheck_security_alert(
   core::zero_bytes(account.root)
   guard derived is Ok(keys) else { return Err("本机同步信息异常，请退出同步后重新登录 AFK ID 或用 24 词恢复。") }
   let base = desktop_p4(p4_default_client(world, account.server))
-  let opened = desktop_p4(p4_open_session(world, dir, account.remote, account.sub, account.server, account.bearer))
+  let opened = desktop_p4(p4_open_session(world, dir, target_vault_id, account.sub, account.server, account.bearer))
   if base is Err(_) || opened is Err(_) { p4::p4_zeroize_derived_keys(keys) }
   let client = p4_with_bearer(base?, account.bearer)
   let remote = opened?
+  let target_local = P4LocalStore::{
+    world,
+    vault,
+    remote_vault_id: if target_vault_id == active.vault_id { None } else { Some(target_vault_id) },
+  }
   let rechecked = with_db(world, dir, fn(db : Database) -> Result[Unit, String] {
-    let outcome = desktop_p4(p4_recheck_security_alert_db(db, client, remote, keys.user_enc_key, store=Some(P4LocalStore::{ world, vault })))?
+    let outcome = desktop_p4(p4_recheck_security_alert_db(db, client, remote, keys.user_enc_key, store=Some(target_local)))?
     p4_zero_records(outcome.records)
     Ok(())
   })
@@ -426,7 +466,8 @@ fn p4_recheck_security_alert(
   state.with_lock(fn(session : Session) -> Result[Unit, String] {
     guard session.runtime.generation == epoch && session.p4_session is Some(cur) &&
       cur.bearer_token == account.bearer else { return Err("密钥库已切换，请重试刚才的操作。") }
-    session.p4_session = Some(P4SessionView::{ ..cur, security_alert: remote.security_alert })
+    let next_alert_vid = if remote.security_alert.is_some() { Some(target_vault_id) } else { None }
+    session.p4_session = Some(P4SessionView::{ ..cur, security_alert: remote.security_alert, alert_vault_id: next_alert_vid })
     emit(.SecurityAlert(remote.security_alert))
     if rechecked is Ok(_) {
       session.access = load_grants(world, dir, vault)?

@@ -9,10 +9,12 @@ import envoy
 import gleam/json
 import utc_time
 
+import gleam/bytes_tree
 import gleam/dict
 import gleam/erlang/process
-import gleam/http.{Get}
+import gleam/http.{Get, Head}
 import gleam/http/request
+import gleam/http/response
 
 import gleam/int
 import gleam/io
@@ -62,11 +64,14 @@ fn init() -> Result(Nil, String) {
       )
     }
   })
+  let afk_id_issuer =
+    envoy.get("DROPPASS_AFK_ID_ISSUER")
+    |> result.unwrap("https://auth.afk.surf")
+    |> web_http.sanitize_issuer
   let v4_auth = case envoy.get("DROPPASS_AFK_ID_JWKS") {
     Error(_) | Ok("") ->
       Ok(v4_afk_auth.AuthConfig(
-        issuer: envoy.get("DROPPASS_AFK_ID_ISSUER")
-          |> result.unwrap("https://auth.afk.surf"),
+        issuer: afk_id_issuer,
         audience: envoy.get("DROPPASS_AFK_ID_AUDIENCE")
           |> result.unwrap("https://sync.droppass.ai"),
         jwks: dict.new(),
@@ -75,8 +80,7 @@ fn init() -> Result(Nil, String) {
       case v4_afk_auth.parse_jwks(raw) {
         Ok(jwks) ->
           Ok(v4_afk_auth.AuthConfig(
-            issuer: envoy.get("DROPPASS_AFK_ID_ISSUER")
-              |> result.unwrap("https://auth.afk.surf"),
+            issuer: afk_id_issuer,
             audience: envoy.get("DROPPASS_AFK_ID_AUDIENCE")
               |> result.unwrap("https://sync.droppass.ai"),
             jwks:,
@@ -115,12 +119,31 @@ fn init() -> Result(Nil, String) {
       _, ["v4", ..rest] -> v4_http.handle(req, storage, bus, v4_auth, rest)
       Get, ["healthz"] ->
         json_http.reply(200, json.object([#("ok", json.bool(True))]))
+      Head, ["healthz"] ->
+        response.new(200)
+        |> response.set_header("content-type", "application/json; charset=utf-8")
+        |> response.set_body(mist.Bytes(bytes_tree.new()))
       Get, path if web_root != "" ->
         case
           web_http.serve(
             web_root,
             path,
             request.get_header(req, "if-none-match") |> result.unwrap(""),
+            afk_id_issuer,
+            False,
+          )
+        {
+          Some(page) -> page
+          None -> json_http.error(404, "not_found")
+        }
+      Head, path if web_root != "" ->
+        case
+          web_http.serve(
+            web_root,
+            path,
+            request.get_header(req, "if-none-match") |> result.unwrap(""),
+            afk_id_issuer,
+            True,
           )
         {
           Some(page) -> page

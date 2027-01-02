@@ -127,8 +127,23 @@ pub fn humanize_vault_error(raw : String) -> String {
   if msg == "crypto_failed" { return "本机加密处理失败，请重启 DropPass 后重试。" }
   if msg == "too_many_retries" { return "其他设备正在频繁修改数据，请稍后重试。" }
   if msg == "SuccessionDetected" { return p4_alert_message(.SuccessionDetected("")) }
+  if msg.contains("Failed to fetch") || msg.contains("NetworkError") || msg.contains("Load failed") {
+    return "网络连接失败，请检查网络后重试。"
+  }
+  if msg.contains("SecurityError") || msg.contains("indexedDB") || msg.contains("IndexedDB") ||
+    msg.contains("navigator.locks") || msg.contains("The vault worker could not start") {
+    return "浏览器当前限制了本地存储权限（例如隐私模式或禁用了站点数据），请允许本地存储后重试。"
+  }
 
   match msg {
+    "Could not prepare AFK ID request" => "无法准备 AFK ID 登录请求，请重试。"
+    "Could not reach AFK ID" => "无法连接 AFK ID 登录服务，请检查网络后重试。"
+    "AFK ID rejected the authorization code" => "AFK ID 授权验证未通过，请重新登录。"
+    "Invalid AFK ID response" | "Missing AFK ID token" => "AFK ID 返回的数据异常，请稍后重试。"
+    "Invalid AFK issuer" => "AFK ID 登录服务地址格式有误，请检查配置后重试。"
+    "AFK ID requires HTTPS" => "AFK ID 登录服务必须使用 HTTPS 安全连接。"
+    "Could not bind the AFK ID callback" => "无法启动本地登录回调端口，请关闭冲突程序或重启后重试。"
+    "AFK ID authorization did not complete" => "AFK ID 登录已取消或超时，请重试。"
     "Vault locked" | "Unlock the vault first" | "Unlock the vault to approve this request" =>
       "密钥库已锁定，请先解锁后再操作。"
     "Item not found" => "未找到该条目，可能已被删除，请刷新列表。"

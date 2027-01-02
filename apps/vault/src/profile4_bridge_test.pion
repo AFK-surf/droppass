@@ -1107,7 +1107,7 @@ test "profile4 R2 regressions: manifest concurrent sync, watermark dominance, al
       debug_assert(aggs.length() == 1 && aggs[0].grants.length() == 2, "P3 same plugin_id aggregated into 1 AgentSummary")
       let p4_view = P4SessionView::{
         vault_id: vid, base_url: "https://sync.example.com", bearer_token: "tok_1",
-        security_alert: None, plugin_grants: aggs.to_imm(),
+        security_alert: None, alert_vault_id: None, plugin_grants: aggs.to_imm(),
       }
       st.fail_revoke_grant_id = "g_fail"
       let (revoked_ids, err_opt) = p4_revoke_plugin_grants_batch(authed, vid, p4_plugin_grant_ids_from_view(p4_view))
@@ -1211,7 +1211,7 @@ test "profile4 R2 UI regressions: dynamic alert switch, compact no-alert spacing
       pending_import: None, capture: None, capture_generation: 0L, capture_cancel: -1,
       p4_session: Some(P4SessionView::{
         vault_id: "vault_a", base_url: "https://sync.example.com", bearer_token: "secret_tok_a",
-        security_alert: Some(.PinnedKeyMismatch("usr_mallory")), plugin_grants: [],
+        security_alert: Some(.PinnedKeyMismatch("usr_mallory")), alert_vault_id: Some("vault_a"), plugin_grants: [],
       }),
     }
     let dummy_lease = LeaseCandidate::{
@@ -1237,7 +1237,7 @@ test "profile4 R2 UI regressions: dynamic alert switch, compact no-alert spacing
     }
     session.p4_session = Some(P4SessionView::{
       vault_id: "vault_b", base_url: "https://sync.example.com", bearer_token: "tok_b",
-      security_alert: None, plugin_grants: p4_plugin_grants_as_agents([pg]).to_imm(),
+      security_alert: None, alert_vault_id: None, plugin_grants: p4_plugin_grants_as_agents([pg]).to_imm(),
     })
     let revoke_all_err = apply_command(world, dir, session, .RevokeAllGrants, emit)
     debug_assert(revoke_all_err is Err("Plugin grant revocation requires the sync worker"), "R3 P2 direct service RevokeAllGrants rejected when plugin grants exist")
@@ -1821,13 +1821,13 @@ test "P0-6 closed loop: org vault auto-bootstrap, auto-enroll, cross-member decr
       let (id_b, seed_b) = match vault_signing_identity(world) { Ok(p) => p; Err(e) => panic(e) }
       let vault_a = match create_vault(world, dir_a, id_a, seed_a, "pw-a") { Ok(v) => v; Err(e) => panic(e) }
       let vault_b = match create_vault(world, dir_b, id_b, seed_b, "pw-b") { Ok(v) => v; Err(e) => panic(e) }
-      let local_a = P4LocalStore::{ world, vault: vault_a }
-      let local_b = P4LocalStore::{ world, vault: vault_b }
+      let local_a = P4LocalStore::{ world, vault: vault_a, remote_vault_id: None }
+      let local_b = P4LocalStore::{ world, vault: vault_b, remote_vault_id: None }
 
       // 1) Member A (new org, zero existing org vaults) syncs -> auto-bootstraps org vault.
       match p4_sync_org_vaults(world, dir_a, local_a, base_alice, personal_a.vault_id, "usr_alice", "https://sync.example.com", "tok_alice", alice_root, alice_keys) {
         Ok(None) => ()
-        Ok(Some(a)) => panic("unexpected alert on A bootstrap: " + p4_alert_message(a))
+        Ok(Some((_, a))) => panic("unexpected alert on A bootstrap: " + p4_alert_message(a))
         Err(e) => panic("A bootstrap failed: " + e)
       }
       let mut org_vid = ""
@@ -1859,7 +1859,7 @@ test "P0-6 closed loop: org vault auto-bootstrap, auto-enroll, cross-member decr
       // 4) Member A syncs -> auto-enrolls Member B into org_vid.
       match p4_sync_org_vaults(world, dir_a, local_a, base_alice, personal_a.vault_id, "usr_alice", "https://sync.example.com", "tok_alice", alice_root, alice_keys) {
         Ok(None) => ()
-        Ok(Some(a)) => panic("unexpected alert on A auto-enroll: " + p4_alert_message(a))
+        Ok(Some((_, a))) => panic("unexpected alert on A auto-enroll: " + p4_alert_message(a))
         Err(e) => panic("A auto-enroll failed: " + e)
       }
       let head_after_enroll = bridge_some(srv.heads.get(org_vid), "org head")
@@ -1867,16 +1867,18 @@ test "P0-6 closed loop: org vault auto-bootstrap, auto-enroll, cross-member decr
       for m in head_after_enroll.members { if m.sub == "usr_bob" { bob_enrolled = true } }
       debug_assert(bob_enrolled, "Member B must be auto-enrolled into org vault")
 
-      // 5) Member B syncs on separate device -> decrypts & persists shared team entry (no dropped records).
+      // 5) Member B syncs on separate device -> decrypts & persists shared team entry in org-scoped store (NO leak to personal flat table).
       match p4_sync_org_vaults(world, dir_b, local_b, base_bob, personal_b.vault_id, "usr_bob", "https://sync.example.com", "tok_bob", bob_root, bob_keys) {
         Ok(None) => ()
-        Ok(Some(a)) => panic("unexpected alert on B sync: " + p4_alert_message(a))
+        Ok(Some((vid, a))) => panic("unexpected alert on B sync (" + vid + "): " + p4_alert_message(a))
         Err(e) => panic("B sync failed: " + e)
       }
-      let got_b = match get_item(world, dir_b, vault_b, shared_item_id) { Ok(v) => v; Err(e) => panic(e) }
+      debug_assert(match get_item(world, dir_b, vault_b, shared_item_id) { Ok(v) => v.is_none(); Err(_) => false },
+        "secondary org vault entry must NOT leak into personal flat entries table")
+      let got_b = match p4_get_scoped_item(world, dir_b, vault_b, org_vid, shared_item_id) { Ok(v) => v; Err(e) => panic(e) }
       match got_b {
-        Some(entry) => debug_assert(entry.name == "Team DB Password", "Member B must decrypt exact shared entry name")
-        None => panic("Member B did not receive shared team entry from p4_sync_org_vaults")
+        Some(entry) => debug_assert(entry.name == "Team DB Password", "Member B must decrypt exact shared entry name from org-scoped store")
+        None => panic("Member B did not receive shared team entry in org-scoped store")
       }
 
       // 6) Tamper Member B's pinned key for usr_alice -> manifest advances (Carol joins) & Alice writes entry #2
@@ -1900,7 +1902,7 @@ test "P0-6 closed loop: org vault auto-bootstrap, auto-enroll, cross-member decr
       let _ = bridge_ok(p4_create_account_keyset(base_alice, "usr_carol", carol_root, carol_rec_pub, carol_rec_pk, carol_rec_sk, [carol_dev], "dev_carol"), "put carol ks")
       match p4_sync_org_vaults(world, dir_a, local_a, base_alice, personal_a.vault_id, "usr_alice", "https://sync.example.com", "tok_alice", alice_root, alice_keys) {
         Ok(None) => ()
-        Ok(Some(a)) => panic("unexpected alert on A enrolling carol: " + p4_alert_message(a))
+        Ok(Some((_, a))) => panic("unexpected alert on A enrolling carol: " + p4_alert_message(a))
         Err(e) => panic("A enroll carol failed: " + e)
       }
       let second_item_id = "fedcba9876543210fedcba9876543210"
@@ -1913,12 +1915,75 @@ test "P0-6 closed loop: org vault auto-bootstrap, auto-enroll, cross-member decr
       }) is Ok(()), "A wrote second entry")
       let tamper_res = p4_sync_org_vaults(world, dir_b, local_b, base_bob, personal_b.vault_id, "usr_bob", "https://sync.example.com", "tok_bob", bob_root, bob_keys)
       match tamper_res {
-        Ok(Some(.PinnedKeyMismatch("usr_alice"))) => ()
-        Ok(Some(other)) => panic("expected PinnedKeyMismatch(usr_alice), got: " + p4_alert_message(other))
+        Ok(Some((alert_vid, .PinnedKeyMismatch("usr_alice")))) => {
+          debug_assert(alert_vid == org_vid, "org alert must carry org_vid rather than personal vault_id")
+        }
+        Ok(Some((_, other))) => panic("expected PinnedKeyMismatch(usr_alice), got: " + p4_alert_message(other))
         Ok(None) => panic("expected hard PinnedKeyMismatch alert, got None")
-        Err(e) => panic("expected Ok(Some(PinnedKeyMismatch)), got Err: " + e)
+        Err(e) => panic("expected Ok(Some((org_vid, PinnedKeyMismatch))), got Err: " + e)
       }
-      debug_assert(match get_item(world, dir_b, vault_b, second_item_id) { Ok(v) => v.is_none(); Err(_) => false }, "blocked entry must not be merged after PinnedKeyMismatch")
+      debug_assert(match p4_get_scoped_item(world, dir_b, vault_b, org_vid, second_item_id) { Ok(v) => v.is_none(); Err(_) => false }, "blocked entry must not be merged into org store after PinnedKeyMismatch")
+      debug_assert(match get_item(world, dir_b, vault_b, second_item_id) { Ok(v) => v.is_none(); Err(_) => false }, "blocked entry must not leak into personal store")
+
+      // 7) Verify p4_restore_view restores org alert_vault_id after lock/reopen,
+      //    and p4_trust_member_new_identity resolves the org alert (NOT personal vault_id).
+      let trust_root = match fs::create_temp_dir(world, "", "dp-p06-trust-*") { Ok(p) => p; Err(e) => panic(e.to_string()) }
+      let trust_root_canon = match fs::canonicalize(world, trust_root) { Ok(p) => p; Err(e) => panic(e.to_string()) }
+      let trust_dir = match ipc::ensure_private_dir(world, trust_root_canon + "/vault-" + id_b) { Ok(d) => d; Err(e) => panic(e) }
+      let trust_vault = match create_vault(world, trust_dir, id_b, seed_b, "pw-b") { Ok(v) => v; Err(e) => panic(e) }
+      let _ = with_db(world, trust_dir, fn(db : Database) -> Result[Unit, String] {
+        let sess = bridge_ok(p4_open_session_db(db, org_vid, "usr_bob", "https://sync.example.com", "tok_bob"), "open trust org")
+        let _ = bridge_ok(p4_save_alert_db(db, org_vid, Some(.PinnedKeyMismatch("usr_alice"))), "save org alert")
+        sess.state = p4c::VaultSyncState::{ ..sess.state, pins: [p4::PinnedMemberKey::{ sub: "usr_alice", enc_pk_hash: "0000", sign_pk_hash: "deadbeefdeadbeefdeadbeefdeadbeef", recovery_sign_pk_hash: "0000", key_version: 1UL }] }
+        let _ = bridge_ok(p4_save_watermark_db(db, sess.state), "save org wm")
+        Ok(())
+      })
+      let _ = bridge_ok_str(p4_attach_local(world, trust_dir, trust_vault, P4Binding::{
+        sub: "usr_bob", server: "https://sync.example.com", remote: personal_b.vault_id,
+        bearer: "tok_bob", root: bob_root.slice(0, bob_root.length()),
+      }), "attach bob binding")
+      let restored = match p4_restore_view(world, trust_dir, trust_vault) {
+        Ok(Some(v)) => v
+        Ok(None) => panic("expected restored view for bob")
+        Err(e) => panic("restore bob failed: " + e)
+      }
+      debug_assert(restored.alert_vault_id == Some(org_vid) && restored.security_alert == Some(.PinnedKeyMismatch("usr_alice")),
+        "restore view must surface persisted org alert_vault_id")
+      let bob_state = Mutex::new(Session::{
+        answers: Mutex::new(service::ApprovalInbox::new()),
+        catalog: VaultCatalog::{ active: id_b, vaults: [LocalVault::{ id: id_b, name: "bob" }] },
+        settings: desktop_defaults(), runtime: service::VaultSession::new(), access: [],
+        capture: None, capture_generation: 0L, capture_cancel: -1, pending_import: None,
+        leases: Map::new(), lease_changes: false, p4_session: Some(restored),
+      })
+      let bob_epoch = bob_state.with_lock(fn(s : Session) { s.runtime.install(trust_vault, clock_monotonic_us()); s.runtime.generation })
+      let trust_res = p4_trust_member_new_identity(world, trust_root_canon, bob_state, bob_epoch, "usr_alice", fn(_) {})
+      match trust_res {
+        Ok(()) => ()
+        Err(e) => panic("trusting member on org alert_vault_id must succeed without deadlock: " + e)
+      }
+      let after_trust = bob_state.with_lock(fn(s : Session) { s.p4_session })
+      debug_assert(match after_trust { Some(v) => v.security_alert.is_none() && v.alert_vault_id.is_none(); None => false },
+        "resolved org alert must clear security_alert and alert_vault_id")
+      // Also test resolving Bob's real org alert on dir_b and syncing entry #2 cleanly.
+      let real_trust_ok = with_db(world, dir_b, fn(db : Database) -> Result[Unit, String] {
+        let sess = bridge_ok(p4_open_session_db(db, org_vid, "usr_bob", "https://sync.example.com", "tok_bob"), "open real org")
+        let _ = bridge_ok(p4_trust_member_new_identity_db(db, sess, "usr_alice"), "trust alice on real org")
+        Ok(())
+      })
+      debug_assert(real_trust_ok is Ok(()), "trust alice on real org dir_b")
+      match p4_sync_org_vaults(world, dir_b, local_b, base_bob, personal_b.vault_id, "usr_bob", "https://sync.example.com", "tok_bob", bob_root, bob_keys) {
+        Ok(None) => ()
+        Ok(Some((_, a))) => panic("expected org sync to succeed after trust, got alert: " + p4_alert_message(a))
+        Err(e) => panic("org sync after trust failed: " + e)
+      }
+      debug_assert(match p4_get_scoped_item(world, dir_b, vault_b, org_vid, second_item_id) {
+        Ok(Some(e)) => e.name == "Blocked After Tamper"; _ => false
+      }, "entry #2 must sync into org store after resolving org alert")
+      debug_assert(match get_item(world, dir_b, vault_b, second_item_id) { Ok(v) => v.is_none(); Err(_) => false },
+        "entry #2 must remain absent from personal flat table")
+      unsafe { flush_db() }
+      let _ = fs::remove_all(world, trust_root_canon)
     })
   })
 }

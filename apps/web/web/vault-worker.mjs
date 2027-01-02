@@ -33,13 +33,20 @@ const now = () => Math.floor(Date.now() / 1000);
 const LEASE_RETRY_MIN_MS = 5_000;
 const LEASE_RETRY_MAX_MS = 300_000;
 const database = openEncryptedStore();
+database.catch(() => {});
 const runtime = createPionRuntime();
-const cryptoModule = WebAssembly.instantiateStreaming(fetch("./droppass_web_crypto.wasm"), runtime.imports)
+const cryptoModule = WebAssembly.instantiateStreaming(fetch("/droppass_web_crypto.wasm"), runtime.imports)
   .then(({ instance }) => {
     runtime.bindExports(instance.exports);
     wasmExports = instance.exports;
     return wasmExports;
   });
+cryptoModule.catch(() => {});
+
+function withStorageLock(run) {
+  if (!globalThis.navigator?.locks?.request) return Promise.resolve().then(run);
+  return Promise.resolve().then(() => navigator.locks.request("droppass:storage", run));
+}
 
 async function invokeCrypto(operation, payload) {
   return invokeWasm(await cryptoModule, operation, payload);
@@ -69,6 +76,78 @@ function sessionEffect(kind, data = {}) {
 }
 
 let connected;
+let selectedOrgVaultId = "";
+let alertVaultId = "";
+const orgVaultsKey = (id) => [id, "p4", "org_vaults"];
+const hexIdPattern = /^[0-9a-f]{32}$/;
+
+function normalizeOrgVaults(rows) {
+  if (!Array.isArray(rows)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const row of rows) {
+    const vaultId = typeof row?.vault_id === "string" ? row.vault_id : "";
+    const orgId = typeof row?.org_id === "string" ? row.org_id.trim() : "";
+    const role = typeof row?.role === "string" ? row.role : "";
+    if (!hexIdPattern.test(vaultId) || !orgId || !["owner", "admin", "member"].includes(role)) continue;
+    if (seen.has(vaultId)) continue;
+    seen.add(vaultId);
+    out.push({ vault_id: vaultId, org_id: orgId, role });
+  }
+  return out;
+}
+
+function orgVaultDisplayName(row) {
+  return `团队库 · ${row.org_id}`;
+}
+
+function activeOrgVaultId(session) {
+  if (!selectedOrgVaultId || !connected || session?.id !== connected.id) return "";
+  return connected.orgVaults?.some(row => row.vault_id === selectedOrgVaultId) ? selectedOrgVaultId : "";
+}
+
+function scopePaths(id, orgId = "") {
+  if (!orgId) {
+    return {
+      orgId: "",
+      prefix: [id],
+      items: [id, "items"],
+      blobs: [id, "blobs"],
+      activity: [id, "activity"],
+      pending: [id, "pending"],
+      watermark: [id, "p4", "watermark"],
+      alert: [id, "p4", "security_alert"],
+    };
+  }
+  const prefix = [id, "p4", "org", orgId];
+  return {
+    orgId,
+    prefix,
+    items: [...prefix, "items"],
+    blobs: [...prefix, "blobs"],
+    activity: [...prefix, "activity"],
+    pending: [...prefix, "pending"],
+    watermark: [...prefix, "watermark"],
+    alert: [...prefix, "security_alert"],
+  };
+}
+
+function currentScopePaths(session) {
+  return scopePaths(session.id, activeOrgVaultId(session));
+}
+
+function scopedTransport(transport, orgId = "") {
+  if (!orgId) return transport;
+  const paths = scopePaths(transport.id, orgId);
+  return {
+    ...transport,
+    storagePrefix: paths.prefix,
+    watermarkKey: paths.watermark,
+    alertKey: paths.alert,
+    remoteOverride: orgId,
+  };
+}
+
 function currentTransport() {
   const current = sessionEffect("transport");
   return current && connected?.id === current.id ? connected : null;
@@ -78,11 +157,25 @@ async function restoreProfile(db, id) {
   const raw = await readEncryptedRecord(db, [id, "p4", "binding"]);
   if (!raw) throw new Error("请重新登录 AFK ID");
   const backup = await readEncryptedRecord(db, [id, "p4", "backup"]);
+  const orgRaw = await readEncryptedRecord(db, orgVaultsKey(id));
+  const orgVaults = orgRaw ? normalizeOrgVaults(JSON.parse(text.decode(orgRaw))) : [];
   const binding = encodeBase64(raw);
   const account = await profile4("restore", { binding, backup: backup ? encodeBase64(backup) : "" }, useService);
-  const alert = await readEncryptedRecord(db, [id, "p4", "security_alert"]);
-  connected = { ...account, id, binding, phrase: account.phrase || "", alert: alert ? text.decode(alert) : "" };
-  if (alert) publish({ event: "security-alert", detail: connected.alert });
+  const personalAlert = await readEncryptedRecord(db, [id, "p4", "security_alert"]);
+  let activeAlert = personalAlert ? text.decode(personalAlert) : "";
+  alertVaultId = "";
+  if (!activeAlert) {
+    for (const ov of orgVaults) {
+      const orgAlert = await readEncryptedRecord(db, scopePaths(id, ov.vault_id).alert);
+      if (orgAlert) {
+        activeAlert = text.decode(orgAlert);
+        alertVaultId = ov.vault_id;
+        break;
+      }
+    }
+  }
+  connected = { ...account, id, binding, phrase: account.phrase || "", alert: activeAlert, orgVaults };
+  if (activeAlert) publish({ event: "security-alert", detail: connected.alert });
 }
 
 async function loginProfile(db, id, command) {
@@ -101,6 +194,8 @@ async function loginProfile(db, id, command) {
     connected = { ...(connected || {}), id, phrase: login.phrase || "" };
     throw new Error(login.vault_error || "无法找到同步库，请先备份恢复词");
   }
+  const orgVaults = normalizeOrgVaults(login.vaults);
+  await commitEncryptedRecords(db, [{ key: orgVaultsKey(id), value: utf8.encode(JSON.stringify(orgVaults)) }]);
   await attachVault(db, id, login.binding, login.remote);
   await restoreProfile(db, id);
   sessionEffect("cloud");
@@ -141,12 +236,30 @@ async function status(db) {
   const catalog = await planCatalog(db, "read");
   const session = currentSession();
   const selected = session?.id === catalog.active ? session : null;
+  const orgId = selected ? activeOrgVaultId(selected) : "";
+  const localVaults = await Promise.all(catalog.catalog.vaults.map(async vault => ({
+    ...vault, synced: Boolean(await readEncryptedRecord(db, [vault.id, "cloud"])),
+  })));
+  const orgVaults = selected && Array.isArray(selected.orgVaults)
+    ? selected.orgVaults.map(row => ({
+      id: row.vault_id,
+      name: orgVaultDisplayName(row),
+      synced: true,
+      orgId: row.org_id,
+      role: row.role,
+    }))
+    : [];
   return {
-    id: catalog.active || null, unlocked: Boolean(selected), cloud: Boolean(selected?.cloud), remote: selected?.remote ?? "", server: self.location.origin, securityAlert: selected?.alert ?? "",
+    id: orgId || catalog.active || null,
+    unlocked: Boolean(selected),
+    cloud: Boolean(selected?.cloud),
+    remote: orgId || selected?.remote || "",
+    server: self.location.origin,
+    securityAlert: selected?.alert ?? "",
     phrase: selected?.phrase ?? "",
-    syncError: selected?.syncError ?? "", vaults: await Promise.all(catalog.catalog.vaults.map(async vault => ({
-      ...vault, synced: Boolean(await readEncryptedRecord(db, [vault.id, "cloud"])),
-    }))), settings: catalog.settings,
+    syncError: selected?.syncError ?? "",
+    vaults: [...localVaults, ...orgVaults],
+    settings: catalog.settings,
   };
 }
 
@@ -200,7 +313,8 @@ async function cryptoRecord(request) {
 
 async function readItem(db, id) {
   const session = currentSession();
-  const encrypted = await readEncryptedRecord(db, [session.id, "items", id]);
+  const scope = currentScopePaths(session);
+  const encrypted = await readEncryptedRecord(db, [...scope.items, id]);
   if (!encrypted) throw new Error("Item not found");
   return encodeBase64(encrypted);
 }
@@ -208,10 +322,12 @@ async function readItem(db, id) {
 async function listItems(db) {
   const session = currentSession();
   if (!session) return [];
-  const rows = await listEncryptedRecords(db, [session.id, "items"]);
+  const scope = currentScopePaths(session);
+  const rows = await listEncryptedRecords(db, scope.items);
   const items = [];
   for (const [key, bytes] of rows) {
-    const result = await cryptoRecord({ operation: "show", id: key[2], ciphertext: encodeBase64(bytes) });
+    const itemId = key[scope.items.length];
+    const result = await cryptoRecord({ operation: "show", id: itemId, ciphertext: encodeBase64(bytes) });
     items.push(JSON.parse(text.decode(result)));
   }
   return items;
@@ -219,17 +335,20 @@ async function listItems(db) {
 
 async function activityMutation(id, action, fields = "") {
   const session = currentSession();
+  const scope = currentScopePaths(session);
   const record = randomHex(16);
   const ciphertext = await cryptoRecord({ operation: "log", id, record, action, fields, nonce: nonce(), now: now() });
-  return { key: [session.id, "activity", id, record], value: decodeBase64(text.decode(ciphertext)) };
+  return { key: [...scope.activity, id, record], value: decodeBase64(text.decode(ciphertext)) };
 }
 
 async function listActivity(db, id) {
   const session = currentSession();
-  const records = await listEncryptedRecords(db, [session.id, "activity", id]);
+  const scope = currentScopePaths(session);
+  const records = await listEncryptedRecords(db, [...scope.activity, id]);
+  const recIdx = scope.activity.length + 1;
   const rows = await useService("change_record", {
     operation: "activity", id,
-    records: records.map(([key, value]) => ({ record: key[3], ciphertext: encodeBase64(value) })),
+    records: records.map(([key, value]) => ({ record: key[recIdx], ciphertext: encodeBase64(value) })),
   });
   return { activity: { id, rows } };
 }
@@ -348,16 +467,22 @@ async function updateItem(db, command) {
   // Favorites and restores leave content unchanged; every other edit ends
   // the item's leases so an offline CLI cannot keep reading old values.
   const unchanged = command.kind === "favorite" || (command.kind === "trash" && !command.value);
-  await commitItem(db, session, id, result, command.id && !unchanged ? await forgetItemLeases(db, [id]) : [], { isCreate: !command.id });
+  const isOrg = Boolean(activeOrgVaultId(session));
+  await commitItem(db, session, id, result, !isOrg && command.id && !unchanged ? await forgetItemLeases(db, [id]) : [], { isCreate: !command.id });
 }
 
 async function commitItem(db, session, id, result, extra = [], { isCreate = false } = {}) {
-  const changes = [{ key: [session.id, "items", id], value: decodeBase64(result.ciphertext) }];
+  const scope = currentScopePaths(session);
+  const changes = [{ key: [...scope.items, id], value: decodeBase64(result.ciphertext) }];
   for (const blob of result.blobs) changes.push({
-    key: [session.id, "blobs", id, blob.id], value: decodeBase64(blob.ciphertext),
+    key: [...scope.blobs, id, blob.id], value: decodeBase64(blob.ciphertext),
   });
   if (result.activity) changes.push(await activityMutation(id, result.activity));
-  await queueItem(db, session, id, changes, useService, result.references, { isCreate });
+  await queueItem(db, session, id, changes, useService, result.references, {
+    isCreate,
+    storagePrefix: scope.prefix,
+    forcePending: Boolean(scope.orgId),
+  });
   await commitEncryptedRecords(db, [...changes, ...extra]);
 }
 
@@ -423,24 +548,26 @@ async function runImport(db, owner, onProgress) {
 
 async function readField(db, command) {
   const session = currentSession();
+  const scope = currentScopePaths(session);
   const ciphertext = await readItem(db, command.id);
   const request = { id: command.id, ciphertext, field: command.field };
   const effect = JSON.parse(text.decode(await cryptoRecord({ ...request, operation: "read-plan" })));
   let value = effect.value;
   if (effect.blob) {
-    const encrypted = await fetchBlob(db, session, command.id, effect.blob);
+    const encrypted = await fetchBlob(db, session, command.id, effect.blob, scope.blobs);
     if (!encrypted) throw new Error("Field ciphertext not found");
     value = text.decode(await cryptoRecord({ ...request, operation: "read", blob_ciphertext: encodeBase64(encrypted) }));
   }
-  return fieldReadReply(command, session.id, value);
+  return fieldReadReply(command, scope.orgId || session.id, value);
 }
 
 async function exportAttachment(db, command) {
   const session = currentSession();
+  const scope = currentScopePaths(session);
   const ciphertext = await readItem(db, command.id);
   const request = { id: command.id, ciphertext, field: command.field };
   const effect = await useService("change_record", { ...request, operation: "export-plan" });
-  const encrypted = await fetchBlob(db, session, command.id, effect.blob);
+  const encrypted = await fetchBlob(db, session, command.id, effect.blob, scope.blobs);
   if (!encrypted) throw new Error("Attachment ciphertext not found");
   const data = await cryptoRecord({ ...request, operation: "export", blob_ciphertext: encodeBase64(encrypted) });
   return { download: { name: effect.name, data } };
@@ -448,16 +575,20 @@ async function exportAttachment(db, command) {
 
 async function deleteItem(db, id) {
   const session = currentSession();
+  const scope = currentScopePaths(session);
   const ciphertext = await readItem(db, id);
   await cryptoRecord({ id, ciphertext, operation: "validate-delete" });
-  const blobs = await listEncryptedRecords(db, [session.id, "blobs", id]);
-  const activity = await listEncryptedRecords(db, [session.id, "activity", id]);
+  const blobs = await listEncryptedRecords(db, [...scope.blobs, id]);
+  const activity = await listEncryptedRecords(db, [...scope.activity, id]);
   const changes = [
-    { key: [session.id, "items", id], value: null },
+    { key: [...scope.items, id], value: null },
     ...[...blobs, ...activity].map(([key]) => ({ key, value: null })),
   ];
-  await queueItem(db, session, id, changes, useService);
-  await commitEncryptedRecords(db, [...changes, ...await forgetItemLeases(db, [id])]);
+  await queueItem(db, session, id, changes, useService, undefined, {
+    storagePrefix: scope.prefix,
+    forcePending: Boolean(scope.orgId),
+  });
+  await commitEncryptedRecords(db, [...changes, ...(scope.orgId ? [] : await forgetItemLeases(db, [id]))]);
 }
 
 async function useService(operation, request) {
@@ -479,16 +610,20 @@ setInterval(() => {
   });
 }, 30000);
 
-async function blockProfile(db, transport, message) {
-  transport.alert = normalizeSecurityAlert(message);
-  publish({ event: "security-alert", detail: transport.alert });
-  await commitEncryptedRecords(db, [{ key: [transport.id, "p4", "security_alert"], value: utf8.encode(transport.alert) }]);
+async function blockProfile(db, transport, message, orgId = "") {
+  const alert = normalizeSecurityAlert(message);
+  transport.alert = alert;
+  alertVaultId = orgId;
+  publish({ event: "security-alert", detail: alert });
+  const key = scopePaths(transport.id, orgId).alert;
+  await commitEncryptedRecords(db, [{ key, value: utf8.encode(alert) }]);
 }
 
 async function synchronize(db) {
   const transport = currentTransport();
   if (!transport || transport.alert) return;
   publish({ event: "sync-status", status: "SYNCING" });
+  let activeOrg = "";
   try {
     // Lease erasures queued while offline go out first; a failure keeps
     // them queued without blocking item synchronization.
@@ -501,12 +636,38 @@ async function synchronize(db) {
       // failed, before reporting SYNCED.
       await flushLeaseOutbox(db);
     }
+    try {
+      const directory = await profile4("directory", { binding: transport.binding }, useService);
+      const nextOrgVaults = normalizeOrgVaults(directory?.vaults);
+      if (Array.isArray(directory?.vaults)) {
+        transport.orgVaults = nextOrgVaults;
+        await commitEncryptedRecords(db, [{ key: orgVaultsKey(transport.id), value: utf8.encode(JSON.stringify(nextOrgVaults)) }]);
+      }
+    } catch {
+      // Keep cached org vaults when directory refresh is unavailable offline.
+    }
+    for (const ov of transport.orgVaults ?? []) {
+      activeOrg = ov.vault_id;
+      const orgTransport = scopedTransport(transport, ov.vault_id);
+      orgTransport.alert = "";
+      await syncVault(db, orgTransport, useService, async () => []);
+      if (orgTransport.alert) {
+        transport.alert = orgTransport.alert;
+        alertVaultId = ov.vault_id;
+        throw new Error(orgTransport.alert);
+      }
+    }
+    activeOrg = "";
     sessionEffect("sync_result", { error: "" });
     publish({ event: "sync-status", status: "SYNCED" });
   } catch (error) {
     if (/rollback_detected|pinned_key_mismatch|SuccessionDetected|invalid_transition/.test(error.message)) {
-      if (transport.alert) publish({ event: "security-alert", detail: transport.alert });
-      else await blockProfile(db, transport, error.message);
+      if (transport.alert) {
+        alertVaultId = activeOrg;
+        publish({ event: "security-alert", detail: transport.alert });
+      } else {
+        await blockProfile(db, transport, error.message, activeOrg);
+      }
     }
     sessionEffect("sync_result", { error: error.message });
     publish({ event: "sync-status", status: "OFFLINE", detail: error.message });
@@ -523,7 +684,7 @@ async function idleEffect(event) {
     case "arm":
       clearTimeout(idleTimer);
       idleTimer = setTimeout(() => {
-        pending = pending.then(() => navigator.locks.request("droppass:storage", () =>
+        pending = pending.then(() => withStorageLock(() =>
           idleEffect({ kind: "expired", generation: action.generation })))
           .catch(error => publish({ event: "error", error: error.message }));
       }, action.delay);
@@ -536,13 +697,21 @@ async function idleEffect(event) {
 async function replaceSession(cloud = null, id) {
   await useService("vault_one_password_import", { kind: "discard" });
   await notificationEffect({ kind: "disable" });
-  for (const id of await approvalInbox("clear")) finishApproval(id);
+  for (const pendingId of await approvalInbox("clear")) finishApproval(pendingId);
   connected = null;
+  selectedOrgVaultId = "";
+  alertVaultId = "";
+  if (cloud !== null) sessionEffect("commit", { cloud });
   if (cloud) {
     try { await restoreProfile(await database, id); }
-    catch (error) { wasmExports.lock_vault(); throw error; }
+    catch (error) {
+      connected = null;
+      selectedOrgVaultId = "";
+      alertVaultId = "";
+      wasmExports.lock_vault();
+      throw error;
+    }
   }
-  if (cloud !== null) sessionEffect("commit", { cloud });
   await idleEffect({ kind: "replace" });
 }
 
@@ -557,7 +726,7 @@ function publishState(state, except) {
 }
 
 function queueHostEffect(effect) {
-  pending = pending.then(() => navigator.locks.request("droppass:storage", effect))
+  pending = pending.then(() => withStorageLock(effect))
     .catch(error => publish({ event: "error", error: error.message }));
 }
 
@@ -849,29 +1018,48 @@ async function handle(command, onProgress) {
     return { ...(await openedVaultState(db, await status(db))), phrase: "" };
   }
   if (command.kind === "ack-security") {
-    if (!currentTransport()?.alert) throw new Error("No active security alert");
-    await acknowledgeSuccession(db, currentTransport());
+    const transport = currentTransport();
+    if (!transport?.alert) throw new Error("No active security alert");
+    const target = scopedTransport(transport, alertVaultId);
+    target.alert = transport.alert;
+    await acknowledgeSuccession(db, target);
+    transport.alert = "";
+    alertVaultId = "";
     await synchronize(db);
     return openedVaultState(db, await status(db));
   }
   if (command.kind === "trust-member") {
-    if (!currentTransport()?.alert) throw new Error("No active security alert");
-    await trustMemberIdentity(db, currentTransport(), command.id, useService);
+    const transport = currentTransport();
+    if (!transport?.alert) throw new Error("No active security alert");
+    const target = scopedTransport(transport, alertVaultId);
+    target.alert = transport.alert;
+    await trustMemberIdentity(db, target, command.id, useService);
+    transport.alert = "";
+    alertVaultId = "";
     await synchronize(db);
     return openedVaultState(db, await status(db));
   }
   if (command.kind === "recheck-alert") {
     const transport = currentTransport();
     if (!transport?.alert) throw new Error("No active security alert");
+    const target = scopedTransport(transport, alertVaultId);
+    target.alert = transport.alert;
+    const targetOrg = alertVaultId;
     try {
-      await recheckSecurityAlert(db, transport, useService, items => forgetItemLeases(db, items));
+      await recheckSecurityAlert(db, target, useService, targetOrg ? async () => [] : items => forgetItemLeases(db, items));
+      transport.alert = "";
+      alertVaultId = "";
       sessionEffect("sync_result", { error: "" });
       publish({ event: "security-alert", detail: "" });
       publish({ event: "sync-status", status: "SYNCED" });
     } catch (error) {
       if (/rollback_detected|pinned_key_mismatch|SuccessionDetected|invalid_transition/.test(error.message)) {
-        if (transport.alert) publish({ event: "security-alert", detail: transport.alert });
-        else await blockProfile(db, transport, error.message);
+        if (target.alert) {
+          transport.alert = target.alert;
+          publish({ event: "security-alert", detail: transport.alert });
+        } else {
+          await blockProfile(db, transport, error.message, targetOrg);
+        }
       }
       sessionEffect("sync_result", { error: error.message });
       publish({ event: "sync-status", status: "OFFLINE", detail: error.message });
@@ -894,6 +1082,22 @@ async function handle(command, onProgress) {
     case "rename":
     case "switch":
     case "remove": {
+      if (effect === "switch") {
+        const session = currentSession();
+        if (session && connected?.id === session.id) {
+          if (connected.orgVaults?.some(row => row.vault_id === command.id)) {
+            selectedOrgVaultId = command.id;
+            return openedVaultState(db, await status(db));
+          }
+          if (selectedOrgVaultId && command.id === session.id) {
+            selectedOrgVaultId = "";
+            return openedVaultState(db, await status(db));
+          }
+        }
+      }
+      if ((effect === "rename" || effect === "remove") && selectedOrgVaultId) {
+        throw new Error("团队共享库不支持在此重命名或删除");
+      }
       const plan = await planCatalog(db, effect, {
         id: command.id, name: command.name, confirmation: command.confirmation, preferences: command.preferences,
       });
@@ -922,6 +1126,8 @@ async function handle(command, onProgress) {
       for (const pending of await approvalInbox("clear")) finishApproval(pending);
       await commitEncryptedRecords(db, [{ key: [id, "cloud"], value: null }, { key: [id, "p4", "binding"], value: null }]);
       connected = null;
+      selectedOrgVaultId = "";
+      alertVaultId = "";
       sessionEffect("offline");
       void profile4("logout", { binding }, useService).catch(() => {});
       await notificationEffect({ kind: "disable" });
@@ -989,7 +1195,7 @@ self.onconnect = ({ ports: [port] }) => {
     if (data.pong) return;
     pending = pending.then(async () => {
       try {
-        const result = await navigator.locks.request("droppass:storage", () => handle({ ...data, owner }, event => ports.send(port, event)));
+        const result = await withStorageLock(() => handle({ ...data, owner }, event => ports.send(port, event)));
         await notificationEffect({ kind: "refresh" });
         if (ports.size > 1 && data.kind !== "load" && (Object.hasOwn(result, "unlocked") || Array.isArray(result.items))) {
           const db = await database;

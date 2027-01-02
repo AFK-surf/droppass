@@ -154,7 +154,7 @@ fn p4_handle_remote(world : World, root : String, target : ActiveSync, id : Stri
         }
       } else { None }
       let result = with_db(world, target.dir, fn(db : Database) -> Result[(Bool, Option[p4c::PluginGrantDto]), String] {
-        let synced = desktop_p4(p4_sync_vault_db(db, client, remote, keys.user_enc_key, store=Some(P4LocalStore::{ world, vault })))?
+        let synced = desktop_p4(p4_sync_vault_db(db, client, remote, keys.user_enc_key, store=Some(P4LocalStore::{ world, vault, remote_vault_id: None })))?
         p4_zero_records(synced.records)
         if !state.with_lock(fn(session : Session) {
           session.runtime.generation == target.epoch && session.p4_session is Some(view) &&
@@ -180,7 +180,7 @@ fn p4_handle_remote(world : World, root : String, target : ActiveSync, id : Stri
       if remote.security_alert is Some(alert) {
         state.with_lock(fn(session : Session) {
           if session.p4_session is Some(view) && view.bearer_token == account.bearer && session.runtime.generation == target.epoch {
-            session.p4_session = Some(P4SessionView::{ ..view, security_alert: Some(alert) })
+            session.p4_session = Some(P4SessionView::{ ..view, security_alert: Some(alert), alert_vault_id: Some(remote.vault_id) })
             events.emit(.SecurityAlert(Some(alert)))
           }
         })

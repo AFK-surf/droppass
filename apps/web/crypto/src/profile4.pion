@@ -389,6 +389,17 @@ fn web_records(id : String, keys : core::VaultKeys, c : client::P4Client, reques
   result
 }
 
+fn is_lower_hex_32(value : String) -> Bool {
+  let bytes = value.to_bytes()
+  if bytes.length() != 32 { return false }
+  for i in 0..<bytes.length() {
+    let b = bytes[i].to_int()
+    let ok = (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+    if !ok { return false }
+  }
+  true
+}
+
 fn web_operation(id : String, keys : core::VaultKeys, request : json::JsonValue, exchange : WebExchange) -> Result[json::JsonValue, String] {
   let base = web_client(request, exchange)?
   let op = text(request, "operation")
@@ -405,7 +416,12 @@ fn web_operation(id : String, keys : core::VaultKeys, request : json::JsonValue,
   let decoded = json::parse(bytes.to_string())
   core::zero_bytes(bytes)
   guard decoded is Ok(account) else { return Err("Invalid local device") }
-  let remote = text(account,"remote")
+  let requested_remote = text(request, "remote")
+  let remote = if (op == "sync" || op == "trust-member") && is_lower_hex_32(requested_remote) {
+    requested_remote
+  } else {
+    text(account, "remote")
+  }
   let sub = text(account,"sub")
   let bearer = text(account,"bearer")
   let c = client::with_bearer(base, bearer)
@@ -445,14 +461,27 @@ fn web_operation(id : String, keys : core::VaultKeys, request : json::JsonValue,
   }
   let root = open_bytes(id,keys,.Grant,"","p4-root",text(account,"root"))?
   let derived = p4::p4_derive_user_keys_from_root(root)
-  core::zero_bytes(root)
-  guard derived is Ok(user) else { return Err("Invalid account key") }
+  guard derived is Ok(user) else { core::zero_bytes(root); return Err("Invalid account key") }
   let result = match op {
     "sync" => web_records(id, keys, c, request, remote, sub, user)
+    "directory" => {
+      let directory = web_result(client::fetch_account_directory(c))
+      match directory {
+        Err(e) => Err(e)
+        Ok(dir) => match client::fetch_keyset(c, sub) {
+          Ok((ks, _)) => match web_result(client::ensure_org_vaults_remote(c, sub, ks, root, dir)) {
+            Ok(vaults) => Ok(.JObj([json::field("vaults", web_vault_rows_json(vaults))]))
+            Err(e) => Err(e)
+          }
+          Err(_) => Ok(.JObj([json::field("vaults", web_vault_rows_json(dir.vaults))]))
+        }
+      }
+    }
     "pair" => web_pair(c, request, remote, sub, user)
     "approval" | "decide" => web_approval(id, keys, c, request, remote, sub, user)
     _ => Err("Unknown Profile 4 operation")
   }
+  core::zero_bytes(root)
   p4::p4_zeroize_derived_keys(user)
   result
 }

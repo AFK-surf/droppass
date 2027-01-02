@@ -770,14 +770,19 @@ fn recover_words_modal(
       // Explicit inline error banner only when validation or import fails.
       <ui::Show in={shell} when=>{
         let v = validation.get()
-        v.has_bad_chars || v.checksum_failed || import_error.get() != ""
+        v.has_bad_chars || !v.bad_indices.is_empty() || v.checksum_failed || import_error.get() != ""
       } children={fn(err_slot : view::View) -> Unit {
         let _ = desktop_ui::Label(err_slot, text=fn() {
           let ie = import_error.get()
           if ie != "" { return ie }
           let v = validation.get()
-          if v.has_bad_chars { return "标红格子包含非英文字符，请只输入英文字母" }
-          if v.checksum_failed { return "恢复词有误，请检查拼写或顺序" }
+          if v.has_bad_chars {
+            return "第 " + format_bad_slot_numbers(v.bad_indices) + " 格包含非英文字符，请只输入英文字母"
+          }
+          if !v.bad_indices.is_empty() {
+            return "第 " + format_bad_slot_numbers(v.bad_indices) + " 格不是有效的恢复词，请检查拼写"
+          }
+          if v.checksum_failed { return "恢复词校验未通过，请核对 24 个词的顺序和拼写" }
           ""
         }, style=.Footnote, ink=.Danger, lines=.Wrap)
       }} />
@@ -817,7 +822,6 @@ fn recover_words_modal(
                       let is_bad = idx < v.bad_slots.length() && v.bad_slots[idx]
                       let border_ink = if is_bad { th.danger_mark }
                         else if fld.focused() { th.accent }
-                        else if v.checksum_failed { desktop_tokens::with_alpha(th.danger_mark, if th.dark { 0.55 } else { 0.45 }) }
                         else { th.hair }
                       (th.edge_w, border_ink)
                     }))
@@ -1070,12 +1074,6 @@ fn settings_view(
             }
           }, icon=invar_icons::users())
         if unlocked {
-          if !runtime.native_approval_window {
-            <ui::Show in={card} when=>{ security_alert.get() is Some(.SuccessionDetected(_)) } children={fn(box : view::View) -> Unit {
-              let _ = desktop_ui::Button(box, label=fn() { "已确认属实，恢复同步" }, style=outline_button_style(), size=.S,
-                on_press=fn() { let _ = worker.send(.ConfirmWebSecurityAlert) })
-            }} />
-          }
           <ui::Show in={card} when=>{ recovery_words.get() != "" && !backup_modal_open() } children={fn(backup_slot : view::View) -> Unit {
             settings_row(backup_slot, "恢复词待保存",
               fn() { "尚未确认保存" },
