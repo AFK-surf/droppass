@@ -1065,11 +1065,11 @@ pub fn MobileState::save_editor_item(self : MobileState) -> Bool {
     match self.team_vault_id() {
       Some(tid) => tid
       None => {
-        if self.p4_connected.untracked() || !self.p4_vaults.v.is_empty() {
-          self.editor_error.set("当前账号暂无团队共享库，无法保存到团队")
+        if self.p4_vault_id.v != "" || self.p4_connected.untracked() || !self.p4_vaults.v.is_empty() {
+          self.editor_error.set("当前还没有可用的团队库，请先联网同步组织信息后再保存到团队库")
           return false
         }
-        self.p4_vault_id.v
+        ""
       }
     }
   } else {
@@ -1134,7 +1134,9 @@ pub fn MobileState::save_editor_item(self : MobileState) -> Bool {
         } else {
           self.send_p4(.WriteEntry(saved_id, raw.to_imm(), base_ver))
         }
-        if !sent {
+        if sent {
+          self.mark_pending_mutation_dispatched(saved_id, target_vault_id)
+        } else {
           self.notify(.Failure, "已保存在本机，恢复同步后将自动上传")
         }
       }
@@ -1162,12 +1164,18 @@ pub fn MobileState::delete_item(self : MobileState, item_id : String) -> Unit {
   }
   if !removed { return }
   let base_ver = self.entry_base_ver(item_id)
+  let missing_team_vault = removed_scope == .Team && self.team_vault_id().is_none() && (self.p4_vault_id.v != "" || self.p4_connected.untracked() || !self.p4_vaults.v.is_empty())
   let target_vault_id = if removed_scope == .Team {
-    self.team_vault_id().unwrap_or(self.p4_vault_id.v)
+    match self.team_vault_id() {
+      Some(tid) => tid
+      None => ""
+    }
   } else {
     self.p4_vault_id.v
   }
-  self.enqueue_pending_mutation(item_id, .Delete, Bytes::new(0), base_ver, target_vault_id)
+  if !missing_team_vault {
+    self.enqueue_pending_mutation(item_id, .Delete, Bytes::new(0), base_ver, target_vault_id)
+  }
   self.entries.set(kept_entries)
   let kept_grants : Array[core::AuthorizationRecord] = []
   for gr in self.grants.untracked() {
@@ -1180,13 +1188,15 @@ pub fn MobileState::delete_item(self : MobileState, item_id : String) -> Unit {
     let _ = self.vault_nav.pop()
   }
   let saved = self.persist_with_notice(Some((mobile_ui::ToastKind::Note, "已删除条目")))
-  if saved && self.p4_connected.untracked() && !self.p4_sync_blocked.untracked() {
+  if saved && !missing_team_vault && self.p4_connected.untracked() && !self.p4_sync_blocked.untracked() {
     let sent = if target_vault_id != "" && target_vault_id != self.p4_vault_id.v {
       self.send_p4(.DeleteEntryInVault(target_vault_id, item_id, base_ver))
     } else {
       self.send_p4(.DeleteEntry(item_id, base_ver))
     }
-    if !sent {
+    if sent {
+      self.mark_pending_mutation_dispatched(item_id, target_vault_id)
+    } else {
       self.notify(.Failure, "已保存在本机，恢复同步后将自动上传")
     }
   }

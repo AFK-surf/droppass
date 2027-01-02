@@ -30,6 +30,8 @@ pub struct PendingMutation {
   pub payload_cbor : Bytes
   pub base_ver : UInt64
   pub target_vault_id : String
+  pub min_ver : UInt64
+  pub dispatched : Bool
 }
 
 ///| Serialized vault state persisted across launches (encrypted inside `core::Envelope`).
@@ -120,6 +122,7 @@ pub fn encode_snapshot_cbor(snap : MobileSnapshot) -> Result[Bytes, String] {
       .Bytes(m.payload_cbor),
       .Unsigned(m.base_ver),
       .Text(m.target_vault_id),
+      .Unsigned(m.min_ver),
     ]))
   }
   let vault_vals : Array[cbor::CborValue] = []
@@ -257,7 +260,7 @@ pub fn decode_snapshot_cbor(bytes : Bytes) -> Result[MobileSnapshot, String] {
       .Array(items) => {
         for item in items {
           match item {
-            .Array(mp) if mp.length() == 5 => {
+            .Array(mp) if mp.length() == 5 || mp.length() == 6 => {
               match (mp[0], mp[1], mp[2], mp[3], mp[4]) {
                 (.Text(item_id), .Unsigned(kcode), .Bytes(payload_cbor), .Unsigned(base_ver), .Text(target_vault_id)) => {
                   let kind : PendingMutationKind = match kcode {
@@ -265,7 +268,24 @@ pub fn decode_snapshot_cbor(bytes : Bytes) -> Result[MobileSnapshot, String] {
                     1UL => .Delete
                     _ => return Err("待同步队列类型无效")
                   }
-                  pending_mutations.push(PendingMutation::{ item_id, kind, payload_cbor, base_ver, target_vault_id })
+                  let min_ver = if mp.length() == 6 {
+                    match mp[5] {
+                      .Unsigned(v) if v > base_ver => v
+                      .Unsigned(_) => base_ver + 1UL
+                      _ => return Err("待同步队列版本无效")
+                    }
+                  } else {
+                    base_ver + 1UL
+                  }
+                  pending_mutations.push(PendingMutation::{
+                    item_id,
+                    kind,
+                    payload_cbor,
+                    base_ver,
+                    target_vault_id,
+                    min_ver,
+                    dispatched: false,
+                  })
                 }
                 _ => return Err("待同步队列字段无效")
               }

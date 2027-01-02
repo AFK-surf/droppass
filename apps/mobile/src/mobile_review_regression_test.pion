@@ -20,6 +20,7 @@
 ///| 13. Mobile PNG round-trips via `parse_recovery_kit_bytes`, desktop TXT parses cleanly, and account
 ///|     recovery view exposes `"导入文件"`.
 
+import "cbor"
 import "droppass_core" as core
 import "droppass_profile4" as p4
 import "droppass_profile4_client" as p4c
@@ -168,7 +169,7 @@ test "review 2: offline local deletion persists pending mutation and emits delet
   first.worker.drain(fn(ev) { first.apply_event(ev) })
 
   let s = reg_load_client(saved, calls)
-  let item = s.entries.untracked()[0].id
+  let item = s.entries.untracked()[1].id
   calls.clear()
   s.delete_item(item)
   s.worker.drain(fn(ev) { s.apply_event(ev) })
@@ -556,4 +557,370 @@ test "review 13: mobile PNG and desktop TXT parse cleanly and file import button
   let t = ui::Tester::tree(fn(root : view::View) { mobile_app_view(root, s) }, w=dp_phone_w, h=dp_phone_h, dark=false, platform=1)
   mobile_audit::walk_on(t, 30)
   debug_assert(t.find("导入文件").is_some(), "file import button exposed in recovery sheet")
+}
+
+fn r2_restored(calls : Array[String]) -> MobileState {
+  let saved = signals::ref_new(None)
+  let first = reg_load_client(saved, calls)
+  reg_connect_account(first)
+  first.device_seed.v = Some(Bytes::new(32))
+  first.p4_session_token.v = "fixture-only"
+  first.p4_session_expires_at.v = MOBILE_DEFAULT_NOW_SEC.to_uint64() + 3600UL
+  guard p4c::encode_watermark_state(p4c::new_vault_sync_state(first.p4_vault_id.v)) is Ok(wm) else { panic("watermark") }
+  first.p4_watermark_cbor.v = Some(wm)
+  first.persist_silent()
+  first.worker.drain(fn(ev) { first.apply_event(ev) })
+  calls.clear()
+  let s = reg_load_client(saved, calls)
+  guard calls.contains("connect") && !s.afk_busy.untracked() else { panic("cold login not reached") }
+  calls.clear()
+  s
+}
+
+fn r2_show_request(body : Bytes) -> Option[ApprovalPreview] {
+  let ks = Bytes::new(64)
+  ks[0] = 5 as Byte
+  let xs = Bytes::new(32)
+  xs[0] = 11 as Byte
+  guard mlkem768::x25519_mlkem768_client_keygen(ks, xs) is Ok(enc) else { panic("fixture") }
+  let x = Bytes::new(32)
+  x[0] = 7 as Byte
+  let m = Bytes::new(32)
+  m[0] = 9 as Byte
+  let nonce = Bytes::new(12)
+  nonce[0] = 3 as Byte
+  let vault_id = "11111111111111111111111111111111"
+  let req_id = "req-env-1"
+  guard p4::p4_seal_approval_request_envelope(req_id, vault_id, "tool-1", enc.share, body, x, m, nonce) is Ok(req_env) else { panic("seal") }
+  guard p4::p4_open_approval_request_envelope(req_id, vault_id, "tool-1", enc, req_env) is Ok(roundtrip) && roundtrip.to_string() == body.to_string() else { panic("open") }
+  let dto = p4c::ApprovalRecordDto::{
+    req_id, vault_id, caller_id: "tool-1", source: "monoid_chat", grant_kind: "once",
+    request_envelope: req_env, created_at: MOBILE_DEFAULT_NOW_SEC.to_uint64(), ttl_secs: 300UL,
+    req_eph_pk_hash: "", req_eph_pk: Bytes::new(0), eph_is_memory_only: true,
+    caller_signature: Bytes::new(0), caller_sign_pk: Bytes::new(0),
+    registered_by: "review", registration_sig: Bytes::new(0),
+    status: "pending", decision: None, decided_by: None, decided_at: None,
+    response_envelope: None, approver_signature: None, blob_ref: None,
+  }
+  decrypt_approval_preview(dto, enc, [])
+}
+
+test "r2 control: after reconnect a second foreground manually refreshes remote records" {
+  let calls : Array[String] = []
+  let s = r2_restored(calls)
+  reg_connect_account(s)
+  calls.clear()
+  s.on_app_foreground()
+  guard calls.contains("refresh") else { panic("no foreground refresh") }
+}
+
+test "r2 cold start: after Connect succeeds, a bound account with no edits fetches records immediately" {
+  let calls : Array[String] = []
+  let s = r2_restored(calls)
+  reg_connect_account(s)
+  guard calls.contains("refresh") || calls.contains("sync") else { panic("Connect succeeded but no pull, and no pending edits") }
+  debug_assert(calls.length() == 1 && calls[0] == "refresh", "exactly one initial refresh issued")
+}
+
+test "r2 cold start: expired authentication tells the user to sign in again" {
+  let calls : Array[String] = []
+  let s = r2_restored(calls)
+  s.apply_p4_event(.Connected(Err(P4WorkerErr::{ alert_kind: "session_expired", alert_detail: "", message: "session expired" })))
+  guard s.p4_security_alert.untracked() == Some(.SessionExpired) else { panic("Connected Err ignores SessionExpired") }
+  debug_assert(s.p4_sync_blocked.untracked(), "sync blocked on SessionExpired")
+}
+
+test "r2 extra: Connected Err maps pinned_key_mismatch, emergency_succession, and sync_blocked alerts" {
+  let calls : Array[String] = []
+  let s1 = r2_restored(calls)
+  s1.apply_p4_event(.Connected(Err(P4WorkerErr::{ alert_kind: "pinned_key_mismatch", alert_detail: "bob", message: "pin changed" })))
+  debug_assert(s1.p4_security_alert.untracked() == Some(.PinnedKeyMismatch("bob")), "PinnedKeyMismatch surfaced")
+  debug_assert(s1.p4_sync_blocked.untracked(), "sync blocked on PinnedKeyMismatch")
+
+  let s2 = r2_restored(calls)
+  s2.apply_p4_event(.Connected(Err(P4WorkerErr::{ alert_kind: "emergency_succession", alert_detail: "7", message: "succession" })))
+  debug_assert(s2.p4_security_alert.untracked() == Some(.EmergencySuccession(7UL)), "EmergencySuccession surfaced")
+  debug_assert(s2.p4_sync_blocked.untracked(), "sync blocked on EmergencySuccession")
+
+  let s3 = r2_restored(calls)
+  s3.apply_p4_event(.Connected(Err(P4WorkerErr::{ alert_kind: "sync_blocked", alert_detail: "rollback", message: "rollback" })))
+  debug_assert(s3.p4_security_alert.untracked() == Some(.SyncBlocked("rollback")), "SyncBlocked surfaced")
+  debug_assert(s3.p4_sync_blocked.untracked(), "sync blocked on SyncBlocked")
+}
+
+test "r2 offline: a Team item is not queued to the personal vault when no Team vault exists" {
+  let calls : Array[String] = []
+  let s = r2_restored(calls)
+  let personal = s.p4_vault_id.v
+  guard personal != "" && !s.p4_connected.untracked() && !s.has_team_vault() else { panic("fixture") }
+  s.open_create_sheet()
+  s.editor_name.set("team-only")
+  s.editor_secret.set("fixture")
+  s.editor_scope_idx.set(1)
+  debug_assert(!s.save_editor_item(), "offline Team save refused when no Team vault exists")
+  debug_assert(s.editor_error.untracked().contains("团队库"), "plain Chinese hint shown")
+  debug_assert(s.pending_mutations.v.is_empty(), "no mutation queued")
+  s.worker.drain(fn(ev) { s.apply_event(ev) })
+  calls.clear()
+  reg_connect_account(s)
+  guard !calls.contains("write") && !calls.contains("write:" + personal) else { panic("Team entry sent via personal WriteEntry after reconnect") }
+}
+
+test "r2 extra: Team mutation direct enqueue and reconnect flush never leak to personal vault" {
+  let calls : Array[String] = []
+  let s = r2_restored(calls)
+  let personal = s.p4_vault_id.v
+  let team_entry = core::SecretEntry::{
+    ..seed_entries(MOBILE_DEFAULT_NOW_SEC)[0],
+    id: "team-item-guard",
+    name: "team-secret",
+    tags: ["scope:team"],
+  }
+  guard core::local_wire_encode(core::entry_value(team_entry)) is Ok(raw) else { panic("encode") }
+  s.enqueue_pending_mutation(team_entry.id, .Write, raw, 0UL, personal)
+  debug_assert(s.pending_mutations.v.is_empty(), "direct enqueue refused Team write to personal vault")
+
+  // Even if a pre-existing legacy snapshot contained a Team write targeting personal, flush skips it.
+  s.pending_mutations.v = [PendingMutation::{
+    item_id: team_entry.id,
+    kind: .Write,
+    payload_cbor: raw,
+    base_ver: 0UL,
+    target_vault_id: personal,
+    min_ver: 1UL,
+    dispatched: false,
+  }]
+  calls.clear()
+  reg_connect_account(s)
+  debug_assert(!calls.contains("write") && !calls.contains("write:" + personal), "flush skipped Team write targeting personal vault")
+}
+
+test "r2 older mutation acknowledgement cannot drop a newer local edit" {
+  let saved = signals::ref_new(None)
+  let calls : Array[String] = []
+  let s = reg_load_client(saved, calls)
+  reg_connect_account(s)
+  s.open_create_sheet()
+  s.editor_name.set("version-A")
+  s.editor_secret.set("fixture")
+  guard s.save_editor_item() else { panic("first save") }
+  s.worker.drain(fn(ev) { s.apply_event(ev) })
+  let v1 = s.entries.untracked()[0]
+  s.open_edit_sheet(v1)
+  s.editor_name.set("version-B")
+  guard s.save_editor_item() else { panic("second save") }
+  s.worker.drain(fn(ev) { s.apply_event(ev) })
+  guard s.pending_mutations.v.length() == 1 && calls.length() == 2 else { panic("two writes expected") }
+  guard core::local_wire_decode(s.pending_mutations.v[0].payload_cbor) is Ok(f) && core::entry_from_value(f) is Ok(enqueued) && enqueued.name == "version-B" else { panic("new edit not staged") }
+  s.apply_p4_event(.MutationCommitted(s.p4_vault_id.v, v1.id, 1UL, Ok(())))
+  s.worker.drain(fn(ev) { s.apply_event(ev) })
+  guard core::local_wire_encode(core::entry_value(v1)) is Ok(raw) else { panic("codec") }
+  guard core::local_wire_encode(.Array([.Array([
+    .Unsigned(1UL), .Unsigned(1UL), .Text(v1.id), .Text("__entry__"), .Unsigned(1UL), .Unsigned(0UL), .Unsigned(0UL), .Bytes(raw), .Text("review"),
+  ])])) is Ok(packet) else { panic("packet") }
+  let base = p4c::new_vault_sync_state(s.p4_vault_id.v)
+  guard p4c::encode_watermark_state(p4c::VaultSyncState::{ ..base, versions: [p4::RecordVerEntry::{ item_id: v1.id, field_key: "__entry__", ver: 1UL }] }) is Ok(wm) else { panic("wm") }
+  s.apply_p4_event(.SyncResult(Ok(P4SyncEventData::{
+    vault_id: s.p4_vault_id.v, sub: "review", server_url: "https://sync.example.com",
+    manifest_rev: 1UL, watermark_cbor: wm.to_imm(), records_cbor: packet.to_imm(), succession_seen: false,
+  })))
+  s.worker.drain(fn(ev) { s.apply_event(ev) })
+  let reloaded = reg_load_client(saved, [])
+  guard reloaded.pending_mutations.v.length() == 1 && reloaded.entries.untracked().length() == 1 && reloaded.entries.untracked()[0].name == "version-B" else {
+    panic("after ack A + result A + reopening, version-B and outbox must be preserved")
+  }
+}
+
+test "r2 extra: normal single save clears outbox and A->B->C survives ack A then clears on ack 2" {
+  // Normal single save A -> ack(1) -> SyncResult(A, ver=1) clears outbox cleanly.
+  let saved1 = signals::ref_new(None)
+  let s1 = reg_load_client(saved1, [])
+  reg_connect_account(s1)
+  s1.open_create_sheet()
+  s1.editor_name.set("only-A")
+  s1.editor_secret.set("fixture")
+  guard s1.save_editor_item() else { panic("single save") }
+  s1.worker.drain(fn(ev) { s1.apply_event(ev) })
+  let a1 = s1.entries.untracked()[0]
+  s1.apply_p4_event(.MutationCommitted(s1.p4_vault_id.v, a1.id, 1UL, Ok(())))
+  s1.worker.drain(fn(ev) { s1.apply_event(ev) })
+  debug_assert(s1.pending_mutations.v.is_empty(), "normal single save cleared by ack(1)")
+
+  // Rapid A -> B -> C before ack(A, 1): ack(1) + SyncResult(A) keeps C with base_ver=1; ack(2) clears C.
+  let saved2 = signals::ref_new(None)
+  let calls2 : Array[String] = []
+  let s2 = reg_load_client(saved2, calls2)
+  reg_connect_account(s2)
+  s2.open_create_sheet()
+  s2.editor_name.set("ver-A")
+  s2.editor_secret.set("fixture")
+  guard s2.save_editor_item() else { panic("save A") }
+  let item_a = s2.entries.untracked()[0]
+  s2.open_edit_sheet(item_a)
+  s2.editor_name.set("ver-B")
+  guard s2.save_editor_item() else { panic("save B") }
+  let item_b = s2.entries.untracked()[0]
+  s2.open_edit_sheet(item_b)
+  s2.editor_name.set("ver-C")
+  guard s2.save_editor_item() else { panic("save C") }
+  s2.worker.drain(fn(ev) { s2.apply_event(ev) })
+  debug_assert(s2.pending_mutations.v.length() == 1, "coalesced to single pending entry")
+  debug_assert(calls2.length() == 3, "three online writes dispatched")
+
+  calls2.clear()
+  s2.apply_p4_event(.MutationCommitted(s2.p4_vault_id.v, item_a.id, 1UL, Ok(())))
+  s2.worker.drain(fn(ev) { s2.apply_event(ev) })
+  debug_assert(s2.pending_mutations.v.length() == 1, "ack(1) must keep C")
+  debug_assert(s2.pending_mutations.v[0].base_ver == 1UL, "base_ver advanced to 1")
+  debug_assert(calls2.contains("write"), "stale ack re-dispatched C against base_ver=1")
+
+  guard core::local_wire_encode(core::entry_value(item_a)) is Ok(raw_a) else { panic("codec") }
+  guard core::local_wire_encode(.Array([.Array([
+    .Unsigned(1UL), .Unsigned(1UL), .Text(item_a.id), .Text("__entry__"), .Unsigned(1UL), .Unsigned(0UL), .Unsigned(0UL), .Bytes(raw_a), .Text("review"),
+  ])])) is Ok(packet_a) else { panic("packet") }
+  let base2 = p4c::new_vault_sync_state(s2.p4_vault_id.v)
+  guard p4c::encode_watermark_state(p4c::VaultSyncState::{ ..base2, versions: [p4::RecordVerEntry::{ item_id: item_a.id, field_key: "__entry__", ver: 1UL }] }) is Ok(wm2) else { panic("wm") }
+  s2.apply_p4_event(.SyncResult(Ok(P4SyncEventData::{
+    vault_id: s2.p4_vault_id.v, sub: "review", server_url: "https://sync.example.com",
+    manifest_rev: 1UL, watermark_cbor: wm2.to_imm(), records_cbor: packet_a.to_imm(), succession_seen: false,
+  })))
+  s2.worker.drain(fn(ev) { s2.apply_event(ev) })
+  debug_assert(s2.entries.untracked().length() == 1 && s2.entries.untracked()[0].name == "ver-C", "no conflict fork and C preserved")
+  debug_assert(s2.pending_mutations.v.length() == 1, "C stays queued after stale SyncResult")
+
+  s2.apply_p4_event(.MutationCommitted(s2.p4_vault_id.v, item_a.id, 2UL, Ok(())))
+  s2.worker.drain(fn(ev) { s2.apply_event(ev) })
+  debug_assert(s2.pending_mutations.v.is_empty(), "ack(2) clears C cleanly")
+  debug_assert(s2.entries.untracked()[0].name == "ver-C", "C remains in entries")
+}
+
+test "r2 extra: offline A->B coalesces and clears on single ack(1); save A then delete survives ack(1)" {
+  // Offline A -> B -> reconnect sends once -> ack(1) clears cleanly.
+  let calls : Array[String] = []
+  let s = r2_restored(calls)
+  s.open_create_sheet()
+  s.editor_name.set("off-A")
+  s.editor_secret.set("fixture")
+  guard s.save_editor_item() else { panic("off A") }
+  let item = s.entries.untracked()[0]
+  s.open_edit_sheet(item)
+  s.editor_name.set("off-B")
+  guard s.save_editor_item() else { panic("off B") }
+  s.worker.drain(fn(ev) { s.apply_event(ev) })
+  debug_assert(s.pending_mutations.v.length() == 1 && s.pending_mutations.v[0].min_ver == 1UL, "offline coalesced keeps min_ver=1")
+  calls.clear()
+  reg_connect_account(s)
+  debug_assert(calls.contains("write"), "reconnect flushed offline B")
+  s.apply_p4_event(.MutationCommitted(s.p4_vault_id.v, item.id, 1UL, Ok(())))
+  debug_assert(s.pending_mutations.v.is_empty(), "single ack(1) clears offline coalesced B")
+
+  // Online save A -> immediate delete before ack(A, 1) -> ack(1) keeps Delete -> SyncResult(A) does not resurrect -> ack(2) clears.
+  let s2 = reg_load_client(signals::ref_new(None), [])
+  reg_connect_account(s2)
+  s2.open_create_sheet()
+  s2.editor_name.set("temp-A")
+  s2.editor_secret.set("fixture")
+  guard s2.save_editor_item() else { panic("save temp A") }
+  let temp = s2.entries.untracked()[0]
+  s2.delete_item(temp.id)
+  s2.worker.drain(fn(ev) { s2.apply_event(ev) })
+  debug_assert(s2.pending_mutations.v.length() == 1 && s2.pending_mutations.v[0].kind is .Delete, "delete queued")
+  s2.apply_p4_event(.MutationCommitted(s2.p4_vault_id.v, temp.id, 1UL, Ok(())))
+  debug_assert(s2.pending_mutations.v.length() == 1 && s2.pending_mutations.v[0].kind is .Delete, "stale ack(1) must not drop delete")
+  guard core::local_wire_encode(core::entry_value(temp)) is Ok(raw_t) else { panic("codec") }
+  guard core::local_wire_encode(.Array([.Array([
+    .Unsigned(1UL), .Unsigned(1UL), .Text(temp.id), .Text("__entry__"), .Unsigned(1UL), .Unsigned(0UL), .Unsigned(0UL), .Bytes(raw_t), .Text("review"),
+  ])])) is Ok(pkt_t) else { panic("pkt") }
+  let base_t = p4c::new_vault_sync_state(s2.p4_vault_id.v)
+  guard p4c::encode_watermark_state(p4c::VaultSyncState::{ ..base_t, versions: [p4::RecordVerEntry::{ item_id: temp.id, field_key: "__entry__", ver: 1UL }] }) is Ok(wm_t) else { panic("wm") }
+  s2.apply_p4_event(.SyncResult(Ok(P4SyncEventData::{
+    vault_id: s2.p4_vault_id.v, sub: "review", server_url: "https://sync.example.com",
+    manifest_rev: 1UL, watermark_cbor: wm_t.to_imm(), records_cbor: pkt_t.to_imm(), succession_seen: false,
+  })))
+  debug_assert(s2.find_entry(temp.id).is_none(), "stale SyncResult(A) must not resurrect deleted item")
+  s2.apply_p4_event(.MutationCommitted(s2.p4_vault_id.v, temp.id, 2UL, Ok(())))
+  debug_assert(s2.pending_mutations.v.is_empty(), "ack(2) clears delete")
+}
+
+test "r2 control: sealed LocalRequest shows the item and requested field" {
+  guard core::encode_local_request(core::LocalRequest::{ agent_name: "Monoid", agent_description: "", reason: "read", operation: .Blob("fixture-app", ["api_key"]) }) is Ok(body) else { panic("encode") }
+  guard r2_show_request(body) is Some(p) && p.item_name == "fixture-app" && p.fields[0] == "api_key" else { panic("missing preview") }
+}
+
+test "r2 Monoid JSON inside the same envelope shows the item and requested field" {
+  let raw = "{\"source\":\"monoid_chat\",\"req_id\":\"req-env-1\",\"item_name\":\"fixture-app\",\"fields\":[\"api_key\"],\"station_name\":\"test station\",\"device_desc\":\"test device\"}"
+  guard r2_show_request(raw.to_bytes()) is Some(p) && p.item_name == "fixture-app" && p.fields[0] == "api_key" else { panic("Monoid prompt opens but preview is absent") }
+  debug_assert(p.requester_detail == "test station · test device", "station and device surfaced cleanly")
+  debug_assert(p.usage_title == "请求访问密钥", "friendly fallback instead of raw JSON")
+}
+
+test "r2 extra: Monoid JSON approval executes end-to-end via build_approval_reply_payload" {
+  let ks = Bytes::new(64)
+  ks[0] = 5 as Byte
+  let xs = Bytes::new(32)
+  xs[0] = 11 as Byte
+  guard mlkem768::x25519_mlkem768_client_keygen(ks, xs) is Ok(enc) else { panic("fixture") }
+  let x = Bytes::new(32)
+  x[0] = 7 as Byte
+  let m = Bytes::new(32)
+  m[0] = 9 as Byte
+  let nonce = Bytes::new(12)
+  nonce[0] = 3 as Byte
+  let vault_id = "11111111111111111111111111111111"
+  let req_id = "req-json-exec-1"
+  let raw = "{\"source\":\"monoid_chat\",\"req_id\":\"req-json-exec-1\",\"item_name\":\"fixture-app\",\"field\":\"api_key\",\"reason\":\"run test\"}"
+  guard p4::p4_seal_approval_request_envelope(req_id, vault_id, "tool-1", enc.share, raw.to_bytes(), x, m, nonce) is Ok(req_env) else { panic("seal") }
+  let dto = p4c::ApprovalRecordDto::{
+    req_id, vault_id, caller_id: "tool-1", source: "monoid_chat", grant_kind: "once",
+    request_envelope: req_env, created_at: MOBILE_DEFAULT_NOW_SEC.to_uint64(), ttl_secs: 300UL,
+    req_eph_pk_hash: "", req_eph_pk: Bytes::new(0), eph_is_memory_only: true,
+    caller_signature: Bytes::new(0), caller_sign_pk: Bytes::new(0),
+    registered_by: "review", registration_sig: Bytes::new(0),
+    status: "pending", decision: None, decided_by: None, decided_at: None,
+    response_envelope: None, approver_signature: None, blob_ref: None,
+  }
+  let entry = core::SecretEntry::{
+    ..seed_entries(MOBILE_DEFAULT_NOW_SEC)[0],
+    id: "fixture-app-id",
+    name: "fixture-app",
+    fields: [inline_field("api_key", "API Key", "api_key", "sk-json-secret-value", "")],
+  }
+  guard build_approval_reply_payload(dto, enc, [entry], Map::new()) is Ok(reply_bytes) else {
+    panic("build_approval_reply_payload failed for Monoid JSON")
+  }
+  guard core::local_wire_decode(reply_bytes) is Ok(.Array(env_parts)) && env_parts.length() == 2 else {
+    panic("unexpected reply envelope")
+  }
+  guard (env_parts[0], env_parts[1]) is (.Text("ok"), .Bytes(inner)) else {
+    panic("unexpected reply envelope fields")
+  }
+  guard core::local_wire_decode(inner) is Ok(.Array(inner_parts)) && inner_parts.length() == 2 else {
+    panic("unexpected inner payload")
+  }
+  guard (inner_parts[0], inner_parts[1]) is (.Text("fixture-app-id"), .Array(pair_arr)) && pair_arr.length() == 1 else {
+    panic("unexpected inner fields")
+  }
+  guard pair_arr[0] is .Array(kv) && kv.length() == 2 && (kv[0], kv[1]) is (.Text("api_key"), .Bytes(secret_bytes)) else {
+    panic("unexpected secret pair")
+  }
+  debug_assert(secret_bytes.to_string() == "sk-json-secret-value", "secret matched approved field")
+}
+
+test "r2 extra: legacy 5-element PendingMutation snapshot decodes with min_ver = base_ver + 1" {
+  let entry = seed_entries(MOBILE_DEFAULT_NOW_SEC)[0]
+  guard core::local_wire_encode(core::entry_value(entry)) is Ok(raw) else { panic("encode") }
+  let root : cbor::CborValue = .Array([
+    .Unsigned(MOBILE_SNAPSHOT_VERSION),
+    .Array([core::entry_value(entry)]),
+    core::authorization_records_value([]),
+    .Array([]),
+    .Array([.Text("system"), .Bool(true), .Unsigned(5UL)]),
+    .Array([.Null, .Text("11111111111111111111111111111111"), .Text("review"), .Text(""), .Text(""), .Text(""), .Null]),
+    .Array([.Array([.Text(entry.id), .Unsigned(0UL), .Bytes(raw), .Unsigned(3UL), .Text("11111111111111111111111111111111")])]),
+    .Text(""),
+  ])
+  guard core::local_wire_encode(root) is Ok(bytes) else { panic("cbor") }
+  guard decode_snapshot_cbor(bytes) is Ok(snap) else { panic("legacy decode failed") }
+  debug_assert(snap.pending_mutations.length() == 1, "one pending mutation")
+  debug_assert(snap.pending_mutations[0].base_ver == 3UL && snap.pending_mutations[0].min_ver == 4UL && !snap.pending_mutations[0].dispatched, "legacy defaults applied")
 }

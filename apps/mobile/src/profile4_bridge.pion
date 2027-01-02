@@ -21,6 +21,7 @@ import "droppass_profile4" as p4
 import "droppass_profile4_client" as p4c
 import "invar_icons"
 import "invar_logos"
+import "json"
 import "mlkem768"
 import "mobile_tokens"
 import "mobile_ui"
@@ -2050,6 +2051,95 @@ pub fn filter_pending_approval_dtos(
   out
 }
 
+fn json_non_empty_str(obj : json::JsonValue, key : String) -> Option[String] {
+  if json::obj_get(obj, key) is Some(field) {
+    if json::as_str(field) is Some(text) && text != "" {
+      return Some(text)
+    }
+  }
+  None
+}
+
+fn decode_mobile_remote_request(
+  source : String,
+  grant_kind : String,
+  plain : Bytes,
+) -> Result[core::LocalRequest, String] {
+  let is_monoid_chat = source == "monoid_chat"
+  let parsed_grant = p4c::parse_grant_kind_text(grant_kind)
+  if core::decode_local_request(plain) is Ok(req) {
+    let mut agent = req.agent_name
+    let mut desc = req.agent_description
+    if is_monoid_chat && agent == "" { agent = "Monoid 聊天" }
+    if parsed_grant is Ok(.PluginStanding(plugin_id, grant_scope)) {
+      if agent == "" && plugin_id != "" { agent = plugin_id }
+      if !desc.contains("长期插件授权") {
+        desc = if desc == "" {
+          "长期插件授权：" + grant_scope
+        } else {
+          "长期插件授权：" + grant_scope + " · " + desc
+        }
+      }
+    }
+    return Ok(core::LocalRequest::{ ..req, agent_name: agent, agent_description: desc })
+  }
+  if !is_monoid_chat {
+    return Err("invalid_local_request")
+  }
+  let text = plain.to_string().trim()
+  if text == "" {
+    return Err("invalid_local_request")
+  }
+  let mut agent_name = "Monoid 聊天"
+  let mut agent_description = "Monoid 聊天请求"
+  let mut reason = text
+  let mut item = ""
+  let fields : Array[String] = []
+  if json::parse(text) is Ok(obj) {
+    reason = "请求访问密钥"
+    if json_non_empty_str(obj, "agent_name") is Some(v) { agent_name = v }
+    if json_non_empty_str(obj, "description") is Some(v) {
+      agent_description = v
+    } else {
+      let station = json_non_empty_str(obj, "station_name").unwrap_or("")
+      let device = json_non_empty_str(obj, "device_desc").unwrap_or("")
+      if station != "" && device != "" {
+        agent_description = station + " · " + device
+      } else if station != "" {
+        agent_description = station
+      } else if device != "" {
+        agent_description = device
+      }
+    }
+    if json_non_empty_str(obj, "reason") is Some(v) { reason = v }
+    if json_non_empty_str(obj, "item") is Some(v) { item = v }
+    else if json_non_empty_str(obj, "item_name") is Some(v) { item = v }
+    else if json_non_empty_str(obj, "item_id") is Some(v) { item = v }
+    if json_non_empty_str(obj, "field") is Some(v) {
+      fields.push(v)
+    } else if json::obj_get(obj, "fields") is Some(.JArr(arr)) {
+      for elem in arr {
+        if elem is .JStr(f) && f != "" { fields.push(f) }
+      }
+    }
+  }
+  if parsed_grant is Ok(.PluginStanding(plugin_id, grant_scope)) {
+    if agent_name == "Monoid 聊天" && plugin_id != "" { agent_name = plugin_id }
+    agent_description = "长期插件授权：" + grant_scope
+    if item == "" && grant_scope.starts_with("read:") {
+      item = grant_scope.slice(5, grant_scope.length())
+    }
+  }
+  let operation : core::LocalOperation = if item == "" {
+    .Status
+  } else if !fields.is_empty() {
+    .Blob(item, fields)
+  } else {
+    .Metadata(item, false)
+  }
+  Ok(core::LocalRequest::{ agent_name, agent_description, reason, operation })
+}
+
 ///| Decrypt an approval request's encrypted envelope into human-readable preview details.
 pub fn decrypt_approval_preview(
   dto : p4c::ApprovalRecordDto,
@@ -2065,7 +2155,7 @@ pub fn decrypt_approval_preview(
     Ok(b) => b
     Err(_) => return None
   }
-  let decoded = core::decode_local_request(plain)
+  let decoded = decode_mobile_remote_request(dto.source, dto.grant_kind, plain)
   p4::p4_zero_bytes(plain)
   guard decoded is Ok(req) else { return None }
   let (item_id, item_name, fields) = match req.operation {
@@ -2241,7 +2331,7 @@ fn build_approval_reply_payload(
     Ok(b) => b
     Err(e) => return Err(p4c::map_p4_error(e))
   }
-  let decoded = core::decode_local_request(plain)
+  let decoded = decode_mobile_remote_request(dto.source, dto.grant_kind, plain)
   p4::p4_zero_bytes(plain)
   guard decoded is Ok(req) else {
     return Err(.InvalidFormat("invalid_local_request"))
@@ -2679,9 +2769,18 @@ fn MobileState::apply_current_p4_event(self : MobileState, ev : P4WorkerEvent) -
       self.afk_busy.set(false)
       self.p4_connected.set(false)
       self.p4_connecting.v = false
+      if err.alert_kind != "" {
+        if security_alert_from_fields(err.alert_kind, err.alert_detail) is Ok(Some(alert)) {
+          self.p4_security_alert.set(Some(alert))
+          self.p4_sync_blocked.set(true)
+          self.sync_p4_worker_blocked()
+          self.persist_silent()
+        }
+      }
       self.notify(.Failure, "连接远程同步失败：" + err.message)
     }
     .Connected(Ok(info)) => {
+      let should_refresh = self.afk_busy.untracked() || self.p4_connecting.v
       self.p4_connecting.v = false
       self.p4_vault_id.v = info.vault_id
       self.p4_sub.v = info.sub
@@ -2698,17 +2797,22 @@ fn MobileState::apply_current_p4_event(self : MobileState, ev : P4WorkerEvent) -
       }
       if self.afk_busy.untracked() {
         self.afk_busy.set(false)
-        self.dispatch_p4_refresh_remote()
       }
       if !self.p4_sync_blocked.untracked() {
+        if should_refresh {
+          self.dispatch_p4_refresh_remote()
+        }
         self.flush_pending_mutations()
       }
     }
-    .MutationCommitted(_vid, item_id, _ver, res) => {
+    .MutationCommitted(vid, item_id, ver, res) => {
       match res {
         Ok(()) => {
-          self.remove_pending_mutation(item_id)
+          let retry_opt = self.ack_pending_mutation(vid, item_id, ver)
           self.persist_silent()
+          if retry_opt is Some(m) {
+            self.dispatch_pending_mutation(m)
+          }
         }
         Err(_) => ()
       }
@@ -2734,7 +2838,7 @@ fn MobileState::apply_current_p4_event(self : MobileState, ev : P4WorkerEvent) -
         return
       }
       if decode_decoded_records_cbor(data.records_cbor) is Ok(records) {
-        self.apply_synced_records(records)
+        self.apply_synced_records(records, vault_id=data.vault_id)
       }
       if data.vault_id == self.p4_vault_id.v || self.p4_vault_id.v == "" {
         self.p4_watermark_cbor.v = Some(data.watermark_cbor.to_bytes())
@@ -2760,7 +2864,7 @@ fn MobileState::apply_current_p4_event(self : MobileState, ev : P4WorkerEvent) -
     }
     .AckSuccessionResult(Ok(data)) => {
       if decode_decoded_records_cbor(data.records_cbor) is Ok(records) {
-        self.apply_synced_records(records)
+        self.apply_synced_records(records, vault_id=data.vault_id)
       }
       self.p4_watermark_cbor.v = Some(data.watermark_cbor.to_bytes())
       self.p4_vault_id.v = data.vault_id
@@ -2793,7 +2897,7 @@ fn MobileState::apply_current_p4_event(self : MobileState, ev : P4WorkerEvent) -
         return
       }
       if decode_decoded_records_cbor(data.records_cbor) is Ok(records) {
-        self.apply_synced_records(records)
+        self.apply_synced_records(records, vault_id=data.vault_id)
       }
       self.p4_watermark_cbor.v = Some(data.watermark_cbor.to_bytes())
       self.p4_vault_id.v = data.vault_id
@@ -3792,6 +3896,36 @@ pub fn MobileState::has_team_vault(self : MobileState) -> Bool {
   self.team_vault_id().is_some()
 }
 
+fn MobileState::is_team_mutation_targeting_personal(
+  self : MobileState,
+  kind : PendingMutationKind,
+  payload_cbor : Bytes,
+  target_vault_id : String,
+) -> Bool {
+  if !(kind is .Write) {
+    return false
+  }
+  guard core::local_wire_decode(payload_cbor) is Ok(raw_val) && core::entry_from_value(raw_val) is Ok(entry) else {
+    return false
+  }
+  if entry_scope(entry) != .Team {
+    return false
+  }
+  if self.team_vault_id() is Some(tid) && target_vault_id == tid {
+    return false
+  }
+  let personal = self.personal_vault_id()
+  let has_remote_personal = personal != "" || self.p4_connected.untracked()
+  if !has_remote_personal {
+    return false
+  }
+  target_vault_id == "" || target_vault_id == personal
+}
+
+fn pending_mutation_matches_vault(m : PendingMutation, vault_id : String) -> Bool {
+  m.target_vault_id == "" || vault_id == "" || m.target_vault_id == vault_id
+}
+
 pub fn MobileState::enqueue_pending_mutation(
   self : MobileState,
   item_id : String,
@@ -3800,11 +3934,26 @@ pub fn MobileState::enqueue_pending_mutation(
   base_ver : UInt64,
   target_vault_id : String,
 ) -> Unit {
+  if self.is_team_mutation_targeting_personal(kind, payload_cbor, target_vault_id) {
+    return
+  }
   let next : Array[PendingMutation] = []
   let mut kept_base = base_ver
+  let mut kept_target = target_vault_id
+  let mut min_ver = base_ver + 1UL
   for m in self.pending_mutations.v {
-    if m.item_id == item_id {
+    if m.item_id == item_id && pending_mutation_matches_vault(m, target_vault_id) {
       kept_base = m.base_ver
+      if target_vault_id == "" {
+        kept_target = m.target_vault_id
+      }
+      if m.dispatched {
+        let bumped = m.base_ver + 2UL
+        min_ver = if m.min_ver > bumped { m.min_ver } else { bumped }
+      } else {
+        let floor = kept_base + 1UL
+        min_ver = if m.min_ver > floor { m.min_ver } else { floor }
+      }
     } else {
       next.push(m)
     }
@@ -3814,9 +3963,88 @@ pub fn MobileState::enqueue_pending_mutation(
     kind,
     payload_cbor,
     base_ver: kept_base,
-    target_vault_id,
+    target_vault_id: kept_target,
+    min_ver,
+    dispatched: false,
   })
   self.pending_mutations.v = next
+}
+
+pub fn MobileState::mark_pending_mutation_dispatched(
+  self : MobileState,
+  item_id : String,
+  target_vault_id : String,
+) -> Unit {
+  let next : Array[PendingMutation] = []
+  for m in self.pending_mutations.v {
+    if m.item_id == item_id && pending_mutation_matches_vault(m, target_vault_id) {
+      next.push(PendingMutation::{ ..m, dispatched: true })
+    } else {
+      next.push(m)
+    }
+  }
+  self.pending_mutations.v = next
+}
+
+fn MobileState::ack_pending_mutation(
+  self : MobileState,
+  vault_id : String,
+  item_id : String,
+  committed_ver : UInt64,
+) -> Option[PendingMutation] {
+  let next : Array[PendingMutation] = []
+  let mut retry_opt : Option[PendingMutation] = None
+  for m in self.pending_mutations.v {
+    if m.item_id == item_id && pending_mutation_matches_vault(m, vault_id) {
+      if committed_ver < m.min_ver {
+        let next_base = if committed_ver > m.base_ver { committed_ver } else { m.base_ver }
+        let next_min = if m.min_ver > next_base + 1UL { m.min_ver } else { next_base + 1UL }
+        let kept = PendingMutation::{
+          ..m,
+          base_ver: next_base,
+          min_ver: next_min,
+          dispatched: false,
+        }
+        next.push(kept)
+        retry_opt = Some(kept)
+      }
+    } else {
+      next.push(m)
+    }
+  }
+  self.pending_mutations.v = next
+  retry_opt
+}
+
+fn MobileState::dispatch_pending_mutation(self : MobileState, m : PendingMutation) -> Unit {
+  if !self.can_mutate_vault() || !self.p4_connected.untracked() || self.p4_sync_blocked.untracked() {
+    return
+  }
+  let active_vid = self.p4_vault_id.v
+  let target = if m.target_vault_id != "" { m.target_vault_id } else { active_vid }
+  if self.is_team_mutation_targeting_personal(m.kind, m.payload_cbor, target) {
+    return
+  }
+  let is_secondary = target != "" && active_vid != "" && target != active_vid
+  let sent = match m.kind {
+    .Write => {
+      if is_secondary {
+        self.send_p4(.WriteEntryToVault(target, m.item_id, m.payload_cbor.to_imm(), m.base_ver))
+      } else {
+        self.send_p4(.WriteEntry(m.item_id, m.payload_cbor.to_imm(), m.base_ver))
+      }
+    }
+    .Delete => {
+      if is_secondary {
+        self.send_p4(.DeleteEntryInVault(target, m.item_id, m.base_ver))
+      } else {
+        self.send_p4(.DeleteEntry(m.item_id, m.base_ver))
+      }
+    }
+  }
+  if sent {
+    self.mark_pending_mutation_dispatched(m.item_id, m.target_vault_id)
+  }
 }
 
 pub fn MobileState::remove_pending_mutation(self : MobileState, item_id : String) -> Unit {
@@ -3837,26 +4065,8 @@ pub fn MobileState::flush_pending_mutations(self : MobileState) -> Unit {
   if queue.is_empty() {
     return
   }
-  let active_vid = self.p4_vault_id.v
   for m in queue {
-    let target = if m.target_vault_id != "" { m.target_vault_id } else { active_vid }
-    let is_secondary = target != "" && active_vid != "" && target != active_vid
-    match m.kind {
-      .Write => {
-        if is_secondary {
-          let _ = self.send_p4(.WriteEntryToVault(target, m.item_id, m.payload_cbor.to_imm(), m.base_ver))
-        } else {
-          let _ = self.send_p4(.WriteEntry(m.item_id, m.payload_cbor.to_imm(), m.base_ver))
-        }
-      }
-      .Delete => {
-        if is_secondary {
-          let _ = self.send_p4(.DeleteEntryInVault(target, m.item_id, m.base_ver))
-        } else {
-          let _ = self.send_p4(.DeleteEntry(m.item_id, m.base_ver))
-        }
-      }
-    }
+    self.dispatch_pending_mutation(m)
   }
 }
 
@@ -3899,69 +4109,88 @@ pub fn MobileState::try_auto_reconnect(self : MobileState) -> Bool {
 ///| Apply verified incoming sync records with conflict-copy preservation:
 ///| when `remote.ver > local_pending.base_ver` and a local offline Write exists,
 ///| fork the local entry as `<name>（冲突副本）` before letting remote win the original ID.
-fn MobileState::apply_synced_records(self : MobileState, records : Array[p4c::DecodedRecord]) -> Unit {
+fn MobileState::apply_synced_records(
+  self : MobileState,
+  records : Array[p4c::DecodedRecord],
+  vault_id~ : String = "",
+) -> Unit {
   let cur_entries = self.entries.untracked()
   let mut forked_any = false
+  let filtered : Array[p4c::DecodedRecord] = []
   for rec in records {
+    if rec.field_key != "__entry__" {
+      filtered.push(rec)
+      continue
+    }
     let mut matched_pm : Option[PendingMutation] = None
     for pm in self.pending_mutations.v {
-      if pm.item_id == rec.item_id {
+      if pm.item_id == rec.item_id && pending_mutation_matches_vault(pm, vault_id) {
         matched_pm = Some(pm)
         break
       }
     }
-    guard matched_pm is Some(pm) else { continue }
-    if rec.ver > pm.base_ver {
-      if pm.kind is .Write {
-        let mut local_opt : Option[core::SecretEntry] = None
-        for e in cur_entries {
-          if e.id == pm.item_id {
-            local_opt = Some(e)
-            break
-          }
-        }
-        if local_opt.is_none() && pm.payload_cbor.length() > 0 {
-          if core::local_wire_decode(pm.payload_cbor) is Ok(v) {
-            if core::entry_from_value(v) is Ok(e) {
-              local_opt = Some(e)
-            }
-          }
-        }
-        if local_opt is Some(local_entry) {
-          let copy_id = self.fresh_id("item")
-          let copy_fields : Array[core::Field] = []
-          for f in local_entry.fields {
-            if f.value is .BlobReference(old_bid) {
-              let new_bid = self.fresh_id("blob")
-              if self.p4_blobs.v.get(old_bid) is Some(bbytes) {
-                let dup = Bytes::new(bbytes.length())
-                for bi in 0 ..< bbytes.length() { dup[bi] = bbytes[bi] }
-                self.p4_blobs.v.set(new_bid, dup)
-              }
-              copy_fields.push(core::Field::{ ..f, value: .BlobReference(new_bid) })
-            } else {
-              copy_fields.push(f)
-            }
-          }
-          let conflict_copy = core::SecretEntry::{
-            ..local_entry,
-            id: copy_id,
-            fields: copy_fields,
-            name: local_entry.name + "（冲突副本）",
-            updated_at: self.now_sec.untracked(),
-          }
-          cur_entries.push(conflict_copy)
-          self.prepend_log(copy_id, "本机", "检测到同步冲突，已保留本地副本", "刚刚")
-          forked_any = true
+    guard matched_pm is Some(pm) else {
+      filtered.push(rec)
+      continue
+    }
+    if rec.ver <= pm.base_ver {
+      let vkey = record_ver_map_key(rec.item_id, rec.field_key)
+      let prev = self.p4_applied_vers.v.get(vkey).unwrap_or(0UL)
+      if rec.ver > prev {
+        self.p4_applied_vers.v.set(vkey, rec.ver)
+      }
+      continue
+    }
+    if pm.kind is .Write {
+      let mut local_opt : Option[core::SecretEntry] = None
+      for e in cur_entries {
+        if e.id == pm.item_id {
+          local_opt = Some(e)
+          break
         }
       }
-      self.remove_pending_mutation(pm.item_id)
+      if local_opt.is_none() && pm.payload_cbor.length() > 0 {
+        if core::local_wire_decode(pm.payload_cbor) is Ok(v) {
+          if core::entry_from_value(v) is Ok(e) {
+            local_opt = Some(e)
+          }
+        }
+      }
+      if local_opt is Some(local_entry) {
+        let copy_id = self.fresh_id("item")
+        let copy_fields : Array[core::Field] = []
+        for f in local_entry.fields {
+          if f.value is .BlobReference(old_bid) {
+            let new_bid = self.fresh_id("blob")
+            if self.p4_blobs.v.get(old_bid) is Some(bbytes) {
+              let dup = Bytes::new(bbytes.length())
+              for bi in 0 ..< bbytes.length() { dup[bi] = bbytes[bi] }
+              self.p4_blobs.v.set(new_bid, dup)
+            }
+            copy_fields.push(core::Field::{ ..f, value: .BlobReference(new_bid) })
+          } else {
+            copy_fields.push(f)
+          }
+        }
+        let conflict_copy = core::SecretEntry::{
+          ..local_entry,
+          id: copy_id,
+          fields: copy_fields,
+          name: local_entry.name + "（冲突副本）",
+          updated_at: self.now_sec.untracked(),
+        }
+        cur_entries.push(conflict_copy)
+        self.prepend_log(copy_id, "本机", "检测到同步冲突，已保留本地副本", "刚刚")
+        forked_any = true
+      }
     }
+    self.remove_pending_mutation(pm.item_id)
+    filtered.push(rec)
   }
   let (next_entries, next_grants, count) = p4_apply_decoded_records(
     cur_entries,
     self.grants.untracked(),
-    records,
+    filtered,
     self.p4_applied_vers.v,
     self.now_sec.untracked(),
     blobs=self.p4_blobs.v,
