@@ -1072,7 +1072,7 @@ test "ActiveListenerSlot updates stop_reader after rollback and honors shutdown 
     ipc::close_listener(world, old)
   }
   debug_assert(read_listener_stop_reader(slot) == -1 && !has_active_listener(slot), "reports absent listener after release")
-  debug_assert(format_update_failure_message("回滚失败。", false).contains("手动重启"), "warns user to restart when listener is lost")
+  debug_assert(format_update_failure_message("回滚失败。", false).contains("请重新打开"), "warns user to reopen when listener is lost")
   debug_assert(format_update_failure_message("回滚成功。", true) == "回滚成功。", "does not warn when listener is alive")
   debug_assert(install_reacquired_listener(slot, l2), "installs reacquired listener before shutdown")
   debug_assert(read_listener_stop_reader(slot) == stop2, "new connections read reacquired listener stop_reader")
@@ -1199,11 +1199,11 @@ fn run_lock_loss_race_case(world : World, handoff : Bool) -> Unit {
   })
   debug_assert(froze == Some(true), "apply_update_with_lock_guard freezes session atomically")
   match save_res {
-    Some(Err(msg)) => debug_assert(msg.contains("本机服务锁已丢失"), "blocked .Save must fail with lock-loss guard error: " + msg)
+    Some(Err(msg)) => debug_assert(msg.contains("检测到另一处正在使用密钥库"), "blocked .Save must fail with lock-loss guard error: " + msg)
     _ => panic("blocked .Save must fail with lock-loss guard error")
   }
   match settings_res {
-    Some(Err(msg)) => debug_assert(msg.contains("本机服务锁已丢失"), "blocked .Settings must fail with lock-loss guard error: " + msg)
+    Some(Err(msg)) => debug_assert(msg.contains("检测到另一处正在使用密钥库"), "blocked .Settings must fail with lock-loss guard error: " + msg)
     _ => panic("blocked .Settings must fail with lock-loss guard error")
   }
   debug_assert(is_session_lock_lost(lock_lost), "lock_lost flag must be set before state unlock")

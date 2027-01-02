@@ -1126,12 +1126,12 @@ test "profile4 R2 UI regressions: dynamic alert switch, compact no-alert spacing
     p4_security_alert_banner(root, alert_sig, fn() {}, padded=true, show_action=true)
   }, w=800.0, h=200.0, dark=false, theme=fn() { legacy_theme(false) })
   for _ in 0..<10 { t.frame(ms=16.0) }
-  debug_assert(t.find("检测到组织负责人变更，已暂停写入").is_some(), "initial succession title rendered")
+  debug_assert(t.find("管理员或成员已变更，已暂停写入").is_some(), "initial succession title rendered")
   debug_assert(t.find("查看成员与授权").is_some(), "action button shown outside agents")
   alert_sig.set(Some(.PinnedKeyMismatch("lin@example.com")))
   for _ in 0..<10 { t.frame(ms=16.0) }
-  debug_assert(t.find("成员公钥异常，已停止同步").is_some(), "updated pinned mismatch title rendered immediately")
-  debug_assert(t.find("检测到组织负责人变更，已暂停写入").is_none(), "old alert title replaced")
+  debug_assert(t.find("成员安全密钥变化，已暂停同步").is_some(), "updated pinned mismatch title rendered immediately")
+  debug_assert(t.find("管理员或成员已变更，已暂停写入").is_none(), "old alert title replaced")
   t.dispose()
 
   // P2-6: show_action=false hides duplicate button on agents page.
@@ -1147,7 +1147,7 @@ test "profile4 R2 UI regressions: dynamic alert switch, compact no-alert spacing
     reference_view(root, "items", true, dark=false)
   }, w=390.0, h=844.0, dark=false, theme=fn() { legacy_theme(false) })
   for _ in 0..<20 { t_no_alert.frame(ms=16.0) }
-  debug_assert(t_no_alert.find("成员公钥异常，已停止同步").is_none(), "no alert rendered on items compact")
+  debug_assert(t_no_alert.find("成员安全密钥变化，已暂停同步").is_none(), "no alert rendered on items compact")
   let heading_clean = match t_no_alert.find("全部条目") { Some(n) => n.1; None => panic("missing heading") }
   t_no_alert.dispose()
 
@@ -1155,7 +1155,7 @@ test "profile4 R2 UI regressions: dynamic alert switch, compact no-alert spacing
     reference_view(root, "p4-pinned-mismatch", true, dark=false)
   }, w=390.0, h=844.0, dark=false, theme=fn() { legacy_theme(false) })
   for _ in 0..<20 { t_with_alert.frame(ms=16.0) }
-  debug_assert(t_with_alert.find("成员公钥异常，已停止同步").is_some(), "alert rendered on compact list")
+  debug_assert(t_with_alert.find("成员安全密钥变化，已暂停同步").is_some(), "alert rendered on compact list")
   let heading_alert = match t_with_alert.find("全部条目") { Some(n) => n.1; None => panic("missing alert heading") }
   t_with_alert.dispose()
   debug_assert(heading_alert > heading_clean + 60.0, "alert expands compact list vertically")

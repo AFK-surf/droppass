@@ -54,7 +54,7 @@ fn has_active_listener(slot : Mutex[ActiveListenerSlot]) -> Bool {
 
 fn format_update_failure_message(base : String, listener_alive : Bool) -> String {
   if listener_alive { base }
-  else { base + " 本机服务监听已断开，已冻结当前会话并即将退出，请手动重启 DropPass 以恢复连接。" }
+  else { base + " 本机连接已断开，请重新打开 DropPass。" }
 }
 
 struct LockLossFlag {
@@ -82,7 +82,7 @@ fn freeze_session_on_lock_loss(
 
 fn guard_worker_command_after_lock_loss(flag : Mutex[LockLossFlag]) -> Result[Unit, String] {
   if is_session_lock_lost(flag) {
-    Err("本机服务锁已丢失，当前会话已冻结并即将退出，请手动重启 DropPass。")
+    Err("检测到另一处正在使用密钥库，当前窗口将关闭，请重新打开 DropPass。")
   } else {
     Ok(())
   }

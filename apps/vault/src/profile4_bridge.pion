@@ -24,20 +24,20 @@ pub enum P4SecurityAlert {
 
 pub fn p4_alert_title(alert : P4SecurityAlert) -> String {
   match alert {
-    .PinnedKeyMismatch(_) => "成员公钥异常，已停止同步"
-    .SuccessionDetected(_) => "检测到组织负责人变更，已暂停写入"
-    .RollbackBlocked => "检测到远端回滚风险，已停止同步"
+    .PinnedKeyMismatch(_) => "成员安全密钥变化，已暂停同步"
+    .SuccessionDetected(_) => "管理员或成员已变更，已暂停写入"
+    .RollbackBlocked => "同步数据异常，已暂停同步"
   }
 }
 
 pub fn p4_alert_message(alert : P4SecurityAlert) -> String {
   match alert {
     .PinnedKeyMismatch(sub) =>
-      "成员 " + sub + " 的加密或签名公钥与本机已固定的记录不一致。系统已阻止同步与写入，不会自动覆盖旧公钥，请先线下核实身份。"
+      "成员 " + sub + " 的安全密钥与之前记录不一致。为防冒充，已暂停同步，请先当面或通过其他方式向对方核实。"
     .SuccessionDetected(vault_id) =>
-      "共享密钥库 " + vault_id + " 发生了负责人继任或成员移除变更。系统已暂停自动写入，请在「授权管理」核对当前成员后继续。"
+      "共享密钥库 " + vault_id + " 的管理员或成员有变动，已暂停写入，请在「授权管理」核对成员后继续。"
     .RollbackBlocked =>
-      "服务端返回的密钥库水位低于或冲突于本机已验证记录。系统已阻止同步与写入，请检查服务端状态或网络环境。"
+      "服务器返回的数据版本低于本机已确认记录，为防止数据被回退，已暂停同步，请稍后重试或联系管理员。"
   }
 }
 

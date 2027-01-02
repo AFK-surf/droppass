@@ -626,7 +626,7 @@ fn recover_words_modal(
       let file = files[0]
       let parsed = parse_recovery_kit_bytes(file.name, file.bytes)
       if parsed.is_empty() {
-        import_error.set("未在该文件中识别到恢复词，请选择导出的 txt 或恢复卡片图片。")
+        import_error.set("未在文件中找到恢复词，请选择导出的恢复文件或恢复卡片图片。")
       } else {
         let _ = fill_from_words(0, parsed)
       }
@@ -717,7 +717,7 @@ fn recover_words_modal(
             if is_valid {
               let _ = st.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_6)).align_items(.Middle)
               let _ = desktop_ui::Glyph(st, name=invar_icons::check(), size=desktop_tokens::g_14, ink=.Positive)
-              let _ = desktop_ui::Label(st, text=fn() { "24 / 24 校验通过" },
+              let _ = desktop_ui::Label(st, text=fn() { "24 / 24 可恢复" },
                 style=.Footnote, weight=desktop_tokens::w_medium, ink=.Primary, tabular=true, lines=.One)
             } else {
               let _ = desktop_ui::Label(st, text=fn() { "已填 " + filled.to_string() + " / 24" },
@@ -748,7 +748,7 @@ fn recover_words_modal(
           if ie != "" { return ie }
           let v = validation.get()
           if v.has_bad_chars { return "标红格子包含非英文字符，请只输入英文字母" }
-          if v.checksum_failed { return "请检查拼写或词序，24 个词校验未通过" }
+          if v.checksum_failed { return "恢复词有误，请检查拼写或顺序" }
           ""
         }, style=.Footnote, ink=.Danger, lines=.Wrap)
       }} />
@@ -1118,11 +1118,11 @@ fn settings_view(
                 weight=desktop_tokens::w_semibold, ink=.Danger)
               let _ = danger.box(fn(confirm_row : view::View) -> Unit {
                 let _ = confirm_row.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_8)).align_items(.Middle)
-                let _ = desktop_ui::Label(confirm_row, text=fn() { "请输入确认标识：" }, style=.Footnote, ink=.Secondary)
+                let _ = desktop_ui::Label(confirm_row, text=fn() { "请输入下方编号以确认删除：" }, style=.Footnote, ink=.Secondary)
                 let _ = desktop_ui::Label(confirm_row, text=fn() { vault_id }, style=.Footnote, face=hostapi::face_code)
                 let _ = desktop_ui::CopyButton(confirm_row, text=fn() { vault_id }, words=fn() { desktop_ui::CopyWords::zh() }, labelled=false)
               })
-              let _ = settings_input(danger, confirmation, "输入上方标识以解锁删除", fn(_) {})
+              let _ = settings_input(danger, confirmation, "输入上方编号", fn(_) {})
               let disabled = fn() { confirmation.text().trim() != vault_id }
               vault_deletion_row(danger, "从本机移除",
                 "仅删除本机数据库文件，不影响其他设备或云端。", disabled,
@@ -1396,7 +1396,7 @@ fn agents_view(
                     }
                     let fields = approval_fields_label(p.field_names)
                     if p.options.is_empty() {
-                      let _ = desktop_ui::Label(info, text=fn() { "浏览条目列表（不含明文）" }, style=.Body, weight=desktop_tokens::w_medium, ink=.Primary, lines=.Wrap)
+                      let _ = desktop_ui::Label(info, text=fn() { "查看条目列表（不含密码）" }, style=.Body, weight=desktop_tokens::w_medium, ink=.Primary, lines=.Wrap)
                     } else if p.selection is .Fixed {
                       let _ = desktop_ui::Label(info, text=fn() { p.options[0].name }, style=.Body, weight=desktop_tokens::w_medium, ink=.Primary, lines=.Wrap)
                       if fields != "" {
@@ -1723,12 +1723,12 @@ fn setup_agent_view(
       <ui::Show in={shell} when={cloud_enabled} children={fn(section : view::View) -> Unit {
         let _ = section.gap(view::Live::Is(desktop_tokens::sp_12))
         let _ = desktop_ui::Separator(section, tone=.RuleHair)
-        settings_input(section, public_keys, "粘贴 CLI 设备公钥", fn(value) { on_issue_code(value) })
+        settings_input(section, public_keys, "粘贴终端显示的设备公钥", fn(value) { on_issue_code(value) })
         let _ = section.box(fn(header_slot : view::View) -> Unit {
           let draw_heading = fn(p : view::View, grow : Double) -> Unit {
             let _ = p.box(fn(col : view::View) -> Unit {
               let _ = col.grow(view::Live::Is(grow)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(2.0))
-              let _ = desktop_ui::Label(col, text=fn() { "云端设备连接码" }, style=.Footnote, weight=desktop_tokens::w_semibold)
+              let _ = desktop_ui::Label(col, text=fn() { "设备连接码" }, style=.Footnote, weight=desktop_tokens::w_semibold)
               let _ = desktop_ui::Label(col, text=fn() { "每个新远程工具注册时需使用一次。" }, style=.Footnote, ink=.Secondary, lines=.Wrap)
             })
           }
