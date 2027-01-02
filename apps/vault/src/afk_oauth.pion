@@ -56,7 +56,7 @@ fn afk_sign_in(world : World, device_id : String, stop : Int, configured_server 
   if !issuer.starts_with("https://") && !issuer.starts_with("http://127.0.0.1:") { return Err("AFK ID requires HTTPS") }
   let base = match p4_default_client(world, server) {
     Ok(value) => value
-    Err(error) => return Err(p4_error_message(error))
+    Err(error) => return Err(humanize_p4_client_error(error))
   }
   let listener = tcp_listen(world, "127.0.0.1", 0)
   if listener < 0 { return Err("Could not bind the AFK ID callback") }
@@ -76,7 +76,7 @@ fn afk_sign_in(world : World, device_id : String, stop : Int, configured_server 
   let token = afk_token(world, issuer, client, server, redirect, verifier, code)?
   match p4_exchange_afk_token(base, token, device_id) {
     Ok(value) => Ok(value)
-    Err(error) => Err(p4_error_message(error))
+    Err(error) => Err(humanize_p4_client_error(error))
   }
 }
 

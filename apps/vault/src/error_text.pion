@@ -1,0 +1,200 @@
+import "droppass_profile4_client" as p4c
+
+fn has_cjk_char(s : String) -> Bool {
+  let bytes = s.to_bytes()
+  let mut i = 0
+  while i + 2 < bytes.length() {
+    let b0 = bytes[i].to_int() & 0xFF
+    let b1 = bytes[i + 1].to_int() & 0xFF
+    let b2 = bytes[i + 2].to_int() & 0xFF
+    // UTF-8 CJK Unified Ideographs (U+4E00..U+9FFF)
+    if b0 >= 0xE4 && b0 <= 0xE9 && (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+pub fn humanize_p4_client_error(err : p4c::ClientError) -> String {
+  match err {
+    .InvalidUrl(_) => "同步服务地址格式有误，请在设置中检查后重试。"
+    .InvalidInput(detail) => {
+      if detail == "watermark_vault_mismatch" {
+        "本机同步记录与当前密钥库不匹配，请退出同步后重新登录。"
+      } else {
+        "输入信息有误，请检查后重试。"
+      }
+    }
+    .InvalidFormat(_) => "数据格式异常，请稍后重试；若持续出现，请更新 DropPass。"
+    .HttpError(status, _, _) => {
+      if status == 401 { "登录状态已过期，请在设置中重新登录 AFK ID。" }
+      else if status == 403 { "没有执行此操作的权限，请确认账号状态后重试。" }
+      else if status == 404 { "未找到对应的数据或账号，请稍后重试。" }
+      else if status == 409 { "数据已在其他设备更新，请稍后重试。" }
+      else if status == 412 || status == 428 { "数据已变更，请刷新后重试。" }
+      else if status == 413 { "内容过大，无法上传，请精简后重试。" }
+      else if status == 429 { "操作过于频繁，请稍后再试。" }
+      else if status >= 500 { "无法连接同步服务，请检查网络后重试。" }
+      else { "同步服务请求失败，请稍后重试。" }
+    }
+    .Unauthorized(_) => "登录状态已过期，请在设置中重新登录 AFK ID。"
+    .Forbidden(code) => {
+      if code == "succession_alert_pending" {
+        "团队管理员或成员发生变动，已暂停同步，请先在提示卡片确认变更属实。"
+      } else if code == "alert_mismatch" {
+        "安全状态已变化，请刷新后重新确认。"
+      } else {
+        "没有执行此操作的权限，请确认账号状态后重试。"
+      }
+    }
+    .NotFound => "未找到对应的数据，可能已被删除，请刷新后重试。"
+    .VersionConflict(_) => "数据已在其他设备更新，请稍后重试。"
+    .AlreadyDecided(_) => "此请求已在其他设备处理。"
+    .PreconditionRequired => "同步状态已更新，请重新同步后再试。"
+    .RateLimited(_) => "操作过于频繁，请稍后再试。"
+    .OutcomeUnknown(_) => "网络异常，不确定操作是否成功，请重新同步后确认。"
+    .TransportError(_) => "无法连接同步服务，请检查网络后重试。"
+    .PinnedKeyMismatch(sub) => p4_alert_message(.PinnedKeyMismatch(sub))
+    .RollbackDetected => p4_alert_message(.RollbackBlocked)
+    .StaleEpoch => "同步凭证已过期，请退出同步后重新登录 AFK ID。"
+    .InvalidSignature => "数据安全验证未通过，已拒绝此次变更，请稍后重试或联系管理员。"
+    .InvalidKey => "安全密钥异常，请重新登录 AFK ID 或用 24 词恢复。"
+    .MemberNotFound => "未找到该成员，可能已被移出团队。"
+    .RequestExpired => "此请求已过期，请重新发起。"
+    .PayloadTooLarge => "内容过大，无法上传，请精简后重试。"
+    .CryptoFailed => "本机加密处理失败，请重启 DropPass 后重试。"
+    .InvalidTransition => p4_alert_message(.SuccessionDetected(""))
+    .TooManyRetries => "其他设备正在频繁修改数据，请稍后重试。"
+  }
+}
+
+pub fn humanize_vault_error(raw : String) -> String {
+  let msg = raw.trim()
+  if msg == "" { return "" }
+  if msg.starts_with("Pull: ") {
+    return humanize_vault_error(msg.slice(6, msg.length()))
+  }
+  if msg.starts_with("http_") {
+    if msg.starts_with("http_401") { return "登录状态已过期，请在设置中重新登录 AFK ID。" }
+    if msg.starts_with("http_403") { return "没有执行此操作的权限，请确认账号状态后重试。" }
+    if msg.starts_with("http_404") { return "未找到对应的数据或账号，请稍后重试。" }
+    if msg.starts_with("http_409") { return "数据已在其他设备更新，请稍后重试。" }
+    if msg.starts_with("http_412") || msg.starts_with("http_428") { return "数据已变更，请刷新后重试。" }
+    if msg.starts_with("http_413") { return "内容过大，无法上传，请精简后重试。" }
+    if msg.starts_with("http_429") { return "操作过于频繁，请稍后再试。" }
+    if msg.starts_with("http_5") { return "无法连接同步服务，请检查网络后重试。" }
+    return "同步服务请求失败，请稍后重试。"
+  }
+  if msg.starts_with("transport_error") { return "无法连接同步服务，请检查网络后重试。" }
+  if msg.starts_with("unauthorized") { return "登录状态已过期，请在设置中重新登录 AFK ID。" }
+  if msg.starts_with("forbidden") {
+    if msg.contains("succession_alert_pending") {
+      return "团队管理员或成员发生变动，已暂停同步，请先在提示卡片确认变更属实。"
+    }
+    if msg.contains("alert_mismatch") {
+      return "安全状态已变化，请刷新后重新确认。"
+    }
+    return "没有执行此操作的权限，请确认账号状态后重试。"
+  }
+  if msg.starts_with("rate_limited") { return "操作过于频繁，请稍后再试。" }
+  if msg.starts_with("conflict") { return "数据已在其他设备更新，请稍后重试。" }
+  if msg.starts_with("already_decided") { return "此请求已在其他设备处理。" }
+  if msg.starts_with("precondition_required") { return "同步状态已更新，请重新同步后再试。" }
+  if msg.starts_with("outcome_unknown") { return "网络异常，不确定操作是否成功，请重新同步后确认。" }
+  if msg.starts_with("pinned_key_mismatch:") {
+    let sub = msg.slice(20, msg.length()).trim()
+    return p4_alert_message(.PinnedKeyMismatch(sub))
+  }
+  if msg == "pinned_key_mismatch" { return p4_alert_message(.PinnedKeyMismatch("")) }
+  if msg.starts_with("rollback_detected") { return p4_alert_message(.RollbackBlocked) }
+  if msg.starts_with("stale_epoch") { return "同步凭证已过期，请退出同步后重新登录 AFK ID。" }
+  if msg.starts_with("invalid_signature") { return "数据安全验证未通过，已拒绝此次变更，请稍后重试或联系管理员。" }
+  if msg.starts_with("invalid_key") { return "安全密钥异常，请重新登录 AFK ID 或用 24 词恢复。" }
+  if msg.starts_with("invalid_url") { return "同步服务地址格式有误，请在设置中检查后重试。" }
+  if msg.starts_with("invalid_input") {
+    if msg.contains("watermark_vault_mismatch") {
+      return "本机同步记录与当前密钥库不匹配，请退出同步后重新登录。"
+    }
+    return "输入信息有误，请检查后重试。"
+  }
+  if msg.starts_with("invalid_format") { return "数据格式异常，请稍后重试；若持续出现，请更新 DropPass。" }
+  if msg.starts_with("invalid_transition") { return p4_alert_message(.SuccessionDetected("")) }
+  if msg == "not_found" { return "未找到对应的数据，可能已被删除，请刷新后重试。" }
+  if msg == "member_not_found" { return "未找到该成员，可能已被移出团队。" }
+  if msg == "request_expired" { return "此请求已过期，请重新发起。" }
+  if msg == "payload_too_large" { return "内容过大，无法上传，请精简后重试。" }
+  if msg == "crypto_failed" { return "本机加密处理失败，请重启 DropPass 后重试。" }
+  if msg == "too_many_retries" { return "其他设备正在频繁修改数据，请稍后重试。" }
+  if msg == "SuccessionDetected" { return p4_alert_message(.SuccessionDetected("")) }
+
+  match msg {
+    "Vault locked" | "Unlock the vault first" | "Unlock the vault to approve this request" =>
+      "密钥库已锁定，请先解锁后再操作。"
+    "Item not found" => "未找到该条目，可能已被删除，请刷新列表。"
+    "Vault not found" => "未找到该密钥库，请刷新列表。"
+    "Could not read the system clock" => "设备系统时间异常，请在系统设置开启「自动设置时间」后重试。"
+    "Profile 4 session is not active" => "尚未登录同步账号，请在设置中登录 AFK ID 后重试。"
+    "Profile 4 session is missing relay credentials" |
+    "Profile 4 session is missing relay credentials; remote plugin grants remain active" =>
+      "同步连接信息不完整，请退出同步后重新登录 AFK ID。"
+    "Profile 4 session changed" |
+    "Missing Profile 4 session" |
+    "The active vault changed" |
+    "The active vault changed during cloud setup" |
+    "Vault changed before the operation started" |
+    "Vault changed during Touch ID unlock" |
+    "Vault changed while approval was pending" |
+    "Vault changed before creation" |
+    "The vault changed while Codex was connecting" |
+    "The vault changed while Codex was refreshing" =>
+      "密钥库已切换，请重试刚才的操作。"
+    "Plugin grant revocation requires the sync worker" |
+    "This command requires the sync worker" |
+    "This command requires the update worker" |
+    "Remote mode does not support this command" |
+    "Browser command" =>
+      "当前环境不支持直接执行此操作，请重试。"
+    "Invalid authorization expiry" => "授权有效期设置无效，请重新选择。"
+    "Connect the provider before saving credentials" => "请先连接服务账号后再保存凭据。"
+    "Create a vault first" => "请先创建密钥库。"
+    "Vault is already unlocked" => "密钥库已处于解锁状态。"
+    "A vault operation is already in progress" => "正在处理上一项操作，请稍候。"
+    "A provider connection is already open" => "已有正在进行的连接流程，请先完成或关闭。"
+    "No active plugin grants found for agent" => "未找到该工具的有效授权。"
+    "Could not send the approval answer" => "未能发送授权结果，请求可能已过期。"
+    "The add request is no longer pending" | "Duplicate or stale approval request" =>
+      "此请求已处理或已过期。"
+    "Authorization denied" => "已拒绝授权。"
+    "Local request disconnected" => "本地请求已断开。"
+    "Vault access revoked" => "你已失去该密钥库的访问权限，同步已停止。"
+    "The sync event connection timed out" | "The sync event connection closed" =>
+      "同步连接已断开，正在尝试重新连接。"
+    "Invalid vault event" | "Unexpected vault event" | "Invalid vault synchronization event" =>
+      "收到异常的同步通知，正在重新连接。"
+    "Missing attachment" => "找不到该附件，可能尚未同步完成。"
+    "Invalid Profile 4 device record" |
+    "Invalid Profile 4 keys" |
+    "Invalid device seed" |
+    "Could not initialize device" |
+    "Invalid recovery key" |
+    "Invalid account key" =>
+      "本机同步信息异常，请退出同步后重新登录 AFK ID 或用 24 词恢复。"
+    "This local vault is already linked to another account" =>
+      "此本机密钥库已绑定其他账号，请新建密钥库或退出原账号后重试。"
+    "Choose one or more .1pux or .csv files" | "Choose a 1PUX archive first" =>
+      "请先选择有效的密码导出文件（.1pux 或 .csv）。"
+    "Vault changed since preview. Please preview the archive again." |
+    "Vault contents changed since preview. Please preview the archive again." =>
+      "密钥库内容已变化，请重新选择文件预览后再导入。"
+    "Capture login state first" => "请先完成网页登录。"
+    "Codex account not found" => "未找到对应的 Codex 账号。"
+    "The Codex credential changed while refreshing" => "Codex 登录状态已变化，请重新刷新。"
+    "No item was created" => "未创建任何条目，请重试。"
+    "Unexpected vault operation" | "Unexpected command" => "操作未执行，请重试。"
+    _ => {
+      if has_cjk_char(msg) { msg }
+      else { "操作未完成，请稍后重试。" }
+    }
+  }
+}

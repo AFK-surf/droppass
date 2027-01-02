@@ -1353,9 +1353,11 @@ fn compact_list_button(parent : view::View, label : String, press : () -> Unit, 
 fn p4_security_alert_banner(
   parent : view::View,
   security_alert : signals::Signal[Option[P4SecurityAlert]],
-  open_agents : () -> Unit,
+  worker : ui::Worker[AppCommand, AppEvent],
   padded~ : Bool = true,
   show_action~ : Bool = true,
+  native_approval_window~ : Bool = true,
+  on_trust_member~ : (String) -> Unit = fn(_) {},
 ) -> Unit {
   <ui::Show in={parent} when=>{ security_alert.get().is_some() } children={fn(slot : view::View) -> Unit {
     slot.switch_by(fn() { security_alert.get() }, fn(box : view::View, current : Option[P4SecurityAlert]) -> Unit {
@@ -1372,15 +1374,64 @@ fn p4_security_alert_banner(
         )
         if show_action {
           let _ = box.box(fn(actions : view::View) -> Unit {
-            let _ = actions.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_8)).align_items(.Middle)
-            let _ = desktop_ui::Button(
-              actions,
-              label=fn() { "查看成员与授权" },
-              style=outline_button_style(),
-              size=.S,
-              on_press=open_agents,
-            )
-            <ui::Spacer in={actions} />
+            let _ = actions.row(view::Live::Is(true)).wraps(view::Live::Is(Some(desktop_tokens::sp_8))).gap(view::Live::Is(desktop_tokens::sp_8)).align_items(.Middle)
+            match alert {
+              .PinnedKeyMismatch(sub) => {
+                if native_approval_window {
+                  let _ = desktop_ui::Button(
+                    actions,
+                    label=fn() { "已确认是本人，恢复同步" },
+                    style=outline_button_style(),
+                    size=.S,
+                    on_press=fn() { on_trust_member(sub) },
+                  )
+                  let _ = desktop_ui::Button(
+                    actions,
+                    label=fn() { "重新检查" },
+                    style=outline_button_style(),
+                    size=.S,
+                    on_press=fn() { let _ = worker.send(.RecheckSecurityAlert) },
+                  )
+                } else {
+                  let _ = desktop_ui::Button(
+                    actions,
+                    label=fn() { "退出同步" },
+                    style=outline_button_style(),
+                    size=.S,
+                    on_press=fn() { let _ = worker.send(.SignOutAfkId) },
+                  )
+                }
+              }
+              .SuccessionDetected(_) => {
+                let _ = desktop_ui::Button(
+                  actions,
+                  label=fn() { "已确认属实，恢复同步" },
+                  style=outline_button_style(),
+                  size=.S,
+                  on_press=fn() {
+                    let _ = worker.send(if native_approval_window { .AcknowledgeSecurityAlert } else { .ConfirmWebSecurityAlert })
+                  },
+                )
+              }
+              .RollbackBlocked => {
+                if native_approval_window {
+                  let _ = desktop_ui::Button(
+                    actions,
+                    label=fn() { "重试同步" },
+                    style=outline_button_style(),
+                    size=.S,
+                    on_press=fn() { let _ = worker.send(.RecheckSecurityAlert) },
+                  )
+                }
+                let _ = desktop_ui::Button(
+                  actions,
+                  label=fn() { "退出同步" },
+                  style=outline_button_style(),
+                  size=.S,
+                  on_press=fn() { let _ = worker.send(.SignOutAfkId) },
+                )
+              }
+            }
           })
         }
       }
@@ -1408,6 +1459,7 @@ fn vault_content(
   manage : () -> Unit, settings : () -> Unit, agents : () -> Unit,
   update_banner~ : (view::View) -> Unit = fn(_) {},
   security_alert~ : signals::Signal[Option[P4SecurityAlert]] = signals::signal(None),
+  on_trust_member~ : (String) -> Unit = fn(_) {},
   initial_method~ : String = "",
   initial_import~ : Bool = false,
   on_import_opened~ : () -> Unit = fn() {},
@@ -1513,7 +1565,8 @@ fn vault_content(
             </ui::Row>
             <ui::Show when=>{ security_alert.get().is_some() }>
               <ui::Col ref_view={fn(alert_slot : view::View) -> Unit {
-                p4_security_alert_banner(alert_slot, security_alert, agents, padded=false)
+                p4_security_alert_banner(alert_slot, security_alert, worker, padded=false,
+                  native_approval_window=runtime.native_approval_window, on_trust_member=on_trust_member)
               }} />
             </ui::Show>
           </ui::Col>
@@ -1578,7 +1631,10 @@ fn vault_content(
             Some(if compact() { parent.window_w() } else { parent.window_w() - desktop_sidebar_width(parent.window_w()) - desktop_list_width(parent.window_w()) })
           })).height(view::Live::By(fn() { Some(parent.window_h()) }))
           let _ = v.box(fn(banner_slot : view::View) -> Unit { update_banner(banner_slot) })
-          let _ = v.box(fn(alert_slot : view::View) -> Unit { p4_security_alert_banner(alert_slot, security_alert, agents) })
+          let _ = v.box(fn(alert_slot : view::View) -> Unit {
+            p4_security_alert_banner(alert_slot, security_alert, worker,
+              native_approval_window=runtime.native_approval_window, on_trust_member=on_trust_member)
+          })
           let _ = v.box(fn(detail_area : view::View) -> Unit {
             let _ = detail_area.grow(view::Live::Is(1.0)).min_height(view::Live::Is(Some(0.0)))
             detail_area.switch_by(fn() {
@@ -1772,6 +1828,7 @@ pub fn build_view(
   let recovery_words = signals::signal("")
   let backup_modal_open = signals::signal(false)
   let recover_modal_open = signals::signal(false)
+  let trust_member_sub : signals::Signal[Option[String]] = signals::signal(None)
   let sync_status = signals::signal(("LOCAL ONLY", ""))
   let security_alert : signals::Signal[Option[P4SecurityAlert]] = signals::signal(None)
   let current_sync = fn() { sync_status.get() }
@@ -1809,6 +1866,7 @@ pub fn build_view(
     touch()
     if key.code != ui::key_escape || key.mods != 0 { return false }
     if update_details_open.untracked() { update_details_open.set(false); return true }
+    if trust_member_sub.untracked().is_some() { trust_member_sub.set(None); return true }
     if backup_modal_open.untracked() && recovery_words.untracked() != "" { backup_modal_open.set(false); return true }
     if recover_modal_open.untracked() { recover_modal_open.set(false); return true }
     if setup_open.untracked() { setup_open.set(false); return true }
@@ -1940,6 +1998,7 @@ pub fn build_view(
     setup_open.set(false)
     backup_modal_open.set(false)
     recover_modal_open.set(false)
+    trust_member_sub.set(None)
     agent_code.set(.Idle)
     managing.set(false)
     connections.importing.set(.Choose)
@@ -2035,11 +2094,14 @@ pub fn build_view(
             backup_modal_open.set(false)
           }
         }
-        .SyncStatus(status, message) => sync_status.set((status, message))
-        .SecurityAlert(alert) => security_alert.set(alert)
+        .SyncStatus(status, message) => sync_status.set((status, humanize_vault_error(message)))
+        .SecurityAlert(alert) => {
+          security_alert.set(alert)
+          if alert.is_none() { trust_member_sub.set(None) }
+        }
         .AgentCodeIssued(result) => match result {
           Ok((code, expires, server)) => agent_code.set(.Ready(code, expires, server))
-          Err(message) => agent_code.set(.Failed(message))
+          Err(message) => agent_code.set(.Failed(humanize_vault_error(message)))
         }
         .UpdateAvailable(update) => {
           let prev = update_state.untracked()
@@ -2070,7 +2132,7 @@ pub fn build_view(
         .ExitAfterUpdate => hostapi::exit(0)
         .Error(message) => {
           clear_pending_copies(copy_requests)
-          view::answering(fn() { error.set(message) })
+          view::answering(fn() { error.set(humanize_vault_error(message)) })
         }
         .Prompt(pending) => {
           if prompt.untracked().is_none() { present(pending) }
@@ -2136,6 +2198,7 @@ pub fn build_view(
               reveal, vaults, vault_id, vault_name, pending_count, filter, active_item, search,
               open_manager, open_settings, open_agents, update_banner=render_banner,
               security_alert=security_alert,
+              on_trust_member=fn(sub) { trust_member_sub.set(Some(sub)) },
               initial_import=pending_import_open.untracked(),
               on_import_opened=fn() { pending_import_open.set(false) },
               runtime=runtime, copy_requests=copy_requests, on_copy=on_copy),
@@ -2151,7 +2214,11 @@ pub fn build_view(
                 <ui::Col grow={1.0} min_width={0.0} bg_by=>{ tone_surface() } ref_view={fn(pane : view::View) -> Unit {
                   if stage_name != "settings" {
                     let _ = pane.box(fn(banner_slot : view::View) -> Unit { render_banner(banner_slot) })
-                    let _ = pane.box(fn(alert_slot : view::View) -> Unit { p4_security_alert_banner(alert_slot, security_alert, open_agents, show_action=stage_name != "agents") })
+                    let _ = pane.box(fn(alert_slot : view::View) -> Unit {
+                      p4_security_alert_banner(alert_slot, security_alert, worker,
+                        native_approval_window=runtime.native_approval_window,
+                        on_trust_member=fn(sub) { trust_member_sub.set(Some(sub)) })
+                    })
                   }
                   let _ = pane.box(fn(body_slot : view::View) -> Unit {
                     let _ = body_slot.grow(view::Live::Is(1.0)).min_height(view::Live::Is(Some(0.0)))
@@ -2215,6 +2282,18 @@ pub fn build_view(
       }} />
       <ModalShow when=>{ recover_modal_open.get() && current_sync().0 == "LOCAL ONLY" } children={fn(modal : view::View) -> Unit {
         recover_words_modal(modal, worker, fn() { recover_modal_open.set(false) })
+      }} />
+      <ModalShow when=>{ trust_member_sub.get().is_some() } children={fn(modal : view::View) -> Unit {
+        if trust_member_sub.untracked() is Some(sub) {
+          trust_member_modal(
+            modal, sub,
+            close=fn() { trust_member_sub.set(None) },
+            on_confirm=fn() {
+              trust_member_sub.set(None)
+              let _ = worker.send(.TrustMemberNewIdentity(sub))
+            },
+          )
+        }
       }} />
       <ModalShow when=>{ setup_open.get() } children={fn(modal : view::View) -> Unit {
         setup_agent_view(

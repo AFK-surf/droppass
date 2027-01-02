@@ -42,7 +42,7 @@ fn afk_unlock_account(world : World, client : p4c::P4Client, sub : String, devic
       if words != "" { return Err("当前账号没有可恢复的密钥库") }
       true
     }
-    Err(error) => return Err(p4_error_message(error))
+    Err(error) => return Err(humanize_p4_client_error(error))
   }
   let entropy = if create { random_bytes(world, 32)? } else { desktop_p4(p4c::mnemonic_24_to_entropy(words.trim()))? }
   let phrase = if create {
@@ -66,14 +66,14 @@ fn afk_unlock_account(world : World, client : p4c::P4Client, sub : String, devic
           Ok(_) => Ok((ks, root, phrase))
           Err(error) => { core::zero_bytes(root); Err(error) }
         }
-        Err(error) => { core::zero_bytes(root); Err(p4_error_message(error)) }
+        Err(error) => { core::zero_bytes(root); Err(humanize_p4_client_error(error)) }
       }
       Err(error) => Err(error)
     }
   } else {
     match p4_enroll_device_with_recovery(client, sub, secret, pk, Some(sk), target, []) {
       Ok((ks, _, root)) => Ok((ks, root, ""))
-      Err(error) => Err(p4_error_message(error))
+      Err(error) => Err(humanize_p4_client_error(error))
     }
   }
   core::zero_bytes(secret)

@@ -202,13 +202,24 @@ fn reference_page(root : view::View, page : String, compact : Bool, runtime : Va
         sample_vaults, active_vault, vault_name, fn() { 1 }, signals::signal(ItemFilter::All),
         signals::signal(if !compact { "example-item" } else { "" }),
         search, fn() {}, fn() {}, fn() {}, update_banner=render_ready_banner, runtime=runtime)
-    "p4-pinned-mismatch" =>
+    "p4-pinned-mismatch" => {
+      let trust_sub : signals::Signal[Option[String]] = signals::signal(None)
+      let alert_sig = signals::signal(Some(P4SecurityAlert::PinnedKeyMismatch("lin@example.com")))
       vault_content(root, worker, items, records, activity, inspection, draft_inspection, connections, reveal,
         sample_vaults, active_vault, vault_name, pending_zero, signals::signal(ItemFilter::All),
         signals::signal(if !compact { "example-item" } else { "" }),
         search, fn() {}, fn() {}, fn() {},
-        security_alert=signals::signal(Some(P4SecurityAlert::PinnedKeyMismatch("lin@example.com"))),
+        security_alert=alert_sig,
+        on_trust_member=fn(sub) { trust_sub.set(Some(sub)) },
         runtime=runtime)
+      <ModalShow in={root} when=>{ trust_sub.get().is_some() } children={fn(modal : view::View) -> Unit {
+        if trust_sub.untracked() is Some(sub) {
+          trust_member_modal(modal, sub,
+            close=fn() { trust_sub.set(None) },
+            on_confirm=fn() { trust_sub.set(None); alert_sig.set(None) })
+        }
+      }} />
+    }
     "p4-plugin-grants" => {
       let plugin_grant = p4c::PluginGrantDto::{
         grant_id: "grant-fixture-01",

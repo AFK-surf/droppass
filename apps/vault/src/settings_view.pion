@@ -1038,8 +1038,8 @@ fn settings_view(
           }, icon=invar_icons::users())
         if unlocked {
           if !runtime.native_approval_window {
-            <ui::Show in={card} when=>{ security_alert.get().is_some() } children={fn(box : view::View) -> Unit {
-              let _ = desktop_ui::Button(box, label=fn() { "已核实安全告警，重新验证" }, style=outline_button_style(), size=.S,
+            <ui::Show in={card} when=>{ security_alert.get() is Some(.SuccessionDetected(_)) } children={fn(box : view::View) -> Unit {
+              let _ = desktop_ui::Button(box, label=fn() { "已确认属实，恢复同步" }, style=outline_button_style(), size=.S,
                 on_press=fn() { let _ = worker.send(.ConfirmWebSecurityAlert) })
             }} />
           }
@@ -1593,6 +1593,66 @@ fn grant_row(
           style=desktop_tokens::ButtonStyle::new(.Danger, .Plain), size=.S,
           on_press=fn() { let _ = worker.send(.RevokeGrant(id)) },
         )
+      })
+    })
+  })
+}
+
+// Secondary confirmation dialog before clearing a member's pinned identity key.
+#render_thread
+fn trust_member_modal(
+  parent : view::View, sub : String, close~ : () -> Unit, on_confirm~ : () -> Unit,
+) -> Unit {
+  let compact = fn() -> Bool { touch_layout(parent) }
+  desktop_modal(parent, "确认信任新身份", close, compact, fn(overlay : view::View) -> Unit {
+    let _ = desktop_ui::Surface(overlay, kind=.Dialog, lift=.Overlay, radius=.Keep, children=fn(shell : view::View) -> Unit {
+      let _ = shell.gap(view::Live::Is(desktop_tokens::sp_16))
+        .width(view::Live::By(fn() {
+          Some(if compact() { parent.window_w() } else { min_d(460.0, parent.window_w() - 2.0 * desktop_tokens::sp_24) })
+        }))
+        .corners(view::Live::By(fn() {
+          Some(if compact() { (desktop_tokens::r_xl, desktop_tokens::r_xl, 0.0, 0.0) }
+            else { (desktop_tokens::r_xl, desktop_tokens::r_xl, desktop_tokens::r_xl, desktop_tokens::r_xl) })
+        }))
+        .padding(view::Live::By(fn() {
+          if compact() { (desktop_tokens::sp_16, desktop_tokens::sp_12, desktop_tokens::sp_16, desktop_tokens::sp_24) }
+          else { (desktop_tokens::sp_24, desktop_tokens::sp_20, desktop_tokens::sp_24, desktop_tokens::sp_24) }
+        }))
+        .says(view::Live::Is(Some(view::said(.Dialog, label="确认信任新身份"))))
+        .on_press(fn() {})
+      <ui::Show in={shell} when={compact} children={modal_sheet_grabber} />
+      let _ = shell.box(fn(head : view::View) -> Unit {
+        let _ = head.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_16)).align_items(.Middle)
+        let _ = head.box(fn(title_slot : view::View) -> Unit {
+          let _ = title_slot.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+          let _ = desktop_ui::Label(title_slot, text=fn() { "确认信任新身份" }, style=.Title3, weight=desktop_tokens::w_semibold, lines=.Wrap)
+        })
+        let _ = desktop_ui::IconButton(head, icon=invar_icons::close(), label=fn() { "关闭" }, on_press=close, kind=.Ghost, size=.Compact)
+      })
+      let _ = desktop_ui::Label(
+        shell,
+        text=fn() { "请先当面或电话确认「" + sub + "」本人重新设置了 DropPass 账号。确认后将信任对方的新身份并恢复同步。" },
+        style=.Footnote, ink=.Secondary, lines=.Wrap,
+      )
+      shell.switch_by(compact, fn(foot : view::View, is_compact : Bool) -> Unit {
+        if is_compact {
+          let _ = foot.gap(view::Live::Is(desktop_tokens::sp_8))
+          let _ = foot.box(fn(cancel_slot : view::View) -> Unit {
+            let _ = desktop_ui::Button(cancel_slot, label=fn() { "取消" }, style=outline_button_style(), size=.M,
+              on_press=close)
+          })
+          let _ = foot.box(fn(confirm_slot : view::View) -> Unit {
+            let _ = desktop_ui::Button(confirm_slot, label=fn() { "确认信任并恢复" }, kind=.Ink, size=.M,
+              on_press=on_confirm)
+          })
+        } else {
+          let _ = foot.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_8)).align_items(.Middle)
+          <ui::Spacer in={foot} />
+          let _ = desktop_ui::Button(foot, label=fn() { "取消" }, style=outline_button_style(), size=.S,
+            on_press=close)
+          let _ = desktop_ui::Button(foot, label=fn() { "确认信任并恢复" }, kind=.Ink, size=.S,
+            on_press=on_confirm)
+        }
       })
     })
   })

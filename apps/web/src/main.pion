@@ -41,7 +41,7 @@ fn browser_authorizations(records : Array[json::JsonValue]) -> Array[core::Autho
 
 fn apply_reply(reply : json::JsonValue, emit : (vault::AppEvent) -> Unit) -> Unit {
   if json::obj_get(reply, "error") is Some(.JStr(message)) {
-    emit(.Error(message))
+    emit(.Error(vault::humanize_vault_error(message)))
     return
   }
   match text(reply, "event") {
@@ -52,7 +52,7 @@ fn apply_reply(reply : json::JsonValue, emit : (vault::AppEvent) -> Unit) -> Uni
       else { emit(.SecurityAlert(Some(.RollbackBlocked))) }
       return
     }
-    "sync-status" => { emit(.SyncStatus(text(reply, "status"), text(reply, "detail"))); return }
+    "sync-status" => { emit(.SyncStatus(text(reply, "status"), vault::humanize_vault_error(text(reply, "detail")))); return }
     "finished" => { emit(.Finished(text(reply, "id"))); return }
     "prompt" => {
       let prompt = property(reply, "prompt")
@@ -85,7 +85,7 @@ fn apply_reply(reply : json::JsonValue, emit : (vault::AppEvent) -> Unit) -> Uni
     let info = property(result, "agent_code")
     let err = text(info, "error")
     if err != "" {
-      emit(.AgentCodeIssued(Err(err)))
+      emit(.AgentCodeIssued(Err(vault::humanize_vault_error(err))))
     } else {
       emit(.AgentCodeIssued(Ok((text(info, "code"), json::as_int(property(info, "expires")).unwrap_or(0L), text(info, "server")))))
     }
@@ -197,7 +197,7 @@ fn apply_reply(reply : json::JsonValue, emit : (vault::AppEvent) -> Unit) -> Uni
     }))
   }
   let cloud = json::as_bool(json::obj_get(result, "cloud").unwrap_or(.JNull)).unwrap_or(false)
-  let sync_error = text(result, "syncError")
+  let sync_error = vault::humanize_vault_error(text(result, "syncError"))
   let sync_state = if sync_error != "" { "OFFLINE" } else if cloud { "SYNCED" } else { "LOCAL ONLY" }
   emit(.SyncStatus(sync_state, sync_error))
   if property(result, "items") is .JArr(entries) {

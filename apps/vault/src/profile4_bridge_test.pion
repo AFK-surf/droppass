@@ -1118,36 +1118,74 @@ test "profile4 R2 regressions: manifest concurrent sync, watermark dominance, al
   })
 }
 
-test "profile4 R2 UI regressions: dynamic alert switch, compact no-alert spacing, agents hides duplicate button" (world : World) {
+test "profile4 R2 UI regressions: dynamic alert switch, compact no-alert spacing, trust modal" (world : World) {
   let _ = world
-  // P2-6: switching Some(.SuccessionDetected) -> Some(.PinnedKeyMismatch) updates rendered text immediately.
-  let alert_sig : signals::Signal[Option[P4SecurityAlert]] = signals::signal(Some(.SuccessionDetected("v1")))
+  let sent : Array[AppCommand] = []
+  let rec_worker : ui::Worker[AppCommand, AppEvent] = ui::Worker::inline(fn(cmd, _) { sent.push(cmd) })
+  let mut opened_trust = ""
+  // Switching SuccessionDetected -> PinnedKeyMismatch -> RollbackBlocked updates plain-Chinese copy and action buttons immediately.
+  let alert_sig : signals::Signal[Option[P4SecurityAlert]] = signals::signal(Some(.SuccessionDetected("secret-vault-id-123")))
   let t = ui::Tester::tree(fn(root : view::View) -> Unit {
-    p4_security_alert_banner(root, alert_sig, fn() {}, padded=true, show_action=true)
-  }, w=800.0, h=200.0, dark=false, theme=fn() { legacy_theme(false) })
+    p4_security_alert_banner(root, alert_sig, rec_worker, padded=true, show_action=true,
+      on_trust_member=fn(sub) { opened_trust = sub })
+  }, w=800.0, h=220.0, dark=false, theme=fn() { legacy_theme(false) })
   for _ in 0..<10 { t.frame(ms=16.0) }
-  debug_assert(t.find("管理员或成员已变更，已暂停写入").is_some(), "initial succession title rendered")
-  debug_assert(t.find("查看成员与授权").is_some(), "action button shown outside agents")
+  debug_assert(t.find("团队管理员已变更").is_some(), "initial succession title rendered")
+  debug_assert(t.find("secret-vault-id-123").is_none(), "vault_id not leaked into succession body")
+  debug_assert(t.find("已确认属实，恢复同步").is_some(), "succession action button shown")
+  debug_assert(t.find("查看成员与授权").is_none(), "unrelated agents button removed")
+  t.click(.Button, label="已确认属实，恢复同步")
+  debug_assert(sent.length() == 1 && sent[0] is .AcknowledgeSecurityAlert, "succession button sends AcknowledgeSecurityAlert")
   alert_sig.set(Some(.PinnedKeyMismatch("lin@example.com")))
   for _ in 0..<10 { t.frame(ms=16.0) }
-  debug_assert(t.find("成员安全密钥变化，已暂停同步").is_some(), "updated pinned mismatch title rendered immediately")
-  debug_assert(t.find("管理员或成员已变更，已暂停写入").is_none(), "old alert title replaced")
+  debug_assert(t.find("需要核实成员身份").is_some(), "updated pinned mismatch title rendered immediately")
+  debug_assert(t.find("团队管理员已变更").is_none(), "old alert title replaced")
+  debug_assert(t.find("已确认是本人，恢复同步").is_some(), "trust action button shown")
+  debug_assert(t.find("重新检查").is_some(), "recheck action button shown")
+  debug_assert(t.find("查看成员与授权").is_none(), "unrelated agents button gone on mismatch")
+  t.click(.Button, label="已确认是本人，恢复同步")
+  debug_assert(opened_trust == "lin@example.com", "trust button opens modal for target sub")
+  t.click(.Button, label="重新检查")
+  debug_assert(sent.length() == 2 && sent[1] is .RecheckSecurityAlert, "recheck button sends RecheckSecurityAlert")
+  alert_sig.set(Some(.RollbackBlocked))
+  for _ in 0..<10 { t.frame(ms=16.0) }
+  debug_assert(t.find("同步数据异常").is_some(), "rollback title rendered")
+  debug_assert(t.find("重试同步").is_some(), "retry sync button shown")
+  debug_assert(t.find("退出同步").is_some(), "sign out button shown")
+  debug_assert(t.find("查看成员与授权").is_none(), "unrelated agents button gone on rollback")
+  t.click(.Button, label="重试同步")
+  debug_assert(sent.length() == 3 && sent[2] is .RecheckSecurityAlert, "retry button sends RecheckSecurityAlert")
+  t.click(.Button, label="退出同步")
+  debug_assert(sent.length() == 4 && sent[3] is .SignOutAfkId, "sign out button sends SignOutAfkId")
   t.dispose()
 
-  // P2-6: show_action=false hides duplicate button on agents page.
-  let t_agents = ui::Tester::tree(fn(root : view::View) -> Unit {
-    p4_security_alert_banner(root, alert_sig, fn() {}, padded=true, show_action=false)
+  // show_action=false hides action buttons when requested.
+  let t_no_btn = ui::Tester::tree(fn(root : view::View) -> Unit {
+    p4_security_alert_banner(root, alert_sig, rec_worker, padded=true, show_action=false)
   }, w=800.0, h=200.0, dark=false, theme=fn() { legacy_theme(false) })
-  for _ in 0..<10 { t_agents.frame(ms=16.0) }
-  debug_assert(t_agents.find("查看成员与授权").is_none(), "duplicate button hidden on agents page")
-  t_agents.dispose()
+  for _ in 0..<10 { t_no_btn.frame(ms=16.0) }
+  debug_assert(t_no_btn.query(.Button, label="重试同步").is_none() && t_no_btn.query(.Button, label="退出同步").is_none(), "actions hidden when show_action=false")
+  t_no_btn.dispose()
 
-  // P2-6: compact list page with no alert keeps search heading position clean (no 12px ghost gap).
+  // Wide p4-pinned-mismatch opens secondary confirmation modal when pressing 已确认是本人，恢复同步.
+  let t_wide_alert = ui::Tester::tree(fn(root : view::View) -> Unit {
+    reference_view(root, "p4-pinned-mismatch", false, dark=false)
+  }, w=1280.0, h=900.0, dark=false, theme=fn() { legacy_theme(false) })
+  for _ in 0..<25 { t_wide_alert.frame(ms=16.0) }
+  debug_assert(t_wide_alert.find("需要核实成员身份").is_some(), "wide mismatch title rendered")
+  debug_assert(t_wide_alert.find("查看成员与授权").is_none(), "no irrelevant agents button in wide view")
+  t_wide_alert.click(.Button, label="已确认是本人，恢复同步")
+  for _ in 0..<20 { t_wide_alert.frame(ms=16.0) }
+  debug_assert(t_wide_alert.find("确认信任新身份").is_some(), "secondary trust confirmation modal opened")
+  debug_assert(t_wide_alert.find("取消").is_some() && t_wide_alert.find("确认信任并恢复").is_some(), "confirmation modal actions present")
+  t_wide_alert.dispose()
+
+  // Compact list page with no alert keeps search heading position clean (no 12px ghost gap).
   let t_no_alert = ui::Tester::tree(fn(root : view::View) -> Unit {
     reference_view(root, "items", true, dark=false)
   }, w=390.0, h=844.0, dark=false, theme=fn() { legacy_theme(false) })
   for _ in 0..<20 { t_no_alert.frame(ms=16.0) }
-  debug_assert(t_no_alert.find("成员安全密钥变化，已暂停同步").is_none(), "no alert rendered on items compact")
+  debug_assert(t_no_alert.find("需要核实成员身份").is_none(), "no alert rendered on items compact")
   let heading_clean = match t_no_alert.find("全部条目") { Some(n) => n.1; None => panic("missing heading") }
   t_no_alert.dispose()
 
@@ -1155,7 +1193,7 @@ test "profile4 R2 UI regressions: dynamic alert switch, compact no-alert spacing
     reference_view(root, "p4-pinned-mismatch", true, dark=false)
   }, w=390.0, h=844.0, dark=false, theme=fn() { legacy_theme(false) })
   for _ in 0..<20 { t_with_alert.frame(ms=16.0) }
-  debug_assert(t_with_alert.find("成员安全密钥变化，已暂停同步").is_some(), "alert rendered on compact list")
+  debug_assert(t_with_alert.find("需要核实成员身份").is_some(), "alert rendered on compact list")
   let heading_alert = match t_with_alert.find("全部条目") { Some(n) => n.1; None => panic("missing alert heading") }
   t_with_alert.dispose()
   debug_assert(heading_alert > heading_clean + 60.0, "alert expands compact list vertically")
@@ -1235,4 +1273,174 @@ test "profile4 UI states pass craft audit and desktop native checks" (world : Wo
       }
     }
   }
+}
+
+test "humanize_p4_client_error and humanize_vault_error map codes to plain Chinese" (world : World) {
+  let _ = world
+  let forbidden_tokens : Array[String] = [
+    "http_", "transport_error", "unauthorized:", "forbidden:", "rate_limited",
+    "conflict:", "precondition_required", "outcome_unknown", "rollback_detected",
+    "stale_epoch", "invalid_signature", "Vault locked", "Unlock the vault",
+    "Item not found", "Could not read the system clock", "Profile 4 session",
+    "Plugin grant revocation", "Invalid authorization expiry", "Connect the provider",
+    "Pull:",
+  ]
+  let check_clean = fn(label : String, text : String) -> Unit {
+    debug_assert(text != "" && has_cjk_char(text), label + " should be plain Chinese: " + text)
+    for tok in forbidden_tokens {
+      debug_assert(!text.contains(tok), label + " leaked raw token '" + tok + "': " + text)
+    }
+  }
+  check_clean("client InvalidUrl", humanize_p4_client_error(.InvalidUrl("bad")))
+  check_clean("client HttpError 502", humanize_p4_client_error(.HttpError(502, "bad_gateway", "")))
+  check_clean("client HttpError 401", humanize_p4_client_error(.HttpError(401, "expired", "")))
+  check_clean("client Unauthorized", humanize_p4_client_error(.Unauthorized("jwt_expired")))
+  check_clean("client Forbidden", humanize_p4_client_error(.Forbidden("denied")))
+  check_clean("client RateLimited", humanize_p4_client_error(.RateLimited("slow_down")))
+  check_clean("client VersionConflict", humanize_p4_client_error(.VersionConflict("seq")))
+  check_clean("client PreconditionRequired", humanize_p4_client_error(.PreconditionRequired))
+  check_clean("client OutcomeUnknown", humanize_p4_client_error(.OutcomeUnknown("timeout")))
+  check_clean("client TransportError", humanize_p4_client_error(.TransportError("eof")))
+  check_clean("client RollbackDetected", humanize_p4_client_error(.RollbackDetected))
+  check_clean("client StaleEpoch", humanize_p4_client_error(.StaleEpoch))
+  check_clean("client InvalidSignature", humanize_p4_client_error(.InvalidSignature))
+  check_clean("client PinnedKeyMismatch", humanize_p4_client_error(.PinnedKeyMismatch("lin@example.com")))
+  check_clean("client InvalidTransition", humanize_p4_client_error(.InvalidTransition))
+
+  let raw_cases : Array[String] = [
+    "Vault locked",
+    "Unlock the vault first",
+    "Item not found",
+    "Could not read the system clock",
+    "Profile 4 session is not active",
+    "Plugin grant revocation requires the sync worker",
+    "Invalid authorization expiry",
+    "Connect the provider before saving credentials",
+    "Pull: transport_error: network reset",
+    "http_500: server_error",
+    "http_401: unauthorized",
+    "transport_error: timeout",
+    "unauthorized: invalid_token",
+    "forbidden: nope",
+    "rate_limited: too_fast",
+    "conflict: etag_mismatch",
+    "precondition_required",
+    "outcome_unknown: reset",
+    "rollback_detected",
+    "stale_epoch",
+    "invalid_signature",
+    "unknown_internal_snake_code",
+  ]
+  for raw in raw_cases {
+    check_clean(raw, humanize_vault_error(raw))
+  }
+  debug_assert(humanize_vault_error("自定义中文提示") == "自定义中文提示", "existing Chinese messages preserved")
+  debug_assert(humanize_vault_error("") == "", "empty stays empty")
+}
+
+test "p4_trust_member_new_identity_db removes only target pin and allows legitimate resync" (world : World) {
+  with_temp_sqlite_dir(world, "dp-p4-trust-*", fn(root : String) -> Unit {
+    let st = new_bridge_mock()
+    let base_client = bridge_ok(p4_injected_client("https://sync.example.com", bridge_mock_transport(st), bridge_det_rng(70)), "client")
+    let (_, authed) = bridge_ok(p4_exchange_afk_token(base_client, "afk_jwt_trust", "dev_a"), "exchange")
+    let alice = bridge_p4_ok(p4::p4_derive_user_keys_from_root(bridge_pattern(32, 700)), "alice")
+    let (alice_rec_pk, _) = bridge_p4_ok(p4::p4_derive_recovery_sign_key(bridge_pattern(32, 701)), "alice rec")
+    let bob = bridge_p4_ok(p4::p4_derive_user_keys_from_root(bridge_pattern(32, 702)), "bob")
+    let (bob_rec_pk, _) = bridge_p4_ok(p4::p4_derive_recovery_sign_key(bridge_pattern(32, 703)), "bob rec")
+    let carol = bridge_p4_ok(p4::p4_derive_user_keys_from_root(bridge_pattern(32, 704)), "carol")
+    let (carol_rec_pk, _) = bridge_p4_ok(p4::p4_derive_recovery_sign_key(bridge_pattern(32, 705)), "carol rec")
+    let ek1 = bridge_pattern(32, 710)
+
+    let (head0, man1, _, state0) = bridge_ok(p4_create_vault(
+      authed, Some("org_trust"), "usr_alice", alice.user_enc_key.share,
+      alice.user_sign_pk, alice.user_sign_sk, alice_rec_pk, ek1, Some(1UL),
+    ), "create org vault")
+    let vid = head0.vault_id
+    let session = p4_new_session(vid, "usr_alice", "https://sync.example.com", "tok_1", state0)
+
+    debug_assert(with_db(world, root, fn(db : Database) -> Result[Unit, String] {
+      let j1 = bridge_ok(p4_auto_join_org_member_db(
+        db, authed, session, alice.user_enc_key, head0, man1, alice.user_sign_sk, ek1, [],
+        "usr_bob", .Member, bob.user_enc_key.share, bob.user_sign_pk, bob_rec_pk,
+        Some(1UL), None, None,
+      ), "join bob")
+      let _ = bridge_ok(p4_auto_join_org_member_db(
+        db, authed, session, alice.user_enc_key, j1.head, j1.manifest, alice.user_sign_sk, ek1, [],
+        "usr_carol", .Member, carol.user_enc_key.share, carol.user_sign_pk, carol_rec_pk,
+        Some(1UL), None, None,
+      ), "join carol")
+      debug_assert(session.state.pins.length() == 3, "alice, bob, carol pinned")
+      debug_assert(p4_record_alert_db(db, session, .PinnedKeyMismatch("usr_bob")) is Ok(()), "persist bob mismatch")
+
+      // Mismatched member or alert kind MUST fail and leave all 3 pins untouched.
+      debug_assert(p4_trust_member_new_identity_db(db, session, "usr_carol") is Err(.Forbidden("alert_mismatch")), "wrong member refused")
+      debug_assert(session.state.pins.length() == 3, "pins untouched on wrong member")
+      debug_assert(session.security_alert == Some(.PinnedKeyMismatch("usr_bob")), "alert untouched on wrong member")
+
+      // Exact match removes ONLY usr_bob's pin, keeps Alice & Carol, clears alert atomically.
+      debug_assert(bridge_ok(p4_trust_member_new_identity_db(db, session, "usr_bob"), "trust bob") == true, "trust bob cleared alert")
+      debug_assert(session.security_alert.is_none(), "memory alert cleared")
+      debug_assert(session.state.pins.length() == 2, "only target pin removed")
+      let mut has_alice = false
+      let mut has_bob = false
+      let mut has_carol = false
+      for p in session.state.pins {
+        if p.sub == "usr_alice" { has_alice = true }
+        if p.sub == "usr_bob" { has_bob = true }
+        if p.sub == "usr_carol" { has_carol = true }
+      }
+      debug_assert(has_alice && has_carol && !has_bob, "alice and carol preserved, bob dropped")
+
+      // Reload from SQLite and verify persisted state matches + real sync passes cleanly.
+      let reloaded = bridge_ok(p4_open_session_db(db, vid, "usr_alice", "https://sync.example.com", "tok_1"), "reload after trust")
+      debug_assert(reloaded.security_alert.is_none() && reloaded.state.pins.length() == 2, "persisted pin drop and alert clear")
+      let resync = bridge_ok(p4_sync_vault_db(db, authed, reloaded, alice.user_enc_key), "resync after trust")
+      debug_assert(resync.security_alert.is_none(), "clean resync after trust")
+      Ok(())
+    }) is Ok(()), "trust member new identity flow")
+  })
+}
+
+test "p4_recheck_security_alert_db refuses succession auto-clear, keeps rollback alert, clears valid mismatch" (world : World) {
+  with_temp_sqlite_dir(world, "dp-p4-recheck-*", fn(root : String) -> Unit {
+    let st = new_bridge_mock()
+    let base_client = bridge_ok(p4_injected_client("https://sync.example.com", bridge_mock_transport(st), bridge_det_rng(80)), "client")
+    let (_, authed) = bridge_ok(p4_exchange_afk_token(base_client, "afk_jwt_recheck", "dev_a"), "exchange")
+    let alice = bridge_p4_ok(p4::p4_derive_user_keys_from_root(bridge_pattern(32, 800)), "alice")
+    let (alice_rec_pk, _) = bridge_p4_ok(p4::p4_derive_recovery_sign_key(bridge_pattern(32, 801)), "alice rec")
+    let ek1 = bridge_pattern(32, 802)
+
+    let (head0, _, _, state0) = bridge_ok(p4_create_vault(
+      authed, None, "usr_alice", alice.user_enc_key.share,
+      alice.user_sign_pk, alice.user_sign_sk, alice_rec_pk, ek1, Some(1UL),
+    ), "create vault")
+    let vid = head0.vault_id
+    let session = p4_new_session(vid, "usr_alice", "https://sync.example.com", "tok_1", state0)
+
+    debug_assert(with_db(world, root, fn(db : Database) -> Result[Unit, String] {
+      // SuccessionDetected must NOT auto-clear on recheck.
+      debug_assert(p4_record_alert_db(db, session, .SuccessionDetected(vid)) is Ok(()), "persist succession")
+      debug_assert(p4_recheck_security_alert_db(db, authed, session, alice.user_enc_key) is Err(.Forbidden("succession_alert_pending")), "succession requires explicit ack")
+      debug_assert(session.security_alert == Some(.SuccessionDetected(vid)), "succession stays persisted")
+
+      // Acknowledge clears succession cleanly.
+      debug_assert(bridge_ok(p4_acknowledge_alert_db(db, session, .SuccessionDetected(vid)), "ack succession") == true, "ack succession")
+      debug_assert(session.security_alert.is_none(), "succession cleared")
+
+      // RollbackBlocked persists when server still serves rolled-back head.
+      let _ = bridge_ok(p4_write_field_db(db, authed, session, alice.user_enc_key, alice.user_sign_sk, "it1", "k1", "v1".to_bytes()), "write seq 1")
+      let saved_head = st.vault_head
+      st.vault_head = Some(head0)
+      debug_assert(p4_record_alert_db(db, session, .RollbackBlocked) is Ok(()), "persist rollback alert")
+      debug_assert(p4_recheck_security_alert_db(db, authed, session, alice.user_enc_key) is Err(.RollbackDetected), "recheck fails on rollback")
+      debug_assert(p4_load_alert_db(db, vid) is Ok(Some(.RollbackBlocked)), "rollback alert retained")
+
+      // Restoring honest server head allows recheck to verify and clear alert.
+      st.vault_head = saved_head
+      let ok_res = bridge_ok(p4_recheck_security_alert_db(db, authed, session, alice.user_enc_key), "recheck clears once valid")
+      debug_assert(ok_res.security_alert.is_none() && session.security_alert.is_none(), "recheck cleared memory alert")
+      debug_assert(p4_load_alert_db(db, vid) is Ok(None), "recheck cleared persisted alert")
+      Ok(())
+    }) is Ok(()), "recheck alert flow")
+  })
 }

@@ -4,7 +4,7 @@ import "droppass_profile4" as p4
 import "droppass_profile4_client" as p4c
 
 fn desktop_p4[T](result : Result[T, p4c::ClientError]) -> Result[T, String] {
-  match result { Ok(value) => Ok(value); Err(error) => Err(p4_error_message(error)) }
+  match result { Ok(value) => Ok(value); Err(error) => Err(humanize_p4_client_error(error)) }
 }
 
 struct P4Binding {
@@ -108,7 +108,7 @@ fn p4_push_local(db : Database, local : P4LocalStore, client : p4c::P4Client, se
         mutations
       }) {
       Ok(value) => value
-      Err(error) => return Err(p4_error_message(p4_capture_error_alert_db(db, session, error)))
+      Err(error) => return Err(humanize_p4_client_error(p4_capture_error_alert_db(db, session, error)))
     }
     let committed = desktop_p4(p4_finish_commit_db(db, session, outcome, store=Some(local), pushed_item=Some(id)))?
     p4_zero_records(committed.records)
@@ -124,7 +124,7 @@ fn p4_exchange_local(db : Database, local : P4LocalStore, client : p4c::P4Client
 ) -> Result[Int64, String] {
   let pulled = match desktop_p4(p4_sync_vault_db(db, client, session, keys.user_enc_key, store=Some(local))) {
     Ok(outcome) => outcome
-    Err(error) => return Err("Pull: " + error)
+    Err(error) => return Err(error)
   }
   p4_zero_records(pulled.records)
   for row in all_records(db, "p4_pending")? {
@@ -204,4 +204,111 @@ fn afk_sign_out(world : World, root : String, state : Mutex[Session], epoch : In
   core::zero_bytes(token)
   if p4c::revoke_session(client, hash) is Err(_) { emit(.Error("本机已退出，未能撤销服务端会话")) }
   Ok(())
+}
+
+fn p4_trust_member_new_identity(
+  world : World, root : String, state : Mutex[Session], epoch : Int64, sub : String,
+  emit : (AppEvent) -> Unit,
+) -> Result[Unit, String] {
+  let (dir, active) = state.with_lock(fn(session : Session) -> Result[(String, P4SessionView), String] {
+    guard session.runtime.generation == epoch && session.runtime.current is Some(_) &&
+      session.p4_session is Some(active) else { return Err("密钥库已切换，请重试。") }
+    Ok((active_directory(root, session)?, active))
+  })?
+  let db_res = with_db(world, dir, fn(db : Database) -> Result[(Option[P4SecurityAlert], Option[String]), String] {
+    let remote = desktop_p4(p4_open_session_db(db, active.vault_id, "", active.base_url, active.bearer_token))?
+    match p4_trust_member_new_identity_db(db, remote, sub) {
+      Ok(_) => Ok((remote.security_alert, None))
+      Err(err) => Ok((remote.security_alert, Some(humanize_p4_client_error(err))))
+    }
+  })?
+  state.with_lock(fn(session : Session) -> Result[Unit, String] {
+    guard session.runtime.generation == epoch && session.p4_session is Some(cur) &&
+      cur.bearer_token == active.bearer_token else { return Err("密钥库已切换，请重试。") }
+    session.p4_session = Some(P4SessionView::{ ..cur, security_alert: db_res.0 })
+    emit(.SecurityAlert(db_res.0))
+    match db_res.1 {
+      Some(err_msg) => Err(err_msg)
+      None => {
+        emit(.SyncStatus("SYNCING", ""))
+        Ok(())
+      }
+    }
+  })
+}
+
+fn p4_acknowledge_security_alert(
+  world : World, root : String, state : Mutex[Session], epoch : Int64,
+  emit : (AppEvent) -> Unit,
+) -> Result[Unit, String] {
+  let (dir, active) = state.with_lock(fn(session : Session) -> Result[(String, P4SessionView), String] {
+    guard session.runtime.generation == epoch && session.runtime.current is Some(_) &&
+      session.p4_session is Some(active) else { return Err("密钥库已切换，请重试。") }
+    Ok((active_directory(root, session)?, active))
+  })?
+  let expected = P4SecurityAlert::SuccessionDetected(active.vault_id)
+  let db_res = with_db(world, dir, fn(db : Database) -> Result[(Option[P4SecurityAlert], Option[String]), String] {
+    let remote = desktop_p4(p4_open_session_db(db, active.vault_id, "", active.base_url, active.bearer_token))?
+    match p4_acknowledge_alert_db(db, remote, expected) {
+      Ok(_) => Ok((remote.security_alert, None))
+      Err(err) => Ok((remote.security_alert, Some(humanize_p4_client_error(err))))
+    }
+  })?
+  state.with_lock(fn(session : Session) -> Result[Unit, String] {
+    guard session.runtime.generation == epoch && session.p4_session is Some(cur) &&
+      cur.bearer_token == active.bearer_token else { return Err("密钥库已切换，请重试。") }
+    session.p4_session = Some(P4SessionView::{ ..cur, security_alert: db_res.0 })
+    emit(.SecurityAlert(db_res.0))
+    match db_res.1 {
+      Some(err_msg) => Err(err_msg)
+      None => {
+        emit(.SyncStatus("SYNCING", ""))
+        Ok(())
+      }
+    }
+  })
+}
+
+fn p4_recheck_security_alert(
+  world : World, root : String, state : Mutex[Session], epoch : Int64,
+  emit : (AppEvent) -> Unit,
+) -> Result[Unit, String] {
+  let (dir, vault, active) = state.with_lock(fn(session : Session) -> Result[(String, UnlockedVault, P4SessionView), String] {
+    guard session.runtime.generation == epoch && session.runtime.current is Some(vault) &&
+      session.p4_session is Some(active) else { return Err("密钥库已切换，请重试。") }
+    Ok((active_directory(root, session)?, vault, active))
+  })?
+  let binding = with_db(world, dir, fn(db : Database) { p4_load_binding(db, vault) })?
+  guard binding is Some(account) else { return Err("尚未登录同步账号，请在设置中登录 AFK ID 后重试。") }
+  if account.bearer != active.bearer_token || account.remote != active.vault_id || account.server != active.base_url {
+    core::zero_bytes(account.root)
+    return Err("密钥库已切换，请重试刚才的操作。")
+  }
+  let derived = p4::p4_derive_user_keys_from_root(account.root)
+  core::zero_bytes(account.root)
+  guard derived is Ok(keys) else { return Err("本机同步信息异常，请退出同步后重新登录 AFK ID 或用 24 词恢复。") }
+  let base = desktop_p4(p4_default_client(world, account.server))
+  let opened = desktop_p4(p4_open_session(world, dir, account.remote, account.sub, account.server, account.bearer))
+  if base is Err(_) || opened is Err(_) { p4::p4_zeroize_derived_keys(keys) }
+  let client = p4_with_bearer(base?, account.bearer)
+  let remote = opened?
+  let rechecked = with_db(world, dir, fn(db : Database) -> Result[Unit, String] {
+    let outcome = desktop_p4(p4_recheck_security_alert_db(db, client, remote, keys.user_enc_key, store=Some(P4LocalStore::{ world, vault })))?
+    p4_zero_records(outcome.records)
+    Ok(())
+  })
+  p4::p4_zeroize_derived_keys(keys)
+  state.with_lock(fn(session : Session) -> Result[Unit, String] {
+    guard session.runtime.generation == epoch && session.p4_session is Some(cur) &&
+      cur.bearer_token == account.bearer else { return Err("密钥库已切换，请重试刚才的操作。") }
+    session.p4_session = Some(P4SessionView::{ ..cur, security_alert: remote.security_alert })
+    emit(.SecurityAlert(remote.security_alert))
+    if rechecked is Ok(_) {
+      session.access = load_grants(world, dir, vault)?
+      emit(.Agents(all_agent_summaries(session)))
+      refresh(world, dir, vault, emit)?
+      emit(.SyncStatus("SYNCED", ""))
+    }
+    rechecked
+  })
 }

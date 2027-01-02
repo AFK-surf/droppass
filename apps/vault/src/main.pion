@@ -219,14 +219,14 @@ fn with_local_app_with_listener(
           return
         }
         match command {
-          .UnlockTouchId | .CreateSynced(_, _) | .SignOutAfkId | .EnableSync | .RecoverWithWords(_) => {
-            if !admit_operation(vault_pending) { emit(.Error("A vault operation is already in progress")); return }
+          .UnlockTouchId | .CreateSynced(_, _) | .SignOutAfkId | .EnableSync | .RecoverWithWords(_) | .TrustMemberNewIdentity(_) | .AcknowledgeSecurityAlert | .RecheckSecurityAlert => {
+            if !admit_operation(vault_pending) { emit(.Error("正在处理上一项操作，请稍候。")); return }
             let epoch = match state.with_lock(fn(session : Session) -> Result[Int64, String] {
               guard_worker_command_after_lock_loss(lock_lost)?
               Ok(session.runtime.generation)
             }) {
               Ok(value) => value
-              Err(error) => { finish_operation(vault_pending); emit(.Error(error)); return }
+              Err(error) => { finish_operation(vault_pending); emit(.Error(humanize_vault_error(error))); return }
             }
             spawn(tasks, fn() -> Unit {
               let publish = fn(event : AppEvent) -> Unit { ctx.emit(event) }
@@ -236,6 +236,9 @@ fn with_local_app_with_listener(
                 .SignOutAfkId => afk_sign_out(world, dir, state, epoch, publish)
                 .EnableSync => afk_connect_active(world, dir, state, epoch, "", publish)
                 .RecoverWithWords(words) => afk_connect_active(world, dir, state, epoch, words, publish)
+                .TrustMemberNewIdentity(sub) => p4_trust_member_new_identity(world, dir, state, epoch, sub, publish)
+                .AcknowledgeSecurityAlert => p4_acknowledge_security_alert(world, dir, state, epoch, publish)
+                .RecheckSecurityAlert => p4_recheck_security_alert(world, dir, state, epoch, publish)
                 _ => Err("Unexpected vault operation")
               }
               finish_operation(vault_pending)
@@ -244,7 +247,7 @@ fn with_local_app_with_listener(
                   let _ = lock_changed.send(())
                   signal_sync_change(world, sync_changed, sync_stream)
                 }
-                Err(error) => ctx.emit(.Error(error))
+                Err(error) => ctx.emit(.Error(humanize_vault_error(error)))
               }
             })
           }
@@ -427,11 +430,11 @@ fn with_local_app_with_listener(
                         spawn(tasks, fn() -> Unit {
                           serve(world, dir, reacquired, state, answers, ctx, sync_wake=Some((sync_changed, sync_stream)))
                         })
-                        ctx.emit(.UpdateState(.Failed("新版本启动失败，已自动回滚到当前版本。")))
+                        ctx.emit(.UpdateState(.Failed("新版本启动失败，已自动恢复原版本，可继续正常使用或稍后重试更新。")))
                       } else {
                         ipc::stop_local(world, reacquired)
                         ipc::close_listener(world, reacquired)
-                        emit_fatal_failure("新版本启动失败，已自动回滚到当前版本。")
+                        emit_fatal_failure("新版本启动失败，已自动恢复原版本，可继续正常使用或稍后重试更新。")
                       }
                     }
                     None => {
@@ -480,14 +483,14 @@ fn with_local_app_with_listener(
               Ok((session.runtime.generation, p4s.vault_id, p4s.base_url, p4s.bearer_token))
             })
             match target {
-              Err(error) => emit(.Error(error))
+              Err(error) => emit(.Error(humanize_vault_error(error)))
               Ok((epoch, vault_id, base_url, bearer_token)) => spawn(tasks, fn() -> Unit {
                 match p4_default_client(world, base_url) {
-                  Err(err) => ctx.emit(.Error(p4_error_message(err)))
+                  Err(err) => ctx.emit(.Error(humanize_p4_client_error(err)))
                   Ok(raw_client) => {
                     let authed = p4_with_bearer(raw_client, bearer_token)
                     match p4_revoke_plugin_grant_by_id(authed, vault_id, grant_id) {
-                      Err(err) => ctx.emit(.Error(p4_error_message(err)))
+                      Err(err) => ctx.emit(.Error(humanize_p4_client_error(err)))
                       Ok(()) => state.with_lock(fn(session : Session) -> Unit {
                         if session.runtime.generation == epoch {
                           if session.p4_session is Some(cur) && cur.vault_id == vault_id {
@@ -514,10 +517,10 @@ fn with_local_app_with_listener(
               Ok((session.runtime.generation, p4s.vault_id, p4s.base_url, p4s.bearer_token, ids.to_imm()))
             })
             match target {
-              Err(error) => emit(.Error(error))
+              Err(error) => emit(.Error(humanize_vault_error(error)))
               Ok((epoch, vault_id, base_url, bearer_token, ids)) => spawn(tasks, fn() -> Unit {
                 match p4_default_client(world, base_url) {
-                  Err(err) => ctx.emit(.Error(p4_error_message(err)))
+                  Err(err) => ctx.emit(.Error(humanize_p4_client_error(err)))
                   Ok(raw_client) => {
                     let authed = p4_with_bearer(raw_client, bearer_token)
                     let (revoked, first_err) = p4_revoke_plugin_grants_batch(authed, vault_id, ids.to_array())
@@ -529,7 +532,7 @@ fn with_local_app_with_listener(
                           }
                           ctx.emit(.Agents(all_agent_summaries(session)))
                         }
-                        if first_err is Some(msg) { ctx.emit(.Error(msg)) }
+                        if first_err is Some(msg) { ctx.emit(.Error(humanize_vault_error(msg))) }
                       }
                     })
                   }
@@ -567,10 +570,10 @@ fn with_local_app_with_listener(
             }
             match outcome {
               Ok(None) => ()
-              Err(error) => emit(.Error(error))
+              Err(error) => emit(.Error(humanize_vault_error(error)))
               Ok(Some((epoch, vault_id, base_url, bearer_token, ids))) => spawn(tasks, fn() -> Unit {
                 match p4_default_client(world, base_url) {
-                  Err(err) => ctx.emit(.Error(p4_error_message(err)))
+                  Err(err) => ctx.emit(.Error(humanize_p4_client_error(err)))
                   Ok(raw_client) => {
                     let authed = p4_with_bearer(raw_client, bearer_token)
                     let (revoked, first_err) = p4_revoke_plugin_grants_batch(authed, vault_id, ids.to_array())
@@ -582,7 +585,7 @@ fn with_local_app_with_listener(
                           }
                           ctx.emit(.Agents(all_agent_summaries(session)))
                         }
-                        if first_err is Some(msg) { ctx.emit(.Error(msg)) }
+                        if first_err is Some(msg) { ctx.emit(.Error(humanize_vault_error(msg))) }
                       }
                     })
                   }
@@ -591,7 +594,7 @@ fn with_local_app_with_listener(
             }
           }
           .Decide(decision) => {
-            if !send_decision(world, answers, decision) { emit(.Error("Could not send the approval answer")) }
+            if !send_decision(world, answers, decision) { emit(.Error("未能发送授权结果，请求可能已过期。")) }
           }
           .SaveRequested(id, draft) => {
             let saved = state.with_lock(fn(session : Session) -> Result[String, String] {
@@ -617,7 +620,7 @@ fn with_local_app_with_listener(
                 let _ = send_decision(world, answers, .Allow(id, [item]))
                 signal_sync_change(world, sync_changed, sync_stream)
               }
-              Err(error) => emit(.Error(error)),
+              Err(error) => emit(.Error(humanize_vault_error(error))),
             }
           }
           _ => {
@@ -629,7 +632,7 @@ fn with_local_app_with_listener(
                 }
                 _ => ()
               }
-              Err(error) => emit(.Error(error))
+              Err(error) => emit(.Error(humanize_vault_error(error)))
             }
           },
         }

@@ -245,7 +245,7 @@ fn watch_sync_events(
                 if session.runtime.generation == target.epoch && session.p4_session is Some(view) && view.bearer_token == target.client.bearer {
                   session.p4_session = None
                   events.emit(.RemoteVaultId("", ""))
-                  events.emit(.SyncStatus("OFFLINE", "Vault access revoked"))
+                  events.emit(.SyncStatus("OFFLINE", "你已失去该密钥库的访问权限，同步已停止。"))
                 }
               })
               return Ok(())
@@ -289,7 +289,7 @@ fn run_sync_worker(
             continue
           }
           Err(message) => state.with_lock(fn(session : Session) -> Unit {
-            if session.runtime.generation == target.epoch && session.p4_session is Some(view) && view.bearer_token == target.client.bearer { events.emit(.SyncStatus("OFFLINE", message)) }
+            if session.runtime.generation == target.epoch && session.p4_session is Some(view) && view.bearer_token == target.client.bearer { events.emit(.SyncStatus("OFFLINE", humanize_vault_error(message))) }
           }),
         }
         // Reconnect no later than a due lease retry.
