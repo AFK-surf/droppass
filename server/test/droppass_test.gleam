@@ -34,7 +34,8 @@ fn web_http_tests() {
     web_http.sanitize_issuer("https://evil.example; script-src *")
   let assert "https://auth.afk.surf" = web_http.sanitize_issuer("")
   let csp = web_http.content_security_policy("http://127.0.0.1:9000")
-  let assert True = string.contains(csp, "connect-src 'self' http://127.0.0.1:9000;")
+  let assert True =
+    string.contains(csp, "connect-src 'self' http://127.0.0.1:9000;")
   let assert True = string.contains(csp, "base-uri 'none'")
 
   // Serve index.html on /auth/callback with root-absolute assets & meta issuer,
@@ -53,10 +54,17 @@ fn web_http_tests() {
     ))
 
   let assert Some(cb_resp) =
-    web_http.serve(dir, ["auth", "callback"], "", "http://127.0.0.1:9000", False)
+    web_http.serve(
+      dir,
+      ["auth", "callback"],
+      "",
+      "http://127.0.0.1:9000",
+      False,
+    )
   let assert 200 = cb_resp.status
-  let assert Ok("default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' http://127.0.0.1:9000; worker-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'") =
-    response.get_header(cb_resp, "content-security-policy")
+  let assert Ok(
+    "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' http://127.0.0.1:9000; worker-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+  ) = response.get_header(cb_resp, "content-security-policy")
   let assert mist.Bytes(cb_tree) = cb_resp.body
   let assert Ok(cb_html) = bit_array.to_string(bytes_tree.to_bit_array(cb_tree))
   let assert True = string.contains(cb_html, "src=\"/boot.mjs\"")
@@ -117,6 +125,8 @@ fn s3_listing() {
   let assert ["a%2Fb%2F"] = page.prefixes
   let assert Some("a&b") = page.next_token
   let assert Ok(#(_, False)) = s3.parse_list(start <> last <> end)
+  let deep_open = string.repeat("<x>", 65)
+  let deep_close = string.repeat("</x>", 65)
   list.each(
     [
       start <> end,
@@ -124,12 +134,27 @@ fn s3_listing() {
       start <> more <> end,
       start <> "<IsTruncated>unknown</IsTruncated>" <> end,
       start <> last <> "<CommonPrefixes></CommonPrefixes>" <> end,
+      start <> last <> "<Contents><Key>k</Key><Size>1</Size>" <> end,
+      start
+        <> last
+        <> "<Contents><Key>secret-key</Key><Size>1</Size><LastModified>not-a-date</LastModified></Contents>"
+        <> end,
+      start <> last <> deep_open <> deep_close <> end,
     ],
     fn(xml) {
-      let assert Error(port.IoError(_)) = s3.parse_list(xml)
+      let assert Error(port.IoError(msg)) = s3.parse_list(xml)
+      let assert False = string.contains(msg, "secret-key")
       Nil
     },
   )
+  let assert Error(port.IoError("invalid S3 object timestamp")) =
+    s3.parse_list(
+      start
+      <> last
+      <> "<Contents><Key>secret-key</Key><Size>1</Size><LastModified>not-a-date</LastModified></Contents>"
+      <> end,
+    )
+  Nil
 }
 
 @external(erlang, "droppass_redis_test_ffi", "with_broker")

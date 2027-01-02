@@ -332,33 +332,26 @@ fn list_page(
   parse_list(xml)
 }
 
-// Never treat an incomplete listing as the last page. The shared decoder
-// defaults absent pagination state to false and skips missing prefixes.
+// Never treat an incomplete listing as the last page. s3_xml 0.2.0 enforces
+// well-formed XML, <IsTruncated>, and <LastModified>, while still skipping
+// <CommonPrefixes> entries that omit <Prefix>.
 pub fn parse_list(
   xml: String,
 ) -> Result(#(s3_xml.ListPage, Bool), StorageError) {
-  use _ <- result.try(
-    case
-      string.contains(xml, "<ListBucketResult")
-      && string.contains(xml, "</ListBucketResult>")
-    {
-      True -> Ok(Nil)
-      False -> Error(port.IoError("invalid S3 list response"))
-    },
-  )
-  use _ <- result.try(case s3_xml.first_tag(xml, "IsTruncated") {
-    Ok("true") | Ok("false") -> Ok(Nil)
-    _ -> Error(port.IoError("missing S3 pagination state"))
-  })
   use page <- result.try(
     s3_xml.parse_list_v2(xml)
     |> result.map_error(fn(reason) {
       // Never expose object keys or response excerpts in error messages.
       case reason {
+        "ListObjectsV2: missing <IsTruncated>"
+        | "ListObjectsV2: invalid <IsTruncated>" ->
+          port.IoError("missing S3 pagination state")
         "ListObjectsV2: IsTruncated=true without NextContinuationToken" ->
           port.IoError("missing S3 continuation token")
         "ListObjectsV2: invalid <Size>" <> _ ->
           port.IoError("invalid S3 object size")
+        "ListObjectsV2: invalid <LastModified>" <> _ ->
+          port.IoError("invalid S3 object timestamp")
         "missing <Key>" -> port.IoError("missing S3 XML field Key")
         _ -> port.IoError("invalid S3 list response")
       }
