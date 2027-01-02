@@ -505,30 +505,139 @@ fn clean_recovery_token(raw : String) -> String {
   ascii_lower_str(s.slice(lo, hi))
 }
 
-///| Parse pasted or imported recovery text into normalized lowercase words.
-///| Handles spaces, tabs, newlines, full-width spaces, commas, semicolons, and `1.`/`1)`/`1:` numbering.
-pub fn parse_recovery_text(raw : String) -> Array[String] {
-  let norm = raw.replace("　", " ")
-  let out : Array[String] = []
-  let n = norm.length()
+fn rk_is_alpha_byte(b : Int) -> Bool {
+  (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+fn rk_lower_byte(b : Int) -> Int {
+  if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+fn rk_ascii_word_from_bytes(data : Bytes, start : Int, end : Int) -> String {
+  if end <= start { return "" }
+  let out = Bytes::new(end - start)
+  for i in start ..< end {
+    out[i - start] = rk_lower_byte(data[i].to_int()) as Byte
+  }
+  out.to_string()
+}
+
+fn rk_extract_alpha_words(data : Bytes) -> Array[String] {
+  let words : Array[String] = []
+  let n = data.length()
   let mut start = -1
   for i in 0 ..< n {
-    let b = norm.code_unit_at(i)
-    if is_sep_byte(b) {
-      if start >= 0 {
-        let tok = clean_recovery_token(norm.slice(start, i))
-        if tok != "" { out.push(tok) }
-        start = -1
-      }
-    } else if start < 0 {
-      start = i
+    if rk_is_alpha_byte(data[i].to_int()) {
+      if start < 0 { start = i }
+    } else if start >= 0 {
+      words.push(rk_ascii_word_from_bytes(data, start, i))
+      start = -1
     }
   }
   if start >= 0 {
-    let tok = clean_recovery_token(norm.slice(start, n))
-    if tok != "" { out.push(tok) }
+    words.push(rk_ascii_word_from_bytes(data, start, n))
   }
-  out
+  words
+}
+
+fn rk_extract_numbered_words(bytes : Bytes) -> Array[String] {
+  let slots : Array[String] = []
+  for _ in 0 ..< 24 { slots.push("") }
+  let seen : Array[Bool] = []
+  for _ in 0 ..< 24 { seen.push(false) }
+  let mut count = 0
+  let n = bytes.length()
+  let mut i = 0
+  while i < n {
+    let b = bytes[i].to_int()
+    if is_ascii_digit(b) {
+      let prev_is_word = i > 0 && (rk_is_alpha_byte(bytes[i - 1].to_int()) || is_ascii_digit(bytes[i - 1].to_int()))
+      if !prev_is_word {
+        let mut num = 0
+        let mut j = i
+        while j < n && is_ascii_digit(bytes[j].to_int()) {
+          num = num * 10 + (bytes[j].to_int() - 48)
+          j = j + 1
+        }
+        if num >= 1 && num <= 24 && j < n {
+          let sep = bytes[j].to_int()
+          let is_punct = sep == 46 || sep == 41 || sep == 58 || sep == 32 || sep == 9
+          let is_cn_sep = sep == 0xE3 && j + 2 < n && bytes[j + 1].to_int() == 0x80 && (bytes[j + 2].to_int() == 0x81 || bytes[j + 2].to_int() == 0x80)
+          if is_punct || is_cn_sep {
+            let mut k = j + (if is_cn_sep { 3 } else { 1 })
+            while k < n {
+              let kb = bytes[k].to_int()
+              let is_ws = kb == 32 || kb == 9
+              let is_fw = kb == 0xE3 && k + 2 < n && bytes[k + 1].to_int() == 0x80 && bytes[k + 2].to_int() == 0x80
+              if is_ws || is_fw {
+                k = k + (if is_fw { 3 } else { 1 })
+              } else {
+                break
+              }
+            }
+            if k < n && rk_is_alpha_byte(bytes[k].to_int()) {
+              let w_start = k
+              while k < n && rk_is_alpha_byte(bytes[k].to_int()) { k = k + 1 }
+              let word = rk_ascii_word_from_bytes(bytes, w_start, k)
+              if !seen[num - 1] {
+                seen[num - 1] = true
+                slots[num - 1] = word
+                count = count + 1
+              }
+              i = k
+              continue
+            }
+          }
+        }
+      }
+    }
+    i = i + 1
+  }
+  if count == 24 {
+    return slots
+  }
+  let compact : Array[String] = []
+  for idx in 0 ..< 24 {
+    if seen[idx] { compact.push(slots[idx]) }
+  }
+  compact
+}
+
+///| Parse pasted or imported recovery text into normalized lowercase words.
+///| Mirrors desktop `apps/vault/src/recovery_kit.pion`:
+///| 1. Prefer the explicit `Space-separated:` line from exported `droppass-recovery-kit.txt`.
+///| 2. Else extract structured numbered `1.`..`24.` entries (`1. word`, `1) word`, `1: word`).
+///| 3. Else fall back to lowercase ASCII alpha words (handling plain/mixed paste cleanly).
+pub fn parse_recovery_text(raw : String) -> Array[String] {
+  let trimmed = raw.trim()
+  if trimmed == "" { return [] }
+  let lines = raw.split("\n")
+  let mut after_marker = false
+  for line in lines {
+    let t = line.trim()
+    if after_marker {
+      if t != "" {
+        let extracted = rk_extract_alpha_words(t.to_bytes())
+        if extracted.length() == 24 { return extracted }
+        after_marker = false
+      }
+    } else if ascii_lower_str(t) == "space-separated:" {
+      after_marker = true
+    }
+  }
+  let bytes = raw.to_bytes()
+  let numbered = rk_extract_numbered_words(bytes)
+  if numbered.length() == 24 {
+    return numbered
+  }
+  let plain = rk_extract_alpha_words(bytes)
+  if plain.length() <= 24 {
+    return plain
+  }
+  if numbered.length() > 0 { return numbered }
+  let capped : Array[String] = []
+  for i in 0 ..< 24 { capped.push(plain[i]) }
+  capped
 }
 
 fn read_u32_be(data : Bytes, off : Int) -> Int {

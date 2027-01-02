@@ -92,6 +92,11 @@ pub fn entry_kind(entry : core::SecretEntry) -> ItemKind {
   if entry.tags.contains("kind:login") { .Login }
   else if entry.tags.contains("kind:totp") { .Totp }
   else if entry.tags.contains("kind:note") { .Note }
+  else if entry.tags.contains("kind:api_key") { .ApiKey }
+  else if entry_field_value(entry, "password") != "" || entry_field_value(entry, "username") != "" || entry_field_value(entry, "email") != "" { .Login }
+  else if entry_field_value(entry, "api_key") != "" { .ApiKey }
+  else if entry_field_value(entry, "totp") != "" { .Totp }
+  else if entry_field_value(entry, "note") != "" { .Note }
   else { .ApiKey }
 }
 
@@ -115,7 +120,7 @@ pub fn entry_subtitle(entry : core::SecretEntry) -> String {
       if field.value is .Inline(text) && text != "" { return text }
     }
   }
-  if entry_scope(entry) == .Team { "AFK 研发" }
+  if entry_scope(entry) == .Team { "团队共享" }
   else {
     match entry_kind(entry) {
       .ApiKey => "个人 API Key"
@@ -459,7 +464,7 @@ pub fn validate_item_draft(draft : ItemFormDraft) -> Result[Unit, String] {
       if draft.secret_value.trim() == "" { return Err("请输入 API Key") }
     }
     .Login => {
-      if draft.username.trim() == "" { return Err("请输入账号或邮箱") }
+      if draft.id.is_none() && draft.username.trim() == "" { return Err("请输入账号或邮箱") }
       if draft.secret_value.trim() == "" { return Err("请输入密码") }
     }
     .Totp => {
@@ -472,7 +477,8 @@ pub fn validate_item_draft(draft : ItemFormDraft) -> Result[Unit, String] {
   validate_totp_input(draft.totp_secret)
 }
 
-///| Build a real `core::SecretEntry` from a validated `ItemFormDraft`, preserving `wire_tail` when editing.
+///| Build a real `core::SecretEntry` from a validated `ItemFormDraft`, preserving `wire_tail`,
+///| unmanaged custom tags, unknown custom fields, and attachment `.BlobReference` fields when editing.
 ///| Only trims structural metadata (`name`, `subtitle`, `url`); preserves exact whitespace inside
 ///| `username`, `secret_value`, `totp_secret`, and `note` so user-entered spacing/indentation is never lost.
 pub fn build_entry_from_draft(
@@ -484,32 +490,125 @@ pub fn build_entry_from_draft(
   let name_val = draft.name.trim()
   let url_val = draft.url.trim()
   let brand = infer_brand_from_text(name_val, url_val)
-  let tags : Array[String] = [scope_tag(draft.owner_scope), item_kind_tag(draft.kind)]
-  if brand != "" { tags.push("brand:" + brand) }
-  let fields : Array[core::Field] = []
   let sub = draft.subtitle.trim()
-  if sub != "" {
-    fields.push(inline_field("subtitle", "副标题", "text", sub, sub))
-  }
-  if draft.username.trim() != "" {
-    fields.push(inline_field("email", "账号邮箱", "email", draft.username, draft.username))
-  }
-  if draft.secret_value.trim() != "" {
-    let (key, label, kind_str) = match draft.kind {
-      .Login => ("password", "密码", "password")
-      _ => ("api_key", "API Key", "api_key")
-    }
-    fields.push(inline_field(key, label, kind_str, draft.secret_value, secret_suffix_preview(draft.secret_value)))
-  }
   let otp = draft.totp_secret.trim()
-  if otp != "" {
-    fields.push(inline_field("totp", "动态验证码", "totp", otp, "TOTP"))
-  }
-  if draft.note.trim() != "" {
-    fields.push(inline_field("note", "安全笔记", "note", draft.note, draft.note))
-  }
   match previous {
     Some(before) => {
+      let prev_scope = entry_scope(before)
+      let prev_kind = entry_kind(before)
+      let mut has_scope_tag = false
+      let mut has_kind_tag = false
+      let mut has_brand_tag = false
+      let tags : Array[String] = []
+      for t in before.tags {
+        if t.starts_with("scope:") {
+          has_scope_tag = true
+          tags.push(scope_tag(draft.owner_scope))
+        } else if t.starts_with("kind:") {
+          has_kind_tag = true
+          tags.push(item_kind_tag(draft.kind))
+        } else if t.starts_with("brand:") {
+          has_brand_tag = true
+          if brand != "" { tags.push("brand:" + brand) } else { tags.push(t) }
+        } else {
+          tags.push(t)
+        }
+      }
+      if !has_scope_tag && draft.owner_scope != prev_scope {
+        tags.push(scope_tag(draft.owner_scope))
+      }
+      if !has_kind_tag && draft.kind != prev_kind {
+        tags.push(item_kind_tag(draft.kind))
+      }
+      if !has_brand_tag && brand != "" && (name_val != before.name || url_val != before.url) {
+        tags.push("brand:" + brand)
+      }
+
+      let has_email_inline = {
+        let mut found = false
+        for f in before.fields {
+          if f.key == "email" && f.value is .Inline(_) { found = true }
+        }
+        found
+      }
+      let user_key = if has_email_inline {
+        "email"
+      } else {
+        let mut has_uname = false
+        for f in before.fields {
+          if f.key == "username" && f.value is .Inline(_) { has_uname = true }
+        }
+        if has_uname { "username" } else { "email" }
+      }
+      let edits_secret = draft.kind is .ApiKey || draft.kind is .Login
+      let edits_user = draft.kind is .Login || draft.kind is .Totp
+      let edits_totp = draft.kind is .ApiKey || draft.kind is .Login || draft.kind is .Totp
+      let edits_note = draft.kind is .Note
+      let (secret_key, secret_label, secret_kind) = match draft.kind {
+        .Login => ("password", "密码", "password")
+        _ => ("api_key", "API Key", "api_key")
+      }
+      let mut wrote_sub = false
+      let mut wrote_user = false
+      let mut wrote_secret = false
+      let mut wrote_totp = false
+      let mut wrote_note = false
+      let fields : Array[core::Field] = []
+      for f in before.fields {
+        // Always keep non-inline fields (e.g. `.BlobReference`) verbatim.
+        if !(f.value is .Inline(_)) {
+          fields.push(f)
+          continue
+        }
+        if f.key == "subtitle" {
+          wrote_sub = true
+          if sub != "" {
+            fields.push(core::Field::{ ..f, value: .Inline(sub), preview: sub })
+          }
+        } else if edits_user && f.key == user_key {
+          wrote_user = true
+          if draft.username.trim() != "" {
+            fields.push(core::Field::{ ..f, value: .Inline(draft.username), preview: draft.username })
+          }
+        } else if edits_secret && f.key == secret_key {
+          wrote_secret = true
+          if draft.secret_value.trim() != "" {
+            fields.push(core::Field::{
+              ..f,
+              value: .Inline(draft.secret_value),
+              preview: secret_suffix_preview(draft.secret_value),
+            })
+          }
+        } else if edits_totp && f.key == "totp" {
+          wrote_totp = true
+          if otp != "" {
+            fields.push(core::Field::{ ..f, value: .Inline(otp), preview: "TOTP" })
+          }
+        } else if edits_note && f.key == "note" {
+          wrote_note = true
+          if draft.note.trim() != "" {
+            fields.push(core::Field::{ ..f, value: .Inline(draft.note), preview: draft.note })
+          }
+        } else {
+          // Preserve all unknown custom fields and inactive credential fields untouched.
+          fields.push(f)
+        }
+      }
+      if !wrote_sub && sub != "" {
+        fields.push(inline_field("subtitle", "副标题", "text", sub, sub))
+      }
+      if edits_user && !wrote_user && draft.username.trim() != "" {
+        fields.push(inline_field(user_key, if user_key == "username" { "账号" } else { "账号邮箱" }, if user_key == "username" { "text" } else { "email" }, draft.username, draft.username))
+      }
+      if edits_secret && !wrote_secret && draft.secret_value.trim() != "" {
+        fields.push(inline_field(secret_key, secret_label, secret_kind, draft.secret_value, secret_suffix_preview(draft.secret_value)))
+      }
+      if edits_totp && !wrote_totp && otp != "" {
+        fields.push(inline_field("totp", "动态验证码", "totp", otp, "TOTP"))
+      }
+      if edits_note && !wrote_note && draft.note.trim() != "" {
+        fields.push(inline_field("note", "安全笔记", "note", draft.note, draft.note))
+      }
       let created = before.created_at
       let updated = if now_sec < created { created } else { now_sec }
       core::SecretEntry::{
@@ -526,18 +625,42 @@ pub fn build_entry_from_draft(
         updated_at: updated,
       }
     }
-    None => core::SecretEntry::{
-      wire_tail: None,
-      id,
-      name: name_val,
-      auth_method: None,
-      fields,
-      url: url_val,
-      tags: tags.to_imm(),
-      favorite: false,
-      trashed: false,
-      created_at: now_sec,
-      updated_at: now_sec,
+    None => {
+      let tags : Array[String] = [scope_tag(draft.owner_scope), item_kind_tag(draft.kind)]
+      if brand != "" { tags.push("brand:" + brand) }
+      let fields : Array[core::Field] = []
+      if sub != "" {
+        fields.push(inline_field("subtitle", "副标题", "text", sub, sub))
+      }
+      if draft.username.trim() != "" {
+        fields.push(inline_field("email", "账号邮箱", "email", draft.username, draft.username))
+      }
+      if draft.secret_value.trim() != "" {
+        let (key, label, kind_str) = match draft.kind {
+          .Login => ("password", "密码", "password")
+          _ => ("api_key", "API Key", "api_key")
+        }
+        fields.push(inline_field(key, label, kind_str, draft.secret_value, secret_suffix_preview(draft.secret_value)))
+      }
+      if otp != "" {
+        fields.push(inline_field("totp", "动态验证码", "totp", otp, "TOTP"))
+      }
+      if draft.note.trim() != "" {
+        fields.push(inline_field("note", "安全笔记", "note", draft.note, draft.note))
+      }
+      core::SecretEntry::{
+        wire_tail: None,
+        id,
+        name: name_val,
+        auth_method: None,
+        fields,
+        url: url_val,
+        tags: tags.to_imm(),
+        favorite: false,
+        trashed: false,
+        created_at: now_sec,
+        updated_at: now_sec,
+      }
     }
   }
 }
@@ -548,6 +671,8 @@ pub fn draft_from_entry(entry : core::SecretEntry) -> ItemFormDraft {
     .Login => entry_field_value(entry, "password")
     _ => entry_field_value(entry, "api_key")
   }
+  let email = entry_field_value(entry, "email")
+  let username = if email != "" { email } else { entry_field_value(entry, "username") }
   ItemFormDraft::{
     id: Some(entry.id),
     name: entry.name,
@@ -556,7 +681,7 @@ pub fn draft_from_entry(entry : core::SecretEntry) -> ItemFormDraft {
     subtitle: entry_field_value(entry, "subtitle"),
     url: entry.url,
     secret_value: secret,
-    username: entry_field_value(entry, "email"),
+    username,
     totp_secret: entry_field_value(entry, "totp"),
     note: entry_field_value(entry, "note"),
   }

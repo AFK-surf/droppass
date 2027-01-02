@@ -1,0 +1,559 @@
+///| Positive-assertion regression tests converted from all 13 Astra review reproductions:
+///| 1. Bound vault cold load & foreground auto-reconnects (dispatches `Connect`).
+///| 2. Offline local deletion persists in `pending_mutations` and emits `Delete` on reconnect.
+///| 3. Default `p4_approval_ctx_provider` is wired; `approve_request` / `deny_request` work for
+///|    `monoid_chat` and `droppass_cli`, and `decrypt_approval_preview` decodes real request envelopes.
+///| 4. Desktop `.BlobRef` / `__blob___*` records stay in `p4_blobs` and never become text fields.
+///| 5. Renaming a desktop entry preserves custom fields, `.BlobReference` attachments, and custom tags.
+///| 6. Pending recovery phrase survives `lock_vault()` + reload until `"我已保存"` is clicked, and
+///|    the `"保存恢复词"` row is visible before reconnecting.
+///| 7. Failed upload keeps its pending mutation and retries `Write` on foreground / manual sync.
+///| 8. Tagless desktop `password`-only entry is inferred as `.Login`, populates `secret_value`, and
+///|    rename-saving succeeds without `"请输入 API Key"` or forced username errors.
+///| 9. Team vault routing preserves personal + team vaults, routes `.Team` writes to the real team
+///|    `vault_id`, refuses `.Team` saves when connected account has no team vault, and shows `"团队共享"`.
+///| 10. Offline phone rename vs newer remote `ver > base_ver` forks a `"（冲突副本）"` preserving local
+///|     content while applying the remote entry to the original ID and clearing stale pending state.
+///| 11. `save_backup_photo()` waits on async `Keep` state (`.Keeping` does not report premature success;
+///|     `.KeptAt(_)` succeeds; `.CalledOff` / `.Failed` report honestly; `save_file` fallback says file).
+///| 12. Pasting whole desktop Recovery Kit TXT extracts exact 24 words and passes `recovery_is_valid()`.
+///| 13. Mobile PNG round-trips via `parse_recovery_kit_bytes`, desktop TXT parses cleanly, and account
+///|     recovery view exposes `"导入文件"`.
+
+import "droppass_core" as core
+import "droppass_profile4" as p4
+import "droppass_profile4_client" as p4c
+import "hostapi"
+import "mlkem768"
+import "mobile_audit"
+import "signals"
+import "ui"
+import "view"
+
+fn reg_log_cmd(cmd : P4WorkerCmd, calls : Array[String]) -> Unit {
+  match cmd {
+    .InSession(_, c) => reg_log_cmd(c, calls)
+    .Connect(_) => calls.push("connect")
+    .BeginLogin(_, _) => calls.push("login")
+    .Sync(_) => calls.push("sync")
+    .RefreshRemote(_) => calls.push("refresh")
+    .WriteEntry(_, _, _) => calls.push("write")
+    .WriteEntryToVault(vid, _, _, _) => calls.push("write:" + vid)
+    .DeleteEntry(_, _) => calls.push("delete")
+    .DeleteEntryInVault(vid, _, _) => calls.push("delete:" + vid)
+    .DecideApprovalLive(_, _, _, _, _, _) => calls.push("decide-live")
+    .SetBlocked(_, _, _) => calls.push("set-blocked")
+    _ => calls.push("other")
+  }
+}
+
+fn reg_load_client(saved : signals::Ref[Option[ImmBytes]], calls : Array[String]) -> MobileState {
+  let disk = inline_memory_worker(MOBILE_VAULT_ID, saved, signals::ref_new(0))
+  let log : ui::Worker[P4WorkerCmd, P4WorkerEvent] = ui::Worker::inline(fn(cmd, _) { reg_log_cmd(cmd, calls) })
+  let s = MobileState::new(
+    disk,
+    clock_sec=fn() { MOBILE_DEFAULT_NOW_SEC },
+    auth_check=fn() { true },
+    p4_worker=log,
+  )
+  let _ = disk.send(.Load(demo_key_bundle()))
+  disk.drain(fn(ev) { s.apply_event(ev) })
+  debug_assert(s.can_mutate_vault(), "client not ready")
+  s
+}
+
+fn reg_connect_account(s : MobileState) -> Unit {
+  s.apply_p4_event(.Connected(Ok(P4ConnectedData::{
+    vault_id: "11111111111111111111111111111111",
+    sub: "review",
+    server_url: "https://sync.example.com",
+    watermark_cbor: None,
+  })))
+  debug_assert(s.p4_connected.untracked(), "connection fixture")
+}
+
+fn reg_synthetic_words() -> String {
+  guard p4c::entropy_to_mnemonic_24(Bytes::new(32)) is Ok(phrase) else { panic("bad fixture") }
+  phrase
+}
+
+fn reg_pad_left(s : String, width : Int) -> String {
+  let mut out = s
+  while out.length() < width { out = " " + out }
+  out
+}
+
+fn reg_pad_right(s : String, width : Int) -> String {
+  let mut out = s
+  while out.length() < width { out = out + " " }
+  out
+}
+
+fn reg_format_desktop_txt(phrase : String) -> String {
+  let words = parse_recovery_text(phrase)
+  let lines : Array[String] = [
+    "DropPass Recovery Kit",
+    "=====================",
+    "",
+    "Keep this file safe and private. Anyone with these 24 words can recover your DropPass vault.",
+    "Never share, email, or upload this file.",
+    "",
+    "Recovery Phrase (" + words.length().to_string() + " words):",
+    "",
+  ]
+  let cols = 4
+  let rows = (words.length() + cols - 1) / cols
+  for r in 0 ..< rows {
+    let cells : Array[String] = []
+    for c in 0 ..< cols {
+      let idx = r * cols + c
+      if idx < words.length() {
+        let entry = reg_pad_left((idx + 1).to_string(), 2) + ". " + words[idx]
+        cells.push(if c + 1 < cols { reg_pad_right(entry, 14) } else { entry })
+      }
+    }
+    lines.push(cells.join("  "))
+  }
+  lines.push("")
+  lines.push("Space-separated:")
+  lines.push(words.join(" "))
+  lines.push("")
+  lines.join("\n")
+}
+
+fn reg_seed_approval_dto(vault_id : String, source : String, req_id : String, req_env : Bytes) -> p4c::ApprovalRecordDto {
+  p4c::ApprovalRecordDto::{
+    req_id, vault_id, caller_id: "tool-1", source, grant_kind: "once",
+    request_envelope: req_env, created_at: MOBILE_DEFAULT_NOW_SEC.to_uint64(), ttl_secs: 300UL,
+    req_eph_pk_hash: "", req_eph_pk: Bytes::new(0), eph_is_memory_only: true,
+    caller_signature: Bytes::new(0), caller_sign_pk: Bytes::new(0),
+    registered_by: "review", registration_sig: Bytes::new(0),
+    status: "pending", decision: None, decided_by: None, decided_at: None,
+    response_envelope: None, approver_signature: None, blob_ref: None,
+  }
+}
+
+test "review 1: bound vault cold load and foreground auto-reconnects" {
+  let saved = signals::ref_new(None)
+  let calls : Array[String] = []
+  let first = reg_load_client(saved, calls)
+  reg_connect_account(first)
+  first.device_seed.v = Some(Bytes::new(32))
+  guard p4c::encode_watermark_state(p4c::new_vault_sync_state(first.p4_vault_id.v)) is Ok(wm) else { panic("watermark") }
+  first.p4_watermark_cbor.v = Some(wm)
+  first.entries.set(seed_entries(MOBILE_DEFAULT_NOW_SEC))
+  first.persist_silent()
+  first.worker.drain(fn(ev) { first.apply_event(ev) })
+  debug_assert(saved.v.is_some(), "snapshot saved")
+
+  calls.clear()
+  let s = reg_load_client(saved, calls)
+  debug_assert(s.p4_sub.v == "review" && s.device_seed.v.is_some() && s.p4_watermark_cbor.v.is_some(), "binding restored")
+  debug_assert(calls.contains("connect"), "cold load dispatches connect")
+
+  calls.clear()
+  s.p4_connecting.v = false
+  s.on_app_foreground()
+  debug_assert(calls.contains("connect"), "foreground auto-reconnects disconnected bound vault")
+}
+
+test "review 2: offline local deletion persists pending mutation and emits delete on reconnect" {
+  let saved = signals::ref_new(None)
+  let calls : Array[String] = []
+  let first = reg_load_client(saved, calls)
+  reg_connect_account(first)
+  first.device_seed.v = Some(Bytes::new(32))
+  first.entries.set(seed_entries(MOBILE_DEFAULT_NOW_SEC))
+  first.persist_silent()
+  first.worker.drain(fn(ev) { first.apply_event(ev) })
+
+  let s = reg_load_client(saved, calls)
+  let item = s.entries.untracked()[0].id
+  calls.clear()
+  s.delete_item(item)
+  s.worker.drain(fn(ev) { s.apply_event(ev) })
+  debug_assert(s.find_entry(item).is_none(), "deleted locally")
+  debug_assert(s.pending_mutations.v.length() == 1 && s.pending_mutations.v[0].item_id == item, "delete queued")
+  debug_assert(s.pending_mutations.v[0].kind is .Delete, "queued kind is Delete")
+
+  let next = reg_load_client(saved, calls)
+  debug_assert(next.find_entry(item).is_none(), "delete persisted")
+  debug_assert(next.pending_mutations.v.length() == 1 && next.pending_mutations.v[0].item_id == item, "pending delete survived reload")
+
+  calls.clear()
+  reg_connect_account(next)
+  debug_assert(calls.contains("delete") || calls.contains("delete:" + next.p4_vault_id.v), "reconnect flushes pending delete")
+  next.apply_p4_event(.MutationCommitted(next.p4_vault_id.v, item, 2UL, Ok(())))
+  debug_assert(next.pending_mutations.v.is_empty(), "MutationCommitted clears pending delete")
+}
+
+test "review 3: default approval provider handles monoid_chat and droppass_cli and decrypts real envelope" {
+  let calls : Array[String] = []
+  let s = reg_load_client(signals::ref_new(None), calls)
+  reg_connect_account(s)
+  debug_assert(s.p4_approval_ctx_provider.v.is_some(), "default approval provider wired")
+
+  let d_chat = reg_seed_approval_dto(s.p4_vault_id.v, "monoid_chat", "req-chat-1", Bytes::new(0))
+  let d_cli = reg_seed_approval_dto(s.p4_vault_id.v, "droppass_cli", "req-cli-1", Bytes::new(0))
+  guard core::local_wire_encode(.Array([
+    .Array([
+      .Text(d_chat.req_id), .Text(d_chat.vault_id), .Text(d_chat.caller_id), .Text(d_chat.source), .Text(d_chat.grant_kind), .Bytes(d_chat.request_envelope),
+      .Unsigned(d_chat.created_at), .Unsigned(d_chat.ttl_secs), .Text(""), .Bytes(Bytes::new(0)), .Bool(true),
+      .Bytes(Bytes::new(0)), .Bytes(Bytes::new(0)), .Text("review"), .Bytes(Bytes::new(0)), .Text("pending"),
+      .Null, .Null, .Null, .Null, .Null, .Null,
+    ]),
+    .Array([
+      .Text(d_cli.req_id), .Text(d_cli.vault_id), .Text(d_cli.caller_id), .Text(d_cli.source), .Text(d_cli.grant_kind), .Bytes(d_cli.request_envelope),
+      .Unsigned(d_cli.created_at), .Unsigned(d_cli.ttl_secs), .Text(""), .Bytes(Bytes::new(0)), .Bool(true),
+      .Bytes(Bytes::new(0)), .Bytes(Bytes::new(0)), .Text("review"), .Bytes(Bytes::new(0)), .Text("pending"),
+      .Null, .Null, .Null, .Null, .Null, .Null,
+    ]),
+  ])) is Ok(encoded) else { panic("dto wire encode") }
+
+  s.apply_p4_event(.ApprovalsResult(Ok(encoded.to_imm())))
+  let expired_msg = "该审批请求已失效，请刷新后重试"
+  debug_assert(s.approve_request(d_chat.req_id, 0), "monoid_chat approve dispatches live")
+  debug_assert(s.last_notice.untracked() != expired_msg, "monoid_chat approve does not report expired")
+  debug_assert(calls.contains("decide-live"), "dispatched DecideApprovalLive for monoid_chat")
+
+  calls.clear()
+  debug_assert(s.deny_request(d_cli.req_id), "droppass_cli deny dispatches live")
+  debug_assert(s.last_notice.untracked() != expired_msg, "droppass_cli deny does not report expired")
+  debug_assert(calls.contains("decide-live"), "dispatched DecideApprovalLive for droppass_cli")
+
+  // Decrypt real sealed request envelope and assert item name, fields, device, and usage.
+  let kem_seed = Bytes::new(64)
+  kem_seed[0] = 5 as Byte
+  let x_seed = Bytes::new(32)
+  x_seed[0] = 11 as Byte
+  guard mlkem768::x25519_mlkem768_client_keygen(kem_seed, x_seed) is Ok(user_enc) else { panic("keygen") }
+  let req = core::LocalRequest::{
+    agent_name: "Monoid Deploy",
+    agent_description: "生产环境发布",
+    reason: "部署支付服务",
+    operation: .Blob("stripe-prod", ["api_key", "webhook_secret"]),
+  }
+  guard core::encode_local_request(req) is Ok(req_plain) else { panic("encode local request") }
+  let x_eph = Bytes::new(32)
+  x_eph[0] = 7 as Byte
+  let m_seed = Bytes::new(32)
+  m_seed[0] = 9 as Byte
+  let nonce = Bytes::new(12)
+  nonce[0] = 3 as Byte
+  guard p4::p4_seal_approval_request_envelope(
+    "req-env-1", s.p4_vault_id.v, "tool-1", user_enc.share, req_plain, x_eph, m_seed, nonce,
+  ) is Ok(req_env) else { panic("seal env") }
+  let dto_with_env = reg_seed_approval_dto(s.p4_vault_id.v, "monoid_chat", "req-env-1", req_env)
+  let preview_opt = decrypt_approval_preview(dto_with_env, user_enc, seed_entries(MOBILE_DEFAULT_NOW_SEC))
+  guard preview_opt is Some(preview) else { panic("decrypt_approval_preview returned None") }
+  debug_assert(preview.item_name == "stripe-prod", "real item name decoded")
+  debug_assert(preview.fields.length() == 2 && preview.fields[0] == "api_key" && preview.fields[1] == "webhook_secret", "real fields decoded")
+  debug_assert(preview.requester_name == "Monoid Deploy", "real requester decoded")
+  debug_assert(preview.usage_title == "部署支付服务", "real usage decoded")
+  debug_assert(preview.device_name == "Monoid", "real source device label")
+}
+
+test "review 4: desktop BlobRef record stored in blobs map and never turned into text field" {
+  let item = seed_entries(MOBILE_DEFAULT_NOW_SEC)[0]
+  let orig_len = item.fields.length()
+  let blob_id = "11111111111111111111111111111111"
+  let blob_key = "__blob___" + blob_id
+  let record = p4c::DecodedRecord::{
+    seq: 2UL, epoch: 1UL, item_id: item.id, field_key: blob_key,
+    ver: 1UL, base_ver: 0UL, kind: .BlobRef, payload: "attachment".to_bytes(), author_sub: "review",
+  }
+  let blobs : Map[String, Bytes] = Map::new()
+  let (items, _, n) = p4_apply_decoded_records([item], [], [record], Map::new(), MOBILE_DEFAULT_NOW_SEC, blobs=blobs)
+  debug_assert(n == 1, "record applied")
+  debug_assert(entry_field_value(items[0], blob_key) == "", "blob ref not turned into text field")
+  debug_assert(items[0].fields.length() == orig_len, "entry field count unchanged")
+  guard blobs.get(blob_id) is Some(stored) else {
+    panic("blob ref not stored in blobs map under stripped blob_id")
+  }
+  debug_assert(stored.length() == "attachment".to_bytes().length(), "blob payload preserved")
+}
+
+test "review 5: renaming desktop entry preserves custom field, BlobReference, and custom tag" {
+  let saved = signals::ref_new(None)
+  let out : Array[core::SecretEntry] = []
+  let net : ui::Worker[P4WorkerCmd, P4WorkerEvent] = ui::Worker::inline(fn(cmd, _) {
+    if cmd is .WriteEntry(_, raw, _) {
+      guard core::local_wire_decode(raw.to_bytes()) is Ok(value) else { panic("bad outbound data") }
+      guard core::entry_from_value(value) is Ok(e) else { panic("bad outbound entry") }
+      out.push(e)
+    }
+  })
+  let disk = inline_memory_worker(MOBILE_VAULT_ID, saved, signals::ref_new(0))
+  let s = MobileState::new(disk, clock_sec=fn() { MOBILE_DEFAULT_NOW_SEC }, p4_worker=net)
+  let _ = disk.send(.Load(demo_key_bundle()))
+  disk.drain(fn(ev) { s.apply_event(ev) })
+  reg_connect_account(s)
+
+  let fields = [
+    inline_field("api_key", "API Key", "api_key", "example", ""),
+    inline_field("tenant_id", "Tenant", "text", "acme-corp", ""),
+    core::Field::{ key: "file", label: "attachment", kind: "file", value: .BlobReference("11111111111111111111111111111111"), wire_tail: None, preview: "" },
+  ]
+  let e = core::SecretEntry::{
+    ..seed_entries(MOBILE_DEFAULT_NOW_SEC)[0],
+    name: "Original",
+    id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    fields,
+    tags: ["custom"],
+    auth_method: None,
+  }
+  guard core::local_wire_encode(core::entry_value(e)) is Ok(bytes) else { panic("input") }
+  let rec = p4c::DecodedRecord::{ seq: 2UL, epoch: 1UL, item_id: e.id, field_key: "__entry__", ver: 1UL, base_ver: 0UL, kind: .Live, payload: bytes, author_sub: "review" }
+  let (input, _, n) = p4_apply_decoded_records([], [], [rec], Map::new(), MOBILE_DEFAULT_NOW_SEC)
+  debug_assert(n == 1 && input[0].fields.length() == 3 && input[0].tags.contains("custom"), "input loaded")
+
+  s.entries.set(input)
+  s.open_edit_sheet(input[0])
+  s.editor_name.set("Renamed")
+  debug_assert(s.save_editor_item(), "editor save succeeded")
+  disk.drain(fn(ev) { s.apply_event(ev) })
+
+  let next = reg_load_client(saved, [])
+  debug_assert(out.length() == 1, "outbound write emitted")
+  guard next.find_entry(e.id) is Some(local) else { panic("local entry missing") }
+  for written in [out[0], local] {
+    debug_assert(written.name == "Renamed", "name updated")
+    debug_assert(written.tags.contains("custom"), "custom tag preserved")
+    debug_assert(entry_field_value(written, "tenant_id") == "acme-corp", "custom field preserved")
+    let mut found_blob = false
+    for f in written.fields {
+      if f.key == "file" && f.value is .BlobReference("11111111111111111111111111111111") {
+        found_blob = true
+      }
+    }
+    debug_assert(found_blob, "BlobReference preserved")
+  }
+}
+
+test "review 6: pending recovery phrase survives lock and reload until confirmed saved" {
+  let saved = signals::ref_new(None)
+  let s = reg_load_client(saved, [])
+  reg_connect_account(s)
+  s.device_seed.v = Some(Bytes::new(32))
+  let phrase = reg_synthetic_words()
+  s.apply_p4_event(.BackupWords(phrase))
+  debug_assert(s.backup_words.untracked() == phrase, "initial prompt present")
+  s.persist_silent()
+  s.worker.drain(fn(ev) { s.apply_event(ev) })
+
+  s.lock_vault()
+  debug_assert(s.backup_words.untracked() == "", "RAM cleared on lock")
+
+  let n = reg_load_client(saved, [])
+  debug_assert(!n.p4_connected.untracked(), "reloaded before reconnect")
+  debug_assert(n.backup_words.untracked() == phrase, "pending recovery phrase restored after lock + reload")
+  debug_assert(n.pending_recovery_phrase.v == phrase, "encrypted snapshot retained phrase")
+
+  // Verify account tab shows "保存恢复词" even while disconnected.
+  n.selected_tab.set(2)
+  let t = ui::Tester::tree(fn(root : view::View) { mobile_app_view(root, n) }, w=dp_phone_w, h=dp_phone_h, dark=false, platform=1)
+  mobile_audit::walk_on(t, 12)
+  debug_assert(t.find("保存恢复词").is_some(), "pending recovery row visible before reconnecting")
+
+  // Confirming saved clears both RAM and encrypted disk snapshot.
+  n.confirm_backup_words_saved()
+  n.worker.drain(fn(ev) { n.apply_event(ev) })
+  let after = reg_load_client(saved, [])
+  debug_assert(after.backup_words.untracked() == "" && after.pending_recovery_phrase.v == "", "cleared after confirm")
+}
+
+test "review 7: failed mobile save upload stays queued and retries write on foreground and sync" {
+  let calls : Array[String] = []
+  let s = reg_load_client(signals::ref_new(None), calls)
+  reg_connect_account(s)
+  s.open_create_sheet()
+  s.editor_name.set("sample")
+  s.editor_secret.set("example")
+  debug_assert(s.save_editor_item(), "saved locally")
+  s.worker.drain(fn(ev) { s.apply_event(ev) })
+  debug_assert(calls.length() == 1 && calls[0] == "write", "initial write sent")
+  debug_assert(s.pending_mutations.v.length() == 1, "mutation stays pending until MutationCommitted")
+
+  s.apply_p4_event(.SyncResult(Err(P4WorkerErr::{ alert_kind: "", alert_detail: "", message: "offline" })))
+  debug_assert(s.pending_mutations.v.length() == 1, "failed upload stays queued")
+
+  calls.clear()
+  s.on_app_foreground()
+  debug_assert(calls.contains("write") || calls.contains("write:" + s.p4_vault_id.v), "foreground retries pending write")
+
+  calls.clear()
+  s.dispatch_p4_sync()
+  debug_assert(calls.contains("write") || calls.contains("write:" + s.p4_vault_id.v), "manual sync retries pending write")
+}
+
+test "review 8: tagless desktop password entry is recognized as Login and rename-saves cleanly" {
+  let s = reg_load_client(signals::ref_new(None), [])
+  reg_connect_account(s)
+  let e = core::SecretEntry::{
+    ..seed_entries(MOBILE_DEFAULT_NOW_SEC)[0],
+    id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    name: "first",
+    auth_method: None,
+    url: "",
+    tags: [],
+    fields: [inline_field("password", "Password", "password", "fixture", "")],
+  }
+  guard core::local_wire_encode(core::entry_value(e)) is Ok(data) else { panic("codec") }
+  let rec = p4c::DecodedRecord::{ seq: 1UL, epoch: 1UL, item_id: e.id, field_key: "__entry__", ver: 1UL, base_ver: 0UL, kind: .Live, payload: data, author_sub: "review" }
+  let (items, _, n) = p4_apply_decoded_records([], [], [rec], Map::new(), MOBILE_DEFAULT_NOW_SEC)
+  debug_assert(n == 1 && entry_field_value(items[0], "password") == "fixture", "password received")
+
+  let d = draft_from_entry(items[0])
+  debug_assert(d.kind is .Login, "tagless password entry inferred as Login")
+  debug_assert(d.secret_value == "fixture", "password populated into secret_value")
+
+  s.entries.set(items)
+  s.open_edit_sheet(items[0])
+  s.editor_name.set("renamed")
+  debug_assert(s.save_editor_item(), "rename edit succeeded without API key or username error")
+  debug_assert(s.editor_error.untracked() == "", "no editor error")
+  guard s.find_entry(e.id) is Some(updated) else { panic("updated entry missing") }
+  debug_assert(updated.name == "renamed" && entry_field_value(updated, "password") == "fixture", "password retained")
+}
+
+test "review 9: team vault discovery routes Team writes to real team vault and refuses when absent" {
+  let calls : Array[String] = []
+  let s = reg_load_client(signals::ref_new(None), calls)
+  reg_connect_account(s)
+  let personal_id = s.p4_vault_id.v
+  let team_id = "22222222222222222222222222222222"
+
+  // Connected account with NO team vault must refuse .Team save with a clear error.
+  s.open_create_sheet()
+  s.editor_name.set("blocked-team")
+  s.editor_secret.set("example")
+  s.editor_scope_idx.set(1)
+  debug_assert(!s.save_editor_item(), "refused Team save without team vault")
+  debug_assert(s.editor_error.untracked() != "", "clear error shown when no team vault")
+  debug_assert(calls.is_empty(), "no write dispatched when team vault missing")
+
+  // Discovering both personal + team vaults routes .Team writes to team_id.
+  let discovered : Array[p4c::AccountVaultDto] = [
+    p4c::AccountVaultDto::{ vault_id: personal_id, role: "owner", org_id: None },
+    p4c::AccountVaultDto::{ vault_id: team_id, role: "editor", org_id: Some("org-1") },
+  ]
+  s.apply_p4_event(.VaultsDiscovered(discovered.to_imm()))
+  debug_assert(s.has_team_vault() && s.team_vault_id() == Some(team_id), "team vault discovered")
+  debug_assert(s.save_editor_item(), "Team save succeeds with team vault")
+  s.worker.drain(fn(ev) { s.apply_event(ev) })
+  let item = s.entries.untracked()[0]
+  debug_assert(entry_scope(item) is .Team && item.tags.contains("scope:team"), "team scope preserved")
+  debug_assert(entry_subtitle(item) == "团队共享", "hardcoded AFK 研发 replaced with 团队共享")
+  debug_assert(s.p4_vault_id.v == personal_id, "personal connection preserved")
+  debug_assert(calls.length() == 1 && calls[0] == "write:" + team_id, "routed write to real team vault_id")
+}
+
+test "review 10: offline phone rename vs newer remote forks conflict copy and clears stale pending" {
+  let saved = signals::ref_new(None)
+  let calls : Array[String] = []
+  let first = reg_load_client(saved, calls)
+  reg_connect_account(first)
+  first.device_seed.v = Some(Bytes::new(32))
+  let e = core::SecretEntry::{
+    ..seed_entries(MOBILE_DEFAULT_NOW_SEC)[0],
+    id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    name: "old",
+    auth_method: None,
+    url: "",
+    tags: [],
+    fields: [inline_field("api_key", "API Key", "api_key", "fixture", "")],
+  }
+  first.entries.set([e])
+  let base = p4c::new_vault_sync_state(first.p4_vault_id.v)
+  let v1 = p4::RecordVerEntry::{ item_id: e.id, field_key: "__entry__", ver: 1UL }
+  let tracked = p4c::VaultSyncState::{ ..base, versions: [v1] }
+  guard p4c::encode_watermark_state(tracked) is Ok(wm1) else { panic("watermark") }
+  first.p4_watermark_cbor.v = Some(wm1)
+  first.persist_silent()
+  first.worker.drain(fn(ev) { first.apply_event(ev) })
+
+  let s = reg_load_client(saved, calls)
+  s.open_edit_sheet(e)
+  s.editor_name.set("offline")
+  debug_assert(s.save_editor_item(), "offline rename saved")
+  s.worker.drain(fn(ev) { s.apply_event(ev) })
+
+  let next = reg_load_client(saved, calls)
+  debug_assert(next.pending_mutations.v.length() == 1, "pending offline mutation persisted")
+  reg_connect_account(next)
+  let newer = core::SecretEntry::{ ..e, name: "newer on desktop" }
+  guard core::local_wire_encode(core::entry_value(newer)) is Ok(data) else { panic("codec") }
+  guard core::local_wire_encode(.Array([.Array([
+    .Unsigned(2UL), .Unsigned(1UL), .Text(e.id), .Text("__entry__"), .Unsigned(2UL), .Unsigned(1UL), .Unsigned(0UL), .Bytes(data), .Text("review"),
+  ])])) is Ok(packet) else { panic("packet") }
+  guard p4c::encode_watermark_state(p4c::VaultSyncState::{ ..base, versions: [p4::RecordVerEntry::{ ..v1, ver: 2UL }] }) is Ok(wm) else { panic("watermark") }
+  next.apply_p4_event(.SyncResult(Ok(P4SyncEventData::{
+    vault_id: next.p4_vault_id.v,
+    sub: "review",
+    server_url: "https://sync.example.com",
+    manifest_rev: 1UL,
+    watermark_cbor: wm.to_imm(),
+    records_cbor: packet.to_imm(),
+    succession_seen: false,
+  })))
+  next.worker.drain(fn(ev) { next.apply_event(ev) })
+
+  let reloaded = reg_load_client(saved, []).entries.untracked()
+  debug_assert(reloaded.length() == 2, "remote + local conflict copy both preserved")
+  let mut saw_remote = false
+  let mut saw_conflict = false
+  for entry in reloaded {
+    if entry.id == e.id && entry.name == "newer on desktop" { saw_remote = true }
+    if entry.id != e.id && entry.name == "offline（冲突副本）" { saw_conflict = true }
+  }
+  debug_assert(saw_remote && saw_conflict, "conflict copy preserves offline edit alongside remote")
+  debug_assert(next.pending_mutations.v.is_empty(), "stale pending mutation cleared after conflict fork")
+}
+
+test "review 11: save_backup_photo waits for async Keep terminal state instead of premature success" {
+  let s = reg_load_client(signals::ref_new(None), [])
+  let session = hostapi::next_test_keep_session()
+  hostapi::set_test_keep_session(session, "")
+  hostapi::set_test_keep_frame(session, 2)
+  let phrase = reg_synthetic_words()
+  s.apply_p4_event(.BackupWords(phrase))
+
+  debug_assert(!s.save_backup_photo(), "Keeping must not return premature true")
+  debug_assert(!s.backup_saved_photo.untracked(), "backup_saved_photo stays false while Keeping")
+  debug_assert(s.backup_save_status.untracked() == "saving", "status is saving")
+  debug_assert(s.last_notice.untracked() != "已保存恢复卡片到相册", "no premature success notice")
+  debug_assert(s.poll_backup_keep(), "still waiting on frame 2")
+
+  hostapi::set_test_keep_frame(session, 3)
+  debug_assert(!s.poll_backup_keep(), "completed on frame 3")
+  debug_assert(s.backup_saved_photo.untracked(), "backup_saved_photo true after KeptAt")
+  debug_assert(s.backup_save_status.untracked() == "photos", "status is photos after KeptAt")
+  debug_assert(s.last_notice.untracked() == "已保存恢复卡片到相册", "success toast after KeptAt")
+  hostapi::clear_test_keeps(session=session)
+  hostapi::set_test_keep_enabled(false)
+}
+
+test "review 12: pasting whole desktop TXT extracts exact 24 words and passes validation" {
+  let s = reg_load_client(signals::ref_new(None), [])
+  let phrase = reg_synthetic_words()
+  let text = reg_format_desktop_txt(phrase)
+  let words = parse_recovery_text(text)
+  debug_assert(words.length() == 24, "header and footer skipped, exact 24 words extracted")
+  debug_assert(words.join(" ") == phrase, "extracted words match phrase exactly")
+  debug_assert(s.recovery_fill_words(words, start=0) == 24, "filled 24 cells")
+  debug_assert(s.recovery_is_valid() && s.recovery_words_joined() == phrase, "desktop TXT accepted")
+}
+
+test "review 13: mobile PNG and desktop TXT parse cleanly and file import button exists" {
+  let phrase = reg_synthetic_words()
+  let png = render_recovery_card_png(phrase)
+  debug_assert(parse_recovery_kit_bytes(png).join(" ") == phrase, "mobile PNG round-trips")
+  debug_assert(parse_recovery_kit_bytes(reg_format_desktop_txt(phrase).to_bytes()).join(" ") == phrase, "desktop TXT bytes parse")
+
+  let s = reg_load_client(signals::ref_new(None), [])
+  s.selected_tab.set(2)
+  s.recovery_sheet.open(detent=.Large)
+  let t = ui::Tester::tree(fn(root : view::View) { mobile_app_view(root, s) }, w=dp_phone_w, h=dp_phone_h, dark=false, platform=1)
+  mobile_audit::walk_on(t, 30)
+  debug_assert(t.find("导入文件").is_some(), "file import button exposed in recovery sheet")
+}

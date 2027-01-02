@@ -150,9 +150,14 @@ pub fn item_detail_body(root : view::View, state : MobileState, item_id : String
         let secret_key = match kind { .Login => "password"; _ => "api_key" }
         let secret_label = match kind { .Login => "密码"; _ => "API Key" }
         let secret_val = entry_field_value(entry, secret_key)
-        let email_val = entry_field_value(entry, "email")
+        let email_raw = entry_field_value(entry, "email")
+        let (user_key, user_label, user_val) = if email_raw != "" {
+          ("email", "账号邮箱", email_raw)
+        } else {
+          ("username", "账号", entry_field_value(entry, "username"))
+        }
         let note_val = entry_field_value(entry, "note")
-        let has_cred_rows = secret_val != "" || email_val != "" || note_val != ""
+        let has_cred_rows = secret_val != "" || user_val != "" || note_val != ""
         if has_cred_rows {
           let _ = mobile_ui::WellGroup(wrap, label=fn() { "凭证" }, children=fn(g : view::View) -> Unit {
             if secret_val != "" {
@@ -185,21 +190,21 @@ pub fn item_detail_body(root : view::View, state : MobileState, item_id : String
                 },
               )
             }
-            if email_val != "" {
-              let copied = copied_now == "email"
+            if user_val != "" {
+              let copied = copied_now == user_key
               let _ = mobile_ui::ListRow(
                 g,
-                title=fn() { "账号邮箱" },
-                subtitle=fn() { email_val },
+                title=fn() { user_label },
+                subtitle=fn() { user_val },
                 density=mobile_ui::RowDensity::Well,
                 trailing=fn(e : view::View) -> Unit {
                   let _ = dp_outline_button(
                     e,
                     label=fn() { if copied { "已复制" } else { "复制" } },
-                    on_press=fn() { state.copy_value(item_id, "email", email_val, secret=false, label="已复制邮箱") },
+                    on_press=fn() { state.copy_value(item_id, user_key, user_val, secret=false, label="已复制" + user_label) },
                     size=mobile_ui::ButtonSize::S,
                     icon=if copied { invar_icons::check() } else { invar_icons::copy() },
-                    said_by=fn() { if copied { "已复制账号邮箱" } else { "复制账号邮箱" } },
+                    said_by=fn() { if copied { "已复制" + user_label } else { "复制" + user_label } },
                   )
                 },
               )
