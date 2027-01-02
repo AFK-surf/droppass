@@ -3,9 +3,11 @@ import droppass/sync_events
 import droppass/v4_afk_auth
 import droppass/v4_events_dialer
 import droppass/v4_http
+import droppass/v4_leases
 import droppass/web_http
 import envoy
 import gleam/json
+import utc_time
 
 import gleam/dict
 import gleam/erlang/process
@@ -102,6 +104,11 @@ fn init() -> Result(Nil, String) {
     }
     _ -> root
   }
+  let root =
+    supervisor.add(
+      root,
+      v4_leases.sweeper_supervised(storage, utc_time.now_seconds),
+    )
   let web_root = envoy.get("DROPPASS_WEB_ROOT") |> result.unwrap("")
   let handler = fn(req: request.Request(mist.Connection)) {
     case req.method, request.path_segments(req) {

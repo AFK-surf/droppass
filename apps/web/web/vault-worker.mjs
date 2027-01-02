@@ -1,4 +1,4 @@
-import { acknowledgeSuccession, profile4, monitorPorts, attachVault, decodeBase64, encodeBase64, encodeBase64Url, fetchBlob, fieldReadReply, flushLeaseOutbox as flushLeaseChanges, queueItem, submitApprovalResponse, randomHex, requestVault, watchVault, syncVault } from "./vault-sync.mjs";
+import { acknowledgeSuccession, normalizeSecurityAlert, recheckSecurityAlert, trustMemberIdentity, profile4, monitorPorts, attachVault, decodeBase64, encodeBase64, encodeBase64Url, fetchBlob, fieldReadReply, flushLeaseOutbox as flushLeaseChanges, queueItem, submitApprovalResponse, randomHex, requestVault, watchVault, syncVault } from "./vault-sync.mjs";
 import { createPionRuntime } from "./pion_wasm_rt_web.min.mjs";
 import { claimEncryptedRecord, commitEncryptedRecords, listEncryptedKeys, listEncryptedRecords, openEncryptedStore, readEncryptedRecord } from "./encrypted-store.mjs";
 
@@ -77,10 +77,11 @@ function currentTransport() {
 async function restoreProfile(db, id) {
   const raw = await readEncryptedRecord(db, [id, "p4", "binding"]);
   if (!raw) throw new Error("请重新登录 AFK ID");
+  const backup = await readEncryptedRecord(db, [id, "p4", "backup"]);
   const binding = encodeBase64(raw);
-  const account = await profile4("restore", { binding }, useService);
+  const account = await profile4("restore", { binding, backup: backup ? encodeBase64(backup) : "" }, useService);
   const alert = await readEncryptedRecord(db, [id, "p4", "security_alert"]);
-  connected = { ...account, id, binding, alert: alert ? text.decode(alert) : "" };
+  connected = { ...account, id, binding, phrase: account.phrase || "", alert: alert ? text.decode(alert) : "" };
   if (alert) publish({ event: "security-alert", detail: connected.alert });
 }
 
@@ -94,6 +95,9 @@ async function loginProfile(db, id, command) {
   const login = await profile4("login", { jwt: command.jwt, words: command.kind === "recover" ? command.password : "",
     seed: encodeBase64(seed) }, useService);
   await attachVault(db, id, login.binding, login.remote);
+  if (login.backup) {
+    await commitEncryptedRecords(db, [{ key: [id, "p4", "backup"], value: decodeBase64(login.backup) }]);
+  }
   await restoreProfile(db, id);
   sessionEffect("cloud");
   return login.phrase;
@@ -135,6 +139,7 @@ async function status(db) {
   const selected = session?.id === catalog.active ? session : null;
   return {
     id: catalog.active || null, unlocked: Boolean(selected), cloud: Boolean(selected?.cloud), remote: selected?.remote ?? "", server: self.location.origin, securityAlert: selected?.alert ?? "",
+    phrase: selected?.phrase ?? "",
     syncError: selected?.syncError ?? "", vaults: await Promise.all(catalog.catalog.vaults.map(async vault => ({
       ...vault, synced: Boolean(await readEncryptedRecord(db, [vault.id, "cloud"])),
     }))), settings: catalog.settings,
@@ -471,7 +476,7 @@ setInterval(() => {
 }, 30000);
 
 async function blockProfile(db, transport, message) {
-  transport.alert = message.split(":")[0];
+  transport.alert = normalizeSecurityAlert(message);
   publish({ event: "security-alert", detail: transport.alert });
   await commitEncryptedRecords(db, [{ key: [transport.id, "p4", "security_alert"], value: utf8.encode(transport.alert) }]);
 }
@@ -552,6 +557,22 @@ function queueHostEffect(effect) {
     .catch(error => publish({ event: "error", error: error.message }));
 }
 
+async function backfillApprovals(db) {
+  const transport = currentTransport();
+  if (!transport || transport.alert || !transport.remote || !transport.bearer) return;
+  try {
+    const res = await requestVault(transport.remote, "/approvals", { bearer: transport.bearer });
+    const list = Array.isArray(res) ? res : Array.isArray(res?.approvals) ? res.approvals : [];
+    for (const item of list) {
+      if (item?.status === "pending" && typeof item.req_id === "string" && /^[0-9a-f]{32}$/.test(item.req_id)) {
+        await receiveApproval(db, item.req_id);
+      }
+    }
+  } catch {
+    // Backfill is best-effort; reconnect retries automatically.
+  }
+}
+
 async function notificationEffect(event) {
   const action = JSON.parse(text.decode(await invokeCrypto(
     "vault_notification_effect", utf8.encode(JSON.stringify(event)),
@@ -592,11 +613,19 @@ async function notificationEffect(event) {
           return;
         }
         if (event.event === "approval.created") await receiveApproval(db, event.req_id);
-        else if (["vault.connected", "vault.committed", "manifest.updated"].includes(event.event)) {
+        else if (event.event === "vault.connected") {
+          await backfillApprovals(db);
+          await synchronize(db);
+          publishState({ ...(await status(db)), items: await listItems(db) });
+        } else if (["vault.committed", "manifest.updated"].includes(event.event)) {
           await synchronize(db);
           publishState({ ...(await status(db)), items: await listItems(db) });
         }
-      })).finally(() => queueHostEffect(() =>
+      }), { onOpen: () => queueHostEffect(async () => {
+        if (controller.signal.aborted) return;
+        const db = await database;
+        if (await ensureSelectedSession(db)) await backfillApprovals(db);
+      }) }).finally(() => queueHostEffect(() =>
         notificationEffect({ kind: "closed", generation: action.generation }))).catch(() => {});
       return;
     }
@@ -806,11 +835,43 @@ async function handle(command, onProgress) {
   await cryptoModule;
   const db = await database;
   await ensureSelectedSession(db);
+  if (command.kind === "confirm-backup") {
+    const active = currentSession();
+    if (active?.id) {
+      await commitEncryptedRecords(db, [{ key: [active.id, "p4", "backup"], value: null }]);
+    }
+    if (connected) connected.phrase = "";
+    return { ...(await openedVaultState(db, await status(db))), phrase: "" };
+  }
   if (command.kind === "ack-security") {
     if (!currentTransport()?.alert) throw new Error("No active security alert");
     await acknowledgeSuccession(db, currentTransport());
     await synchronize(db);
     return openedVaultState(db, await status(db));
+  }
+  if (command.kind === "trust-member") {
+    if (!currentTransport()?.alert) throw new Error("No active security alert");
+    await trustMemberIdentity(db, currentTransport(), command.id, useService);
+    await synchronize(db);
+    return openedVaultState(db, await status(db));
+  }
+  if (command.kind === "recheck-alert") {
+    const transport = currentTransport();
+    if (!transport?.alert) throw new Error("No active security alert");
+    try {
+      await recheckSecurityAlert(db, transport, useService, items => forgetItemLeases(db, items));
+      sessionEffect("sync_result", { error: "" });
+      publish({ event: "security-alert", detail: "" });
+      publish({ event: "sync-status", status: "SYNCED" });
+    } catch (error) {
+      if (/rollback_detected|pinned_key_mismatch|SuccessionDetected|invalid_transition/.test(error.message)) {
+        if (transport.alert) publish({ event: "security-alert", detail: transport.alert });
+        else await blockProfile(db, transport, error.message);
+      }
+      sessionEffect("sync_result", { error: error.message });
+      publish({ event: "sync-status", status: "OFFLINE", detail: error.message });
+    }
+    return { ...(await openedVaultState(db, await status(db))), items: await listItems(db) };
   }
   const effect = await useService("vault_command_effect", { kind: command.kind });
   if (connected?.alert && (command.kind === "grant-expire" || ["write", "erase", "import-apply", "respond", "agent-code"].includes(effect)))

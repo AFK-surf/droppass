@@ -170,7 +170,95 @@ fn web_login(id : String, keys : core::VaultKeys, base : client::P4Client, reque
   let encrypted = seal_bytes(id, keys, .Grant, "", "p4-device", iv, material)
   core::zero_bytes(material)
   let binding = encrypted?
-  Ok(.JObj([json::field("binding", .JStr(binding)), json::field("phrase", .JStr(phrase)), json::field("remote", .JStr(remote))]))
+  let backup = if phrase != "" {
+    let pb = phrase.to_bytes()
+    let b_iv = web_random(c, 12)?
+    let sealed_backup = seal_bytes(id, keys, .Grant, "", "p4-backup", b_iv, pb)
+    core::zero_bytes(pb)
+    sealed_backup?
+  } else { "" }
+  Ok(.JObj([
+    json::field("binding", .JStr(binding)),
+    json::field("phrase", .JStr(phrase)),
+    json::field("backup", .JStr(backup)),
+    json::field("remote", .JStr(remote)),
+  ]))
+}
+
+fn web_auto_enroll_org_members(
+  c : client::P4Client,
+  remote : String,
+  sub : String,
+  user : p4::DerivedUserKeys,
+  head : client::VaultHeadDto,
+  manifest : p4::VaultManifest,
+  pins : Array[p4::PinnedMemberKey],
+  epoch_keys : Map[UInt64, Bytes],
+) -> Result[(Int, client::VaultHeadDto, p4::VaultManifest), client::ClientError] {
+  if manifest.org_id.is_none() { return Ok((0, head, manifest)) }
+  let mut is_admin = false
+  for member in manifest.members {
+    if member.sub == sub && (member.role is .Owner || member.role is .Admin) {
+      is_admin = true
+      break
+    }
+  }
+  if !is_admin { return Ok((0, head, manifest)) }
+  let cur_ek = match epoch_keys.get(head.epoch) {
+    Some(k) => k
+    None => return Ok((0, head, manifest))
+  }
+  let req = client::HttpRequest::{
+    method: "GET",
+    url: c.base_url + "/v4/vaults/" + remote + "/members",
+    headers: [client::HttpHeader::{ name: "Authorization", value: "Bearer " + c.bearer_token.unwrap_or("") }],
+    body: Bytes::new(0),
+    timeout_ms: client::P4_CLIENT_HTTP_TIMEOUT_MS,
+  }
+  let resp = (c.transport.send)(req)?
+  if resp.status != 200 { return Ok((0, head, manifest)) }
+  guard json::parse(resp.body.to_string()) is Ok(doc) else { return Ok((0, head, manifest)) }
+  let pending = list(doc, "pending_enrollments")
+  if pending.is_empty() { return Ok((0, head, manifest)) }
+  let floor = p4::p4_min_retained_epoch(manifest)
+  let historical : Array[p4::HistoricalEpochKey] = []
+  let mut ep = floor
+  while ep < head.epoch {
+    if epoch_keys.get(ep) is Some(k) {
+      historical.push(p4::HistoricalEpochKey::{ epoch: ep, key: k })
+    }
+    ep += 1UL
+  }
+  let mut cur_head = head
+  let mut cur_manifest = manifest
+  let mut enrolled = 0
+  for item in pending {
+    let msub = text(item, "sub")
+    if msub == "" { continue }
+    let mut exists = false
+    for m in cur_manifest.members {
+      if m.sub == msub { exists = true; break }
+    }
+    if exists { continue }
+    let kv = json::as_int(property(item, "key_version")).unwrap_or(0L)
+    if kv < 1L { continue }
+    guard client::b64url_decode(text(item, "user_enc_pk")) is Ok(enc_pk) &&
+      client::b64url_decode(text(item, "user_sign_pk")) is Ok(sign_pk) &&
+      client::b64url_decode(text(item, "recovery_sign_pk")) is Ok(rec_pk) else { continue }
+    let role = match p4::role_from_text(text(item, "role")) {
+      Ok(r) => r
+      Err(_) => p4::MemberRole::Member
+    }
+    let res = client::auto_join_org_member_remote(
+      c, cur_head, cur_manifest, pins, sub, user.user_sign_sk,
+      cur_ek, historical, msub, role, enc_pk, sign_pk, rec_pk,
+      Some(kv as UInt64), None, None,
+    )?
+    cur_head = res.head
+    cur_manifest = res.manifest
+    enrolled += 1
+  }
+  Ok((enrolled, cur_head, cur_manifest))
 }
 
 fn web_records(id : String, keys : core::VaultKeys, c : client::P4Client, request : json::JsonValue,
@@ -206,8 +294,23 @@ fn web_records(id : String, keys : core::VaultKeys, c : client::P4Client, reques
   }
   let (updated, records, succession) = if mutations.is_empty() {
     let out = web_result(client::sync_vault(c, remote, state, sub, user.user_enc_key))?
+    let enroll = web_auto_enroll_org_members(
+      c, remote, sub, user, out.head, out.manifest, out.state.pins, out.epoch_keys,
+    )
     client::zero_epoch_keys(out.epoch_keys)
-    (out.state, out.records, out.succession_seen)
+    match enroll {
+      Ok((0, _, _)) => (out.state, out.records, out.succession_seen)
+      Ok((_, _, _)) => {
+        for r in out.records { core::zero_bytes(r.payload) }
+        let refreshed = web_result(client::sync_vault(c, remote, out.state, sub, user.user_enc_key))?
+        client::zero_epoch_keys(refreshed.epoch_keys)
+        (refreshed.state, refreshed.records, out.succession_seen || refreshed.succession_seen)
+      }
+      Err(err) => {
+        for r in out.records { core::zero_bytes(r.payload) }
+        return Err(client::client_error_message(err))
+      }
+    }
   } else {
     let out = web_result(client::commit_records_with_retry(c, remote, state, sub, user.user_enc_key, user.user_sign_sk, fn(head,_,seen) {
       if head.seq != state.watermark.max_seq || !seen.is_empty() {
@@ -265,7 +368,32 @@ fn web_operation(id : String, keys : core::VaultKeys, request : json::JsonValue,
   let bearer = text(account,"bearer")
   let c = client::with_bearer(base, bearer)
   if op == "restore" {
-    return Ok(.JObj([json::field("remote", .JStr(remote)), json::field("bearer", .JStr(bearer))]))
+    let backup = text(request, "backup")
+    let phrase = if backup != "" {
+      let pb = open_bytes(id, keys, .Grant, "", "p4-backup", backup)?
+      let s = pb.to_string()
+      core::zero_bytes(pb)
+      s
+    } else { "" }
+    return Ok(.JObj([
+      json::field("remote", .JStr(remote)),
+      json::field("bearer", .JStr(bearer)),
+      json::field("phrase", .JStr(phrase)),
+    ]))
+  }
+  if op == "trust-member" {
+    let target_sub = text(request, "sub")
+    if target_sub == "" { return Err("Missing member id") }
+    let raw = open_bytes(id, keys, .Grant, "", remote, text(request, "watermark"))?
+    let wm = web_result(client::decode_watermark_state(raw))?
+    let next_pins : Array[p4::PinnedMemberKey] = []
+    for pin in wm.pins {
+      if pin.sub != target_sub { next_pins.push(pin) }
+    }
+    let updated_wm = client::VaultSyncState::{ ..wm, pins: next_pins }
+    let sealed_wm = seal_bytes(id, keys, .Grant, "", remote, web_random(base, 12)?,
+      web_result(client::encode_watermark_state(updated_wm))?)?
+    return Ok(.JObj([json::field("watermark", .JStr(sealed_wm))]))
   }
   if op == "logout" {
     let token = web_result(client::b64url_decode(bearer))?
@@ -324,6 +452,50 @@ fn web_pair(c : client::P4Client, request : json::JsonValue, remote : String, su
   Ok(.JObj([json::field("code", .JStr(base64::url_encode_no_pad(encoded))), json::field("expires", .JInt(expires)), json::field("server", .JStr(c.base_url))]))
 }
 
+fn decode_web_remote_request(
+  source : p4::ApprovalSourceP4,
+  plain : Bytes,
+) -> Result[core::LocalRequest, String] {
+  if core::decode_local_request(plain) is Ok(local) {
+    if source is .MonoidChat && local.agent_name == "" {
+      return Ok(core::LocalRequest::{ ..local, agent_name: "Monoid 聊天" })
+    }
+    return Ok(local)
+  }
+  if !(source is .MonoidChat) { return Err("Invalid approval request") }
+  let raw = plain.to_string().trim()
+  if raw == "" { return Err("Invalid approval request") }
+  let mut agent_name = "Monoid 聊天"
+  let mut reason = raw
+  let mut item = ""
+  let fields : Array[String] = []
+  if json::parse(raw) is Ok(doc) {
+    let a = text(doc, "agent_name")
+    if a != "" { agent_name = a }
+    let r = text(doc, "reason")
+    if r != "" { reason = r }
+    let it = text(doc, "item_name")
+    let it2 = text(doc, "item")
+    let it3 = text(doc, "item_id")
+    item = if it != "" { it } else if it2 != "" { it2 } else { it3 }
+    let f = text(doc, "field")
+    if f != "" { fields.push(f) }
+    else {
+      for elem in list(doc, "fields") {
+        if elem is .JStr(name) && name != "" { fields.push(name) }
+      }
+    }
+  }
+  let operation : core::LocalOperation = if item == "" {
+    .Status
+  } else if !fields.is_empty() {
+    .Blob(item, fields)
+  } else {
+    .Metadata(item, false)
+  }
+  Ok(core::LocalRequest::{ agent_name, agent_description: "Monoid 聊天请求", reason, operation })
+}
+
 fn web_approval(id : String, keys : core::VaultKeys, c : client::P4Client, request : json::JsonValue,
   remote : String, sub : String, user : p4::DerivedUserKeys,
 ) -> Result[json::JsonValue, String] {
@@ -334,19 +506,25 @@ fn web_approval(id : String, keys : core::VaultKeys, c : client::P4Client, reque
     now >= approval.created_at + approval.ttl_secs { return Err("Remote approval expired") }
   let caller = web_result(client::fetch_caller_remote(c, remote, approval.caller_id))?
   let signed = web_result(client::approval_dto_to_request(approval))?
-  if !caller.active || caller.registered_by != sub || !(signed.source is .DropPassCli) ||
+  if !caller.active || caller.registered_by != sub ||
+    !(signed.source is .DropPassCli || signed.source is .MonoidChat) ||
     !p4::p4_verify_caller_credential(client::caller_dto_to_p4(caller), user.user_sign_pk, remote, approval.caller_id) ||
     !p4::p4_verify_approval_request_sig(signed, caller.caller_sign_pk) || p4::p4_validate_approval_request(signed) is Err(_) {
     return Err("Invalid caller")
   }
   guard p4::p4_open_approval_request_envelope(req, remote, approval.caller_id, user.user_enc_key, approval.request_envelope) is Ok(plain) else { return Err("Invalid approval") }
-  let decoded = core::decode_local_request(plain)
+  let decoded = decode_web_remote_request(signed.source, plain)
   core::zero_bytes(plain)
   guard decoded is Ok(local) else { return Err("Invalid approval request") }
+  let device_label = if signed.source is .MonoidChat { "Monoid 聊天" } else { "DropPass CLI" }
   let fingerprint = crypto::sha256_hex(approval.request_envelope)
   if text(request,"operation") == "approval" {
-    guard json::parse(approval_summary(req, caller.caller_sign_pk, local)?.to_string()) is Ok(summary) else { return Err("Invalid request") }
-    return Ok(.JObj([json::field("signed",summary), json::field("digest",.JStr(fingerprint)),
+    guard json::parse(approval_summary(req, caller.caller_sign_pk, local)?.to_string()) is Ok(.JObj(summary_fields)) else {
+      return Err("Invalid request")
+    }
+    let with_device = summary_fields.copy()
+    with_device.push(json::field("device_name", .JStr(device_label)))
+    return Ok(.JObj([json::field("signed",.JObj(with_device)), json::field("digest",.JStr(fingerprint)),
       json::field("expires",.JInt((approval.created_at + approval.ttl_secs) as Int64))]))
   }
   if text(request,"digest") != fingerprint { return Err("Approval changed") }

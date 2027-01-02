@@ -114,3 +114,26 @@ test "validate_recovery_slots detects bad characters and checksum errors" {
   let r_chk = validate_recovery_slots(bad_word)
   debug_assert(!r_chk.valid && !r_chk.has_bad_chars && r_chk.checksum_failed, "wrong checksum/word flagged")
 }
+
+test "async recovery kit save stays Saving until KeptAt and never falsely marks CalledOff or Failed" {
+  let data = "DropPass Recovery Kit\n".to_bytes()
+  let session = hostapi::next_test_keep_session()
+  hostapi::set_test_keep_frame(session, 0)
+  // Frame 0: Keeping — synchronous fallback returns false and must not report success.
+  let keep = match hostapi::keep("droppass-recovery-kit.txt", "text/plain; charset=utf-8", data, way=.Choose) {
+    Some(handle) => handle
+    None => panic("expected test keep handle")
+  }
+  debug_assert(recovery_kit_kept_state(keep.kept()) == .Saving, "frame 0 must remain Saving")
+  // Frame 1: Still Keeping if backend hasn't finished yet, or KeptAt once committed.
+  hostapi::set_test_keep_frame(session, 1)
+  let s1 = recovery_kit_kept_state(keep.kept())
+  debug_assert(s1 == .Saving || s1 == .Saved, "unexpected intermediate state")
+  keep.end()
+  // CalledOff and Failed map cleanly to retryable non-saved states.
+  debug_assert(recovery_kit_kept_state(.Keeping) == .Saving, "Keeping -> Saving")
+  debug_assert(recovery_kit_kept_state(.KeptAt("/tmp/kit.txt")) == .Saved, "KeptAt -> Saved")
+  debug_assert(recovery_kit_kept_state(.CalledOff) == .Cancelled, "CalledOff -> Cancelled")
+  debug_assert(recovery_kit_kept_state(.Failed) == .Failed, "Failed -> Failed")
+  debug_assert(!default_save_recovery_kit("droppass-recovery-kit.txt", data), "sync wrapper never reports success on .Keeping")
+}

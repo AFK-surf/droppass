@@ -39,6 +39,19 @@ fn browser_authorizations(records : Array[json::JsonValue]) -> Array[core::Autho
   decoded
 }
 
+fn parse_web_security_alert(detail : String, remote : String) -> vault::P4SecurityAlert {
+  if detail.starts_with("pinned_key_mismatch:") {
+    return .PinnedKeyMismatch(detail.slice(20, detail.length()))
+  }
+  if detail.contains("pinned_key_mismatch") {
+    return .PinnedKeyMismatch("")
+  }
+  if detail.contains("SuccessionDetected") || detail.contains("invalid_transition") {
+    return .SuccessionDetected(remote)
+  }
+  .RollbackBlocked
+}
+
 fn apply_reply(reply : json::JsonValue, emit : (vault::AppEvent) -> Unit) -> Unit {
   if json::obj_get(reply, "error") is Some(.JStr(message)) {
     emit(.Error(vault::humanize_vault_error(message)))
@@ -47,9 +60,8 @@ fn apply_reply(reply : json::JsonValue, emit : (vault::AppEvent) -> Unit) -> Uni
   match text(reply, "event") {
     "security-alert" => {
       let detail = text(reply, "detail")
-      if detail.contains("pinned_key_mismatch") { emit(.SecurityAlert(Some(.PinnedKeyMismatch("")))) }
-      else if detail.contains("SuccessionDetected") || detail.contains("invalid_transition") { emit(.SecurityAlert(Some(.SuccessionDetected("")))) }
-      else { emit(.SecurityAlert(Some(.RollbackBlocked))) }
+      if detail == "" { emit(.SecurityAlert(None)) }
+      else { emit(.SecurityAlert(Some(parse_web_security_alert(detail, "")))) }
       return
     }
     "sync-status" => { emit(.SyncStatus(text(reply, "status"), vault::humanize_vault_error(text(reply, "detail")))); return }
@@ -70,7 +82,11 @@ fn apply_reply(reply : json::JsonValue, emit : (vault::AppEvent) -> Unit) -> Uni
       emit(.Prompt(vault::Prompt::{
         request_id: text(prompt, "id"), agent: text(prompt, "agent"), agent_fingerprint: text(prompt, "fingerprint"),
         first_seen: json::as_bool(property(prompt, "first_seen")).unwrap_or(true),
-        device_name: "Cloud relay", remote: true, caller_pid: -1, caller_executable: "",
+        device_name: {
+          let label = text(prompt, "device_name")
+          if label != "" { label } else { "Cloud relay" }
+        },
+        remote: true, caller_pid: -1, caller_executable: "",
         description: text(prompt, "description"), reason: text(prompt, "reason"), field_names: fields.join(", "),
         requested, selection: if options.length() > 1 { core::SelectionMode::Multiple } else { core::SelectionMode::Fixed },
         options: options.to_imm(),
@@ -213,11 +229,9 @@ fn apply_reply(reply : json::JsonValue, emit : (vault::AppEvent) -> Unit) -> Uni
   let alert = text(result, "securityAlert")
   if property(result, "securityAlert") is .JStr("") { emit(.SecurityAlert(None)) }
   if alert != "" {
-    if alert.contains("pinned_key_mismatch") { emit(.SecurityAlert(Some(.PinnedKeyMismatch("")))) }
-    else if alert.contains("rollback_detected") { emit(.SecurityAlert(Some(.RollbackBlocked))) }
-    else { emit(.SecurityAlert(Some(.SuccessionDetected(text(result,"remote"))))) }
+    emit(.SecurityAlert(Some(parse_web_security_alert(alert, text(result, "remote")))))
   }
-  if text(result, "phrase") != "" { emit(.RecoveryWords(text(result, "phrase"))) }
+  if property(result, "phrase") is .JStr(phrase) { emit(.RecoveryWords(phrase)) }
 }
 
 fn browser_commands() -> ui::Worker[vault::AppCommand, vault::AppEvent] {
@@ -235,7 +249,8 @@ fn browser_commands() -> ui::Worker[vault::AppCommand, vault::AppEvent] {
   ui::Worker::inline(fn(command : vault::AppCommand, emit : (vault::AppEvent) -> Unit) -> Unit {
     if command is .Load {
       push = Some(emit)
-      emit(.AppVersion("0.1.0"))
+      let version = ui::env("droppass:version")
+      emit(.AppVersion(if version != "" { version } else { "dev" }))
       emit(.UpdateState(.Unconfigured))
     }
     if command is .CheckForUpdates {
@@ -254,7 +269,9 @@ fn browser_commands() -> ui::Worker[vault::AppCommand, vault::AppEvent] {
           .CreateSynced(_, password) => ("create-cloud", password, "")
           .RecoverWithWords(words) => ("recover", words, "")
           .ConfirmWebSecurityAlert => ("ack-security", "", "")
-          .ConfirmRecoveryBackup => return
+          .TrustMemberNewIdentity(sub) => ("trust-member", "", sub)
+          .RecheckSecurityAlert => ("recheck-alert", "", "")
+          .ConfirmRecoveryBackup => ("confirm-backup", "", "")
           .SignOutAfkId => ("sign-out", "", "")
           .EnableSync => ("enable-sync", "", "")
           .SyncNow => ("sync", "", "")

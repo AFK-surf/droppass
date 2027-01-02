@@ -376,10 +376,58 @@ fn validate_recovery_slots(words : Array[String]) -> RecoveryValidation {
   RecoveryValidation::{ filled, valid: ok, has_bad_chars: false, bad_slots: bad_slots.to_imm(), checksum_failed: !ok }
 }
 
-// Saves the recovery kit file: native Save As panel (`KeepWay::Choose`) with fallback to `hostapi::save_file`.
+#derive(Eq)
+enum RecoveryKitSaveState {
+  Idle
+  Saving
+  Saved
+  Cancelled
+  Failed
+}
+
+fn recovery_kit_kept_state(kept : hostapi::Kept) -> RecoveryKitSaveState {
+  match kept {
+    .Keeping => .Saving
+    .KeptAt(_) => .Saved
+    .CalledOff => .Cancelled
+    .Failed => .Failed
+  }
+}
+
+fn recovery_kit_poll_keep(keep : hostapi::Keep, on_state : (RecoveryKitSaveState) -> Unit) -> Unit {
+  let state = recovery_kit_kept_state(keep.kept())
+  if state == .Saving {
+    on_state(.Saving)
+    ui::after_frame(fn() { recovery_kit_poll_keep(keep, on_state) })
+    return
+  }
+  keep.end()
+  on_state(state)
+}
+
+// Saves the recovery kit file asynchronously: native Save As panel (`KeepWay::Choose`)
+// stays in `.Saving` until `Keep::kept()` reaches `.KeptAt` / `.CalledOff` / `.Failed`.
+fn default_save_recovery_kit_async(
+  filename : String, data : Bytes, on_state : (RecoveryKitSaveState) -> Unit,
+) -> Unit {
+  match hostapi::keep(filename, "text/plain; charset=utf-8", data, way=.Choose) {
+    Some(keep) => recovery_kit_poll_keep(keep, on_state)
+    None => on_state(if hostapi::save_file(filename, data) { .Saved } else { .Failed })
+  }
+}
+
 fn default_save_recovery_kit(filename : String, data : Bytes) -> Bool {
   match hostapi::keep(filename, "text/plain; charset=utf-8", data, way=.Choose) {
-    Some(_) => true
+    Some(keep) => {
+      let state = recovery_kit_kept_state(keep.kept())
+      if state == .Saving {
+        keep.end()
+        false
+      } else {
+        keep.end()
+        state == .Saved
+      }
+    }
     None => hostapi::save_file(filename, data)
   }
 }

@@ -5,11 +5,14 @@ import droppass/json_http.{empty, error, reply}
 import droppass/v4_afk_auth as auth
 import gleam/bit_array
 import gleam/dynamic/decode
+import gleam/erlang/process
 import gleam/http.{Delete, Get, Patch, Post, Put}
 import gleam/http/response
 import gleam/json
 import gleam/list
 import gleam/option.{type Option, None, Some}
+import gleam/otp/actor
+import gleam/otp/supervision
 import gleam/result
 import gleam/string
 import open_loop/storage/port.{type Storage}
@@ -172,6 +175,78 @@ fn existing(storage: Storage, path, clock, missing, authorized, then) {
           }
       }
   }
+}
+
+fn is_lease_object_path(path: String) -> Bool {
+  case string.split(path, "/") {
+    ["v4", "vaults", vault_id, "leases", file] ->
+      auth.valid_hex(vault_id, 32)
+      && string.ends_with(file, ".json")
+      && auth.valid_hex(string.drop_end(file, 5), 32)
+    _ -> False
+  }
+}
+
+fn sweep_prefix(
+  storage: Storage,
+  prefix: String,
+  clock: fn() -> Int,
+  depth: Int,
+) -> Int {
+  case storage.list(prefix) {
+    Error(_) -> 0
+    Ok(entries) ->
+      list.fold(entries, 0, fn(deleted, entry) {
+        case entry.is_dir {
+          True if depth < 3 ->
+            deleted + sweep_prefix(storage, entry.path, clock, depth + 1)
+          True -> deleted
+          False ->
+            case is_lease_object_path(entry.path) {
+              False -> deleted
+              True ->
+                case storage.read_object(entry.path) {
+                  Ok(obj) ->
+                    case lease(obj.bytes, None) {
+                      Ok(l) ->
+                        case expired(l.expires, clock()) {
+                          True ->
+                            case storage.delete(entry.path) {
+                              Ok(_) -> deleted + 1
+                              Error(_) -> deleted
+                            }
+                          False -> deleted
+                        }
+                      Error(_) -> deleted
+                    }
+                  Error(_) -> deleted
+                }
+            }
+        }
+      })
+  }
+}
+
+/// Scans `v4/vaults` and physically deletes expired lease objects even when no
+/// client lists or claims them. Returns the number of deleted lease objects.
+pub fn sweep_expired(storage: Storage, clock: fn() -> Int) -> Int {
+  sweep_prefix(storage, "v4/vaults", clock, 0)
+}
+
+pub fn sweeper_supervised(
+  storage: Storage,
+  clock: fn() -> Int,
+) -> supervision.ChildSpecification(process.Pid) {
+  supervision.worker(fn() {
+    let pid = process.spawn(fn() { sweep_loop(storage, clock) })
+    Ok(actor.Started(pid:, data: pid))
+  })
+}
+
+fn sweep_loop(storage: Storage, clock: fn() -> Int) -> Nil {
+  let _ = sweep_expired(storage, clock)
+  process.sleep(60 * 1000)
+  sweep_loop(storage, clock)
 }
 
 pub fn handle(

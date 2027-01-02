@@ -110,5 +110,75 @@ pub fn run() {
   let assert 204 = call(Delete, json.null(), 11)
   let assert 204 = call(Delete, json.null(), 11)
   let assert 410 = call(Post, claim(t), 12)
+  // Unclaimed expired leases are physically deleted by the periodic sweeper.
+  let sweep_vault_a = string.repeat("b", 32)
+  let sweep_vault_b = string.repeat("c", 32)
+  let expired_id = string.repeat("1", 32)
+  let live_id = string.repeat("2", 32)
+  let expired_key =
+    "v4/vaults/" <> sweep_vault_a <> "/leases/" <> expired_id <> ".json"
+  let live_key =
+    "v4/vaults/" <> sweep_vault_b <> "/leases/" <> live_id <> ".json"
+  let put_lease = fn(vault, lease_id, exp) {
+    let payload =
+      json.object([
+        #("verifier", b(crypto.hash(crypto.Sha256, t))),
+        #("share", b(crypto.strong_random_bytes(32))),
+        #("expires", json.int(exp)),
+      ])
+      |> json.to_string
+      |> bit_array.from_string
+    let assert 201 =
+      v4_leases.handle(
+        storage,
+        vault,
+        Put,
+        [lease_id],
+        Some("alice"),
+        payload,
+        fn() { 10 },
+      ).status
+  }
+  put_lease(sweep_vault_a, expired_id, 50)
+  put_lease(sweep_vault_b, live_id, 200)
+  // Hierarchical listing.
+  let hier_storage =
+    port.Storage(..storage, list: fn(prefix) {
+      case prefix {
+        "v4/vaults" ->
+          Ok([
+            port.Entry("v4/vaults/" <> sweep_vault_a, True, 0, None),
+            port.Entry("v4/vaults/" <> sweep_vault_b, True, 0, None),
+          ])
+        p if p == "v4/vaults/" <> sweep_vault_a ->
+          Ok([port.Entry(p <> "/leases", True, 0, None)])
+        p if p == "v4/vaults/" <> sweep_vault_b ->
+          Ok([port.Entry(p <> "/leases", True, 0, None)])
+        p if p == "v4/vaults/" <> sweep_vault_a <> "/leases" ->
+          Ok([port.Entry(expired_key, False, 1, None)])
+        p if p == "v4/vaults/" <> sweep_vault_b <> "/leases" ->
+          Ok([port.Entry(live_key, False, 1, None)])
+        _ -> Ok([])
+      }
+    })
+  let assert 1 = v4_leases.sweep_expired(hier_storage, fn() { 60 })
+  let assert Error(port.NotFound) = storage.read_object(expired_key)
+  let assert Ok(_) = storage.read_object(live_key)
+  // Flat object-store listing.
+  put_lease(sweep_vault_a, expired_id, 50)
+  let flat_storage =
+    port.Storage(..storage, list: fn(prefix) {
+      case prefix {
+        "v4/vaults" ->
+          Ok([
+            port.Entry(expired_key, False, 1, None),
+            port.Entry(live_key, False, 1, None),
+          ])
+        _ -> Ok([])
+      }
+    })
+  let assert 1 = v4_leases.sweep_expired(flat_storage, fn() { 50 })
+  let assert Error(port.NotFound) = storage.read_object(expired_key)
+  let assert Ok(_) = storage.read_object(live_key)
   io.println("v4_leases OK")
 }

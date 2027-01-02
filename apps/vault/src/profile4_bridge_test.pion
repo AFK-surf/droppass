@@ -1444,3 +1444,91 @@ test "p4_recheck_security_alert_db refuses succession auto-clear, keeps rollback
     }) is Ok(()), "recheck alert flow")
   })
 }
+
+test "p4_auto_enroll_org_members_db enrolls pending members and keeps PinnedKeyMismatch hard block" (world : World) {
+  with_temp_sqlite_dir(world, "dp-p4-auto-enroll-*", fn(root : String) -> Unit {
+    let st = new_bridge_mock()
+    let base_client = bridge_ok(p4_injected_client("https://sync.example.com", bridge_mock_transport(st), bridge_det_rng(90)), "client")
+    let (_, authed) = bridge_ok(p4_exchange_afk_token(base_client, "afk_jwt_admin", "dev_a"), "exchange")
+    let alice = bridge_p4_ok(p4::p4_derive_user_keys_from_root(bridge_pattern(32, 901)), "alice keys")
+    let bob = bridge_p4_ok(p4::p4_derive_user_keys_from_root(bridge_pattern(32, 902)), "bob keys")
+    let (alice_rec_pk, _) = bridge_p4_ok(p4::p4_derive_recovery_sign_key(bridge_pattern(32, 903)), "alice rec")
+    let (bob_rec_pk, _) = bridge_p4_ok(p4::p4_derive_recovery_sign_key(bridge_pattern(32, 904)), "bob rec")
+    let ek1 = bridge_pattern(32, 905)
+
+    let (head0, manifest0, _, state0) = bridge_ok(p4_create_vault(
+      authed, Some("org_auto"), "usr_alice", alice.user_enc_key.share,
+      alice.user_sign_pk, alice.user_sign_sk, alice_rec_pk, ek1, Some(1UL),
+    ), "create org vault")
+    let session = p4_new_session(head0.vault_id, "usr_alice", "https://sync.example.com", "tok_admin", state0)
+    let pending = [P4PendingEnrollment::{
+      sub: "usr_bob", role: "member", key_version: 1UL,
+      user_enc_pk: bob.user_enc_key.share, user_sign_pk: bob.user_sign_pk, recovery_sign_pk: bob_rec_pk,
+    }]
+    let keys : Map[UInt64, Bytes] = Map::new()
+    keys.set(head0.epoch, ek1)
+
+    debug_assert(with_db(world, root, fn(db : Database) -> Result[Unit, String] {
+      let (enrolled, _, next_manifest) = bridge_ok(p4_auto_enroll_org_members_db(
+        db, authed, session, alice.user_enc_key, alice.user_sign_sk,
+        head0, manifest0, keys, pending,
+      ), "auto enroll bob")
+      debug_assert(enrolled == 1, "enrolled count must be 1")
+      debug_assert(p4_manifest_has_member(next_manifest, "usr_bob"), "bob added to manifest")
+
+      // Pinned key mismatch on a pending rejoin must hard-block and persist alert.
+      let carol_bad = bridge_p4_ok(p4::p4_derive_user_keys_from_root(bridge_pattern(32, 906)), "carol bad")
+      let (carol_bad_rec, _) = bridge_p4_ok(p4::p4_derive_recovery_sign_key(bridge_pattern(32, 907)), "carol bad rec")
+      session.state.pins.push(p4::PinnedMemberKey::{
+        sub: "usr_carol",
+        enc_pk_hash: p4::p4_pk_hash(bob.user_enc_key.share),
+        sign_pk_hash: p4::p4_pk_hash(bob.user_sign_pk),
+        recovery_sign_pk_hash: p4::p4_pk_hash(bob_rec_pk),
+        key_version: 1UL,
+      })
+      let bad_pending = [P4PendingEnrollment::{
+        sub: "usr_carol", role: "member", key_version: 1UL,
+        user_enc_pk: carol_bad.user_enc_key.share, user_sign_pk: carol_bad.user_sign_pk, recovery_sign_pk: carol_bad_rec,
+      }]
+      let cur_head = match st.vault_head { Some(h) => h; None => head0 }
+      let blocked = p4_auto_enroll_org_members_db(
+        db, authed, session, alice.user_enc_key, alice.user_sign_sk,
+        cur_head, next_manifest, keys, bad_pending,
+      )
+      debug_assert(blocked is Err(.PinnedKeyMismatch("usr_carol")), "pinned mismatch must block")
+      Ok(())
+    }) is Ok(()), "auto enroll org members test")
+  })
+}
+
+test "p4_create_plugin_grant_db creates and revokes standing plugin grant in production path" (world : World) {
+  debug_assert(should_create_standing_plugin_grant(.Once, true), "always allow creates standing plugin grant")
+  debug_assert(!should_create_standing_plugin_grant(.Once, false), "timed or one-time allow omits standing plugin grant")
+  debug_assert(should_create_standing_plugin_grant(.PluginStanding("monoid-deploy", "read:prod_key"), false), "PluginStanding creates standing plugin grant regardless of duration")
+  with_temp_sqlite_dir(world, "dp-p4-plugin-grant-*", fn(root : String) -> Unit {
+    let st = new_bridge_mock()
+    let base_client = bridge_ok(p4_injected_client("https://sync.example.com", bridge_mock_transport(st), bridge_det_rng(91)), "client")
+    let (_, authed) = bridge_ok(p4_exchange_afk_token(base_client, "afk_jwt_plugin", "dev_a"), "exchange")
+    let alice = bridge_p4_ok(p4::p4_derive_user_keys_from_root(bridge_pattern(32, 911)), "alice keys")
+    let (alice_rec_pk, _) = bridge_p4_ok(p4::p4_derive_recovery_sign_key(bridge_pattern(32, 912)), "alice rec")
+    let ek1 = bridge_pattern(32, 913)
+    let (head0, _, _, state0) = bridge_ok(p4_create_vault(
+      authed, None, "usr_alice", alice.user_enc_key.share,
+      alice.user_sign_pk, alice.user_sign_sk, alice_rec_pk, ek1, Some(1UL),
+    ), "create vault")
+    let session = p4_new_session(head0.vault_id, "usr_alice", "https://sync.example.com", "tok_plugin", state0)
+    let gid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    debug_assert(with_db(world, root, fn(db : Database) -> Result[Unit, String] {
+      let created = bridge_ok(p4_create_plugin_grant_db(
+        db, authed, session, gid, "monoid-deploy", "read:prod_key", alice.user_sign_sk,
+      ), "create plugin grant")
+      debug_assert(created.grant_id == gid && !created.revoked, "grant created active")
+      let view = p4_session_view(session)
+      debug_assert(!view.plugin_grants.is_empty(), "standing grant projected into session view")
+      bridge_ok(p4_revoke_plugin_grant(authed, session, gid), "revoke plugin grant")
+      let after = p4_session_view(session)
+      debug_assert(after.plugin_grants.is_empty(), "revoked grant removed from active view")
+      Ok(())
+    }) is Ok(()), "standing plugin grant lifecycle")
+  })
+}

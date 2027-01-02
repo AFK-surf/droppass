@@ -898,7 +898,17 @@ fn read_vault_members(
         False -> error(403, "forbidden")
         True ->
           case v4_store.read_vault_directory_at(storage, head) {
-            Ok(dir) -> reply(200, v4_store.directory_json(dir))
+            Ok(dir) -> {
+              let pending = case
+                list.any(head.members, fn(m) {
+                  m.sub == sub && { m.role == "owner" || m.role == "admin" }
+                })
+              {
+                True -> v4_store.read_pending_enrollments_at(storage, head)
+                False -> []
+              }
+              reply(200, v4_store.directory_json_with_pending(dir, pending))
+            }
             Error(e) -> store_error(e)
           }
       }

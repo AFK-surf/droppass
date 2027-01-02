@@ -839,21 +839,21 @@ fn p4_capture_error_alert_db(db : Database, session : P4VaultSession, err : p4c:
   }
 }
 
-fn p4_sync_vault_db(
+fn p4_sync_vault_with_keys_db(
   db : Database,
   client : p4c::P4Client,
   session : P4VaultSession,
   my_enc_key : mlkem768::X25519MlKem768ClientKey,
   store~ : Option[P4LocalStore] = None,
-) -> Result[P4SyncResult, p4c::ClientError] {
+) -> Result[(P4SyncResult, Map[UInt64, Bytes]), p4c::ClientError] {
   p4_ensure_unblocked_db(db, session)?
   p4_reload_higher_watermark_db(db, session)?
   let outcome = match p4c::sync_vault(client, session.vault_id, session.state, session.my_sub, my_enc_key) {
     Ok(v) => v
     Err(err) => return Err(p4_capture_error_alert_db(db, session, err)),
   }
-  p4c::zero_epoch_keys(outcome.epoch_keys)
   if p4_save_watermark_db(db, outcome.state, store=store, records=outcome.records, succession=outcome.succession_seen) is Err(err) {
+    p4c::zero_epoch_keys(outcome.epoch_keys)
     p4_zero_records(outcome.records)
     return Err(p4_capture_error_alert_db(db, session, err))
   }
@@ -866,13 +866,25 @@ fn p4_sync_vault_db(
     session.security_alert = Some(succ)
     alert = Some(succ)
   }
-  Ok(P4SyncResult::{
+  Ok((P4SyncResult::{
     head: outcome.head,
     manifest: outcome.manifest,
     records: outcome.records,
     succession_seen: outcome.succession_seen,
     security_alert: alert,
-  })
+  }, outcome.epoch_keys))
+}
+
+fn p4_sync_vault_db(
+  db : Database,
+  client : p4c::P4Client,
+  session : P4VaultSession,
+  my_enc_key : mlkem768::X25519MlKem768ClientKey,
+  store~ : Option[P4LocalStore] = None,
+) -> Result[P4SyncResult, p4c::ClientError] {
+  let (res, epoch_keys) = p4_sync_vault_with_keys_db(db, client, session, my_enc_key, store=store)?
+  p4c::zero_epoch_keys(epoch_keys)
+  Ok(res)
 }
 
 fn p4_finish_commit_db(
@@ -1075,6 +1087,129 @@ fn p4_auto_join_org_member_db(
     Err(err) => return Err(p4_capture_error_alert_db(db, session, err)),
   }
   p4_sync_after_manifest_update_db(db, client, session, my_enc_key, res)
+}
+
+struct P4PendingEnrollment {
+  sub : String
+  role : String
+  key_version : UInt64
+  user_enc_pk : Bytes
+  user_sign_pk : Bytes
+  recovery_sign_pk : Bytes
+}
+
+fn p4_parse_pending_enrollments(body : String) -> Array[P4PendingEnrollment] {
+  let out : Array[P4PendingEnrollment] = []
+  guard json::parse(body) is Ok(doc) else { return out }
+  guard json::obj_get(doc, "pending_enrollments") is Some(.JArr(items)) else { return out }
+  for item in items {
+    guard json::obj_get(item, "sub") is Some(.JStr(sub)) && sub != "" else { continue }
+    let role = match json::obj_get(item, "role") {
+      Some(.JStr(r)) if r == "owner" || r == "admin" || r == "member" => r
+      _ => "member"
+    }
+    let key_version = match json::obj_get(item, "key_version") {
+      Some(.JInt(kv)) if kv >= 1L => kv as UInt64
+      _ => continue
+    }
+    guard json::obj_get(item, "user_enc_pk") is Some(.JStr(enc_b64)) &&
+      json::obj_get(item, "user_sign_pk") is Some(.JStr(sign_b64)) &&
+      json::obj_get(item, "recovery_sign_pk") is Some(.JStr(rec_b64)) else { continue }
+    guard p4c::b64url_decode(enc_b64) is Ok(user_enc_pk) &&
+      p4c::b64url_decode(sign_b64) is Ok(user_sign_pk) &&
+      p4c::b64url_decode(rec_b64) is Ok(recovery_sign_pk) else { continue }
+    out.push(P4PendingEnrollment::{
+      sub, role, key_version, user_enc_pk, user_sign_pk, recovery_sign_pk,
+    })
+  }
+  out
+}
+
+fn p4_fetch_pending_enrollments(
+  world : World, base_url : String, bearer : String, vault_id : String,
+) -> Result[Array[P4PendingEnrollment], String] {
+  let url = base_url + "/v4/vaults/" + vault_id + "/members"
+  let req = fetch::minimal("GET", url)
+  if base_url.starts_with("http://127.0.0.1:") { fetch::allow_http(req) }
+  req.timeout_ms = SYNC_HTTP_TIMEOUT_MS
+  if fetch::set_header(req, "Authorization", "Bearer " + bearer) is Err(_) {
+    return Err("Could not prepare member directory request")
+  }
+  let resp = match fetch::send(world, req) {
+    Ok(r) => r
+    Err(_) => return Err("Could not fetch vault member directory")
+  }
+  if resp.status != 200 { return Ok([]) }
+  Ok(p4_parse_pending_enrollments(resp.body.to_string()))
+}
+
+fn p4_is_manifest_admin(manifest : p4::VaultManifest, sub : String) -> Bool {
+  for member in manifest.members {
+    if member.sub == sub && (member.role is .Owner || member.role is .Admin) {
+      return true
+    }
+  }
+  false
+}
+
+fn p4_manifest_has_member(manifest : p4::VaultManifest, sub : String) -> Bool {
+  for member in manifest.members {
+    if member.sub == sub { return true }
+  }
+  false
+}
+
+// Automatically enrolls pending active org members for Owner/Admin on team
+// shared vaults. Propagates PinnedKeyMismatch immediately so hard blocks remain
+// intact.
+fn p4_auto_enroll_org_members_db(
+  db : Database,
+  client : p4c::P4Client,
+  session : P4VaultSession,
+  my_enc_key : mlkem768::X25519MlKem768ClientKey,
+  admin_sign_sk : Bytes,
+  head : p4c::VaultHeadDto,
+  manifest : p4::VaultManifest,
+  epoch_keys : Map[UInt64, Bytes],
+  pending : Array[P4PendingEnrollment],
+) -> Result[(Int, p4c::VaultHeadDto, p4::VaultManifest), p4c::ClientError] {
+  if manifest.org_id.is_none() || !p4_is_manifest_admin(manifest, session.my_sub) || pending.is_empty() {
+    return Ok((0, head, manifest))
+  }
+  let current_epoch_key = match epoch_keys.get(head.epoch) {
+    Some(k) => k
+    None => return Ok((0, head, manifest))
+  }
+  let floor = p4::p4_min_retained_epoch(manifest)
+  let historical : Array[p4::HistoricalEpochKey] = []
+  let mut ep = floor
+  while ep < head.epoch {
+    if epoch_keys.get(ep) is Some(k) {
+      historical.push(p4::HistoricalEpochKey::{ epoch: ep, key: k })
+    }
+    ep += 1UL
+  }
+  let mut cur_head = head
+  let mut cur_manifest = manifest
+  let mut enrolled = 0
+  for candidate in pending {
+    if p4_manifest_has_member(cur_manifest, candidate.sub) { continue }
+    let role = match p4::role_from_text(candidate.role) {
+      Ok(r) => r
+      Err(_) => p4::MemberRole::Member
+    }
+    let res = p4_auto_join_org_member_db(
+      db, client, session, my_enc_key, cur_head, cur_manifest,
+      admin_sign_sk, current_epoch_key, historical,
+      candidate.sub, role, candidate.user_enc_pk, candidate.user_sign_pk,
+      candidate.recovery_sign_pk, Some(candidate.key_version), None, None,
+    )?
+    p4_zero_records(res.records)
+    cur_head = res.head
+    cur_manifest = res.manifest
+    enrolled += 1
+  }
+  Ok((enrolled, cur_head, cur_manifest))
 }
 
 fn p4_remove_member_and_rekey_db(

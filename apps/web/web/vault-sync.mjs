@@ -39,7 +39,7 @@ export async function requestVault(id, action = "", { bearer, body, method = "GE
   if (body && !binary) headers["Content-Type"] = "application/json";
   const lease = action.startsWith("/leases/");
   if (lease && !idPattern.test(action.slice("/leases/".length))) throw new Error("Invalid lease ID");
-  const response = await fetch(action.startsWith("/approvals/") ? "/v4" + action : "/v4/vaults/" + id + action, {
+  const response = await fetch(action === "/approvals" || action.startsWith("/approvals/") ? "/v4" + action : "/v4/vaults/" + id + action, {
     method, headers, body: body && !binary ? JSON.stringify(body) : body, redirect: "error",
   });
   if (!response.ok) {
@@ -187,6 +187,75 @@ export async function attachVault(db, id, binding, remote, store = indexedStore)
   await store.commitEncryptedRecords(db, changes);
 }
 
+export function normalizeSecurityAlert(message) {
+  const raw = String(message ?? "").trim();
+  const mismatchIdx = raw.indexOf("pinned_key_mismatch:");
+  if (mismatchIdx >= 0) {
+    const sub = raw.slice(mismatchIdx + "pinned_key_mismatch:".length).trim();
+    return sub ? "pinned_key_mismatch:" + sub : "pinned_key_mismatch";
+  }
+  if (raw.includes("pinned_key_mismatch")) return "pinned_key_mismatch";
+  if (raw.includes("SuccessionDetected") || raw.includes("invalid_transition")) return "SuccessionDetected";
+  if (raw.includes("rollback_detected") || raw.includes("RollbackDetected")) return "rollback_detected";
+  return raw.split(":")[0] || "rollback_detected";
+}
+
+export async function trustMemberIdentity(db, transport, sub, invoke, store = indexedStore, run = profile4) {
+  const targetSub = String(sub ?? "").trim();
+  const expectedText = "pinned_key_mismatch:" + targetSub;
+  if (!targetSub || transport.alert !== expectedText) {
+    throw new Error("Security alert cannot be acknowledged");
+  }
+  const alertKey = [transport.id, "p4", "security_alert"];
+  const expected = utf8.encode(expectedText);
+  const saved = await store.readEncryptedRecord(db, alertKey);
+  if (!saved || !sameBytes(saved, expected)) {
+    throw new Error("Security alert cannot be acknowledged");
+  }
+  const watermarkKey = [transport.id, "p4", "watermark"];
+  const state = await store.readEncryptedRecord(db, watermarkKey);
+  const changes = [{ key: alertKey, value: null, expected, strict: true }];
+  if (state) {
+    const next = await run("trust-member", { binding: transport.binding, sub: targetSub, watermark: encodeBase64(state) }, invoke);
+    changes.push({ key: watermarkKey, value: decodeBase64(next.watermark) });
+  }
+  await store.commitEncryptedRecords(db, changes);
+  transport.alert = "";
+}
+
+export async function recheckSecurityAlert(db, transport, invoke, forget, store = indexedStore, run = profile4) {
+  if (!transport?.alert) return;
+  if (transport.alert === "SuccessionDetected") {
+    throw new Error("SuccessionDetected");
+  }
+  const alertKey = [transport.id, "p4", "security_alert"];
+  const saved = await store.readEncryptedRecord(db, alertKey);
+  const previous = transport.alert;
+  const watermarkKey = [transport.id, "p4", "watermark"];
+  const state = await store.readEncryptedRecord(db, watermarkKey);
+  const { watermark, edits, succession } = await run("sync", {
+    binding: transport.binding, writes: [], watermark: state ? encodeBase64(state) : "",
+  }, invoke);
+  const changes = [{ key: watermarkKey, value: decodeBase64(watermark) }];
+  const changed = new Set();
+  for (const { item, blob, value } of edits) {
+    const key = blob ? [transport.id, "blobs", item, blob] : [transport.id, "items", item];
+    changes.push({ key, value: value === null ? null : decodeBase64(value) });
+    if (!blob) changed.add(item);
+  }
+  if (succession) {
+    changes.push({ key: alertKey, value: utf8.encode("SuccessionDetected") });
+    if (changed.size) changes.push(...await forget([...changed]));
+    await store.commitEncryptedRecords(db, changes);
+    transport.alert = "SuccessionDetected";
+    throw new Error(transport.alert);
+  }
+  if (saved) changes.push({ key: alertKey, value: null, expected: saved, strict: true });
+  if (changed.size) changes.push(...await forget([...changed]));
+  await store.commitEncryptedRecords(db, changes);
+  if (previous) transport.alert = "";
+}
+
 export async function acknowledgeSuccession(db, transport, store = indexedStore) {
   const key = [transport.id, "p4", "security_alert"];
   const expected = utf8.encode("SuccessionDetected");
@@ -309,7 +378,7 @@ export function monitorPorts(discard, rejoin = () => {}) {
   };
 }
 
-export function watchVault({ id, remote = id, bearer }, signal, onMessage, { idle = 30000, timeout = 10000 } = {}) {
+export function watchVault({ id, remote = id, bearer }, signal, onMessage, { idle = 30000, timeout = 10000, onOpen } = {}) {
   return new Promise(resolve => {
     if (signal.aborted) { resolve(); return; }
     const url = new URL("/v4/vaults/" + remote + "/events", self.location.origin);
@@ -333,7 +402,11 @@ export function watchVault({ id, remote = id, bearer }, signal, onMessage, { idl
     };
     signal.addEventListener("abort", close, { once: true });
     socket.addEventListener("open", () => {
-      if (!finished) { socket.send(bearer); reset(); }
+      if (!finished) {
+        socket.send(bearer);
+        reset();
+        if (onOpen) onOpen();
+      }
     });
     socket.addEventListener("message", ({ data }) => {
       if (finished) return;
