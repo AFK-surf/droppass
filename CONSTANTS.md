@@ -458,6 +458,8 @@ same Node embedder ABI on each platform.
 | `apps/mobile/src/model.pion` | `MOBILE_MAX_PENDING_APPROVALS 32` | Caps queued pending push-to-approve requests held in memory on mobile to avoid unbounded inbox growth. |
 | `apps/mobile/src/app_test.pion` | `deadline 5000000L` | 5-second guard preventing a failed background file-worker test from hanging indefinitely. |
 | `apps/mobile/pion.toml` | `rev 5f6137f580d12e805b79a7e98afa1b0dbc975adb` | Matches the workspace `pion-packages` pin used by `packages/profile4` and `packages/profile4_client` for `mlkem768`. |
+| `apps/mobile/ios/DropPassAuth.m` | `kDropPassAuthTimeoutSec 60.0` | Bounds waiting for the iOS Face ID / device-owner `LAContext` prompt so a stalled evaluation fails closed instead of hanging the caller. |
+| `apps/mobile/native/pion.toml` | `rev d3cf3d58aeeaa6aaa89ac52a5d191d7c630dfb7f` | Shared Invar revision matching the workspace `pion.toml` pin paired with Pion `052cf6d5` for the standalone native mobile launcher. |
 
 ## Profile 4 client engine
 
