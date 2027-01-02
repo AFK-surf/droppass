@@ -1421,7 +1421,7 @@ pub fn handle_p4_worker_cmd(
         Err(err) => emit(.RevokePluginResult(grant_id, Err(worker_err_from_client(err))))
       }
     }
-    .DecideApprovalLive(req_id, decision_code, _duration_idx, now_unix, entries_cbor, blobs_cbor) => {
+    .DecideApprovalLive(req_id, decision_code, duration_idx, now_unix, entries_cbor, blobs_cbor) => {
       if now_unix == 0UL {
         emit(.DecideApprovalResult(req_id, decision_code, Err(worker_err_from_client(.InvalidInput("invalid_clock")))))
         return
@@ -1468,18 +1468,35 @@ pub fn handle_p4_worker_cmd(
         return
       }
       let decision = decision_from_code(decision_code)
-      let payload_plain = if decision == .Approved {
+      let rng_opt = match deps_opt { Some(deps) => Some(deps.rng); None => None }
+      let (payload_plain, plugin_grant_opt) = if decision == .Approved {
         let local_entries = decode_entries_snapshot_cbor(entries_cbor)
         let local_blobs = decode_blobs_snapshot_cbor(blobs_cbor)
-        match build_approval_reply_payload(approval_dto, session.user_enc_key, local_entries, local_blobs) {
+        let local_req = match open_mobile_approval_request(approval_dto, session.user_enc_key) {
+          Ok(r) => r
+          Err(err) => {
+            emit(.DecideApprovalResult(req_id, decision_code, Err(worker_err_from_client(err))))
+            return
+          }
+        }
+        let reply = match build_approval_reply_for_request(approval_dto.req_id, local_req, local_entries, local_blobs) {
           Ok(p) => p
           Err(err) => {
             emit(.DecideApprovalResult(req_id, decision_code, Err(worker_err_from_client(err))))
             return
           }
         }
+        let pg_opt = match maybe_create_standing_plugin_grant(session, approval_dto, local_req, duration_idx, rng_opt) {
+          Ok(g) => g
+          Err(err) => {
+            p4::p4_zero_bytes(reply)
+            emit(.DecideApprovalResult(req_id, decision_code, Err(worker_err_from_client(err))))
+            return
+          }
+        }
+        (reply, pg_opt)
       } else {
-        Bytes::new(0)
+        (Bytes::new(0), None)
       }
       let res = p4c::decide_approval_checked_remote(
         session.client,
@@ -1494,7 +1511,7 @@ pub fn handle_p4_worker_cmd(
         now_unix,
         [],
         [],
-        None,
+        plugin_grant_opt,
         payload_plain,
       )
       p4::p4_zero_bytes(payload_plain)
@@ -1511,6 +1528,15 @@ pub fn handle_p4_worker_cmd(
         }
         Ok(.Resolved(_)) => {
           pending_dtos_ref.v.remove(req_id)
+          if plugin_grant_opt.is_some() {
+            if p4c::list_plugin_grants_remote(session.client, session.vault_id) is Ok(all_grants) {
+              if verify_plugin_grants_against_manifest(session, all_grants) is Ok(active) {
+                if encode_plugin_grants_cbor(active) is Ok(raw) {
+                  emit(.PluginGrantsResult(Ok(raw)))
+                }
+              }
+            }
+          }
           emit(.DecideApprovalResult(req_id, decision_code, Ok(false)))
         }
       }
@@ -2316,12 +2342,10 @@ fn decode_blobs_snapshot_cbor(raw : ImmBytes) -> Map[String, Bytes] {
   out
 }
 
-fn build_approval_reply_payload(
+fn open_mobile_approval_request(
   dto : p4c::ApprovalRecordDto,
   user_enc_key : mlkem768::X25519MlKem768ClientKey,
-  entries : Array[core::SecretEntry],
-  blobs : Map[String, Bytes],
-) -> Result[Bytes, p4c::ClientError] {
+) -> Result[core::LocalRequest, p4c::ClientError] {
   if dto.request_envelope.length() == 0 {
     return Err(.InvalidFormat("empty_request_envelope"))
   }
@@ -2333,9 +2357,81 @@ fn build_approval_reply_payload(
   }
   let decoded = decode_mobile_remote_request(dto.source, dto.grant_kind, plain)
   p4::p4_zero_bytes(plain)
-  guard decoded is Ok(req) else {
-    return Err(.InvalidFormat("invalid_local_request"))
+  match decoded {
+    Ok(req) => Ok(req)
+    Err(_) => Err(.InvalidFormat("invalid_local_request"))
   }
+}
+
+fn should_create_standing_plugin_grant(grant_kind : p4::GrantKindP4, duration_idx : Int) -> Bool {
+  approval_duration_minutes(duration_idx) == Some(0) || (grant_kind is .PluginStanding(_, _))
+}
+
+fn remote_plugin_grant_spec(
+  grant_kind : p4::GrantKindP4,
+  caller_id : String,
+  local_request : core::LocalRequest,
+) -> (String, String) {
+  match grant_kind {
+    .PluginStanding(plugin_id, grant_scope) => (
+      if plugin_id != "" { plugin_id } else { caller_id },
+      if grant_scope != "" { grant_scope } else { "read:*" },
+    )
+    _ => {
+      let grant_scope = match local_request.operation {
+        .Blob(item, _) => "read:" + item
+        .Metadata(item, _) => "read:" + item
+        _ => "read:*"
+      }
+      (caller_id, grant_scope)
+    }
+  }
+}
+
+fn next_plugin_grant_id(
+  dto : p4c::ApprovalRecordDto,
+  plugin_id : String,
+  grant_scope : String,
+  rng_opt : Option[p4c::RandomSource],
+) -> Result[String, p4c::ClientError] {
+  if rng_opt is Some(rng) {
+    let raw = p4c::next_random_bytes(rng, 16)?
+    return Ok(crypto::bytes_to_hex(raw))
+  }
+  Ok("pg-" + crypto::bytes_to_hex(crypto::sha256((dto.req_id + ":" + plugin_id + ":" + grant_scope).to_bytes())).slice(0, 24))
+}
+
+fn maybe_create_standing_plugin_grant(
+  session : MobileP4Session,
+  dto : p4c::ApprovalRecordDto,
+  local_req : core::LocalRequest,
+  duration_idx : Int,
+  rng_opt : Option[p4c::RandomSource],
+) -> Result[Option[p4c::PluginGrantDto], p4c::ClientError] {
+  let parsed_grant = p4c::parse_grant_kind_text(dto.grant_kind)?
+  if !should_create_standing_plugin_grant(parsed_grant, duration_idx) {
+    return Ok(None)
+  }
+  let (plugin_id, grant_scope) = remote_plugin_grant_spec(parsed_grant, dto.caller_id, local_req)
+  let grant_id = next_plugin_grant_id(dto, plugin_id, grant_scope, rng_opt)?
+  let created = p4c::create_plugin_grant_remote(
+    session.client,
+    grant_id,
+    dto.vault_id,
+    plugin_id,
+    grant_scope,
+    session.sub,
+    session.user_sign_sk,
+  )?
+  Ok(Some(created))
+}
+
+fn build_approval_reply_for_request(
+  req_id : String,
+  req : core::LocalRequest,
+  entries : Array[core::SecretEntry],
+  blobs : Map[String, Bytes],
+) -> Result[Bytes, p4c::ClientError] {
   let inner : cbor::CborValue = match req.operation {
     .Status => .Array([.Text("status"), .Text("ok")])
     .MetadataList(q) => {
@@ -2347,7 +2443,7 @@ fn build_approval_reply_payload(
         }
         matched.push(e)
       }
-      core::metadata_page_value(dto.req_id, matched.length(), matched)
+      core::metadata_page_value(req_id, matched.length(), matched)
     }
     .Add(_provider, _name) => return Err(.InvalidTransition)
     .Metadata(item, by_id) => {
@@ -2404,6 +2500,16 @@ fn build_approval_reply_payload(
     Ok(b) => Ok(b)
     Err(_) => Err(.InvalidFormat("encode_reply_envelope"))
   }
+}
+
+fn build_approval_reply_payload(
+  dto : p4c::ApprovalRecordDto,
+  user_enc_key : mlkem768::X25519MlKem768ClientKey,
+  entries : Array[core::SecretEntry],
+  blobs : Map[String, Bytes],
+) -> Result[Bytes, p4c::ClientError] {
+  let req = open_mobile_approval_request(dto, user_enc_key)?
+  build_approval_reply_for_request(dto.req_id, req, entries, blobs)
 }
 
 ///| Convert a `/v4/` `ApprovalRecordDto` into a mobile `PendingApproval`, enforcing 24h TTL ceiling.
@@ -2977,7 +3083,8 @@ fn MobileState::apply_current_p4_event(self : MobileState, ev : P4WorkerEvent) -
       self.persist_silent()
       self.notify(.Note, "已撤销插件授权")
     }
-    .DecideApprovalResult(_req_id, _decision_code, Err(err)) => {
+    .DecideApprovalResult(req_id, _decision_code, Err(err)) => {
+      self.p4_pending_decisions.v.remove(req_id)
       if err.alert_kind != "" {
         if security_alert_from_fields(err.alert_kind, err.alert_detail) is Ok(Some(alert)) {
           self.p4_security_alert.set(Some(alert))
@@ -2989,19 +3096,24 @@ fn MobileState::apply_current_p4_event(self : MobileState, ev : P4WorkerEvent) -
       self.notify(.Failure, "提交审批失败：" + err.message)
     }
     .DecideApprovalResult(req_id, decision_code, Ok(already_decided)) => {
-      let _ = self.p4_remove_pending_local(req_id)
+      let pending_meta = self.p4_pending_decisions.v.get(req_id)
+      self.p4_pending_decisions.v.remove(req_id)
+      let taken_local = self.p4_remove_pending_local(req_id)
       if already_decided {
         self.prepend_log(self.p4_vault_id.v, "远程设备", "已在其他设备处理", "刚刚")
         self.persist_silent()
         self.notify(.Note, "已在其他设备处理")
       } else {
         let decision = decision_from_code(decision_code)
-        let msg = match decision {
-          .Approved => "已允许授权请求"
-          .Denied => "已拒绝授权请求"
-          _ => "已处理授权请求"
+        let msg = if decision == .Approved {
+          self.record_remote_approval_grant(pending_meta, taken_local)
+        } else if decision == .Denied {
+          self.prepend_log(self.p4_vault_id.v, "本机", "已拒绝授权请求", "刚刚")
+          "已拒绝授权请求"
+        } else {
+          self.prepend_log(self.p4_vault_id.v, "本机", "已处理授权请求", "刚刚")
+          "已处理授权请求"
         }
-        self.prepend_log(self.p4_vault_id.v, "本机", msg, "刚刚")
         self.persist_silent()
         self.notify(if decision == .Approved { .Success } else { .Note }, msg)
       }
@@ -3044,14 +3156,13 @@ pub fn MobileState::disconnect_p4_worker(self : MobileState) -> Unit {
   self.afk_busy.set(false)
   self.afk_wait_save.v = false
   self.backup_sheet.close()
-  self.backup_words.set("")
-  self.pending_recovery_phrase.v = ""
   self.backup_copied.set(false)
   self.backup_saved_photo.set(false)
   self.backup_save_status.set("")
   self.recovery_clear_cells()
   self.recovery_sheet.close()
   self.p4_pending_dtos.v = Map::new()
+  self.p4_pending_decisions.v = Map::new()
   self.p4_approval_previews.v = Map::new()
   if self.p4_pending_succession.v is Some(old) { zeroize_sync_outcome(old) }
   self.p4_pending_succession.v = None
@@ -3068,8 +3179,6 @@ pub fn MobileState::disconnect_p4_worker(self : MobileState) -> Unit {
   self.p4_vaults.v = []
   self.p4_session_token.v = ""
   self.p4_session_expires_at.v = 0UL
-  self.pending_mutations.v = []
-  self.zeroize_p4_blobs()
   self.p4_sync_blocked.set(false)
   self.p4_security_alert.set(None)
   self.persist_silent()
@@ -3697,6 +3806,70 @@ pub fn MobileState::p4_refresh_pending_approvals(self : MobileState) -> Result[A
   Ok(self.apply_pending_approval_dtos(valid))
 }
 
+///| Snapshot chosen approval duration and request row so async completion can apply the matching grant.
+fn MobileState::remember_p4_pending_decision(self : MobileState, req_id : String, duration_idx : Int) -> Unit {
+  for row in self.pending.untracked() {
+    if row.id == req_id {
+      self.p4_pending_decisions.v.set(req_id, (duration_idx, row))
+      return
+    }
+  }
+}
+
+///| Apply the local grant and audit entry corresponding to a resolved remote approval's duration option.
+fn MobileState::record_remote_approval_grant(
+  self : MobileState,
+  meta_opt : Option[(Int, PendingApproval)],
+  taken_local : Option[PendingApproval],
+) -> String {
+  let (duration_idx, req_opt) = match (meta_opt, taken_local) {
+    (Some((idx, req)), _) => (idx, Some(req))
+    (None, Some(req)) => (0, Some(req))
+    (None, None) => (0, None)
+  }
+  guard req_opt is Some(req) else {
+    self.prepend_log(self.p4_vault_id.v, "本机", "已允许授权请求", "刚刚")
+    return "已允许授权请求"
+  }
+  let now = self.now_sec.untracked()
+  let choice = approval_duration_minutes(duration_idx)
+  let _ = vault_service::approval_expiry_choice(now, choice)
+  let principal = vault_service::ApprovalPrincipal::{
+    fingerprint: req.agent_fingerprint,
+    name: "\{req.requester_name} \{req.requester_detail}",
+    description: req.usage_title,
+    device: req.device_name,
+    caller: req.caller_label,
+    reason: req.usage_title,
+    remote: req.remote,
+  }
+  match choice {
+    None => {
+      self.prepend_log(req.item_id, "\{req.requester_name} \{req.requester_detail}", "仅本次允许 " + req.item_name, "刚刚")
+      "已允许本次请求"
+    }
+    Some(minutes) => {
+      let grant_list : Array[core::AuthorizationRecord] = []
+      for g in self.grants.untracked() { grant_list.push(g) }
+      let new_grant_id = self.fresh_id("grant")
+      vault_service::set_approval_grant(
+        grant_list,
+        principal,
+        req.item_id,
+        req.item_name,
+        req.fields.to_array(),
+        new_grant_id,
+        now,
+        minutes,
+      )
+      self.grants.set(grant_list)
+      let label = approval_duration_label(choice)
+      self.prepend_log(req.item_id, "\{req.requester_name} \{req.requester_detail}", "已允许 " + label + " " + req.item_name, "刚刚")
+      "已允许 " + label
+    }
+  }
+}
+
 ///| Remove a decided approval request from local inbox, DTO map, and close the approval sheet.
 fn MobileState::p4_remove_pending_local(self : MobileState, req_id : String) -> Option[PendingApproval] {
   self.p4_pending_dtos.v.remove(req_id)
@@ -3767,6 +3940,7 @@ pub fn MobileState::p4_decide_approval_now(
       Err(err)
     }
     Ok(.AlreadyDecided(terminal)) => {
+      self.p4_pending_decisions.v.remove(req_id)
       let _ = self.p4_remove_pending_local(req_id)
       self.prepend_log(approval_dto.vault_id, "远程设备", "已在其他设备处理", "刚刚")
       self.persist_silent()
@@ -3774,13 +3948,32 @@ pub fn MobileState::p4_decide_approval_now(
       Ok(.AlreadyDecided(terminal))
     }
     Ok(.Resolved(resolved)) => {
-      let _ = self.p4_remove_pending_local(req_id)
-      let msg = match decision {
-        .Approved => "已允许授权请求"
-        .Denied => "已拒绝授权请求"
-        _ => "已处理授权请求"
+      let pending_meta = self.p4_pending_decisions.v.get(req_id)
+      self.p4_pending_decisions.v.remove(req_id)
+      let taken_local = self.p4_remove_pending_local(req_id)
+      if decision == .Approved && ctx.plugin_grant is Some(created) {
+        let next_pgs : Array[p4c::PluginGrantDto] = []
+        let mut seen = false
+        for g in self.p4_plugin_grants.untracked() {
+          if g.grant_id == created.grant_id {
+            next_pgs.push(created)
+            seen = true
+          } else {
+            next_pgs.push(g)
+          }
+        }
+        if !seen { next_pgs.push(created) }
+        self.p4_plugin_grants.set(next_pgs)
       }
-      self.prepend_log(approval_dto.vault_id, "本机", msg, "刚刚")
+      let msg = if decision == .Approved {
+        self.record_remote_approval_grant(pending_meta, taken_local)
+      } else if decision == .Denied {
+        self.prepend_log(approval_dto.vault_id, "本机", "已拒绝授权请求", "刚刚")
+        "已拒绝授权请求"
+      } else {
+        self.prepend_log(approval_dto.vault_id, "本机", "已处理授权请求", "刚刚")
+        "已处理授权请求"
+      }
       self.persist_silent()
       self.notify(if decision == .Approved { .Success } else { .Note }, msg)
       Ok(.Resolved(resolved))
@@ -4206,7 +4399,7 @@ pub fn MobileState::build_p4_approval_context(
   self : MobileState,
   dto : p4c::ApprovalRecordDto,
   decision : p4::ApprovalDecisionP4,
-  _duration_idx : Int,
+  duration_idx : Int,
 ) -> Result[P4ApprovalContext, String] {
   if dto.source != "monoid_chat" && dto.source != "droppass_cli" {
     return Err("不支持的审批来源")
@@ -4228,17 +4421,29 @@ pub fn MobileState::build_p4_approval_context(
   !p4::p4_verify_caller_credential(p4c::caller_dto_to_p4(caller_record), session.user_sign_pk, dto.vault_id, dto.caller_id) {
     return Err("审批请求签名校验失败")
   }
-  let payload_plain = if decision == .Approved {
-    match build_approval_reply_payload(dto, session.user_enc_key, self.entries.untracked(), self.p4_blobs.v) {
+  let (payload_plain, plugin_grant) = if decision == .Approved {
+    let local_req = match open_mobile_approval_request(dto, session.user_enc_key) {
+      Ok(r) => r
+      Err(err) => return Err(p4_user_error_message(err))
+    }
+    let reply = match build_approval_reply_for_request(dto.req_id, local_req, self.entries.untracked(), self.p4_blobs.v) {
       Ok(b) => b
       Err(err) => return Err(p4_user_error_message(err))
     }
+    let pg_opt = match maybe_create_standing_plugin_grant(session, dto, local_req, duration_idx, None) {
+      Ok(g) => g
+      Err(err) => {
+        p4::p4_zero_bytes(reply)
+        return Err(p4_user_error_message(err))
+      }
+    }
+    (reply, pg_opt)
   } else {
-    Bytes::new(0)
+    (Bytes::new(0), None)
   }
   Ok(P4ApprovalContext::{
     caller_record,
-    plugin_grant: None,
+    plugin_grant,
     revoked_callers: [],
     revoked_grants: [],
     payload_plain,

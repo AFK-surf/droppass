@@ -25,6 +25,7 @@ import "droppass_core" as core
 import "droppass_profile4" as p4
 import "droppass_profile4_client" as p4c
 import "hostapi"
+import "json"
 import "mlkem768"
 import "mobile_audit"
 import "signals"
@@ -923,4 +924,342 @@ test "r2 extra: legacy 5-element PendingMutation snapshot decodes with min_ver =
   guard decode_snapshot_cbor(bytes) is Ok(snap) else { panic("legacy decode failed") }
   debug_assert(snap.pending_mutations.length() == 1, "one pending mutation")
   debug_assert(snap.pending_mutations[0].base_ver == 3UL && snap.pending_mutations[0].min_ver == 4UL && !snap.pending_mutations[0].dispatched, "legacy defaults applied")
+}
+
+fn reload_review_item(s : MobileState, team : Bool) -> core::SecretEntry {
+  s.open_create_sheet()
+  s.editor_name.set("outside-review")
+  s.editor_secret.set("sample")
+  if team { s.editor_scope_idx.set(1) }
+  guard s.save_editor_item() else { panic("new item not saved") }
+  s.worker.drain(fn(ev) { s.apply_event(ev) })
+  s.entries.untracked()[0]
+}
+
+fn reload_accept_row(s : MobileState, dest : String, item_id : String, key : String, kind : UInt64, raw : Bytes) -> Unit {
+  guard core::local_wire_encode(.Array([.Array([
+    .Unsigned(1UL), .Unsigned(1UL), .Text(item_id), .Text(key), .Unsigned(1UL), .Unsigned(0UL), .Unsigned(kind), .Bytes(raw), .Text("review"),
+  ])])) is Ok(packet) else { panic("packet") }
+  let base = p4c::new_vault_sync_state(dest)
+  guard p4c::encode_watermark_state(p4c::VaultSyncState::{ ..base, versions: [p4::RecordVerEntry::{ item_id, field_key: key, ver: 1UL }] }) is Ok(wm) else { panic("wm") }
+  s.apply_p4_event(.SyncResult(Ok(P4SyncEventData::{ vault_id: dest, sub: "review", server_url: "https://sync.example.com", manifest_rev: 1UL, watermark_cbor: wm.to_imm(), records_cbor: packet.to_imm(), succession_seen: false })))
+  s.worker.drain(fn(ev) { s.apply_event(ev) })
+}
+
+fn reload_edit_saved(team : Bool) -> UInt64 {
+  let saved = signals::ref_new(None)
+  let s = reg_load_client(saved, [])
+  reg_connect_account(s)
+  let personal = s.p4_vault_id.v
+  let org = "22222222222222222222222222222222"
+  let rows = [p4c::AccountVaultDto::{ vault_id: personal, role: "owner", org_id: None }, p4c::AccountVaultDto::{ vault_id: org, role: "owner", org_id: Some("org") }]
+  s.apply_p4_event(.VaultsDiscovered(rows.to_imm()))
+  s.worker.drain(fn(ev) { s.apply_event(ev) })
+  let dest = if team { org } else { personal }
+  let e = reload_review_item(s, team)
+  guard s.pending_mutations.v[0].target_vault_id == dest else { panic("wrong destination") }
+  s.apply_p4_event(.MutationCommitted(dest, e.id, 1UL, Ok(())))
+  s.worker.drain(fn(ev) { s.apply_event(ev) })
+  guard core::local_wire_encode(core::entry_value(e)) is Ok(raw) else { panic("encode") }
+  reload_accept_row(s, dest, e.id, "__entry__", 0UL, raw)
+  let again = reg_load_client(saved, [])
+  guard again.entries.untracked().length() == 1 && again.has_team_vault() else { panic("lost fixture") }
+  reg_connect_account(again)
+  again.open_edit_sheet(again.entries.untracked()[0])
+  again.editor_name.set("after-reload")
+  guard again.save_editor_item() && again.pending_mutations.v.length() == 1 else { panic("editing") }
+  guard again.pending_mutations.v[0].target_vault_id == dest else { panic("wrong destination after reload") }
+  again.pending_mutations.v[0].base_ver
+}
+
+test "reload: disconnect must retain unconfirmed recovery and pending record changes or require confirmation" {
+  let saved = signals::ref_new(None)
+  let s = reg_load_client(saved, [])
+  reg_connect_account(s)
+  s.device_seed.v = Some(Bytes::new(32))
+  guard p4c::entropy_to_mnemonic_24(Bytes::new(32)) is Ok(phrase) else { panic("fixture") }
+  s.apply_p4_event(.BackupWords(phrase))
+  s.worker.drain(fn(ev) { s.apply_event(ev) })
+  let _ = reload_review_item(s, false)
+  s.apply_p4_event(.SyncResult(Err(P4WorkerErr::{ alert_kind: "", alert_detail: "", message: "offline" })))
+  s.worker.drain(fn(ev) { s.apply_event(ev) })
+  let control = reg_load_client(saved, [])
+  guard control.backup_words.untracked() == phrase && control.pending_mutations.v.length() == 1 else { panic("fixture had already vanished") }
+  s.disconnect_p4_worker()
+  s.worker.drain(fn(ev) { s.apply_event(ev) })
+  let again = reg_load_client(saved, [])
+  guard again.p4_vault_id.v == s.p4_vault_id.v && again.entries.untracked().length() == 1 else { panic("wrong snapshot") }
+  if again.backup_words.untracked() == "" && again.pending_mutations.v.is_empty() {
+    panic("disconnect/reload: record remains, pending change and unconfirmed phrase both gone")
+  }
+  guard again.backup_words.untracked() == phrase && again.pending_mutations.v.length() == 1 else { panic("pending work missing") }
+}
+
+test "reload control: personal record version preserved on reload" {
+  guard reload_edit_saved(false) == 1UL else { panic("personal base mismatch") }
+}
+
+test "reload: team record version preserved on reload" {
+  let v = reload_edit_saved(true)
+  if v == 0UL { panic("team base changed from 1 to 0 after reopening and editing the same record") }
+  guard v == 1UL else { panic("team base mismatch") }
+}
+
+test "reload: attachment content is still retrievable after reloading a snapshot with its version" {
+  let saved = signals::ref_new(None)
+  let s = reg_load_client(saved, [])
+  reg_connect_account(s)
+  let id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  let bid = "cccccccccccccccccccccccccccccccc"
+  let k = "__blob___" + bid
+  reload_accept_row(s, s.p4_vault_id.v, id, k, 1UL, "sample".to_bytes())
+  guard s.p4_blobs.v.get(bid) is Some(b) && b.to_string() == "sample" else { panic("blob fixture not applied") }
+  s.lock_vault()
+  let again = reg_load_client(saved, [])
+  guard again.p4_watermark_cbor.v is Some(wm) && p4c::decode_watermark_state(wm) is Ok(w) && p4::p4_get_record_ver(w.versions, id, k) == 1UL else { panic("blob version not retained") }
+  if again.p4_blobs.v.get(bid).is_none() { panic("after reload: blob version 1 remains, payload no longer in mobile store") }
+}
+
+test "reload extra: legacy 10-element snapshot decodes cleanly with empty vers and blobs" {
+  let entry = seed_entries(MOBILE_DEFAULT_NOW_SEC)[0]
+  let root : cbor::CborValue = .Array([
+    .Unsigned(MOBILE_SNAPSHOT_VERSION),
+    .Array([core::entry_value(entry)]),
+    core::authorization_records_value([]),
+    .Array([]),
+    .Array([.Text("system"), .Bool(true), .Unsigned(5UL)]),
+    .Array([.Null, .Text("11111111111111111111111111111111"), .Text("review"), .Text(""), .Text(""), .Text(""), .Null]),
+    .Array([]),
+    .Text(""),
+    .Array([]),
+    .Array([.Text(""), .Unsigned(0UL)]),
+  ])
+  guard core::local_wire_encode(root) is Ok(bytes) else { panic("cbor") }
+  guard decode_snapshot_cbor(bytes) is Ok(snap) else { panic("10-element decode failed") }
+  debug_assert(snap.p4_applied_vers.is_empty() && snap.p4_blobs.is_empty(), "defaults empty")
+}
+
+fn duration_test_fixture(req_id : String, seed : Int) -> (TestVaultSetup, p4c::ApprovalRecordDto, p4c::CallerRecordDto, core::SecretEntry, signals::Ref[Int], signals::Ref[Array[p4c::PluginGrantDto]], signals::Ref[String], MobileP4Deps) {
+  let setup = setup_test_vault("alice", seed)
+  let (caller_pk, caller_sk) = bridge_mldsa(seed * 10 + 1)
+  let caller_disk = bridge_hybrid(seed * 10 + 2)
+  let caller_cred = match p4::p4_sign_caller_registration(setup.vault_id, "cli-dur-1", p4::p4_pk_hash(caller_disk.share), caller_pk, "alice", setup.sign_sk) {
+    Ok(c) => c
+    Err(_) => panic("caller cred")
+  }
+  let caller_dto = p4c::CallerRecordDto::{
+    vault_id: caller_cred.vault_id,
+    caller_id: caller_cred.caller_id,
+    disk_pk_hash: caller_cred.disk_pk_hash,
+    caller_sign_pk: caller_cred.caller_sign_pk,
+    registered_by: caller_cred.registered_by,
+    registration_sig: caller_cred.registration_sig,
+    active: true,
+  }
+  let raw_json = "{\"source\":\"monoid_chat\",\"req_id\":\"" + req_id + "\",\"item_name\":\"fixture-app\",\"field\":\"api_key\",\"reason\":\"duration test\"}"
+  let req_env = match p4::p4_seal_approval_request_envelope(
+    req_id, setup.vault_id, "cli-dur-1", setup.enc_key.share, raw_json.to_bytes(),
+    bridge_pattern(32, seed + 2), bridge_pattern(32, seed + 3), bridge_pattern(12, seed + 4),
+  ) { Ok(b) => b; Err(_) => panic("req env") }
+  let eph = bridge_hybrid(seed + 5)
+  let req_unsigned = p4::ApprovalRequestP4::{
+    req_id,
+    vault_id: setup.vault_id,
+    caller_id: "cli-dur-1",
+    source: .MonoidChat,
+    grant_kind: .ShortLived(300UL),
+    request_envelope: req_env,
+    created_at: 1798825000UL,
+    ttl_secs: 300UL,
+    req_eph_pk: eph.share,
+    eph_is_memory_only: true,
+    caller_signature: Bytes::new(0),
+  }
+  let signed_req = match p4::p4_sign_approval_request(req_unsigned, caller_sk) { Ok(r) => r; Err(_) => panic("sign req") }
+  let dto = p4c::ApprovalRecordDto::{
+    req_id: signed_req.req_id,
+    vault_id: signed_req.vault_id,
+    caller_id: signed_req.caller_id,
+    source: "monoid_chat",
+    grant_kind: p4c::format_grant_kind_text(signed_req.grant_kind),
+    request_envelope: signed_req.request_envelope,
+    created_at: signed_req.created_at,
+    ttl_secs: signed_req.ttl_secs,
+    req_eph_pk_hash: p4::p4_pk_hash(signed_req.req_eph_pk),
+    req_eph_pk: signed_req.req_eph_pk,
+    eph_is_memory_only: true,
+    caller_signature: signed_req.caller_signature,
+    caller_sign_pk: caller_pk,
+    registered_by: "alice",
+    registration_sig: caller_cred.registration_sig,
+    status: "pending",
+    decision: None,
+    decided_by: None,
+    decided_at: None,
+    response_envelope: None,
+    approver_signature: None,
+    blob_ref: None,
+  }
+  setup.srv.approvals.push(dto)
+  let entry = core::SecretEntry::{
+    ..seed_entries(MOBILE_DEFAULT_NOW_SEC)[0],
+    id: "fixture-app-id",
+    name: "fixture-app",
+    fields: [inline_field("api_key", "API Key", "api_key", "sk-duration-secret", "")],
+  }
+  let create_pg_calls : signals::Ref[Int] = signals::ref_new(0)
+  let created_pgs : signals::Ref[Array[p4c::PluginGrantDto]] = signals::ref_new([])
+  let decision_body_pg : signals::Ref[String] = signals::ref_new("")
+  let base_transport = bridge_mock_transport(setup.srv)
+  let transport = p4c::HttpTransport::{
+    send: fn(req : p4c::HttpRequest) -> Result[p4c::HttpResponse, p4c::ClientError] {
+      let path = req.url.slice("https://sync.example.test".length(), req.url.length())
+      if req.method == "GET" && path == "/v4/vaults/" + setup.vault_id + "/callers/cli-dur-1" {
+        return Ok(bridge_json_resp(200, [], .JObj([
+          json::field("vault_id", .JStr(caller_dto.vault_id)),
+          json::field("caller_id", .JStr(caller_dto.caller_id)),
+          json::field("disk_pk_hash", .JStr(caller_dto.disk_pk_hash)),
+          json::field("caller_sign_pk", .JStr(p4c::b64url_encode(caller_dto.caller_sign_pk))),
+          json::field("registered_by", .JStr(caller_dto.registered_by)),
+          json::field("registration_sig", .JStr(p4c::b64url_encode(caller_dto.registration_sig))),
+          json::field("active", .JBool(caller_dto.active)),
+        ])))
+      }
+      if req.method == "POST" && path == "/v4/vaults/" + setup.vault_id + "/plugin-grants" {
+        create_pg_calls.v = create_pg_calls.v + 1
+        let parsed = match json::parse(req.body.to_string()) { Ok(v) => v; Err(_) => return Ok(bridge_json_resp(400, [], .JObj([]))) }
+        let gid = match json::obj_get(parsed, "grant_id") { Some(v) => json::as_str(v).unwrap_or(""); None => "" }
+        let pid = match json::obj_get(parsed, "plugin_id") { Some(v) => json::as_str(v).unwrap_or(""); None => "" }
+        let grant_scope = match json::obj_get(parsed, "scope") { Some(v) => json::as_str(v).unwrap_or(""); None => "" }
+        let sig_s = match json::obj_get(parsed, "author_signature") { Some(v) => json::as_str(v).unwrap_or(""); None => "" }
+        let sig = p4c::b64url_decode(sig_s)?
+        let pg = p4c::PluginGrantDto::{
+          grant_id: gid, vault_id: setup.vault_id, plugin_id: pid, grant_scope,
+          granted_by: "alice", author_signature: sig, revoked: false, created_at: 1798825100UL,
+        }
+        setup.srv.plugin_grants.push(pg)
+        created_pgs.v.push(pg)
+        return Ok(bridge_json_resp(201, [], bridge_plugin_grant_json(pg)))
+      }
+      if req.method == "PUT" && path.starts_with("/v4/approvals/") && path.ends_with("/decision") {
+        let parsed = match json::parse(req.body.to_string()) { Ok(v) => v; Err(_) => return Ok(bridge_json_resp(400, [], .JObj([]))) }
+        if json::obj_get(parsed, "plugin_grant_id") is Some(v) {
+          decision_body_pg.v = json::as_str(v).unwrap_or("")
+        }
+      }
+      (base_transport.send)(req)
+    },
+  }
+  let deps = MobileP4Deps::{ transport, rng: setup.deps.rng }
+  (setup, dto, caller_dto, entry, create_pg_calls, created_pgs, decision_body_pg, deps)
+}
+
+test "approval duration 0/1/2: build_p4_approval_context and DecideApprovalLive honor one-time, 15m, and always-allow" {
+  let durations = [0, 1, 2]
+  for idx in durations {
+    let (setup, dto, _, entry, create_pg_calls, created_pgs, _, deps) = duration_test_fixture("req-ctx-" + idx.to_string(), 180 + idx * 7)
+    let saved : signals::Ref[Option[ImmBytes]] = signals::ref_new(None)
+    let st = MobileState::new(
+      inline_memory_worker(MOBILE_VAULT_ID, saved, signals::ref_new(0)),
+      clock_sec=fn() { 1798825100L },
+      auth_check=fn() { true },
+    )
+    let _ = st.worker.send(.Load(demo_key_bundle()))
+    st.worker.drain(fn(ev) { st.apply_event(ev) })
+    st.entries.set([entry])
+    guard p4c::new_p4_client("https://sync.example.test", deps.transport, deps.rng) is Ok(base_client) else { panic("client") }
+    let client = p4c::with_bearer(base_client, "tok")
+    let wm = p4c::new_vault_sync_state(setup.vault_id)
+    st.attach_p4_session(MobileP4Session::{
+      client, vault_id: setup.vault_id, sub: "alice", device_id: "dev-dur", server_url: "https://sync.example.test",
+      session_token: "tok", expires_at: 1798828700UL,
+      user_enc_key: setup.enc_key, user_sign_pk: setup.sign_pk, user_sign_sk: setup.sign_sk,
+      sync_state: p4c::VaultSyncState::{ ..wm, pins: [p4::PinnedMemberKey::{
+        sub: "alice",
+        enc_pk_hash: p4::p4_pk_hash(setup.enc_key.share),
+        sign_pk_hash: p4::p4_pk_hash(setup.sign_pk),
+        recovery_sign_pk_hash: p4::p4_pk_hash(setup.rec_pk),
+        key_version: 1UL,
+      }] },
+      head: Some(setup.head), head_etag: "\"h-1\"", manifest: Some(setup.manifest), succession_seen: false,
+    })
+    let _ = st.apply_pending_approval_dtos([dto])
+    guard st.build_p4_approval_context(dto, .Approved, idx) is Ok(ctx) else { panic("build ctx failed for idx=" + idx.to_string()) }
+    if idx == 2 {
+      debug_assert(create_pg_calls.v == 1 && ctx.plugin_grant.is_some(), "always-allow creates standing plugin grant")
+      debug_assert(created_pgs.v[0].plugin_id == "cli-dur-1" && created_pgs.v[0].grant_scope == "read:fixture-app", "standing grant scope matches item")
+    } else {
+      debug_assert(create_pg_calls.v == 0 && ctx.plugin_grant.is_none(), "non-standing choice must not create plugin grant")
+    }
+    st.remember_p4_pending_decision(dto.req_id, idx)
+    guard st.p4_decide_approval_now(dto.req_id, .Approved, ctx, 1798825100UL) is Ok(.Resolved(_)) else { panic("resolve failed") }
+    let grants = st.grants.untracked()
+    if idx == 0 {
+      debug_assert(grants.is_empty(), "one-time leaves no local grant")
+      debug_assert(st.p4_plugin_grants.untracked().is_empty(), "one-time leaves no plugin grant")
+    } else if idx == 1 {
+      debug_assert(grants.length() == 1 && grants[0].grant.expires_at == Some(1798825100L + 900L), "15m creates 900s local grant")
+      debug_assert(st.p4_plugin_grants.untracked().is_empty(), "15m leaves no plugin grant")
+    } else {
+      debug_assert(grants.length() == 1 && grants[0].grant.expires_at.is_none(), "always-allow creates standing local grant")
+      debug_assert(st.p4_plugin_grants.untracked().length() == 1, "always-allow surfaces standing plugin grant")
+    }
+
+    // Worker DecideApprovalLive path with p4_session == None
+    let (setup2, dto2, _, entry2, create_pg_calls2, created_pgs2, _, deps2) = duration_test_fixture("req-live-" + idx.to_string(), 220 + idx * 7)
+    let w_session : signals::Ref[Option[MobileP4Session]] = signals::ref_new(None)
+    let w_succ : signals::Ref[Option[p4c::SyncOutcome]] = signals::ref_new(None)
+    let w_dtos : signals::Ref[Map[String, p4c::ApprovalRecordDto]] = signals::ref_new(Map::new())
+    let w_blocked : signals::Ref[Bool] = signals::ref_new(false)
+    guard p4c::new_p4_client("https://sync.example.test", deps2.transport, deps2.rng) is Ok(base_client2) else { panic("client2") }
+    let client2 = p4c::with_bearer(base_client2, "tok")
+    let wm2 = p4c::new_vault_sync_state(setup2.vault_id)
+    w_session.v = Some(MobileP4Session::{
+      client: client2, vault_id: setup2.vault_id, sub: "alice", device_id: "dev-dur", server_url: "https://sync.example.test",
+      session_token: "tok", expires_at: 1798828700UL,
+      user_enc_key: setup2.enc_key, user_sign_pk: setup2.sign_pk, user_sign_sk: setup2.sign_sk,
+      sync_state: p4c::VaultSyncState::{ ..wm2, pins: [p4::PinnedMemberKey::{
+        sub: "alice",
+        enc_pk_hash: p4::p4_pk_hash(setup2.enc_key.share),
+        sign_pk_hash: p4::p4_pk_hash(setup2.sign_pk),
+        recovery_sign_pk_hash: p4::p4_pk_hash(setup2.rec_pk),
+        key_version: 1UL,
+      }] },
+      head: Some(setup2.head), head_etag: "\"h-1\"", manifest: Some(setup2.manifest), succession_seen: false,
+    })
+    w_dtos.v.set(dto2.req_id, dto2)
+    let saved2 : signals::Ref[Option[ImmBytes]] = signals::ref_new(None)
+    let emitted : signals::Ref[Array[P4WorkerEvent]] = signals::ref_new([])
+    let w_inline : ui::Worker[P4WorkerCmd, P4WorkerEvent] = ui::Worker::inline(fn(cmd, emit) {
+      handle_p4_worker_cmd(cmd, w_session, w_succ, w_dtos, w_blocked, Some(deps2), fn(ev) {
+        emitted.v.push(ev)
+        emit(ev)
+      })
+    })
+    let st2 = MobileState::new(
+      inline_memory_worker(MOBILE_VAULT_ID, saved2, signals::ref_new(0)),
+      clock_sec=fn() { 1798825100L },
+      auth_check=fn() { true },
+      p4_worker=w_inline,
+    )
+    let _ = st2.worker.send(.Load(demo_key_bundle()))
+    st2.worker.drain(fn(ev) { st2.apply_event(ev) })
+    st2.entries.set([entry2])
+    let _ = st2.apply_pending_approval_dtos([dto2])
+    debug_assert(st2.approve_request(dto2.req_id, idx), "approve_request dispatches DecideApprovalLive")
+    st2.p4_worker.drain(fn(ev) { st2.apply_p4_event(ev) })
+    let grants2 = st2.grants.untracked()
+    if idx == 0 {
+      debug_assert(create_pg_calls2.v == 0, "live one-time creates no plugin grant")
+      debug_assert(grants2.is_empty(), "live one-time leaves no local grant")
+    } else if idx == 1 {
+      debug_assert(create_pg_calls2.v == 0, "live 15m creates no plugin grant")
+      debug_assert(grants2.length() == 1 && grants2[0].grant.expires_at == Some(1798825100L + 900L), "live 15m creates 900s local grant")
+    } else {
+      debug_assert(create_pg_calls2.v == 1 && created_pgs2.v.length() == 1, "live always-allow creates plugin grant")
+      debug_assert(created_pgs2.v[0].grant_scope == "read:fixture-app", "live standing grant scope matches item")
+      debug_assert(grants2.length() == 1 && grants2[0].grant.expires_at.is_none(), "live always-allow creates standing local grant")
+      debug_assert(st2.p4_plugin_grants.untracked().length() == 1, "live always-allow refreshes plugin grants")
+    }
+  }
 }
