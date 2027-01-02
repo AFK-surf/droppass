@@ -1502,6 +1502,9 @@ test "p4_auto_enroll_org_members_db enrolls pending members and keeps PinnedKeyM
 }
 
 test "p4_create_plugin_grant_db creates and revokes standing plugin grant in production path" (world : World) {
+  debug_assert(should_create_standing_plugin_grant(.Once, true), "always allow creates standing plugin grant")
+  debug_assert(!should_create_standing_plugin_grant(.Once, false), "timed or one-time allow omits standing plugin grant")
+  debug_assert(should_create_standing_plugin_grant(.PluginStanding("monoid-deploy", "read:prod_key"), false), "PluginStanding creates standing plugin grant regardless of duration")
   with_temp_sqlite_dir(world, "dp-p4-plugin-grant-*", fn(root : String) -> Unit {
     let st = new_bridge_mock()
     let base_client = bridge_ok(p4_injected_client("https://sync.example.com", bridge_mock_transport(st), bridge_det_rng(91)), "client")

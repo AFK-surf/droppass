@@ -205,8 +205,6 @@ fn approval_dialog(
 ) -> Unit {
   let selected : signals::Signal[ImmArray[String]] = signals::signal([prompt.requested])
   let duration_idx = signals::signal(approval_duration_index(default_minutes))
-  let standing_default = prompt.remote && (prompt.description.contains("长期插件授权") || prompt.reason.contains("长期插件授权"))
-  let standing_plugin = signals::signal(standing_default)
   let details = signals::signal(false)
   let _ = desktop_ui::ScrollArea(parent, children=fn(page : view::View) -> Unit {
     let _ = page.box(fn(frame : view::View) -> Unit {
@@ -275,29 +273,6 @@ fn approval_dialog(
           }} />
         })
         if prompt.remote {
-          let _ = headless::toggle(v, .Checkbox, fn() { "长期允许该插件后台使用，可随时撤销" },
-            fn() { standing_plugin.get() },
-            fn(next : Bool) { standing_plugin.set(next) },
-            fn(row : view::View, st : headless::Toggle) -> Unit {
-              let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_8)).align_items(.Middle)
-                .min_height(view::Live::Is(Some(CONTROL_HEIGHT_SMALL)))
-                .padding(view::Live::Is((0.0, desktop_tokens::sp_4, 0.0, desktop_tokens::sp_4)))
-                .corners(view::Live::Is(Some((desktop_tokens::r_s, desktop_tokens::r_s, desktop_tokens::r_s, desktop_tokens::r_s))))
-                .ground(view::Live::By(fn() {
-                  let th = desktop_tokens::theme(row)
-                  if st.pressed() { th.press } else if st.hovered() { th.hover } else { 0L }
-                }))
-              let _ = row.box(fn(mark : view::View) -> Unit {
-                let _ = mark.fixed(18.0, 18.0).center().shrink(view::Live::Is(0.0))
-                  .radius(view::Live::Is(desktop_tokens::r_s))
-                  .ground(view::Live::By(fn() { if st.on() { desktop_tokens::theme(mark).cta } else { 0L } }))
-                  .edge(view::Live::By(fn() { if st.on() { (0.0, 0L) } else { (1.5, desktop_tokens::theme(mark).ink2) } }))
-                <ui::Show in={mark} when=>{ st.on() } children={fn(check : view::View) -> Unit {
-                  let _ = desktop_ui::Glyph(check, name=invar_icons::check(), size=desktop_tokens::g_14, ink=.OnInk)
-                }} />
-              })
-              let _ = desktop_ui::Label(row, text=fn() { "长期允许该插件后台使用，可随时撤销" }, style=.Footnote, ink=.Primary, lines=.Wrap)
-            })
           let _ = desktop_ui::Label(v,
             text=fn() { "此请求来自远程设备，请确认为本人操作后再允许。" },
             style=.Footnote, ink=.Secondary, lines=.Wrap, centered=true,
@@ -317,11 +292,7 @@ fn approval_dialog(
               on_press=fn() {
                 let idx = duration_idx.untracked()
                 let chosen = if idx >= 0 && idx < APPROVAL_DURATION_VALUES.length() { APPROVAL_DURATION_VALUES[idx] } else { Some(15) }
-                if prompt.remote && standing_plugin.untracked() {
-                  answer(.AllowWithPlugin(prompt.request_id, selected.untracked(), chosen, true))
-                } else {
-                  answer(.AllowFor(prompt.request_id, selected.untracked(), chosen))
-                }
+                answer(.AllowFor(prompt.request_id, selected.untracked(), chosen))
               })
           })
         })

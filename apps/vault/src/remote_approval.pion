@@ -80,6 +80,10 @@ fn decode_remote_request_payload(
   Ok(core::LocalRequest::{ agent_name, agent_description, reason, operation })
 }
 
+fn should_create_standing_plugin_grant(grant_kind : p4::GrantKindP4, always_allow : Bool) -> Bool {
+  always_allow || (grant_kind is .PluginStanding(_, _))
+}
+
 fn remote_plugin_grant_spec(
   grant_kind : p4::GrantKindP4,
   caller_id : String,
@@ -136,14 +140,13 @@ fn p4_handle_remote(world : World, root : String, target : ActiveSync, id : Stri
     core::zero_bytes(plain)
     guard decoded is Ok(local_request) else { return Err("Invalid caller request") }
     let device_label = if request.source is .MonoidChat { "Monoid 聊天" } else { "CLI" }
-    let request_is_standing = request.grant_kind is .PluginStanding(_, _)
     let (plugin_id, grant_scope) = remote_plugin_grant_spec(request.grant_kind, approval.caller_id, local_request)
-    let decide = fn(payload : Bytes, allow : Bool, standing_checked : Bool) -> Result[Unit, SyncFailure] {
+    let decide = fn(payload : Bytes, allow : Bool, always_allow : Bool) -> Result[Unit, SyncFailure] {
       let remote = match p4_open_session(world, target.dir, account.remote, account.sub, account.server, account.bearer) {
         Ok(value) => value
         Err(_) => return Err(protocol_failure("Cannot load approval state"))
       }
-      let want_grant = allow && (standing_checked || request_is_standing)
+      let want_grant = allow && should_create_standing_plugin_grant(request.grant_kind, always_allow)
       let grant_id_opt = if want_grant {
         match random_id(world) {
           Ok(gid) => Some(gid)
@@ -218,13 +221,13 @@ fn process_remote_approval(
     remember_remote_request(world, target.dir, id, expires)?
     Ok(begin_request(world, root, session, agent, request, -1, events, remote=Some((id, device_name)), defer_commit=true))
   })?
-  let mut standing_checked = false
+  let mut always_allow = false
   let staged = match initial {
     Ok(.Result(value)) => Ok(StagedApproval::{ payload: value, has_grants: false, base: [], grants: [], activity: None, lease: None })
     Ok(.Staged(stage)) => Ok(stage)
     Ok(.Pending(approval)) => match wait_for_remote_decision(world, root, state, answers, approval, expires, events) {
-      Ok((stage, standing)) => {
-        standing_checked = standing
+      Ok((stage, chosen_always_allow)) => {
+        always_allow = chosen_always_allow
         Ok(stage)
       }
       Err(err) => Err(err)
@@ -260,7 +263,7 @@ fn process_remote_approval(
   })?
   let plain = reply_plain(true)?
   if bundle_wire is Some(wire) { core::zero_bytes(wire) }
-  let decision = decide(plain, staged is Ok(_), standing_checked)
+  let decision = decide(plain, staged is Ok(_), always_allow)
   core::zero_bytes(plain)
   let save_audit_only = fn(audit : (String, String, ImmBytes)) -> Unit {
     let (item_id, row_id, row_bytes) = audit
@@ -419,11 +422,7 @@ fn wait_for_remote_decision(
     })
     Ok(Some(.AllowFor(_, selected, minutes))) => state.with_lock(fn(session : Session) -> Result[(StagedApproval, Bool), String] {
       if !remote_request_live(expiry) { return Err("Remote approval expired") }
-      Ok((complete_request_mode(world, root, session, approval, selected, events, true, duration=Some(minutes))?, false))
-    })
-    Ok(Some(.AllowWithPlugin(_, selected, minutes, standing))) => state.with_lock(fn(session : Session) -> Result[(StagedApproval, Bool), String] {
-      if !remote_request_live(expiry) { return Err("Remote approval expired") }
-      Ok((complete_request_mode(world, root, session, approval, selected, events, true, duration=Some(minutes))?, standing))
+      Ok((complete_request_mode(world, root, session, approval, selected, events, true, duration=Some(minutes))?, minutes.is_none()))
     })
     _ => Err("Authorization denied or expired"),
   }
