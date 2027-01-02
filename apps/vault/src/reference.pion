@@ -313,9 +313,13 @@ fn reference_page(root : view::View, page : String, compact : Bool, runtime : Va
     "agents" | "agents-populated" | "settings" | "settings-backup" | "settings-recover" | "danger-zone" | "vault-manager" | "create-form" => {
       let pending_for_view : signals::Signal[ImmArray[Prompt]] = if page == "agents-populated" { sample_pending } else { signals::signal([]) }
       let count_for_view = fn() { pending_for_view.get().length() }
-      let backup_words = signals::signal(if page == "settings-backup" {
-        "abandon ability able about above absent absorb abstract absurd abuse access accident account accuse achieve acid acoustic acquire across act action actor actress actual"
-      } else { "" })
+      let sample_entropy = Bytes::new(32)
+      for i in 0..<32 { sample_entropy[i] = (i * 7 + 3) as Byte }
+      let valid_phrase = match p4c::entropy_to_mnemonic_24(sample_entropy) {
+        Ok(phrase) => phrase
+        Err(_) => ""
+      }
+      let backup_words = signals::signal(if page == "settings-backup" { valid_phrase } else { "" })
       let backup_open = signals::signal(page == "settings-backup")
       <ui::Row in={root} fill>
         <ui::Show when=>{ root.window_w() > COMPACT_WIDTH }>
@@ -352,7 +356,12 @@ fn reference_page(root : view::View, page : String, compact : Bool, runtime : Va
         }} />
       }
       if page == "settings-recover" {
-        recover_words_modal(root, worker, fn() {})
+        let all_words = split_recovery_words(valid_phrase)
+        let preview_words : Array[String] = []
+        for i in 0..<4 {
+          if i < all_words.length() { preview_words.push(all_words[i]) }
+        }
+        recover_words_modal(root, worker, fn() {}, initial_words=preview_words)
       }
       if page == "vault-manager" || page == "create-form" {
         manage_vaults(root, worker, sample_vaults, signals::signal(id),

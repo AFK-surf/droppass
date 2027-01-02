@@ -1,0 +1,115 @@
+import "droppass_profile4_client" as p4c
+
+fn test_valid_mnemonic() -> String {
+  let entropy = Bytes::new(32)
+  for i in 0..<32 { entropy[i] = (i * 7 + 3) as Byte }
+  match p4c::entropy_to_mnemonic_24(entropy) {
+    Ok(phrase) => phrase
+    Err(_) => panic("failed to generate fixture mnemonic")
+  }
+}
+
+fn append_be_u32(out : Array[Byte], v : Int) -> Unit {
+  out.push(((v >> 24) & 0xFF) as Byte)
+  out.push(((v >> 16) & 0xFF) as Byte)
+  out.push(((v >> 8) & 0xFF) as Byte)
+  out.push((v & 0xFF) as Byte)
+}
+
+fn append_png_chunk(out : Array[Byte], chunk_type : String, payload : Bytes) -> Unit {
+  append_be_u32(out, payload.length())
+  let tb = chunk_type.to_bytes()
+  for i in 0..<4 { out.push(tb[i]) }
+  for i in 0..<payload.length() { out.push(payload[i]) }
+  // Dummy CRC (4 bytes) — parser skips CRC without re-encoding image data.
+  append_be_u32(out, 0)
+}
+
+fn make_test_png_with_recovery(keyword : String, text : String) -> Bytes {
+  let out : Array[Byte] = [0x89.to_byte(), 0x50.to_byte(), 0x4E.to_byte(), 0x47.to_byte(), 0x0D.to_byte(), 0x0A.to_byte(), 0x1A.to_byte(), 0x0A.to_byte()]
+  // Minimal IHDR (13 bytes)
+  let ihdr = Bytes::new(13)
+  ihdr[3] = 1 as Byte
+  ihdr[7] = 1 as Byte
+  ihdr[8] = 8 as Byte
+  ihdr[9] = 6 as Byte
+  append_png_chunk(out, "IHDR", ihdr)
+  // tEXt chunk: keyword + NUL + payload
+  let kb = keyword.to_bytes()
+  let tb = text.to_bytes()
+  let tbuf = Bytes::new(kb.length() + 1 + tb.length())
+  for i in 0..<kb.length() { tbuf[i] = kb[i] }
+  tbuf[kb.length()] = 0 as Byte
+  for i in 0..<tb.length() { tbuf[kb.length() + 1 + i] = tb[i] }
+  append_png_chunk(out, "tEXt", tbuf)
+  append_png_chunk(out, "IEND", Bytes::new(0))
+  let result = Bytes::new(out.length())
+  for i in 0..<out.length() { result[i] = out[i] }
+  result
+}
+
+test "recovery kit text format round-trips all 24 words cleanly" {
+  let phrase = test_valid_mnemonic()
+  let expected = split_recovery_words(phrase)
+  debug_assert(expected.length() == 24, "fixture phrase has 24 words")
+  let text = format_recovery_kit_text(phrase)
+  debug_assert(text.contains("DropPass Recovery Kit"), "header present")
+  debug_assert(text.contains(" 1. " + expected[0]), "first numbered entry formatted")
+  debug_assert(text.contains("24. " + expected[23]), "last numbered entry formatted")
+  let parsed = parse_recovery_kit_bytes("droppass-recovery-kit.txt", text.to_bytes())
+  debug_assert(parsed.length() == 24, "round-trip yields 24 words, got " + parsed.length().to_string())
+  for i in 0..<24 {
+    debug_assert(parsed[i] == expected[i], "word mismatch at " + (i + 1).to_string())
+  }
+  let v = validate_recovery_slots(parsed)
+  debug_assert(v.filled == 24 && v.valid && !v.has_bad_chars && !v.checksum_failed, "round-tripped phrase validates")
+}
+
+test "recovery kit parser handles numbered lists, punctuation, and Chinese notes" {
+  let phrase = test_valid_mnemonic()
+  let words = split_recovery_words(phrase)
+  let numbered : Array[String] = []
+  for i in 0..<24 {
+    let sep = if i % 3 == 0 { ". " } else if i % 3 == 1 { ") " } else { ": " }
+    numbered.push((i + 1).to_string() + sep + words[i].to_string())
+  }
+  let messy = "我的恢复词备份：\n" + numbered.join("\n") + "\n切勿分享！"
+  let parsed = parse_recovery_words_from_text(messy)
+  debug_assert(parsed.length() == 24, "numbered messy list yields 24 words")
+  for i in 0..<24 {
+    debug_assert(parsed[i] == words[i], "numbered word mismatch at " + (i + 1).to_string())
+  }
+  let spaced_with_commas = words.join(", ")
+  let parsed2 = parse_recovery_words_from_text(spaced_with_commas)
+  debug_assert(parsed2.length() == 24 && parsed2[0] == words[0] && parsed2[23] == words[23], "comma-separated list parses")
+}
+
+test "recovery kit parser extracts DropPassRecovery PNG tEXt chunk and ignores unrelated keywords" {
+  let phrase = test_valid_mnemonic()
+  let expected = split_recovery_words(phrase)
+  let png = make_test_png_with_recovery("DropPassRecovery", phrase)
+  let parsed = parse_recovery_kit_bytes("card.png", png)
+  debug_assert(parsed.length() == 24, "PNG tEXt yields 24 words")
+  for i in 0..<24 {
+    debug_assert(parsed[i] == expected[i], "PNG word mismatch at " + (i + 1).to_string())
+  }
+  let other_png = make_test_png_with_recovery("Comment", phrase)
+  debug_assert(parse_recovery_kit_bytes("other.png", other_png).is_empty(), "unrelated PNG tEXt keyword ignored")
+  let truncated = png.slice(0, 18)
+  debug_assert(parse_recovery_kit_bytes("bad.png", truncated).is_empty(), "truncated PNG returns empty safely")
+}
+
+test "validate_recovery_slots detects bad characters and checksum errors" {
+  let phrase = test_valid_mnemonic()
+  let words = split_recovery_words(phrase)
+  let ok = validate_recovery_slots(words)
+  debug_assert(ok.filled == 24 && ok.valid, "valid phrase passes")
+  let bad_char = words.copy()
+  bad_char[2] = "ab1!"
+  let r_char = validate_recovery_slots(bad_char)
+  debug_assert(!r_char.valid && r_char.has_bad_chars && r_char.bad_slots[2], "non-alpha slot flagged")
+  let bad_word = words.copy()
+  bad_word[23] = if words[23] == "abandon" { "ability" } else { "abandon" }
+  let r_chk = validate_recovery_slots(bad_word)
+  debug_assert(!r_chk.valid && !r_chk.has_bad_chars && r_chk.checksum_failed, "wrong checksum/word flagged")
+}

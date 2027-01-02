@@ -282,28 +282,6 @@ fn settings_row(
   })
 }
 
-fn split_recovery_words(raw : String) -> Array[String] {
-  let words : Array[String] = []
-  let mut start = -1
-  let n = raw.length()
-  for i in 0..<n {
-    let ch = raw.slice(i, i + 1)
-    let is_ws = ch == " " || ch == "\t" || ch == "\n" || ch == "\r"
-    if is_ws {
-      if start >= 0 {
-        words.push(raw.slice(start, i))
-        start = -1
-      }
-    } else if start < 0 {
-      start = i
-    }
-  }
-  if start >= 0 {
-    words.push(raw.slice(start, n))
-  }
-  words
-}
-
 #render_thread
 fn modal_sheet_grabber(parent : view::View) -> Unit {
   let _ = parent.box(fn(bar : view::View) -> Unit {
@@ -320,9 +298,11 @@ fn modal_sheet_grabber(parent : view::View) -> Unit {
 fn recovery_backup_modal(
   parent : view::View, recovery_words : signals::Signal[String],
   close~ : () -> Unit, on_confirm~ : () -> Unit,
+  on_save~ : (String, Bytes) -> Bool = default_save_recovery_kit,
 ) -> Unit {
   let compact = fn() -> Bool { touch_layout(parent) }
   let copied = signals::signal(false)
+  let downloaded = signals::signal(false)
   desktop_modal(parent, "保存恢复词", close, compact, fn(overlay : view::View) -> Unit {
     let _ = desktop_ui::Surface(overlay, kind=.Dialog, lift=.Overlay, radius=.Keep, children=fn(shell : view::View) -> Unit {
       let _ = shell.gap(view::Live::Is(desktop_tokens::sp_16))
@@ -339,7 +319,10 @@ fn recovery_backup_modal(
         }))
         .says(view::Live::Is(Some(view::said(.Dialog, label="保存恢复词"))))
         .on_press(fn() {})
-      shell.reacts(fn() { recovery_words.get() }, at_start=false, fn(_) { copied.set(false) })
+      shell.reacts(fn() { recovery_words.get() }, at_start=false, fn(_) {
+        copied.set(false)
+        downloaded.set(false)
+      })
       <ui::Show in={shell} when={compact} children={modal_sheet_grabber} />
       let _ = shell.box(fn(head : view::View) -> Unit {
         let _ = head.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_16)).align_items(.Middle)
@@ -350,7 +333,7 @@ fn recovery_backup_modal(
         let _ = desktop_ui::IconButton(head, icon=invar_icons::close(), label=fn() { "关闭" }, on_press=close, kind=.Ghost, size=.Compact)
       })
       let _ = desktop_ui::Label(shell,
-        text=fn() { "仅显示这一次。更换设备或重装时用于恢复密钥库，请离线抄写，切勿分享。" },
+        text=fn() { "仅显示这一次。建议下载恢复文件离线保存，或抄写保存，切勿分享。" },
         style=.Footnote, ink=.Secondary, lines=.Wrap)
       let _ = desktop_ui::Surface(shell, kind=.Well, radius=.Step(.Md), children=fn(well : view::View) -> Unit {
         let _ = well.padding(view::Live::Is((desktop_tokens::sp_16, desktop_tokens::sp_16, desktop_tokens::sp_16, desktop_tokens::sp_16)))
@@ -393,6 +376,14 @@ fn recovery_backup_modal(
           }
         })
       })
+      let download_kit = fn() -> Unit {
+        let raw = recovery_words.untracked()
+        if split_recovery_words(raw).is_empty() { return }
+        let data = recovery_kit_text_bytes(raw)
+        if on_save(RECOVERY_KIT_FILENAME, data) {
+          downloaded.set(true)
+        }
+      }
       let copy_words = fn() -> Unit {
         let joined = split_recovery_words(recovery_words.untracked()).join(" ")
         if joined == "" { return }
@@ -402,20 +393,53 @@ fn recovery_backup_modal(
         footer.switch_by(compact, fn(bar : view::View, is_compact : Bool) -> Unit {
           if is_compact {
             let _ = bar.gap(view::Live::Is(desktop_tokens::sp_8))
-            let _ = desktop_ui::Button(bar,
-              label=fn() { if copied.get() { "已复制" } else { "复制全部" } },
-              icon=invar_icons::copy(), style=outline_button_style(), size=.M, fill=true,
-              on_press=copy_words)
+            let _ = bar.box(fn(sec_row : view::View) -> Unit {
+              let _ = sec_row.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_8)).align_items(.Middle)
+              let _ = sec_row.box(fn(dl_slot : view::View) -> Unit {
+                let _ = dl_slot.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+                dl_slot.switch_by(fn() { downloaded.get() }, fn(btn : view::View, is_done : Bool) -> Unit {
+                  let _ = desktop_ui::Button(btn,
+                    label=fn() { if is_done { "已下载" } else { "下载文件" } },
+                    icon=if is_done { invar_icons::check() } else { invar_icons::download() },
+                    style=outline_button_style(), size=.M, fill=true,
+                    on_press=download_kit)
+                })
+              })
+              let _ = sec_row.box(fn(cp_slot : view::View) -> Unit {
+                let _ = cp_slot.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+                cp_slot.switch_by(fn() { copied.get() }, fn(btn : view::View, is_done : Bool) -> Unit {
+                  let _ = desktop_ui::Button(btn,
+                    label=fn() { if is_done { "已复制" } else { "复制" } },
+                    icon=if is_done { invar_icons::check() } else { invar_icons::copy() },
+                    style=outline_button_style(), size=.M, fill=true,
+                    on_press=copy_words)
+                })
+              })
+            })
             let _ = desktop_ui::Button(bar,
               label=fn() { "我已离线保存" }, kind=.Ink, size=.M, fill=true,
               on_press=on_confirm)
           } else {
             let _ = bar.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_8)).align_items(.Middle)
+            let _ = bar.box(fn(dl_slot : view::View) -> Unit {
+              dl_slot.switch_by(fn() { downloaded.get() }, fn(btn : view::View, is_done : Bool) -> Unit {
+                let _ = desktop_ui::Button(btn,
+                  label=fn() { if is_done { "已下载" } else { "下载恢复文件" } },
+                  icon=if is_done { invar_icons::check() } else { invar_icons::download() },
+                  style=outline_button_style(), size=.S,
+                  on_press=download_kit)
+              })
+            })
+            let _ = bar.box(fn(cp_slot : view::View) -> Unit {
+              cp_slot.switch_by(fn() { copied.get() }, fn(btn : view::View, is_done : Bool) -> Unit {
+                let _ = desktop_ui::Button(btn,
+                  label=fn() { if is_done { "已复制" } else { "复制" } },
+                  icon=if is_done { invar_icons::check() } else { invar_icons::copy() },
+                  style=outline_button_style(), size=.S,
+                  on_press=copy_words)
+              })
+            })
             <ui::Spacer in={bar} />
-            let _ = desktop_ui::Button(bar,
-              label=fn() { if copied.get() { "已复制" } else { "复制全部" } },
-              icon=invar_icons::copy(), style=outline_button_style(), size=.S,
-              on_press=copy_words)
             let _ = desktop_ui::Button(bar,
               label=fn() { "我已离线保存" }, kind=.Ink, size=.S,
               on_press=on_confirm)
@@ -426,29 +450,219 @@ fn recovery_backup_modal(
   })
 }
 
-// Standalone centered dialog (compact bottom sheet) for entering 24 recovery words.
+fn recovery_empty_slots() -> Array[String] {
+  let out : Array[String] = []
+  for _ in 0..<24 { out.push("") }
+  out
+}
+
+fn recovery_has_trailing_ws(raw : String) -> Bool {
+  let bytes = raw.to_bytes()
+  let n = bytes.length()
+  if n == 0 { return false }
+  let last = bytes[n - 1].to_int()
+  if last == 32 || last == 9 || last == 10 || last == 13 { return true }
+  n >= 3 && bytes[n - 3].to_int() == 0xE3 && bytes[n - 2].to_int() == 0x80 && bytes[n - 1].to_int() == 0x80
+}
+
+fn recovery_slots_to_array(imm : ImmArray[String]) -> Array[String] {
+  let out : Array[String] = []
+  for i in 0..<24 {
+    out.push(if i < imm.length() { imm[i] } else { "" })
+  }
+  out
+}
+
+// Standalone centered dialog (compact bottom sheet) with a 24-slot smart recovery phrase grid and file/clipboard import.
 #render_thread
 fn recover_words_modal(
   parent : view::View, worker : ui::Worker[AppCommand, AppEvent], close : () -> Unit,
+  initial_words~ : Array[String] = [],
 ) -> Unit {
-  let input_words = ui::Field::new()
+  let fields : Array[ui::Field] = []
+  let seed = recovery_empty_slots()
+  for i in 0..<24 {
+    let f = ui::Field::new()
+    if i < initial_words.length() {
+      let w = normalize_recovery_slot_word(initial_words[i])
+      seed[i] = w
+      if w != "" { f.set(w) }
+    }
+    fields.push(f)
+  }
+  let slot_words : signals::Signal[ImmArray[String]] = signals::signal(seed.to_imm())
+  let validation : signals::Signal[RecoveryValidation] = signals::signal(validate_recovery_slots(seed))
+  let import_error = signals::signal("")
+  let applying = signals::ref_new(false)
+  let closed = signals::ref_new(false)
+  let pending_clip : signals::Ref[Option[ui::ClipboardRead]] = signals::ref_new(None)
+  let clip_pending = signals::signal(false)
   let compact = fn() -> Bool { touch_layout(parent) }
+
+  let commit_slots = fn(next : Array[String]) -> Unit {
+    slot_words.set(next.to_imm())
+    validation.set(validate_recovery_slots(next))
+  }
+
+  let focus_next_empty = fn(from_idx : Int) -> Unit {
+    let cur = signals::untracked(fn() { slot_words.get() })
+    for i in from_idx..<24 {
+      if i >= 0 && cur[i] == "" {
+        let _ = fields[i].focus()
+        return
+      }
+    }
+    for i in 0..<24 {
+      if cur[i] == "" {
+        let _ = fields[i].focus()
+        return
+      }
+    }
+    let _ = fields[23].focus()
+  }
+
+  let fill_from_words = fn(start : Int, parsed : Array[String]) -> Bool {
+    if parsed.is_empty() { return false }
+    let next = recovery_slots_to_array(slot_words.untracked())
+    let base = if start == 0 && parsed.length() == 24 { 0 } else { start }
+    if base == 0 && parsed.length() == 24 {
+      for i in 0..<24 { next[i] = "" }
+    }
+    let mut placed = 0
+    for k in 0..<parsed.length() {
+      let dst = base + k
+      if dst >= 24 { break }
+      next[dst] = recovery_ascii_lower(parsed[k])
+      placed += 1
+    }
+    if placed == 0 { return false }
+    applying.v = true
+    for i in 0..<24 {
+      if fields[i].text() != next[i] {
+        fields[i].set(next[i])
+      }
+    }
+    applying.v = false
+    import_error.set("")
+    commit_slots(next)
+    focus_next_empty(base + placed)
+    true
+  }
+
+  let clear_all = fn() -> Unit {
+    let empty = recovery_empty_slots()
+    applying.v = true
+    for i in 0..<24 {
+      if fields[i].text() != "" { fields[i].set("") }
+    }
+    applying.v = false
+    import_error.set("")
+    commit_slots(empty)
+    let _ = fields[0].focus()
+  }
+
+  let apply_raw_at = fn(idx : Int, raw : String) -> Unit {
+    if applying.v { return }
+    let trailing = recovery_has_trailing_ws(raw)
+    let trimmed = raw.trim(" \t\r\n")
+    // Detect multi-word / numbered / punctuated paste into any single slot.
+    let mut has_delim = false
+    let rb = trimmed.to_bytes()
+    for i in 0..<rb.length() {
+      let b = rb[i].to_int()
+      if b == 32 || b == 9 || b == 10 || b == 13 || b == 44 || b == 59 {
+        has_delim = true
+        break
+      }
+    }
+    if has_delim {
+      let parsed = parse_recovery_words_from_text(raw)
+      if parsed.length() > 1 {
+        let _ = fill_from_words(idx, parsed)
+        return
+      }
+    }
+    let normalized = normalize_recovery_slot_word(raw)
+    applying.v = true
+    if fields[idx].text() != normalized {
+      fields[idx].set(normalized)
+    }
+    applying.v = false
+    let next = recovery_slots_to_array(slot_words.untracked())
+    next[idx] = normalized
+    import_error.set("")
+    commit_slots(next)
+    if trailing && normalized != "" && idx < 23 {
+      let _ = fields[idx + 1].focus()
+    }
+  }
+
   let dismiss = fn() -> Unit {
-    input_words.set("")
+    closed.v = true
+    let empty = recovery_empty_slots()
+    applying.v = true
+    for i in 0..<24 { fields[i].set("") }
+    applying.v = false
+    import_error.set("")
+    pending_clip.v = None
+    clip_pending.set(false)
+    commit_slots(empty)
     close()
   }
-  let submit = fn(raw : String) -> Unit {
-    let words = raw.trim()
-    if words == "" { return }
-    let _ = worker.send(.RecoverWithWords(words))
-    input_words.set("")
-    close()
+
+  let submit = fn() -> Unit {
+    let cur = recovery_slots_to_array(slot_words.untracked())
+    let v = validate_recovery_slots(cur)
+    validation.set(v)
+    if !v.valid { return }
+    let phrase = cur.join(" ")
+    let _ = worker.send(.RecoverWithWords(phrase))
+    dismiss()
   }
+
+  let import_file = fn() -> Unit {
+    let _ = ui::pick(.Files, by_path=false, single=true, on_got=fn(files) {
+      if files.length() == 0 { return }
+      let file = files[0]
+      let parsed = parse_recovery_kit_bytes(file.name, file.bytes)
+      if parsed.is_empty() {
+        import_error.set("未在该文件中识别到恢复词，请选择导出的 txt 或恢复卡片图片。")
+      } else {
+        let _ = fill_from_words(0, parsed)
+      }
+    })
+  }
+
+  let paste_clipboard = fn() -> Unit {
+    if pending_clip.v is Some(prev) {
+      let _ = prev.got()
+      pending_clip.v = None
+      clip_pending.set(false)
+    }
+    match ui::clipboard_read() {
+      Some(r) => match r.got() {
+        Some(c) => {
+          let parsed = parse_recovery_words_from_text(c.text)
+          if parsed.is_empty() {
+            import_error.set("剪贴板中未识别到恢复词。")
+          } else {
+            let _ = fill_from_words(0, parsed)
+          }
+        }
+        None => {
+          pending_clip.v = Some(r)
+          clip_pending.set(true)
+        }
+      }
+      None => import_error.set("当前环境无法读取剪贴板，请直接在第 1 格粘贴。")
+    }
+  }
+
   desktop_modal(parent, "用 24 词恢复", dismiss, compact, fn(overlay : view::View) -> Unit {
     let _ = desktop_ui::Surface(overlay, kind=.Dialog, lift=.Overlay, radius=.Keep, children=fn(shell : view::View) -> Unit {
-      let _ = shell.gap(view::Live::Is(desktop_tokens::sp_16))
+      let _ = shell.gap(view::Live::Is(desktop_tokens::sp_12))
         .width(view::Live::By(fn() {
-          Some(if compact() { parent.window_w() } else { min_d(480.0, parent.window_w() - 2.0 * desktop_tokens::sp_24) })
+          Some(if compact() { parent.window_w() } else { min_d(580.0, parent.window_w() - 2.0 * desktop_tokens::sp_24) })
         }))
         .corners(view::Live::By(fn() {
           Some(if compact() { (desktop_tokens::r_xl, desktop_tokens::r_xl, 0.0, 0.0) }
@@ -460,6 +674,26 @@ fn recover_words_modal(
         }))
         .says(view::Live::Is(Some(view::said(.Dialog, label="用 24 词恢复"))))
         .on_press(fn() {})
+
+      shell.reacts(fn() -> Option[ui::Clipboard] {
+        if !clip_pending.get() { return None }
+        match pending_clip.v {
+          Some(r) => r.got()
+          None => None
+        }
+      }, at_start=false, fn(got : Option[ui::Clipboard]) {
+        if got is Some(c) {
+          pending_clip.v = None
+          clip_pending.set(false)
+          let parsed = parse_recovery_words_from_text(c.text)
+          if parsed.is_empty() {
+            import_error.set("剪贴板中未识别到恢复词。")
+          } else {
+            let _ = fill_from_words(0, parsed)
+          }
+        }
+      })
+
       <ui::Show in={shell} when={compact} children={modal_sheet_grabber} />
       let _ = shell.box(fn(head : view::View) -> Unit {
         let _ = head.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_16)).align_items(.Middle)
@@ -469,27 +703,210 @@ fn recover_words_modal(
         })
         let _ = desktop_ui::IconButton(head, icon=invar_icons::close(), label=fn() { "关闭" }, on_press=dismiss, kind=.Ghost, size=.Compact)
       })
-      let _ = desktop_ui::Field(shell, label=fn() { "恢复词" }, children=fn(slot : view::View) -> Unit {
-        settings_input(slot, input_words, "按顺序输入 24 个英文单词，以空格分隔", submit)
+
+      // Top quick-action bar: live count/validation status on left, import & paste actions on right (no middle dots).
+      let _ = shell.box(fn(toolbar : view::View) -> Unit {
+        let _ = toolbar.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_8)).align_items(.Middle)
+        let _ = toolbar.box(fn(status_slot : view::View) -> Unit {
+          let _ = status_slot.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+          status_slot.switch_by(fn() -> (Int, Bool) {
+            let v = validation.get()
+            (v.filled, v.valid)
+          }, fn(st : view::View, pair : (Int, Bool)) -> Unit {
+            let (filled, is_valid) = pair
+            if is_valid {
+              let _ = st.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_6)).align_items(.Middle)
+              let _ = desktop_ui::Glyph(st, name=invar_icons::check(), size=desktop_tokens::g_14, ink=.Positive)
+              let _ = desktop_ui::Label(st, text=fn() { "24 / 24 校验通过" },
+                style=.Footnote, weight=desktop_tokens::w_medium, ink=.Primary, tabular=true, lines=.One)
+            } else {
+              let _ = desktop_ui::Label(st, text=fn() { "已填 " + filled.to_string() + " / 24" },
+                style=.Footnote, ink=.Secondary, tabular=true, lines=.One)
+            }
+          })
+        })
+        let _ = toolbar.box(fn(actions : view::View) -> Unit {
+          let _ = actions.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_8)).shrink(view::Live::Is(0.0))
+          let _ = desktop_ui::Button(actions,
+            label=fn() { if compact() { "导入" } else { "导入文件" } },
+            icon=invar_icons::upload(), style=outline_button_style(), size=.S,
+            on_press=import_file)
+          let _ = desktop_ui::Button(actions,
+            label=fn() { "粘贴" },
+            icon=invar_icons::clipboard(), style=outline_button_style(), size=.S,
+            on_press=paste_clipboard)
+        })
       })
-      let _ = input_words.focus()
+
+      // Explicit inline error banner only when validation or import fails.
+      <ui::Show in={shell} when=>{
+        let v = validation.get()
+        v.has_bad_chars || v.checksum_failed || import_error.get() != ""
+      } children={fn(err_slot : view::View) -> Unit {
+        let _ = desktop_ui::Label(err_slot, text=fn() {
+          let ie = import_error.get()
+          if ie != "" { return ie }
+          let v = validation.get()
+          if v.has_bad_chars { return "标红格子包含非英文字符，请只输入英文字母" }
+          if v.checksum_failed { return "请检查拼写或词序，24 个词校验未通过" }
+          ""
+        }, style=.Footnote, ink=.Danger, lines=.Wrap)
+      }} />
+
+      // 24-slot smart numbered input grid inside a single concentric well.
+      let _ = desktop_ui::Surface(shell, kind=.Well, radius=.Step(.Md), children=fn(well : view::View) -> Unit {
+        let _ = well.padding(view::Live::By(fn() {
+          if compact() { (desktop_tokens::sp_10, desktop_tokens::sp_10, desktop_tokens::sp_10, desktop_tokens::sp_10) }
+          else { (desktop_tokens::sp_12, desktop_tokens::sp_12, desktop_tokens::sp_12, desktop_tokens::sp_12) }
+        }))
+        well.switch_by(compact, fn(grid : view::View, is_compact : Bool) -> Unit {
+          let cols = if is_compact { 3 } else { 4 }
+          let rows = 24 / cols
+          let slot_h = if is_compact { 36.0 } else { 32.0 }
+          let col_gap = desktop_tokens::sp_8
+          let row_gap = desktop_tokens::sp_8
+          let _ = grid.gap(view::Live::Is(row_gap))
+          for r in 0..<rows {
+            let _ = grid.box(fn(line : view::View) -> Unit {
+              let _ = line.row(view::Live::Is(true)).gap(view::Live::Is(col_gap)).align_items(.Middle)
+              for c in 0..<cols {
+                let idx = r * cols + c
+                let fld = fields[idx]
+                let num_text = (idx + 1).to_string()
+                let _ = line.box(fn(slot : view::View) -> Unit {
+                  let _ = slot.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+                    .height(view::Live::Is(Some(slot_h)))
+                    .row(view::Live::Is(true))
+                    .gap(view::Live::Is(if is_compact { desktop_tokens::sp_4 } else { desktop_tokens::sp_6 }))
+                    .align_items(.Middle)
+                    .padding(view::Live::Is(if is_compact { (desktop_tokens::sp_6, 0.0, desktop_tokens::sp_6, 0.0) } else { (desktop_tokens::sp_8, 0.0, desktop_tokens::sp_8, 0.0) }))
+                    .radius(view::Live::Is(desktop_tokens::r_s))
+                    .ground(view::Live::By(fn() { desktop_tokens::theme(slot).sheet }))
+                    .edge(view::Live::By(fn() {
+                      let th = desktop_tokens::theme(slot)
+                      let v = validation.get()
+                      let is_bad = idx < v.bad_slots.length() && v.bad_slots[idx]
+                      let border_ink = if is_bad { th.danger_mark }
+                        else if fld.focused() { th.accent }
+                        else if v.checksum_failed { desktop_tokens::with_alpha(th.danger_mark, if th.dark { 0.55 } else { 0.45 }) }
+                        else { th.hair }
+                      (th.edge_w, border_ink)
+                    }))
+                    .on_press(fn() { let _ = fld.focus() })
+                  let _ = slot.box(fn(num_slot : view::View) -> Unit {
+                    let _ = num_slot.width(view::Live::Is(Some(if is_compact { 16.0 } else { 18.0 })))
+                      .shrink(view::Live::Is(0.0)).align_items(.End)
+                    let _ = desktop_ui::Label(num_slot, text=fn() { num_text },
+                      style=.Caption, ink=.Tertiary, tabular=true, lines=.One)
+                  })
+                  let _ = slot.box(fn(input_slot : view::View) -> Unit {
+                    let _ = input_slot.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                    let fview = ui::field(
+                      input_slot, fld,
+                      placeholder_by=fn() { "" },
+                      label_by=fn() { "第 " + num_text + " 个恢复词" },
+                      size_by=fn() { if is_compact { 12.5 } else { 13.0 } },
+                      weight_by=fn() { desktop_tokens::w_medium },
+                      min_lines=1, max_lines=1,
+                      enter_sends=true, mono=true,
+                      colors_by=fn() {
+                        let th = desktop_tokens::theme(input_slot)
+                        (th.ink, th.ink3, th.accent)
+                      },
+                      edited=fn(text : String) { apply_raw_at(idx, text) },
+                      on_paste=fn(text : String) -> String {
+                        let parsed = parse_recovery_words_from_text(text)
+                        if parsed.length() > 1 {
+                          let _ = fill_from_words(idx, parsed)
+                          ""
+                        } else if parsed.length() == 1 {
+                          recovery_ascii_lower(parsed[0])
+                        } else {
+                          recovery_ascii_lower(text.trim(" \t\r\n"))
+                        }
+                      },
+                      submitted=fn(_) {
+                        if idx < 23 {
+                          let _ = fields[idx + 1].focus()
+                        } else if validation.untracked().valid {
+                          submit()
+                        }
+                      },
+                    )
+                    let _ = fview.on_focused_key_first(fn(key : view::Key) -> Bool {
+                      if key.code == ui::key_tab && (key.mods & ui::mod_shift_key) != 0 {
+                        let prev = if idx == 0 { 23 } else { idx - 1 }
+                        let _ = fields[prev].focus()
+                        return true
+                      }
+                      if key.code == ui::key_tab && key.mods == 0 {
+                        let next = if idx == 23 { 0 } else { idx + 1 }
+                        let _ = fields[next].focus()
+                        return true
+                      }
+                      if key.code == ui::key_code_backspace && key.mods == 0 && fld.text() == "" && idx > 0 {
+                        let _ = fields[idx - 1].focus()
+                        return true
+                      }
+                      if key.code == ui::key_code_enter && key.mods == 0 {
+                        if idx < 23 {
+                          let _ = fields[idx + 1].focus()
+                        } else if validation.untracked().valid {
+                          submit()
+                        }
+                        return true
+                      }
+                      false
+                    })
+                  })
+                })
+              }
+            })
+          }
+        })
+      })
+
+      let auto_focused = signals::ref_new(false)
+      let _ = shell.after_layout(fn() {
+        if !auto_focused.v && !closed.v {
+          auto_focused.v = true
+          let _ = fields[0].focus()
+        }
+      })
+
+      // Footer bar: conditional clear on left, cancel + sole solid primary submit on right.
       let _ = shell.box(fn(footer : view::View) -> Unit {
         footer.switch_by(compact, fn(bar : view::View, is_compact : Bool) -> Unit {
           if is_compact {
             let _ = bar.gap(view::Live::Is(desktop_tokens::sp_8))
-            let _ = desktop_ui::Button(bar, label=fn() { "取消" }, style=outline_button_style(), size=.M, fill=true,
-              on_press=dismiss)
+            let _ = bar.box(fn(sec_row : view::View) -> Unit {
+              let _ = sec_row.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_8)).align_items(.Middle)
+              <ui::Show in={sec_row} when=>{ validation.get().filled > 0 } children={fn(clr : view::View) -> Unit {
+                let _ = clr.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+                let _ = desktop_ui::Button(clr, label=fn() { "清空" }, style=outline_button_style(), size=.M, fill=true,
+                  on_press=clear_all)
+              }} />
+              let _ = sec_row.box(fn(can : view::View) -> Unit {
+                let _ = can.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+                let _ = desktop_ui::Button(can, label=fn() { "取消" }, style=outline_button_style(), size=.M, fill=true,
+                  on_press=dismiss)
+              })
+            })
             let _ = desktop_ui::Button(bar, label=fn() { "登录并恢复" }, kind=.Ink, size=.M, fill=true,
-              disabled=fn() { input_words.text().trim() == "" },
-              on_press=fn() { submit(input_words.text()) })
+              disabled=fn() { !validation.get().valid },
+              on_press=submit)
           } else {
             let _ = bar.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_8)).align_items(.Middle)
+            <ui::Show in={bar} when=>{ validation.get().filled > 0 } children={fn(clr : view::View) -> Unit {
+              let _ = desktop_ui::Button(clr, label=fn() { "清空" }, style=outline_button_style(), size=.S,
+                on_press=clear_all)
+            }} />
             <ui::Spacer in={bar} />
             let _ = desktop_ui::Button(bar, label=fn() { "取消" }, style=outline_button_style(), size=.S,
               on_press=dismiss)
             let _ = desktop_ui::Button(bar, label=fn() { "登录并恢复" }, kind=.Ink, size=.S,
-              disabled=fn() { input_words.text().trim() == "" },
-              on_press=fn() { submit(input_words.text()) })
+              disabled=fn() { !validation.get().valid },
+              on_press=submit)
           }
         })
       })

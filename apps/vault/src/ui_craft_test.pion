@@ -723,10 +723,12 @@ test "agents view displays fixed request scope and web hides software update" {
   empty_auth.dispose()
 }
 
-test "recovery backup modal renders 24 words, dismisses to reopen entry, and confirms backup" {
-  let words = signals::signal("abandon ability able about above absent absorb abstract absurd abuse access accident account accuse achieve acid acoustic acquire across act action actor actress actual")
+test "recovery backup modal renders 24 words, downloads recovery kit, dismisses to reopen entry, and confirms backup" {
+  let words = signals::signal(test_valid_mnemonic())
+  let all_words = split_recovery_words(words.untracked())
   let backup_open = signals::signal(true)
   let confirmed = signals::signal(0)
+  let saved : Array[(String, Bytes)] = []
   let t = ui::Tester::tree(fn(root : view::View) -> Unit {
     provide_droppass_suite(root, fn() { false }, zoom_keys=false)
     let worker : ui::Worker[AppCommand, AppEvent] = ui::Worker::inline(fn(_, _) {})
@@ -740,14 +742,26 @@ test "recovery backup modal renders 24 words, dismisses to reopen entry, and con
         modal, words,
         close=fn() { backup_open.set(false) },
         on_confirm=fn() { confirmed.set(confirmed.untracked() + 1); backup_open.set(false); words.set("") },
+        on_save=fn(name : String, data : Bytes) -> Bool {
+          saved.push((name, data))
+          true
+        },
       )
     }} />
   }, w=1280.0, h=900.0, theme=fn() { legacy_theme(false) })
   settle(t)
   debug_assert(t.query(.Dialog, label="保存恢复词").is_some(), "backup dialog opens when recovery words exist")
-  debug_assert(t.find("abandon").is_some() && t.find("actual").is_some(), "first and last recovery words visible")
+  debug_assert(t.find(all_words[0]).is_some() && t.find(all_words[23]).is_some(), "first and last recovery words visible")
   debug_assert(t.find("退出同步").is_some() && t.find("退出 AFK ID").is_none(), "shortened sync sign-out label")
   debug_assert(t.find("01").is_none() && t.find("09").is_none(), "no zero-padded indices")
+  debug_assert(t.query(.Button, label="下载恢复文件").is_some(), "download recovery kit button shown")
+  debug_assert(t.query(.Button, label="复制").is_some(), "copy button shown")
+  t.click(.Button, label="下载恢复文件")
+  settle(t)
+  debug_assert(saved.length() == 1 && saved[0].0 == "droppass-recovery-kit.txt", "save callback receives recovery kit filename")
+  let parsed = parse_recovery_kit_bytes(saved[0].0, saved[0].1)
+  debug_assert(parsed.length() == 24 && parsed[0] == all_words[0] && parsed[23] == all_words[23], "downloaded kit round-trips 24 words")
+  debug_assert(t.query(.Button, label="已下载").is_some(), "download button switches to 已下载 after save")
   t.click(.Button, label="关闭")
   settle(t)
   debug_assert(t.query(.Dialog, label="保存恢复词").is_none(), "backup dialog closes without confirming")
@@ -763,7 +777,9 @@ test "recovery backup modal renders 24 words, dismisses to reopen entry, and con
   t.dispose()
 }
 
-test "recover words modal uses short AFK ID login button and dispatches RecoverWithWords" {
+test "recover words modal smart-pastes 24 words, validates BIP-39 checksum, and dispatches RecoverWithWords" {
+  let valid_phrase = test_valid_mnemonic()
+  let valid_words = split_recovery_words(valid_phrase)
   let sent : Array[String] = []
   let open = signals::signal(false)
   let t = ui::Tester::tree(fn(root : view::View) -> Unit {
@@ -787,6 +803,75 @@ test "recover words modal uses short AFK ID login button and dispatches RecoverW
   t.click(.Button, label="24 词恢复")
   settle(t)
   debug_assert(t.query(.Dialog, label="用 24 词恢复").is_some(), "recover dialog opens")
+  debug_assert(t.find("已填 0 / 24").is_some(), "initial empty count shown")
+  debug_assert(t.query(.Button, label="导入文件").is_some() && t.query(.Button, label="粘贴").is_some(), "import and paste buttons shown")
   debug_assert(t.query(.Button, label="登录并恢复").is_some(), "submit button shown")
+  debug_assert(t.query(.Button, label="清空").is_none(), "clear hidden when empty")
+  // Paste an invalid 24-word phrase (last word altered to break checksum).
+  let bad_words = valid_words.copy()
+  bad_words[23] = if valid_words[23] == "abandon" { "ability" } else { "abandon" }
+  t.clipboard_gives(bad_words.join(" "))
+  t.click(.Button, label="粘贴")
+  settle(t)
+  debug_assert(t.find("已填 24 / 24").is_some(), "all 24 slots filled from clipboard")
+  debug_assert(t.find("请检查拼写或词序，24 个词校验未通过").is_some(), "checksum error shown")
+  debug_assert(t.query(.Button, label="清空").is_some(), "clear shown once filled")
+  t.click(.Button, label="登录并恢复")
+  settle(t)
+  debug_assert(sent.is_empty(), "invalid checksum keeps submit disabled")
+  // Clear all slots back to 0 / 24.
+  t.click(.Button, label="清空")
+  settle(t)
+  debug_assert(t.find("已填 0 / 24").is_some(), "clear resets count to 0 / 24")
+  // Smart-paste valid 24 words directly into slot 1 via clipboard paste event.
+  t.clipboard_gives(valid_phrase)
+  t.click(.Button, label="粘贴")
+  settle(t)
+  debug_assert(t.find("24 / 24 校验通过").is_some(), "valid 24 words pass BIP-39 checksum")
+  debug_assert(t.find("请检查拼写或词序，24 个词校验未通过").is_none(), "checksum error cleared")
+  t.click(.Button, label="登录并恢复")
+  settle(t)
+  debug_assert(sent.length() == 1 && sent[0] == valid_phrase, "submit dispatches normalized valid 24-word phrase")
+  t.dispose()
+}
+
+test "recover words modal smart-pastes numbered list into slot 1 field and flags invalid characters" {
+  let valid_phrase = test_valid_mnemonic()
+  let valid_words = split_recovery_words(valid_phrase)
+  let numbered : Array[String] = []
+  for i in 0..<24 { numbered.push((i + 1).to_string() + ". " + valid_words[i]) }
+  let sent : Array[String] = []
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+    provide_droppass_suite(root, fn() { false }, zoom_keys=false)
+    let worker : ui::Worker[AppCommand, AppEvent] = ui::Worker::inline(fn(cmd, _) {
+      match cmd {
+        .RecoverWithWords(w) => sent.push(w)
+        _ => ()
+      }
+    })
+    recover_words_modal(root, worker, fn() {})
+  }, w=1280.0, h=900.0, theme=fn() { legacy_theme(false) })
+  settle(t)
+  // Slot 1 is auto-focused on open; Cmd+V should immediately read clipboard and fill all 24 slots.
+  t.clipboard_gives(numbered.join("\n"))
+  t.key(ui::key_of_char('v'), mods=ui::mod_cmd)
+  settle(t)
+  debug_assert(t.find("24 / 24 校验通过").is_some(), "Cmd+V numbered list fills all 24 slots and passes checksum")
+  // Clear, type a bad non-alpha token, verify red error banner appears.
+  t.click(.Button, label="清空")
+  settle(t)
+  t.type_text("ab1!")
+  settle(t)
+  debug_assert(t.find("标红格子包含非英文字符，请只输入英文字母").is_some(), "non-alpha input triggers inline danger message")
+  // Re-paste valid numbered list to replace all 24 slots and submit.
+  t.click(.Button, label="清空")
+  settle(t)
+  t.clipboard_gives(numbered.join("\n"))
+  t.key(ui::key_of_char('v'), mods=ui::mod_cmd)
+  settle(t)
+  debug_assert(t.find("24 / 24 校验通过").is_some(), "re-pasting valid list clears error and passes checksum")
+  t.click(.Button, label="登录并恢复")
+  settle(t)
+  debug_assert(sent.length() == 1 && sent[0] == valid_phrase, "smart-pasted numbered list submits valid phrase")
   t.dispose()
 }
