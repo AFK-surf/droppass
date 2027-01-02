@@ -143,7 +143,8 @@ xcodebuild \
   INFOPLIST_FILE="$SCRIPT_DIR/Info.plist" \
   ENABLE_DEBUG_DYLIB=NO \
   LIBRARY_SEARCH_PATHS="$LIB_DIR" \
-  OTHER_LDFLAGS="-Wl,-objc_stubs_small -Wl,-force_load,$APP_LIB $RT_LIB -lz -liconv -framework Foundation -framework UIKit -framework Metal -framework QuartzCore -framework CoreText -framework CoreGraphics -framework CoreImage -framework ImageIO -framework CoreFoundation -framework AVFoundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox -framework WebKit -framework Security -framework Network -framework AuthenticationServices -framework UniformTypeIdentifiers -framework UserNotifications -framework GameController -framework CoreMotion -framework PhotosUI -framework SafariServices -framework CoreMIDI -framework LocalAuthentication" \
+  OTHER_LDFLAGS="-Wl,-objc_stubs_small -Wl,-force_load,$APP_LIB $RT_LIB -lz -liconv -framework Foundation -framework UIKit -framework Metal -framework QuartzCore -framework CoreText -framework CoreGraphics -framework CoreImage -framework ImageIO -framework CoreFoundation -framework AVFoundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox -framework WebKit -framework Security -framework Network -framework AuthenticationServices -framework UniformTypeIdentifiers -framework UserNotifications -framework GameController -framework CoreMotion -framework Photos -framework PhotosUI -framework SafariServices -framework CoreMIDI -framework LocalAuthentication" \
+  OTHER_CFLAGS="-DINVAR_IOS_PHOTOS=1" \
   "${SIGN_ARGS[@]}" \
   build
 
@@ -160,6 +161,14 @@ for sym in _droppass_platform_storage_path _droppass_platform_read_key_bundle _d
     exit 1
   }
 done
+if ! otool -L "$APP_BIN" | grep -q '/Photos.framework/'; then
+  echo "ERROR: $APP_BIN does not link Photos.framework" >&2
+  exit 1
+fi
+if strings "$APP_BIN" | grep -q 'INVAR_IOS_PHOTOS'; then
+  echo "ERROR: $APP_BIN contains INVAR_IOS_PHOTOS fallback string (mb_not_built_in)" >&2
+  exit 1
+fi
 
 echo "Built runnable iOS app bundle: $APP_BUNDLE"
 file "$APP_BIN"

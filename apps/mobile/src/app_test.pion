@@ -266,6 +266,7 @@ test "P0-2: changing preferences before Loaded never overwrites existing vault o
     pending_mutations: [], pending_recovery_phrase: "", p4_vaults: [],
     p4_session_token: "", p4_session_expires_at: 0UL,
     p4_applied_vers: [], p4_blobs: [],
+    p4_secondary_watermarks: [], p4_alert_vault_id: "",
   }) {
     Ok(_) => ()
     Err(e) => panic(e)
@@ -573,9 +574,11 @@ test "interactive UI tap flow: segmented tabs, approve badge decrement, detail, 
   t.click(.Tab, label="审批")
   mobile_audit::walk_on(t, 30)
   debug_assert(state.selected_tab.untracked() == 1, "tab switched to approvals")
+  let grants_before = state.grants.untracked().length()
   t.click(.Button, label="允许")
   mobile_audit::walk_on(t, 30)
   debug_assert(state.pending_count() == 0, "in-place approve clears pending")
+  debug_assert(state.grants.untracked().length() == grants_before, "in-place quick approve uses least-privilege one-time (duration_idx=0)")
   t.click(.Tab, label="我")
   mobile_audit::walk_on(t, 30)
   debug_assert(state.selected_tab.untracked() == 2, "tab switched to account")

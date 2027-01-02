@@ -54,6 +54,8 @@ pub struct MobileSnapshot {
   pub p4_session_expires_at : UInt64
   pub p4_applied_vers : Array[(String, UInt64)]
   pub p4_blobs : Array[(String, Bytes)]
+  pub p4_secondary_watermarks : Array[(String, Bytes)]
+  pub p4_alert_vault_id : String
 }
 
 ///| Pure immutable command sent from render thread to Worker (`Send`-safe).
@@ -169,6 +171,21 @@ pub fn encode_snapshot_cbor(snap : MobileSnapshot) -> Result[Bytes, String] {
   for pair in sorted_blobs {
     blob_vals.push(.Array([.Text(pair.0), .Bytes(pair.1)]))
   }
+  let sorted_sec_wms : Array[(String, Bytes)] = []
+  for pair in snap.p4_secondary_watermarks {
+    sorted_sec_wms.push(pair)
+    let mut i = sorted_sec_wms.length() - 1
+    while i > 0 && sorted_sec_wms[i - 1].0 > sorted_sec_wms[i].0 {
+      let tmp = sorted_sec_wms[i - 1]
+      sorted_sec_wms[i - 1] = sorted_sec_wms[i]
+      sorted_sec_wms[i] = tmp
+      i = i - 1
+    }
+  }
+  let sec_wm_vals : Array[cbor::CborValue] = []
+  for pair in sorted_sec_wms {
+    sec_wm_vals.push(.Array([.Text(pair.0), .Bytes(pair.1)]))
+  }
   let root : cbor::CborValue = .Array([
     .Unsigned(MOBILE_SNAPSHOT_VERSION),
     .Array(entry_vals),
@@ -182,6 +199,8 @@ pub fn encode_snapshot_cbor(snap : MobileSnapshot) -> Result[Bytes, String] {
     session_val,
     .Array(ver_vals),
     .Array(blob_vals),
+    .Array(sec_wm_vals),
+    .Text(snap.p4_alert_vault_id),
   ])
   match core::local_wire_encode(root) {
     Ok(bytes) => Ok(bytes)
@@ -190,11 +209,11 @@ pub fn encode_snapshot_cbor(snap : MobileSnapshot) -> Result[Bytes, String] {
 }
 
 ///| Decode a `MobileSnapshot` from deterministic CBOR, validating preferences via `droppass_vault_service`.
-///| Accepts legacy 6-, 8-, and 10-element v3 snapshots as well as 12-element v3 snapshots
-///| carrying cross-vault record versions and encrypted attachment payloads.
+///| Accepts legacy 6-, 8-, 10-, and 12-element v3 snapshots as well as 14-element v3 snapshots
+///| carrying cross-vault record versions, encrypted attachment payloads, secondary vault watermarks, and alert vault id.
 pub fn decode_snapshot_cbor(bytes : Bytes) -> Result[MobileSnapshot, String] {
   let root = match core::local_wire_decode(bytes) {
-    Ok(.Array(parts)) if parts.length() == 6 || parts.length() == 8 || parts.length() == 10 || parts.length() == 12 => parts
+    Ok(.Array(parts)) if parts.length() == 6 || parts.length() == 8 || parts.length() == 10 || parts.length() == 12 || parts.length() == 14 => parts
     _ => return Err("本地数据格式无效")
   }
   match root[0] {
@@ -372,7 +391,7 @@ pub fn decode_snapshot_cbor(bytes : Bytes) -> Result[MobileSnapshot, String] {
   }
   let p4_applied_vers : Array[(String, UInt64)] = []
   let p4_blobs : Array[(String, Bytes)] = []
-  if root.length() == 12 {
+  if root.length() >= 12 {
     match root[10] {
       .Array(items) => {
         for item in items {
@@ -406,6 +425,39 @@ pub fn decode_snapshot_cbor(bytes : Bytes) -> Result[MobileSnapshot, String] {
       _ => return Err("附件缓存格式无效")
     }
   }
+  let p4_secondary_watermarks : Array[(String, Bytes)] = []
+  let mut p4_alert_vault_id = ""
+  if root.length() == 14 {
+    match root[12] {
+      .Array(items) => {
+        for item in items {
+          match item {
+            .Array(wp) if wp.length() == 2 => {
+              match (wp[0], wp[1]) {
+                (.Text(vid), .Bytes(raw)) => {
+                  if vid == "" {
+                    return Err("二级密钥库同步进度缺少标识")
+                  }
+                  match p4_decode_session_watermark(raw, vid) {
+                    Ok(_) => ()
+                    Err(err) => return Err("二级密钥库同步进度校验失败：" + p4_user_error_message(err))
+                  }
+                  p4_secondary_watermarks.push((vid, raw))
+                }
+                _ => return Err("二级密钥库同步进度字段无效")
+              }
+            }
+            _ => return Err("二级密钥库同步进度格式无效")
+          }
+        }
+      }
+      _ => return Err("二级密钥库同步进度格式无效")
+    }
+    match root[13] {
+      .Text(vid) => p4_alert_vault_id = vid
+      _ => return Err("安全告警库标识格式无效")
+    }
+  }
   Ok(MobileSnapshot::{
     entries,
     grants,
@@ -425,6 +477,8 @@ pub fn decode_snapshot_cbor(bytes : Bytes) -> Result[MobileSnapshot, String] {
     p4_session_expires_at,
     p4_applied_vers,
     p4_blobs,
+    p4_secondary_watermarks,
+    p4_alert_vault_id,
   })
 }
 
@@ -582,6 +636,49 @@ pub fn inline_memory_worker(
   })
 }
 
+///| Shared file-backed persistence worker loop run on a dedicated background thread.
+pub fn run_file_worker_loop(
+  world : World,
+  path : String,
+  vault_id : String,
+  ctx : ui::WorkerCtx[MobileCommand, MobileEvent],
+) -> Unit {
+  let active_keys : signals::Ref[Option[core::VaultKeys]] = signals::ref_new(None)
+  ctx.run_loop(fn(cmd : MobileCommand, emit : (MobileEvent) -> Unit) -> Unit {
+    handle_worker_command(
+      cmd,
+      vault_id,
+      active_keys,
+      fn() {
+        match fs::read_file(world, path) {
+          Ok(bytes) => Ok(Some(bytes.to_imm()))
+          Err(err) if err.kind is .NotFound => Ok(None)
+          Err(err) => Err(err.message)
+        }
+      },
+      fn(sealed : ImmBytes) {
+        match fs::write_atomic(world, path, sealed.to_bytes()) {
+          Ok(_) => Ok(())
+          Err(err) => Err(err.message)
+        }
+      },
+      fn() {
+        match rand::random_bytes(world, core::RECORD_NONCE_BYTES) {
+          Ok(b) => Ok(b)
+          Err(_) => Err("无法生成加密随机数")
+        }
+      },
+      fn() {
+        match rand::random_hex(world, 16) {
+          Ok(hex) => hex
+          Err(_) => ""
+        }
+      },
+      emit,
+    )
+  })
+}
+
 ///| File-backed persistence loop executed exclusively on a background thread via `ui::Worker::pair()`.
 ///| Holds active keys only while unlocked; `.Lock` drops the Worker's active key reference immediately.
 pub fn spawn_file_worker(
@@ -591,41 +688,6 @@ pub fn spawn_file_worker(
   vault_id : String,
 ) -> ui::Worker[MobileCommand, MobileEvent] {
   let (worker, ctx) : (ui::Worker[MobileCommand, MobileEvent], ui::WorkerCtx[MobileCommand, MobileEvent]) = ui::Worker::pair()
-  spawn(tasks, fn() -> Unit {
-    let active_keys : signals::Ref[Option[core::VaultKeys]] = signals::ref_new(None)
-    ctx.run_loop(fn(cmd : MobileCommand, emit : (MobileEvent) -> Unit) -> Unit {
-      handle_worker_command(
-        cmd,
-        vault_id,
-        active_keys,
-        fn() {
-          match fs::read_file(world, path) {
-            Ok(bytes) => Ok(Some(bytes.to_imm()))
-            Err(err) if err.kind is .NotFound => Ok(None)
-            Err(err) => Err(err.message)
-          }
-        },
-        fn(sealed : ImmBytes) {
-          match fs::write_atomic(world, path, sealed.to_bytes()) {
-            Ok(_) => Ok(())
-            Err(err) => Err(err.message)
-          }
-        },
-        fn() {
-          match rand::random_bytes(world, core::RECORD_NONCE_BYTES) {
-            Ok(b) => Ok(b)
-            Err(_) => Err("无法生成加密随机数")
-          }
-        },
-        fn() {
-          match rand::random_hex(world, 16) {
-            Ok(hex) => hex
-            Err(_) => ""
-          }
-        },
-        emit,
-      )
-    })
-  })
+  spawn(tasks, fn() -> Unit { run_file_worker_loop(world, path, vault_id, ctx) })
   worker
 }

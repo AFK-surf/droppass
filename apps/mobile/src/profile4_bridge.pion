@@ -264,6 +264,14 @@ pub struct P4ConnectedData {
   pub watermark_cbor : Option[ImmBytes]
 }
 
+///| In-flight mutation fingerprint used to distinguish our own echoed `SyncResult` from a remote conflict.
+pub struct InFlightWrite {
+  pub vault_id : String
+  pub item_id : String
+  pub is_delete : Bool
+  pub payload_hash : ImmBytes
+}
+
 ///| Pure immutable command sent from render thread to `p4_worker` (`Send`-safe).
 pub enum P4WorkerCmd {
   InSession(UInt64, P4WorkerCmd)
@@ -272,6 +280,8 @@ pub enum P4WorkerCmd {
   Connect(P4WorkerConnectPayload)
   Disconnect
   SetBlocked(Bool, String, String)
+  SetSecondaryWatermarks(ImmArray[(String, ImmBytes)])
+  SetAlertVault(String)
   Sync(UInt64)
   WriteEntry(String, ImmBytes, UInt64)
   DeleteEntry(String, UInt64)
@@ -297,6 +307,7 @@ pub enum P4WorkerEvent {
   LoginReady(P4WorkerConnectPayload, ImmBytes)
   Connected(Result[P4ConnectedData, P4WorkerErr])
   Disconnected
+  AlertVault(String)
   SyncResult(Result[P4SyncEventData, P4WorkerErr])
   MutationCommitted(String, String, UInt64, Result[Unit, P4WorkerErr])
   AckSuccessionResult(Result[P4SyncEventData, P4WorkerErr])
@@ -816,11 +827,21 @@ pub fn handle_p4_worker_cmd(
   sync_blocked_ref : signals::Ref[Bool],
   deps_opt : Option[MobileP4Deps],
   emit : (P4WorkerEvent) -> Unit,
+  secondary_states? : signals::Ref[Map[String, p4c::VaultSyncState]],
+  alert_vault? : signals::Ref[String],
 ) -> Unit {
+  let secondary_states_ref = match secondary_states {
+    Some(r) => r
+    None => signals::ref_new(Map::new())
+  }
+  let alert_vault_ref = match alert_vault {
+    Some(r) => r
+    None => signals::ref_new("")
+  }
   match cmd {
     .InSession(gen, inner) => handle_p4_worker_cmd(inner, session_ref, pending_succ_ref, pending_dtos_ref, sync_blocked_ref, deps_opt, fn(event) {
       emit(.InSession(gen, event))
-    })
+    }, secondary_states=secondary_states_ref, alert_vault=alert_vault_ref)
     .BeginLogin(issuer, origin) => {
       guard deps_opt is Some(deps) else { emit(.LoginFailure(false)); return }
       match afk_request(deps.rng, issuer, origin) {
@@ -907,11 +928,30 @@ pub fn handle_p4_worker_cmd(
       }
       pending_succ_ref.v = None
       pending_dtos_ref.v = Map::new()
+      secondary_states_ref.v = Map::new()
+      alert_vault_ref.v = ""
       sync_blocked_ref.v = false
       emit(.Disconnected)
     }
     .SetBlocked(blocked, _alert_kind, _alert_detail) => {
       sync_blocked_ref.v = blocked
+      if !blocked {
+        alert_vault_ref.v = ""
+      }
+    }
+    .SetSecondaryWatermarks(list) => {
+      let next : Map[String, p4c::VaultSyncState] = Map::new()
+      for pair in list {
+        if pair.0 != "" {
+          if p4_decode_session_watermark(pair.1.to_bytes(), pair.0) is Ok(st) {
+            next.set(pair.0, st)
+          }
+        }
+      }
+      secondary_states_ref.v = next
+    }
+    .SetAlertVault(vid) => {
+      alert_vault_ref.v = vid
     }
     .Lock => {
       if session_ref.v is Some(s) {
@@ -923,6 +963,8 @@ pub fn handle_p4_worker_cmd(
       }
       pending_succ_ref.v = None
       pending_dtos_ref.v = Map::new()
+      secondary_states_ref.v = Map::new()
+      alert_vault_ref.v = ""
       sync_blocked_ref.v = false
       emit(.Locked)
     }
@@ -943,18 +985,24 @@ pub fn handle_p4_worker_cmd(
       let target_vault_id = match cmd {
         .WriteEntryToVault(vid, _, _, _) if vid != "" => vid
         .DeleteEntryInVault(vid, _, _) if vid != "" => vid
+        .Sync(_) if alert_vault_ref.v != "" => alert_vault_ref.v
         _ => session.vault_id
       }
       let is_secondary_vault = target_vault_id != session.vault_id
       let sync_state_in = if is_secondary_vault {
-        p4c::new_vault_sync_state(target_vault_id)
+        match secondary_states_ref.v.get(target_vault_id) {
+          Some(st) => st
+          None => p4c::new_vault_sync_state(target_vault_id)
+        }
       } else {
         session.sync_state
       }
       match p4c::sync_vault(session.client, target_vault_id, sync_state_in, session.sub, session.user_enc_key) {
         Err(err) => {
-          if !is_secondary_vault && p4_security_alert_for_error(err).is_some() {
+          if p4_security_alert_for_error(err).is_some() {
             sync_blocked_ref.v = true
+            alert_vault_ref.v = target_vault_id
+            emit(.AlertVault(target_vault_id))
           }
           emit(.SyncResult(Err(worker_err_from_client(err))))
         }
@@ -984,35 +1032,42 @@ pub fn handle_p4_worker_cmd(
             records_cbor: recs,
             succession_seen: outcome.succession_seen,
           }
+          if outcome.succession_seen {
+            p4c::zero_epoch_keys(outcome.epoch_keys)
+            if pending_succ_ref.v is Some(old_out) {
+              zeroize_sync_outcome(old_out)
+            }
+            pending_succ_ref.v = Some(outcome)
+            alert_vault_ref.v = target_vault_id
+            sync_blocked_ref.v = true
+            emit(.SyncResult(Ok(data)))
+            return
+          }
           if !is_secondary_vault {
-            if outcome.succession_seen {
-              p4c::zero_epoch_keys(outcome.epoch_keys)
-              if pending_succ_ref.v is Some(old_out) {
-                zeroize_sync_outcome(old_out)
-              }
-              pending_succ_ref.v = Some(outcome)
-              sync_blocked_ref.v = true
-            } else {
-              zeroize_sync_outcome(outcome)
-              session_ref.v = Some(MobileP4Session::{
-                ..session,
-                sync_state: outcome.state,
-                head: Some(outcome.head),
-                head_etag: outcome.head_etag,
-                manifest: Some(outcome.manifest),
-                succession_seen: false,
-              })
+            zeroize_sync_outcome(outcome)
+            session_ref.v = Some(MobileP4Session::{
+              ..session,
+              sync_state: outcome.state,
+              head: Some(outcome.head),
+              head_etag: outcome.head_etag,
+              manifest: Some(outcome.manifest),
+              succession_seen: false,
+            })
+            if alert_vault_ref.v == "" || alert_vault_ref.v == target_vault_id {
+              alert_vault_ref.v = ""
               sync_blocked_ref.v = false
             }
             emit(.SyncResult(Ok(data)))
           } else {
             zeroize_sync_outcome(outcome)
-            if outcome.succession_seen {
-              emit(.SyncResult(Ok(data)))
-              return
+            secondary_states_ref.v.set(target_vault_id, outcome.state)
+            if alert_vault_ref.v == target_vault_id {
+              alert_vault_ref.v = ""
+              sync_blocked_ref.v = false
             }
+            emit(.SyncResult(Ok(data)))
           }
-          if !mutation || outcome.succession_seen { return }
+          if !mutation { return }
           let (id, expected, intent) = match cmd {
             .WriteEntry(id, raw, ver) => (id, ver, p4c::RecordWriteIntent::Inline(raw.to_bytes()))
             .DeleteEntry(id, ver) => (id, ver, p4c::RecordWriteIntent::Tombstone)
@@ -1029,14 +1084,19 @@ pub fn handle_p4_worker_cmd(
           if intent is .Inline(bytes) { p4::p4_zero_bytes(bytes) }
           match result {
             Err(err) => {
-              if !is_secondary_vault && p4_security_alert_for_error(err).is_some() { sync_blocked_ref.v = true }
+              if p4_security_alert_for_error(err).is_some() {
+                sync_blocked_ref.v = true
+                alert_vault_ref.v = target_vault_id
+                emit(.AlertVault(target_vault_id))
+              }
               emit(.SyncResult(Err(worker_err_from_client(err))))
             }
             Ok(commit) => {
               let encoded = encode_decoded_records_cbor(commit.records)
               for record in commit.records { p4::p4_zero_bytes(record.payload) }
               if commit.succession_seen {
-                if !is_secondary_vault { sync_blocked_ref.v = true }
+                sync_blocked_ref.v = true
+                alert_vault_ref.v = target_vault_id
                 emit(.SyncResult(Ok(P4SyncEventData::{ ..data, manifest_rev: commit.head.manifest_rev, succession_seen: true })))
                 return
               }
@@ -1049,6 +1109,8 @@ pub fn handle_p4_worker_cmd(
                       head_etag: commit.etag, succession_seen: false,
                       manifest: if commit.head.manifest_rev == outcome.head.manifest_rev { Some(outcome.manifest) } else { None },
                     })
+                  } else {
+                    secondary_states_ref.v.set(target_vault_id, commit.state)
                   }
                   emit(.MutationCommitted(target_vault_id, id, committed_ver, Ok(())))
                   emit(.SyncResult(Ok(P4SyncEventData::{
@@ -1056,7 +1118,7 @@ pub fn handle_p4_worker_cmd(
                     manifest_rev: commit.head.manifest_rev,
                   })))
                   if !is_secondary_vault && commit.head.manifest_rev != outcome.head.manifest_rev {
-                    handle_p4_worker_cmd(.Sync(0UL), session_ref, pending_succ_ref, pending_dtos_ref, sync_blocked_ref, deps_opt, emit)
+                    handle_p4_worker_cmd(.Sync(0UL), session_ref, pending_succ_ref, pending_dtos_ref, sync_blocked_ref, deps_opt, emit, secondary_states=secondary_states_ref, alert_vault=alert_vault_ref)
                   }
                 }
                 (Err(err), _) => emit(.SyncResult(Err(worker_err_from_client(err))))
@@ -1084,6 +1146,8 @@ pub fn handle_p4_worker_cmd(
         })))
         return
       }
+      let ack_vault_id = if alert_vault_ref.v != "" { alert_vault_ref.v } else { session.vault_id }
+      let ack_is_secondary = ack_vault_id != session.vault_id
       if pending_succ_ref.v is Some(outcome) {
         if outcome.head.manifest_rev != expected_rev {
           let new_rev = outcome.head.manifest_rev
@@ -1112,7 +1176,7 @@ pub fn handle_p4_worker_cmd(
           }
         }
         let data = P4SyncEventData::{
-          vault_id: session.vault_id,
+          vault_id: outcome.head.vault_id,
           sub: session.sub,
           server_url: session.server_url,
           manifest_rev: outcome.head.manifest_rev,
@@ -1120,25 +1184,41 @@ pub fn handle_p4_worker_cmd(
           records_cbor: recs,
           succession_seen: false,
         }
+        let resolved_vid = outcome.head.vault_id
         zeroize_sync_outcome(outcome)
         pending_succ_ref.v = None
-        session_ref.v = Some(MobileP4Session::{
-          ..session,
-          sync_state: outcome.state,
-          head: Some(outcome.head),
-          head_etag: outcome.head_etag,
-          manifest: Some(outcome.manifest),
-          succession_seen: true,
-        })
+        if resolved_vid != session.vault_id {
+          secondary_states_ref.v.set(resolved_vid, outcome.state)
+        } else {
+          session_ref.v = Some(MobileP4Session::{
+            ..session,
+            sync_state: outcome.state,
+            head: Some(outcome.head),
+            head_etag: outcome.head_etag,
+            manifest: Some(outcome.manifest),
+            succession_seen: true,
+          })
+        }
+        alert_vault_ref.v = ""
         sync_blocked_ref.v = false
         emit(.AckSuccessionResult(Ok(data)))
         return
       }
       // Post-lock or cold-restart ack path: re-sync once and bind strictly to `expected_rev` (R2-P1-2).
-      match p4c::sync_vault(session.client, session.vault_id, session.sync_state, session.sub, session.user_enc_key) {
+      let ack_state_in = if ack_is_secondary {
+        match secondary_states_ref.v.get(ack_vault_id) {
+          Some(st) => st
+          None => p4c::new_vault_sync_state(ack_vault_id)
+        }
+      } else {
+        session.sync_state
+      }
+      match p4c::sync_vault(session.client, ack_vault_id, ack_state_in, session.sub, session.user_enc_key) {
         Err(err) => {
           if p4_security_alert_for_error(err).is_some() {
             sync_blocked_ref.v = true
+            alert_vault_ref.v = ack_vault_id
+            emit(.AlertVault(ack_vault_id))
           }
           emit(.AckSuccessionResult(Err(worker_err_from_client(err))))
         }
@@ -1147,6 +1227,8 @@ pub fn handle_p4_worker_cmd(
             let new_rev = outcome.head.manifest_rev
             zeroize_sync_outcome(outcome)
             sync_blocked_ref.v = true
+            alert_vault_ref.v = ack_vault_id
+            emit(.AlertVault(ack_vault_id))
             emit(.AckSuccessionResult(Err(P4WorkerErr::{
               alert_kind: "emergency_succession",
               alert_detail: new_rev.to_string(),
@@ -1171,7 +1253,7 @@ pub fn handle_p4_worker_cmd(
             }
           }
           let data = P4SyncEventData::{
-            vault_id: session.vault_id,
+            vault_id: ack_vault_id,
             sub: session.sub,
             server_url: session.server_url,
             manifest_rev: outcome.head.manifest_rev,
@@ -1180,14 +1262,19 @@ pub fn handle_p4_worker_cmd(
             succession_seen: false,
           }
           zeroize_sync_outcome(outcome)
-          session_ref.v = Some(MobileP4Session::{
-            ..session,
-            sync_state: outcome.state,
-            head: Some(outcome.head),
-            head_etag: outcome.head_etag,
-            manifest: Some(outcome.manifest),
-            succession_seen: true,
-          })
+          if ack_is_secondary {
+            secondary_states_ref.v.set(ack_vault_id, outcome.state)
+          } else {
+            session_ref.v = Some(MobileP4Session::{
+              ..session,
+              sync_state: outcome.state,
+              head: Some(outcome.head),
+              head_etag: outcome.head_etag,
+              manifest: Some(outcome.manifest),
+              succession_seen: true,
+            })
+          }
+          alert_vault_ref.v = ""
           sync_blocked_ref.v = false
           emit(.AckSuccessionResult(Ok(data)))
         }
@@ -1210,18 +1297,30 @@ pub fn handle_p4_worker_cmd(
         })))
         return
       }
+      let trust_vault_id = if alert_vault_ref.v != "" { alert_vault_ref.v } else { session.vault_id }
+      let trust_is_secondary = trust_vault_id != session.vault_id
+      let trust_state_in = if trust_is_secondary {
+        match secondary_states_ref.v.get(trust_vault_id) {
+          Some(st) => st
+          None => p4c::new_vault_sync_state(trust_vault_id)
+        }
+      } else {
+        session.sync_state
+      }
       // Remove ONLY the verified member's old pin; never touch other pins or skip sync verification.
       let kept_pins : Array[p4::PinnedMemberKey] = []
-      for p in session.sync_state.pins {
+      for p in trust_state_in.pins {
         if p.sub != member_sub {
           kept_pins.push(p)
         }
       }
-      let next_state = p4c::VaultSyncState::{ ..session.sync_state, pins: kept_pins }
-      match p4c::sync_vault(session.client, session.vault_id, next_state, session.sub, session.user_enc_key) {
+      let next_state = p4c::VaultSyncState::{ ..trust_state_in, pins: kept_pins }
+      match p4c::sync_vault(session.client, trust_vault_id, next_state, session.sub, session.user_enc_key) {
         Err(err) => {
           if p4_security_alert_for_error(err).is_some() {
             sync_blocked_ref.v = true
+            alert_vault_ref.v = trust_vault_id
+            emit(.AlertVault(trust_vault_id))
           }
           emit(.TrustMemberKeyResult(member_sub, Err(worker_err_from_client(err))))
         }
@@ -1243,7 +1342,7 @@ pub fn handle_p4_worker_cmd(
             }
           }
           let data = P4SyncEventData::{
-            vault_id: session.vault_id,
+            vault_id: trust_vault_id,
             sub: session.sub,
             server_url: session.server_url,
             manifest_rev: outcome.head.manifest_rev,
@@ -1252,19 +1351,28 @@ pub fn handle_p4_worker_cmd(
             succession_seen: outcome.succession_seen,
           }
           if outcome.succession_seen {
-            zeroize_sync_outcome(outcome)
-            pending_succ_ref.v = None
+            p4c::zero_epoch_keys(outcome.epoch_keys)
+            if pending_succ_ref.v is Some(old_out) {
+              zeroize_sync_outcome(old_out)
+            }
+            pending_succ_ref.v = Some(outcome)
+            alert_vault_ref.v = trust_vault_id
             sync_blocked_ref.v = true
           } else {
             p4c::zero_epoch_keys(outcome.epoch_keys)
-            session_ref.v = Some(MobileP4Session::{
-              ..session,
-              sync_state: outcome.state,
-              head: Some(outcome.head),
-              head_etag: outcome.head_etag,
-              manifest: Some(outcome.manifest),
-              succession_seen: false,
-            })
+            if trust_is_secondary {
+              secondary_states_ref.v.set(trust_vault_id, outcome.state)
+            } else {
+              session_ref.v = Some(MobileP4Session::{
+                ..session,
+                sync_state: outcome.state,
+                head: Some(outcome.head),
+                head_etag: outcome.head_etag,
+                manifest: Some(outcome.manifest),
+                succession_seen: false,
+              })
+            }
+            alert_vault_ref.v = ""
             sync_blocked_ref.v = false
           }
           emit(.TrustMemberKeyResult(member_sub, Ok(data)))
@@ -1488,12 +1596,23 @@ pub fn handle_p4_worker_cmd(
             return
           }
         }
-        let pg_opt = match maybe_create_standing_plugin_grant(session, approval_dto, local_req, duration_idx, rng_opt) {
-          Ok(g) => g
-          Err(err) => {
-            p4::p4_zero_bytes(reply)
-            emit(.DecideApprovalResult(req_id, decision_code, Err(worker_err_from_client(err))))
-            return
+        let pg_opt = if p4c::parse_grant_kind_text(approval_dto.grant_kind) is Ok(.PluginStanding(_, _)) &&
+        !should_create_standing_plugin_grant(.PluginStanding("", ""), duration_idx) {
+          p4::p4_zero_bytes(reply)
+          emit(.DecideApprovalResult(req_id, decision_code, Err(P4WorkerErr::{
+            alert_kind: "",
+            alert_detail: "",
+            message: "该请求申请的是插件长期授权，请打开详情选择「始终允许」或拒绝",
+          })))
+          return
+        } else {
+          match maybe_create_standing_plugin_grant(session, approval_dto, local_req, duration_idx, rng_opt) {
+            Ok(g) => g
+            Err(err) => {
+              p4::p4_zero_bytes(reply)
+              emit(.DecideApprovalResult(req_id, decision_code, Err(worker_err_from_client(err))))
+              return
+            }
           }
         }
         (reply, pg_opt)
@@ -1615,19 +1734,37 @@ pub fn handle_p4_worker_cmd(
   }
 }
 
+///| Shared native Profile 4 network worker loop executed on a background thread.
+pub fn run_native_p4_worker_loop(
+  world : World,
+  ctx : ui::WorkerCtx[P4WorkerCmd, P4WorkerEvent],
+) -> Unit {
+  let deps = native_p4_deps(world)
+  let session_ref : signals::Ref[Option[MobileP4Session]] = signals::ref_new(None)
+  let pending_succ_ref : signals::Ref[Option[p4c::SyncOutcome]] = signals::ref_new(None)
+  let pending_dtos_ref : signals::Ref[Map[String, p4c::ApprovalRecordDto]] = signals::ref_new(Map::new())
+  let sync_blocked_ref : signals::Ref[Bool] = signals::ref_new(false)
+  let secondary_states_ref : signals::Ref[Map[String, p4c::VaultSyncState]] = signals::ref_new(Map::new())
+  let alert_vault_ref : signals::Ref[String] = signals::ref_new("")
+  ctx.run_loop(fn(cmd : P4WorkerCmd, emit : (P4WorkerEvent) -> Unit) -> Unit {
+    handle_p4_worker_cmd(
+      cmd,
+      session_ref,
+      pending_succ_ref,
+      pending_dtos_ref,
+      sync_blocked_ref,
+      Some(deps),
+      emit,
+      secondary_states=secondary_states_ref,
+      alert_vault=alert_vault_ref,
+    )
+  })
+}
+
 ///| Background native Profile 4 network worker executed off the render thread via `ui::Worker::pair()`.
 pub fn spawn_native_p4_worker(world : World, tasks : Scope) -> ui::Worker[P4WorkerCmd, P4WorkerEvent] {
   let (worker, ctx) : (ui::Worker[P4WorkerCmd, P4WorkerEvent], ui::WorkerCtx[P4WorkerCmd, P4WorkerEvent]) = ui::Worker::pair()
-  spawn(tasks, fn() -> Unit {
-    let deps = native_p4_deps(world)
-    let session_ref : signals::Ref[Option[MobileP4Session]] = signals::ref_new(None)
-    let pending_succ_ref : signals::Ref[Option[p4c::SyncOutcome]] = signals::ref_new(None)
-    let pending_dtos_ref : signals::Ref[Map[String, p4c::ApprovalRecordDto]] = signals::ref_new(Map::new())
-    let sync_blocked_ref : signals::Ref[Bool] = signals::ref_new(false)
-    ctx.run_loop(fn(cmd : P4WorkerCmd, emit : (P4WorkerEvent) -> Unit) -> Unit {
-      handle_p4_worker_cmd(cmd, session_ref, pending_succ_ref, pending_dtos_ref, sync_blocked_ref, Some(deps), emit)
-    })
-  })
+  spawn(tasks, fn() -> Unit { run_native_p4_worker_loop(world, ctx) })
   worker
 }
 
@@ -1637,9 +1774,19 @@ pub fn inline_state_p4_worker(
   pending_succ_ref : signals::Ref[Option[p4c::SyncOutcome]],
   pending_dtos_ref : signals::Ref[Map[String, p4c::ApprovalRecordDto]],
   sync_blocked_ref : signals::Ref[Bool],
+  secondary_states? : signals::Ref[Map[String, p4c::VaultSyncState]],
+  alert_vault? : signals::Ref[String],
 ) -> ui::Worker[P4WorkerCmd, P4WorkerEvent] {
+  let sec_ref = match secondary_states {
+    Some(r) => r
+    None => signals::ref_new(Map::new())
+  }
+  let av_ref = match alert_vault {
+    Some(r) => r
+    None => signals::ref_new("")
+  }
   ui::Worker::inline(fn(cmd : P4WorkerCmd, emit : (P4WorkerEvent) -> Unit) -> Unit {
-    handle_p4_worker_cmd(cmd, session_ref, pending_succ_ref, pending_dtos_ref, sync_blocked_ref, None, emit)
+    handle_p4_worker_cmd(cmd, session_ref, pending_succ_ref, pending_dtos_ref, sync_blocked_ref, None, emit, secondary_states=sec_ref, alert_vault=av_ref)
   })
 }
 
@@ -2371,8 +2518,8 @@ fn open_mobile_approval_request(
   }
 }
 
-fn should_create_standing_plugin_grant(grant_kind : p4::GrantKindP4, duration_idx : Int) -> Bool {
-  approval_duration_minutes(duration_idx) == Some(0) || (grant_kind is .PluginStanding(_, _))
+fn should_create_standing_plugin_grant(_grant_kind : p4::GrantKindP4, duration_idx : Int) -> Bool {
+  approval_duration_minutes(duration_idx) == Some(0)
 }
 
 fn remote_plugin_grant_spec(
@@ -2876,8 +3023,13 @@ fn MobileState::apply_current_p4_event(self : MobileState, ev : P4WorkerEvent) -
     .Disconnected => {
       self.p4_connected.set(false)
       self.p4_connecting.v = false
+      self.p4_alert_vault_id.v = ""
+      self.in_flight_writes.v = []
       self.p4_sync_blocked.set(false)
       self.p4_security_alert.set(None)
+    }
+    .AlertVault(vid) => {
+      self.p4_alert_vault_id.v = vid
     }
     .Connected(Err(err)) => {
       self.afk_busy.set(false)
@@ -2944,6 +3096,12 @@ fn MobileState::apply_current_p4_event(self : MobileState, ev : P4WorkerEvent) -
     }
     .SyncResult(Ok(data)) => {
       if data.succession_seen {
+        self.p4_alert_vault_id.v = data.vault_id
+        if data.vault_id == self.p4_vault_id.v || self.p4_vault_id.v == "" {
+          self.p4_watermark_cbor.v = Some(data.watermark_cbor.to_bytes())
+        } else {
+          self.p4_secondary_watermarks.v.set(data.vault_id, data.watermark_cbor.to_bytes())
+        }
         self.p4_security_alert.set(Some(.EmergencySuccession(data.manifest_rev)))
         self.p4_sync_blocked.set(true)
         self.sync_p4_worker_blocked()
@@ -2957,9 +3115,23 @@ fn MobileState::apply_current_p4_event(self : MobileState, ev : P4WorkerEvent) -
       if data.vault_id == self.p4_vault_id.v || self.p4_vault_id.v == "" {
         self.p4_watermark_cbor.v = Some(data.watermark_cbor.to_bytes())
         self.p4_vault_id.v = data.vault_id
-        self.p4_security_alert.set(None)
-        self.p4_sync_blocked.set(false)
-        self.sync_p4_worker_blocked()
+        if self.p4_alert_vault_id.v == "" || self.p4_alert_vault_id.v == data.vault_id {
+          self.p4_alert_vault_id.v = ""
+          self.p4_security_alert.set(None)
+          self.p4_sync_blocked.set(false)
+          self.sync_p4_worker_blocked()
+        }
+      } else {
+        self.p4_secondary_watermarks.v.set(data.vault_id, data.watermark_cbor.to_bytes())
+        if p4_decode_session_watermark(data.watermark_cbor.to_bytes(), data.vault_id) is Ok(st) {
+          self.p4_secondary_states.v.set(data.vault_id, st)
+        }
+        if self.p4_alert_vault_id.v == data.vault_id {
+          self.p4_alert_vault_id.v = ""
+          self.p4_security_alert.set(None)
+          self.p4_sync_blocked.set(false)
+          self.sync_p4_worker_blocked()
+        }
       }
       self.p4_sub.v = data.sub
       self.p4_server_url.v = data.server_url
@@ -2980,10 +3152,18 @@ fn MobileState::apply_current_p4_event(self : MobileState, ev : P4WorkerEvent) -
       if decode_decoded_records_cbor(data.records_cbor) is Ok(records) {
         self.apply_synced_records(records, vault_id=data.vault_id)
       }
-      self.p4_watermark_cbor.v = Some(data.watermark_cbor.to_bytes())
-      self.p4_vault_id.v = data.vault_id
+      if data.vault_id == self.p4_vault_id.v || self.p4_vault_id.v == "" {
+        self.p4_watermark_cbor.v = Some(data.watermark_cbor.to_bytes())
+        self.p4_vault_id.v = data.vault_id
+      } else {
+        self.p4_secondary_watermarks.v.set(data.vault_id, data.watermark_cbor.to_bytes())
+        if p4_decode_session_watermark(data.watermark_cbor.to_bytes(), data.vault_id) is Ok(st) {
+          self.p4_secondary_states.v.set(data.vault_id, st)
+        }
+      }
       self.p4_sub.v = data.sub
       self.p4_server_url.v = data.server_url
+      self.p4_alert_vault_id.v = ""
       self.p4_security_alert.set(None)
       self.p4_sync_blocked.set(false)
       self.sync_p4_worker_blocked()
@@ -3003,6 +3183,7 @@ fn MobileState::apply_current_p4_event(self : MobileState, ev : P4WorkerEvent) -
     }
     .TrustMemberKeyResult(member_sub, Ok(data)) => {
       if data.succession_seen {
+        self.p4_alert_vault_id.v = data.vault_id
         self.p4_security_alert.set(Some(.EmergencySuccession(data.manifest_rev)))
         self.p4_sync_blocked.set(true)
         self.sync_p4_worker_blocked()
@@ -3013,10 +3194,18 @@ fn MobileState::apply_current_p4_event(self : MobileState, ev : P4WorkerEvent) -
       if decode_decoded_records_cbor(data.records_cbor) is Ok(records) {
         self.apply_synced_records(records, vault_id=data.vault_id)
       }
-      self.p4_watermark_cbor.v = Some(data.watermark_cbor.to_bytes())
-      self.p4_vault_id.v = data.vault_id
+      if data.vault_id == self.p4_vault_id.v || self.p4_vault_id.v == "" {
+        self.p4_watermark_cbor.v = Some(data.watermark_cbor.to_bytes())
+        self.p4_vault_id.v = data.vault_id
+      } else {
+        self.p4_secondary_watermarks.v.set(data.vault_id, data.watermark_cbor.to_bytes())
+        if p4_decode_session_watermark(data.watermark_cbor.to_bytes(), data.vault_id) is Ok(st) {
+          self.p4_secondary_states.v.set(data.vault_id, st)
+        }
+      }
       self.p4_sub.v = data.sub
       self.p4_server_url.v = data.server_url
+      self.p4_alert_vault_id.v = ""
       self.p4_security_alert.set(None)
       self.p4_sync_blocked.set(false)
       self.sync_p4_worker_blocked()
@@ -3134,11 +3323,30 @@ pub fn MobileState::sync_p4_worker_blocked(self : MobileState) -> Unit {
   let blocked = self.p4_sync_blocked.untracked()
   let (ak, ad) = security_alert_to_fields(self.p4_security_alert.untracked())
   let _ = self.send_p4(.SetBlocked(blocked, ak, ad))
+  if blocked && self.p4_alert_vault_id.v != "" {
+    let _ = self.send_p4(.SetAlertVault(self.p4_alert_vault_id.v))
+  }
+}
+
+fn MobileState::sync_p4_secondary_watermarks(self : MobileState) -> Unit {
+  let list : Array[(String, ImmBytes)] = []
+  for vid in self.p4_secondary_watermarks.v.keys() {
+    if self.p4_secondary_watermarks.v.get(vid) is Some(raw) {
+      list.push((vid, raw.to_imm()))
+    }
+  }
+  if !list.is_empty() {
+    let _ = self.send_p4(.SetSecondaryWatermarks(list.to_imm()))
+  }
 }
 
 ///| Connect the background `p4_worker` using immutable `Send`-safe parameters (R2-P0-1).
 pub fn MobileState::connect_p4_worker(self : MobileState, payload : P4WorkerConnectPayload) -> Bool {
   if !self.can_mutate_vault() { return false }
+  self.sync_p4_secondary_watermarks()
+  if self.p4_alert_vault_id.v != "" {
+    let _ = self.send_p4(.SetAlertVault(self.p4_alert_vault_id.v))
+  }
   let (ak, ad) = security_alert_to_fields(self.p4_security_alert.untracked())
   let wm = match payload.watermark_cbor {
     Some(w) => Some(w)
@@ -3189,6 +3397,10 @@ pub fn MobileState::disconnect_p4_worker(self : MobileState) -> Unit {
   self.p4_session_expires_at.v = 0UL
   self.p4_sync_blocked.set(false)
   self.p4_security_alert.set(None)
+  self.p4_alert_vault_id.v = ""
+  self.p4_secondary_watermarks.v = Map::new()
+  self.p4_secondary_states.v = Map::new()
+  self.in_flight_writes.v = []
   self.persist_silent()
   self.p4_leases.set([])
   self.p4_plugin_grants.set([])
@@ -4100,16 +4312,29 @@ pub fn MobileState::has_team_vault(self : MobileState) -> Bool {
 fn MobileState::is_team_mutation_targeting_personal(
   self : MobileState,
   kind : PendingMutationKind,
+  item_id : String,
   payload_cbor : Bytes,
   target_vault_id : String,
 ) -> Bool {
-  if !(kind is .Write) {
-    return false
+  let is_team = match kind {
+    .Write => {
+      guard core::local_wire_decode(payload_cbor) is Ok(raw_val) && core::entry_from_value(raw_val) is Ok(entry) else {
+        return false
+      }
+      entry_scope(entry) == .Team
+    }
+    .Delete => {
+      if payload_cbor.length() > 0 && core::local_wire_decode(payload_cbor) is Ok(raw_val) && core::entry_from_value(raw_val) is Ok(entry) {
+        entry_scope(entry) == .Team
+      } else {
+        match self.find_entry(item_id) {
+          Some(entry) => entry_scope(entry) == .Team
+          None => false
+        }
+      }
+    }
   }
-  guard core::local_wire_decode(payload_cbor) is Ok(raw_val) && core::entry_from_value(raw_val) is Ok(entry) else {
-    return false
-  }
-  if entry_scope(entry) != .Team {
+  if !is_team {
     return false
   }
   if self.team_vault_id() is Some(tid) && target_vault_id == tid {
@@ -4127,6 +4352,65 @@ fn pending_mutation_matches_vault(m : PendingMutation, vault_id : String) -> Boo
   m.target_vault_id == "" || vault_id == "" || m.target_vault_id == vault_id
 }
 
+pub fn MobileState::record_in_flight_write(
+  self : MobileState,
+  vault_id : String,
+  item_id : String,
+  is_delete : Bool,
+  payload_cbor : Bytes,
+) -> Unit {
+  let effective_vid = if vault_id != "" { vault_id } else { self.p4_vault_id.v }
+  let payload_hash = if is_delete { Bytes::new(0).to_imm() } else { crypto::sha256(payload_cbor).to_imm() }
+  self.in_flight_writes.v.push(InFlightWrite::{
+    vault_id: effective_vid,
+    item_id,
+    is_delete,
+    payload_hash,
+  })
+}
+
+fn MobileState::consume_matching_in_flight_write(
+  self : MobileState,
+  vault_id : String,
+  rec : p4c::DecodedRecord,
+) -> Bool {
+  let is_del = rec.kind is .Tombstone
+  let rec_hash = if is_del { Bytes::new(0).to_imm() } else { crypto::sha256(rec.payload).to_imm() }
+  let next : Array[InFlightWrite] = []
+  let mut matched = false
+  for fw in self.in_flight_writes.v {
+    let vid_ok = fw.vault_id == "" || vault_id == "" || fw.vault_id == vault_id
+    if !matched && vid_ok && fw.item_id == rec.item_id && fw.is_delete == is_del && fw.payload_hash == rec_hash {
+      matched = true
+    } else {
+      next.push(fw)
+    }
+  }
+  if matched {
+    self.in_flight_writes.v = next
+  }
+  matched
+}
+
+fn MobileState::advance_pending_mutation_base(
+  self : MobileState,
+  vault_id : String,
+  item_id : String,
+  seen_ver : UInt64,
+) -> Unit {
+  let next : Array[PendingMutation] = []
+  for m in self.pending_mutations.v {
+    if m.item_id == item_id && pending_mutation_matches_vault(m, vault_id) {
+      let next_base = if seen_ver > m.base_ver { seen_ver } else { m.base_ver }
+      let next_min = if m.min_ver > next_base + 1UL { m.min_ver } else { next_base + 1UL }
+      next.push(PendingMutation::{ ..m, base_ver: next_base, min_ver: next_min })
+    } else {
+      next.push(m)
+    }
+  }
+  self.pending_mutations.v = next
+}
+
 pub fn MobileState::enqueue_pending_mutation(
   self : MobileState,
   item_id : String,
@@ -4135,7 +4419,7 @@ pub fn MobileState::enqueue_pending_mutation(
   base_ver : UInt64,
   target_vault_id : String,
 ) -> Unit {
-  if self.is_team_mutation_targeting_personal(kind, payload_cbor, target_vault_id) {
+  if self.is_team_mutation_targeting_personal(kind, item_id, payload_cbor, target_vault_id) {
     return
   }
   let next : Array[PendingMutation] = []
@@ -4223,7 +4507,7 @@ fn MobileState::dispatch_pending_mutation(self : MobileState, m : PendingMutatio
   }
   let active_vid = self.p4_vault_id.v
   let target = if m.target_vault_id != "" { m.target_vault_id } else { active_vid }
-  if self.is_team_mutation_targeting_personal(m.kind, m.payload_cbor, target) {
+  if self.is_team_mutation_targeting_personal(m.kind, m.item_id, m.payload_cbor, target) {
     return
   }
   let is_secondary = target != "" && active_vid != "" && target != active_vid
@@ -4244,6 +4528,7 @@ fn MobileState::dispatch_pending_mutation(self : MobileState, m : PendingMutatio
     }
   }
   if sent {
+    self.record_in_flight_write(target, m.item_id, m.kind is .Delete, m.payload_cbor)
     self.mark_pending_mutation_dispatched(m.item_id, m.target_vault_id)
   }
 }
@@ -4299,6 +4584,10 @@ pub fn MobileState::try_auto_reconnect(self : MobileState) -> Bool {
     alert_kind: ak,
     alert_detail: ad,
   }
+  self.sync_p4_secondary_watermarks()
+  if self.p4_alert_vault_id.v != "" {
+    let _ = self.send_p4(.SetAlertVault(self.p4_alert_vault_id.v))
+  }
   self.p4_connecting.v = true
   let sent = self.send_p4(.Connect(payload))
   if !sent {
@@ -4339,6 +4628,21 @@ fn MobileState::apply_synced_records(
       let prev = self.p4_applied_vers.v.get(vkey).unwrap_or(0UL)
       if rec.ver > prev {
         self.p4_applied_vers.v.set(vkey, rec.ver)
+      }
+      continue
+    }
+    if self.consume_matching_in_flight_write(vault_id, rec) {
+      let vkey = record_ver_map_key(rec.item_id, rec.field_key)
+      let prev = self.p4_applied_vers.v.get(vkey).unwrap_or(0UL)
+      if rec.ver > prev {
+        self.p4_applied_vers.v.set(vkey, rec.ver)
+      }
+      if rec.ver < pm.min_ver {
+        // Our own earlier in-flight write arrived ahead of its `MutationCommitted` ack;
+        // advance the queued newer mutation's base_ver and preserve local state without forking.
+        self.advance_pending_mutation_base(vault_id, rec.item_id, rec.ver)
+      } else {
+        self.remove_pending_mutation(pm.item_id)
       }
       continue
     }
@@ -4438,11 +4742,17 @@ pub fn MobileState::build_p4_approval_context(
       Ok(b) => b
       Err(err) => return Err(p4_user_error_message(err))
     }
-    let pg_opt = match maybe_create_standing_plugin_grant(session, dto, local_req, duration_idx, None) {
-      Ok(g) => g
-      Err(err) => {
-        p4::p4_zero_bytes(reply)
-        return Err(p4_user_error_message(err))
+    let pg_opt = if p4c::parse_grant_kind_text(dto.grant_kind) is Ok(.PluginStanding(_, _)) &&
+    !should_create_standing_plugin_grant(.PluginStanding("", ""), duration_idx) {
+      p4::p4_zero_bytes(reply)
+      return Err("该请求申请的是插件长期授权，请打开详情选择「始终允许」或拒绝")
+    } else {
+      match maybe_create_standing_plugin_grant(session, dto, local_req, duration_idx, None) {
+        Ok(g) => g
+        Err(err) => {
+          p4::p4_zero_bytes(reply)
+          return Err(p4_user_error_message(err))
+        }
       }
     }
     (reply, pg_opt)
