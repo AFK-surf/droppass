@@ -1,4 +1,4 @@
-import { openApproval, monitorPorts, attachVault, decodeBase64, encodeBase64, fetchBlob, fieldReadReply, flushLeaseOutbox as flushLeaseChanges, queueItem, sealLeaseReply, submitApprovalResponse, randomHex, requestVault, watchVault, syncVault } from "./vault-sync.mjs";
+import { acknowledgeSuccession, profile4, monitorPorts, attachVault, decodeBase64, encodeBase64, encodeBase64Url, fetchBlob, fieldReadReply, flushLeaseOutbox as flushLeaseChanges, queueItem, submitApprovalResponse, randomHex, requestVault, watchVault, syncVault } from "./vault-sync.mjs";
 import { createPionRuntime } from "./pion_wasm_rt_web.min.mjs";
 import { claimEncryptedRecord, commitEncryptedRecords, listEncryptedKeys, listEncryptedRecords, openEncryptedStore, readEncryptedRecord } from "./encrypted-store.mjs";
 
@@ -68,8 +68,40 @@ function sessionEffect(kind, data = {}) {
   return JSON.parse(text.decode(invokeWasm(wasmExports, "vault_browser_session", payload)));
 }
 
+let connected;
+function currentTransport() {
+  const current = sessionEffect("transport");
+  return current && connected?.id === current.id ? connected : null;
+}
+
+async function restoreProfile(db, id) {
+  const raw = await readEncryptedRecord(db, [id, "p4", "binding"]);
+  if (!raw) throw new Error("请重新登录 AFK ID");
+  const binding = encodeBase64(raw);
+  const account = await profile4("restore", { binding }, useService);
+  const alert = await readEncryptedRecord(db, [id, "p4", "security_alert"]);
+  connected = { ...account, id, binding, alert: alert ? text.decode(alert) : "" };
+  if (alert) publish({ event: "security-alert", detail: connected.alert });
+}
+
+async function loginProfile(db, id, command) {
+  const key = [id, "p4", "seed"];
+  let seed = await readEncryptedRecord(db, key);
+  if (!seed) {
+    seed = decodeBase64(await profile4("seed", {}, useService));
+    await commitEncryptedRecords(db, [{ key, value: seed }]);
+  }
+  const login = await profile4("login", { jwt: command.jwt, words: command.kind === "recover" ? command.password : "",
+    seed: encodeBase64(seed) }, useService);
+  await attachVault(db, id, login.binding, login.remote);
+  await restoreProfile(db, id);
+  sessionEffect("cloud");
+  return login.phrase;
+}
+
 function currentSession() {
-  return sessionEffect("status");
+  const session = sessionEffect("status");
+  return connected && session?.id === connected.id ? { ...session, ...connected } : session;
 }
 
 async function ensureSelectedSession(db) {
@@ -94,7 +126,7 @@ async function createBootstrap(password) {
   const result = await invokeCrypto("create_vault", payload);
   const id = text.decode(result.subarray(0, 32));
   if (!/^[0-9a-f]{32}$/.test(id)) throw new Error("Invalid vault ID");
-  return { id, bearer: encodeBase64(result.subarray(32, 64)), bootstrap: result.subarray(64) };
+  return { id, bootstrap: result.subarray(32) };
 }
 
 async function status(db) {
@@ -102,7 +134,7 @@ async function status(db) {
   const session = currentSession();
   const selected = session?.id === catalog.active ? session : null;
   return {
-    id: catalog.active || null, unlocked: Boolean(selected), cloud: Boolean(selected?.cloud),
+    id: catalog.active || null, unlocked: Boolean(selected), cloud: Boolean(selected?.cloud), remote: selected?.remote ?? "", server: self.location.origin, securityAlert: selected?.alert ?? "",
     syncError: selected?.syncError ?? "", vaults: await Promise.all(catalog.catalog.vaults.map(async vault => ({
       ...vault, synced: Boolean(await readEncryptedRecord(db, [vault.id, "cloud"])),
     }))), settings: catalog.settings,
@@ -133,30 +165,7 @@ async function setActive(db, vault, cloud, plan) {
     ...catalogWrites(plan),
   ]);
   sessionEffect("preferences", plan.settings);
-  await replaceSession(cloud);
-}
-
-async function derivePublicBootstrapBearer(bootstrap, password, expected) {
-  const encoded = utf8.encode(password);
-  const header = 4 + expected.length;
-  const payload = new Uint8Array(header + bootstrap.length + encoded.length);
-  new DataView(payload.buffer).setInt32(0, bootstrap.length, true);
-  payload.set(utf8.encode(expected), 4);
-  payload.set(bootstrap, header);
-  payload.set(encoded, header + bootstrap.length);
-  encoded.fill(0);
-  const result = await invokeCrypto("derive_public_bootstrap_bearer", payload);
-  return { id: text.decode(result.subarray(0, 32)), bearer: encodeBase64(result.subarray(32)) };
-}
-
-async function openStagedBootstrap(bootstrap, expected) {
-  const header = 4 + expected.length;
-  const payload = new Uint8Array(header + bootstrap.length);
-  new DataView(payload.buffer).setInt32(0, bootstrap.length, true);
-  payload.set(utf8.encode(expected), 4);
-  payload.set(bootstrap, header);
-  const result = await invokeCrypto("open_staged_bootstrap", payload);
-  return { id: text.decode(result.subarray(0, 32)), bearer: encodeBase64(result.subarray(32)), bootstrap };
+  await replaceSession(cloud, vault.id);
 }
 
 async function unlockBootstrap(bootstrap, password, expected, cloud) {
@@ -168,8 +177,8 @@ async function unlockBootstrap(bootstrap, password, expected, cloud) {
   payload.set(bootstrap, header);
   payload.set(encoded, header + bootstrap.length);
   encoded.fill(0);
-  const result = await invokeCrypto(cloud ? "connect_vault" : "unlock_vault", payload);
-  return { id: text.decode(result.subarray(0, 32)), bearer: encodeBase64(result.subarray(32)), bootstrap };
+  const result = await invokeCrypto("unlock_vault", payload);
+  return { id: text.decode(result.subarray(0, 32)), bootstrap };
 }
 
 function nonce() {
@@ -230,7 +239,7 @@ function leaseOutboxWrites(vault, ops = []) {
 const leaseRetry = { timer: null, delay: LEASE_RETRY_MIN_MS };
 
 async function flushLeaseOutbox(db) {
-  const transport = sessionEffect("transport");
+  const transport = currentTransport();
   if (!transport) return;
   clearTimeout(leaseRetry.timer);
   leaseRetry.timer = null;
@@ -287,9 +296,9 @@ async function publishLease(db, lease, proof) {
   try {
     const verifier = new Uint8Array(await crypto.subtle.digest("SHA-256", token));
     try {
-      await requestVault(session.id, "/leases/" + lease.id, {
+      await requestVault(session.remote ?? session.id, "/leases/" + lease.id, {
         method: "PUT", bearer: session.bearer,
-        body: { verifier: encodeBase64(verifier), share: encodeBase64(share), expires: lease.expires },
+        body: { verifier: encodeBase64Url(verifier), share: encodeBase64Url(share), label: "", expires: lease.expires },
       });
     } catch (error) {
       // An older or unreachable service only withholds the lease. Unless the
@@ -410,7 +419,7 @@ async function readField(db, command) {
   const effect = JSON.parse(text.decode(await cryptoRecord({ ...request, operation: "read-plan" })));
   let value = effect.value;
   if (effect.blob) {
-    const encrypted = await fetchBlob(db, session, command.id, effect.blob, verifyBlob);
+    const encrypted = await fetchBlob(db, session, command.id, effect.blob);
     if (!encrypted) throw new Error("Field ciphertext not found");
     value = text.decode(await cryptoRecord({ ...request, operation: "read", blob_ciphertext: encodeBase64(encrypted) }));
   }
@@ -422,7 +431,7 @@ async function exportAttachment(db, command) {
   const ciphertext = await readItem(db, command.id);
   const request = { id: command.id, ciphertext, field: command.field };
   const effect = await useService("change_record", { ...request, operation: "export-plan" });
-  const encrypted = await fetchBlob(db, session, command.id, effect.blob, verifyBlob);
+  const encrypted = await fetchBlob(db, session, command.id, effect.blob);
   if (!encrypted) throw new Error("Attachment ciphertext not found");
   const data = await cryptoRecord({ ...request, operation: "export", blob_ciphertext: encodeBase64(encrypted) });
   return { download: { name: effect.name, data } };
@@ -446,17 +455,30 @@ async function useService(operation, request) {
   return JSON.parse(text.decode(await invokeCrypto(operation, utf8.encode(JSON.stringify(request)))));
 }
 
-async function verifyBlob(digest, bytes) {
-  const expected = utf8.encode(digest);
-  const wire = new Uint8Array(expected.length + bytes.length);
-  wire.set(expected);
-  wire.set(bytes, expected.length);
-  await invokeCrypto("verify_ciphertext_blob", wire);
+let polling = false;
+setInterval(() => {
+  if (!connected || polling || connected.alert) return;
+  polling = true;
+  queueHostEffect(async () => {
+    try {
+      const db = await database;
+      if (await ensureSelectedSession(db) && connected) {
+        await synchronize(db);
+        publishState({ ...(await status(db)), items: await listItems(db) });
+      }
+    } finally { polling = false; }
+  });
+}, 30000);
+
+async function blockProfile(db, transport, message) {
+  transport.alert = message.split(":")[0];
+  publish({ event: "security-alert", detail: transport.alert });
+  await commitEncryptedRecords(db, [{ key: [transport.id, "p4", "security_alert"], value: utf8.encode(transport.alert) }]);
 }
 
 async function synchronize(db) {
-  const transport = sessionEffect("transport");
-  if (!transport) return;
+  const transport = currentTransport();
+  if (!transport || transport.alert) return;
   publish({ event: "sync-status", status: "SYNCING" });
   try {
     // Lease erasures queued while offline go out first; a failure keeps
@@ -473,6 +495,10 @@ async function synchronize(db) {
     sessionEffect("sync_result", { error: "" });
     publish({ event: "sync-status", status: "SYNCED" });
   } catch (error) {
+    if (/rollback_detected|pinned_key_mismatch|SuccessionDetected|invalid_transition/.test(error.message)) {
+      if (transport.alert) publish({ event: "security-alert", detail: transport.alert });
+      else await blockProfile(db, transport, error.message);
+    }
     sessionEffect("sync_result", { error: error.message });
     publish({ event: "sync-status", status: "OFFLINE", detail: error.message });
   }
@@ -498,10 +524,15 @@ async function idleEffect(event) {
   }
 }
 
-async function replaceSession(cloud = null) {
+async function replaceSession(cloud = null, id) {
   await useService("vault_one_password_import", { kind: "discard" });
   await notificationEffect({ kind: "disable" });
   for (const id of await approvalInbox("clear")) finishApproval(id);
+  connected = null;
+  if (cloud) {
+    try { await restoreProfile(await database, id); }
+    catch (error) { wasmExports.lock_vault(); throw error; }
+  }
   if (cloud !== null) sessionEffect("commit", { cloud });
   await idleEffect({ kind: "replace" });
 }
@@ -539,17 +570,29 @@ async function notificationEffect(event) {
     case "connect": {
       const controller = new AbortController();
       notificationSocket = controller;
-      void watchVault(sessionEffect("transport"), controller.signal, notification => queueHostEffect(async () => {
+      void watchVault(currentTransport(), controller.signal, notification => queueHostEffect(async () => {
         if (controller.signal.aborted) return;
         const db = await database;
         if (!await ensureSelectedSession(db)) {
           publishState(await status(db));
           return;
         }
-        const event = JSON.parse(text.decode(await invokeCrypto("vault_notification_message", utf8.encode(notification))
-          .catch(error => { controller.abort(); throw error; })));
-        if (event.kind === "approval") await receiveApproval(db, event.id);
-        else if (event.kind === "sync") {
+        const event = JSON.parse(notification);
+        if (event.vault_id !== connected?.remote) return;
+        if (["vault.revoked", "member.removed"].includes(event.event)) {
+          controller.abort();
+          const { id } = connected;
+          connected = null;
+          sessionEffect("offline");
+          await notificationEffect({ kind: "disable" });
+          for (const pending of await approvalInbox("clear")) finishApproval(pending);
+          await commitEncryptedRecords(db, [{ key: [id, "cloud"], value: null }, { key: [id, "p4", "binding"], value: null }]);
+          publishState(await status(db));
+          publish({ event: "sync-status", status: "OFFLINE", detail: "Vault access revoked" });
+          return;
+        }
+        if (event.event === "approval.created") await receiveApproval(db, event.req_id);
+        else if (["vault.connected", "vault.committed", "manifest.updated"].includes(event.event)) {
           await synchronize(db);
           publishState({ ...(await status(db)), items: await listItems(db) });
         }
@@ -599,18 +642,12 @@ function finishApproval(id) {
 }
 
 async function receiveApproval(db, id) {
+  if (!currentSession()?.binding || connected?.alert) return;
   const { id: vaultId, bearer } = currentSession();
   if (!await approvalInbox("can_fetch", { id })) return;
-  const incoming = await requestVault(vaultId, "/approvals/" + id + "/request", { bearer });
-  const bootstrap = await readEncryptedRecord(db, [vaultId, "bootstrap"]);
-  if (!bootstrap) return;
-  const wire = {
-    request_id: id, expires: incoming.expires, packet: incoming.packet, bootstrap: encodeBase64(bootstrap),
-    accepts_lease: incoming.lease === true,
-  };
-  const opened = await openApproval(vaultId, bearer, id, () =>
-    invokeCrypto("open_approval", utf8.encode(JSON.stringify({ ...wire, now: now() }))));
-  const signed = JSON.parse(text.decode(opened));
+  const incoming = await profile4("approval", { binding: currentSession().binding, request_id: id, now: now() }, useService);
+  const wire = { request_id: id, expires: incoming.expires, digest: incoming.digest, accepts_lease: true };
+  const signed = incoming.signed;
   const receiptPrefix = [vaultId, "approval-receipts"];
   const receipts = await listEncryptedRecords(db, receiptPrefix);
   const expired = await approvalInbox("expired_receipts", {
@@ -650,7 +687,7 @@ async function answerApproval(db, command, reuse = false) {
   const { grant, audit, blobs = [], ...proof } = decision;
   const args = { ...wire, ...proof, now: now(), blob_ciphertexts: {} };
   for (const blob of blobs) {
-    const ciphertext = await fetchBlob(db, session, proof.item_id, blob, verifyBlob);
+    const ciphertext = await fetchBlob(db, session, proof.item_id, blob);
     if (!ciphertext) throw new Error("Field ciphertext not found");
     args.blob_ciphertexts[blob] = encodeBase64(ciphertext);
   }
@@ -659,28 +696,40 @@ async function answerApproval(db, command, reuse = false) {
   // Only a CLI that announced lease support receives the three-element reply.
   const lease = grantWrite && wire.accepts_lease && session.bearer
     ? await prepareLease(grantWrite, approval, proof, grant) : null;
-  const sealing = {};
   let leasePublished = false;
   let leased = false;
   let won = false;
   try {
-    const reply = await sealLeaseReply(args,
-      lease && { id: lease.id, expires: lease.expires, random: encodeBase64(lease.random) }, {
-        invoke: request => invokeCrypto("answer_approval", utf8.encode(JSON.stringify(request))),
-        // Only test relay-size fitting here; publish the server half strictly
-        // after winning the single-point CAS on PUT /approvals/:id/response.
-        publish: async () => true,
-        state: sealing,
-      });
-    const { sealed } = reply;
-    leased = Boolean(reply.leased);
+    const state = await readEncryptedRecord(db, [session.id, "p4", "watermark"]);
+    const offer = lease && { id: lease.id, expires: lease.expires, random: encodeBase64(lease.random) };
     // Encrypted before the upload: a reply whose outcome stays unknown may have reached the CLI.
     const auditWrite = audit ? await activityMutation(audit.item, audit.action, audit.fields) : null;
     const outcome = await submitApprovalResponse({
-      submit: () => requestVault(session.id, "/approvals/" + command.id + "/response", {
-        method: "PUT", bearer: session.bearer, body: { packet: encodeBase64(sealed) },
-      }),
-      readTerminal: () => requestVault(session.id, "/approvals/" + command.id + "/request", { bearer: session.bearer }),
+      submit: async () => {
+        if (connected?.alert || !session.binding) throw new Error("Approval blocked");
+        const decision = await profile4("decide", { ...args, binding: session.binding,
+          watermark: state ? encodeBase64(state) : "", lease: offer }, useService).catch(async error => {
+          if (/Sync before approving|SuccessionDetected|invalid_transition|pinned_key_mismatch|rollback_detected/.test(error.message)) {
+            if (!error.message.includes("Sync before approving")) await blockProfile(db, connected, error.message);
+            else await synchronize(db);
+            if (connected?.alert) throw new Error(connected.alert);
+            error.status = 409;
+            if (!connected?.alert && error.message.includes("Sync before approving")) {
+              const next = await readEncryptedRecord(db, [session.id, "p4", "watermark"]);
+              const fresh = effect.read_records ? await listEncryptedRecords(db, [session.id, "items"]) : [];
+              const grants = await readEncryptedRecord(db, [session.id, "grants"]);
+              if (next && rows.length === fresh.length && rows.every(([key, data], i) =>
+                key[2] === fresh[i][0][2] && encodeBase64(data) === encodeBase64(fresh[i][1])) &&
+                encodeBase64(grants ?? new Uint8Array()) === encodeBase64(currentGrants ?? new Uint8Array()))
+                return profile4("decide", { ...args, now: now(), binding: session.binding,
+                  watermark: encodeBase64(next), lease: offer }, useService);
+            }
+          }
+          throw error;
+        });
+        if (!decision.won) throw Object.assign(new Error("Already decided"), { status: 409 });
+        leased = decision.leased;
+      },
       onWin: async () => {
         won = true;
         if (leased) {
@@ -708,7 +757,7 @@ async function answerApproval(db, command, reuse = false) {
   } finally {
     lease?.random.fill(0);
     // Flush queued lease changes only when this device won the CAS.
-    if (won && (outbox.length || sealing.erasing || (leased && !leasePublished))) await flushLeaseOutbox(db);
+    if (won && (outbox.length || (leased && !leasePublished))) await flushLeaseOutbox(db);
   }
 }
 
@@ -732,13 +781,6 @@ async function openVault(db, command, readActive) {
     case "generate":
       vault = await createBootstrap(command.password);
       break;
-    case "download": {
-      const { bootstrap: publicEncoded } = await requestVault(plan.id, "/bootstrap");
-      const derived = await derivePublicBootstrapBearer(decodeBase64(publicEncoded), command.password, plan.id);
-      const { bootstrap } = await requestVault(plan.id, "/bootstrap", { bearer: derived.bearer });
-      vault = await openStagedBootstrap(decodeBase64(bootstrap), plan.id);
-      break;
-    }
     case "read-local": {
       const bootstrap = await readEncryptedRecord(db, [plan.id, "bootstrap"]);
       if (!bootstrap) throw new Error("The vault bootstrap is missing");
@@ -747,28 +789,32 @@ async function openVault(db, command, readActive) {
     }
     default: throw new Error("Invalid bootstrap host effect");
   }
-  if (plan.register) {
-    await requestVault(vault.id, "", {
-      method: "PUT", bearer: vault.bearer, body: { bootstrap: encodeBase64(vault.bootstrap) },
-    });
-  }
   if (plan.persist) {
     const catalog = await planCatalog(db, "install", { id: vault.id, name: command.name });
-    await setActive(db, vault, plan.cloud, catalog);
+    await setActive(db, vault, false, catalog);
   } else {
     const catalog = await planCatalog(db, "read");
     sessionEffect("preferences", catalog.settings);
-    await replaceSession(plan.cloud);
+    await replaceSession(plan.cloud, vault.id);
   }
-  if (plan.synchronize) await synchronize(db);
-  return openedVaultState(db, await status(db));
+  const phrase = plan.register ? await loginProfile(db, vault.id, command) : "";
+  if (plan.synchronize || plan.register) await synchronize(db);
+  return { ...await openedVaultState(db, await status(db)), phrase };
 }
 
 async function handle(command, onProgress) {
   await cryptoModule;
   const db = await database;
   await ensureSelectedSession(db);
+  if (command.kind === "ack-security") {
+    if (!currentTransport()?.alert) throw new Error("No active security alert");
+    await acknowledgeSuccession(db, currentTransport());
+    await synchronize(db);
+    return openedVaultState(db, await status(db));
+  }
   const effect = await useService("vault_command_effect", { kind: command.kind });
+  if (connected?.alert && (command.kind === "grant-expire" || ["write", "erase", "import-apply", "respond", "agent-code"].includes(effect)))
+    throw new Error(connected.alert);
   switch (effect) {
     case "touch":
       await idleEffect({ kind: "touch" });
@@ -781,15 +827,10 @@ async function handle(command, onProgress) {
     case "preferences":
     case "rename":
     case "switch":
-    case "delete-remote":
     case "remove": {
-      const plan = await planCatalog(db, effect === "delete-remote" ? "remove" : effect, {
+      const plan = await planCatalog(db, effect, {
         id: command.id, name: command.name, confirmation: command.confirmation, preferences: command.preferences,
       });
-      if (effect === "delete-remote") {
-        const { id, bearer } = currentSession();
-        await requestVault(id, "", { method: "DELETE", bearer, missingIsEmpty: true });
-      }
       const removedKeys = plan.removed ? await listEncryptedKeys(db, [plan.removed]) : [];
       await commitEncryptedRecords(db, [...catalogWrites(plan), ...removedKeys.map(key => ({ key, value: null }))]);
       sessionEffect("preferences", plan.settings);
@@ -805,16 +846,20 @@ async function handle(command, onProgress) {
       return openVault(db, command, false);
     case "open-saved":
       return openVault(db, command, true);
-    case "register":
-    case "register-and-attach": {
-      const { id, bearer } = currentSession();
-      const bootstrap = await readEncryptedRecord(db, [id, "bootstrap"]);
-      await requestVault(id, "", { method: "PUT", bearer, body: { bootstrap: encodeBase64(bootstrap) } });
-      if (effect === "register-and-attach") {
-        await attachVault(db, id, useService);
-        sessionEffect("cloud");
-      }
-      break;
+    case "register": {
+      const phrase = await loginProfile(db, currentSession().id, command);
+      await synchronize(db);
+      return { ...await openedVaultState(db, await status(db)), phrase };
+    }
+    case "sign-out": {
+      const { binding, id } = currentTransport();
+      for (const pending of await approvalInbox("clear")) finishApproval(pending);
+      await commitEncryptedRecords(db, [{ key: [id, "cloud"], value: null }, { key: [id, "p4", "binding"], value: null }]);
+      connected = null;
+      sessionEffect("offline");
+      void profile4("logout", { binding }, useService).catch(() => {});
+      await notificationEffect({ kind: "disable" });
+      return openedVaultState(db, await status(db));
     }
     case "lock":
       wasmExports.lock_vault();
@@ -847,8 +892,8 @@ async function handle(command, onProgress) {
     case "agent-code": {
       const { id, bearer } = currentSession();
       try {
-        const res = await requestVault(id, "/agents/codes", { method: "POST", bearer });
-        return { agent_code: { code: res.code, expires: res.expires } };
+        const res = await profile4("pair", { public_keys: command.id, binding: currentSession().binding, now: now() }, useService);
+        return { agent_code: res };
       } catch (error) {
         return { agent_code: { error: error.message } };
       }
@@ -884,8 +929,8 @@ self.onconnect = ({ ports: [port] }) => {
           const db = await database;
           const state = Object.hasOwn(result, "unlocked") ? result : await status(db);
           const items = result.items ?? (state.unlocked ? await listItems(db) : []);
-          const { id, unlocked, cloud, syncError, vaults, settings } = state;
-          publishState({ id, unlocked, cloud, syncError, vaults, settings, items, authorizations: state.authorizations }, port);
+          const { id, unlocked, cloud, syncError, vaults, settings, remote, server, securityAlert } = state;
+          publishState({ id, unlocked, cloud, syncError, vaults, settings, remote, server, securityAlert, items, authorizations: state.authorizations }, port);
         }
         ports.send(port, { request: data.request, result });
         if (data.kind === "load" && presence !== "rejoined") {

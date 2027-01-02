@@ -55,18 +55,20 @@ pub enum AppCommand {
   Unlock(String)
   UnlockTouchId
   Create(String, String)
-  ConnectVault(String, String)
   CreateSynced(String, String)
   EnableSync
+  SignOutAfkId
+  ConfirmRecoveryBackup
+  ConfirmWebSecurityAlert
+  RecoverWithWords(String)
   SyncNow
-  IssueAgentCode
+  IssueAgentCode(String)
   CheckForUpdates
   DownloadUpdate(DesktopUpdate)
   ApplyUpdateNow
   SwitchVault(String)
   RenameVault(String)
   RemoveVault(String)
-  DeleteRemoteVault(String)
   Settings(DesktopSettings)
   LoadAgents
   LoadActivity(String)
@@ -194,6 +196,8 @@ pub enum AppEvent {
   VaultOpened(String, ImmArray[(String, String, Bool)], ImmArray[ItemSummary], ImmArray[AgentSummary], String)
   SyncStatus(String, String)
   SecurityAlert(Option[P4SecurityAlert])
+  RecoveryWords(String)
+  RemoteVaultId(String, String)
   AgentCodeIssued(Result[(String, Int64, String), String])
   AppVersion(String)
   UpdateAvailable(DesktopUpdate)
@@ -331,7 +335,9 @@ fn installed_session(
 ) -> Result[Unit, String] {
   let catalog = catalog_names(world, root, session.catalog)
   let grants = load_grants(world, dir, vault)?
-  let synced = sync_server_for(world, dir)?.is_some()
+  let restored = p4_restore_view(world, dir, vault)?
+  let backup = pending_words(world, dir, vault)?
+  let synced = restored.is_some()
   let items = item_summaries(world, dir, vault)?
   cancel_pending_approvals(world, session.answers, emit)
   discard_capture(world, session)
@@ -339,10 +345,12 @@ fn installed_session(
   session.runtime.install(vault, clock_monotonic_us())
   session.access = grants
   session.leases = Map::new()
-  session.p4_session = None
+  session.p4_session = restored
+  emit(match restored { Some(view) => .RemoteVaultId(view.vault_id, view.base_url); None => .RemoteVaultId("", "") })
   emit(.VaultOpened(session.catalog.active, catalog, items,
     all_agent_summaries(session), if synced { "SYNCING" } else { "LOCAL ONLY" }))
-  emit(.SecurityAlert(None))
+  if backup != "" { emit(.RecoveryWords(backup)) }
+  emit(.SecurityAlert(match restored { Some(view) => view.security_alert; None => None }))
   Ok(())
 }
 
@@ -604,7 +612,23 @@ fn apply_native_import(
 fn apply_command(
   world : World, root : String, session : Session, command : AppCommand, emit : (AppEvent) -> Unit,
 ) -> Result[Unit, String] {
+  if session.p4_session is Some(view) && view.security_alert is Some(alert) {
+    match command {
+      .Save(_) | .SaveCapture(_) | .ModifyItem(_, _) | .ApplyImport | .ExpireGrant(_, _) => {
+        emit(.SecurityAlert(Some(alert)))
+        return Err(p4_alert_message(alert))
+      }
+      _ => ()
+    }
+  }
   match command {
+    .ConfirmWebSecurityAlert => return Err("Browser command")
+    .ConfirmRecoveryBackup => {
+      guard session.runtime.current is Some(_) else { return Err("请先解锁密钥库") }
+      let dir = active_directory(root, session)?
+      with_db(world, dir, fn(db : Database) { remove_record(db, "local", "p4-backup") })?
+      emit(.RecoveryWords(""))
+    }
     .DiscardImport => {
       session.pending_import = None
       emit(.ImportChanged(.Choose))
@@ -648,7 +672,7 @@ fn apply_command(
       Ok(_) => (),
       Err(error) => emit(.ImportChanged(.Failed(error))),
     }
-    .InspectDraft(_, _, _) | .InspectProvider(_) | .ConnectCodex(_, _) | .CaptureBrowser(_, _) | .ConnectVault(_, _) | .CreateSynced(_, _) | .DeleteRemoteVault(_) | .EnableSync | .SyncNow | .IssueAgentCode => return Err("This command requires the sync worker"),
+    .InspectDraft(_, _, _) | .InspectProvider(_) | .ConnectCodex(_, _) | .CaptureBrowser(_, _) | .CreateSynced(_, _) | .SignOutAfkId | .EnableSync | .RecoverWithWords(_) | .SyncNow | .IssueAgentCode(_) => return Err("This command requires the sync worker"),
     .CheckForUpdates | .DownloadUpdate(_) | .ApplyUpdateNow => return Err("This command requires the update worker"),
     .OpenProviderSetup(id, classic) => {
       if desktop_auth_method(Some(id)) is Some(method) && method.default_url.starts_with("https://") {
@@ -1353,19 +1377,6 @@ fn run_auto_lock(
   }
 }
 
-fn connect_cloud_vault(
-  world : World, root : String, state : Mutex[Session], expected : Int64, id : String, password : String,
-  emit : (AppEvent) -> Unit,
-) -> Result[Unit, String] {
-  let (epoch, server) = state.with_lock(fn(session : Session) -> Result[(Int64, String), String] {
-    if session.runtime.generation != expected { return Err("Vault changed before the operation started") }
-    if lookup_vault(session.catalog, id).is_some() { return Err("This vault is already on this device") }
-    Ok((session.runtime.generation, session.settings.sync_server))
-  })?
-  let (descriptor, vault) = stage_cloud_vault(world, root, server, id, password)?
-  install_synced_vault(world, root, state, epoch, descriptor, vault, emit)
-}
-
 fn install_synced_vault(
   world : World, root : String, state : Mutex[Session], epoch : Int64,
   descriptor : LocalVault, vault : UnlockedVault, emit : (AppEvent) -> Unit,
@@ -1383,7 +1394,7 @@ fn install_synced_vault(
 fn create_synced_vault(
   world : World, root : String, state : Mutex[Session], expected : Int64, name : String, password : String, emit : (AppEvent) -> Unit,
 ) -> Result[Unit, String] {
-  let (epoch, server) = state.with_lock(fn(session : Session) { (session.runtime.generation, session.settings.sync_server) })
+  let epoch = state.with_lock(fn(session : Session) { session.runtime.generation })
   if epoch != expected { return Err("Vault changed before creation") }
   let (id, signing_seed) = vault_signing_identity(world)?
   let trimmed = name.trim()
@@ -1391,62 +1402,9 @@ fn create_synced_vault(
   let descriptor = LocalVault::{ id, name: label, legacy_dir: false }
   let dir = ipc::ensure_private_dir(world, local_vault_dir(root, descriptor))?
   let vault = create_vault(world, dir, id, signing_seed, password)?
-  enable_vault_sync(world, dir, vault, server)?
-  install_synced_vault(world, root, state, epoch, descriptor, vault, emit)
-}
-
-fn delete_remote_active(
-  world : World, root : String, state : Mutex[Session], expected : Int64, confirmation : String, emit : (AppEvent) -> Unit,
-) -> Result[Unit, String] {
-  let (epoch, client) = state.with_lock(fn(session : Session) -> Result[(Int64, SyncClient), String] {
-    if session.runtime.generation != expected { return Err("Vault changed before the operation started") }
-    guard session.runtime.current is Some(vault) else { return Err("Unlock the vault first") }
-    if confirmation.trim() != vault.id { return Err("Type the current vault ID to remove it") }
-    let dir = active_directory(root, session)?
-    guard sync_server_for(world, dir)? is Some(server) else { return Err("Sync is not enabled for this vault") }
-    Ok((session.runtime.generation, sync_client(server, vault)?))
-  })?
-  sync_delete_remote(world, client)?
-  state.with_lock(fn(session : Session) -> Result[Unit, String] {
-    if session.runtime.generation != epoch { return Err("Cloud vault deleted. The local vault changed during deletion.") }
-    apply_command(world, root, session, .RemoveVault(confirmation), emit)
-  })
-}
-
-fn enable_vault_sync(world : World, dir : String, vault : UnlockedVault, server : String) -> Result[Unit, String] {
-  if sync_server_for(world, dir)?.is_some() { return Ok(()) }
-  let bootstrap = match bootstrap_record(world, dir)? {
-    Some(bytes) => bytes
-    None => return Err("Vault bootstrap is missing")
-  }
-  let client = sync_client(server, vault)?
-  sync_register(world, client, bootstrap)?
-  sync_attach_existing(world, dir, vault, client.base)
-}
-
-fn enable_active_sync(world : World, root : String, state : Mutex[Session], expected : Int64, emit : (AppEvent) -> Unit) -> Result[Unit, String] {
-  let (epoch, dir, client, bootstrap) = state.with_lock(fn(session : Session) -> Result[(Int64, String, SyncClient, ImmBytes), String] {
-    if session.runtime.generation != expected { return Err("Vault changed before the operation started") }
-    let vault = match session.runtime.current { Some(vault) => vault; None => return Err("Unlock the vault first") }
-    let dir = active_directory(root, session)?
-    let server = match sync_server_for(world, dir)? { Some(server) => server; None => session.settings.sync_server }
-    let client = sync_client(server, vault)?
-    let bootstrap = match bootstrap_record(world, dir)? {
-      Some(bytes) => bytes.to_imm()
-      None => return Err("Vault bootstrap is missing")
-    }
-    Ok((session.runtime.generation, dir, client, bootstrap))
-  })?
-  sync_register(world, client, bootstrap.to_bytes())?
-  state.with_lock(fn(session : Session) -> Result[Unit, String] {
-    if session.runtime.generation == epoch && session.runtime.current is Some(vault) {
-      sync_attach_existing(world, dir, vault, client.base)?
-      emit_catalog(world, root, session.catalog, emit)
-      emit(.SyncStatus("SYNCING", ""))
-      return Ok(())
-    }
-    Err("The active vault changed during cloud setup")
-  })
+  install_synced_vault(world, root, state, epoch, descriptor, vault, emit)?
+  let next = state.with_lock(fn(session : Session) { if session.runtime.current is Some(active) && active.id == id { session.runtime.generation } else { epoch } })
+  afk_connect_active(world, root, state, next, "", emit)
 }
 
 fn codex_refresh_target(world : World, root : String, session : Session, id : String) -> Result[(String, UnlockedVault, core::SecretEntry), String] {

@@ -89,9 +89,9 @@ fn codex_refresh(world : World, issuer : String, client : String, refresh : Stri
 }
 
 // Validate the one-shot loopback callback before exchanging its code.
-fn codex_callback_code(target : String, expected_state : String) -> Result[String, String] {
+fn codex_callback_code(target : String, expected_state : String, path~ : String = "/auth/callback") -> Result[String, String] {
   let parts = target.split("?")
-  if parts.length() != 2 || parts[0] != "/auth/callback" {
+  if parts.length() != 2 || parts[0] != path {
     return Err("Unexpected Codex OAuth callback path")
   }
   let query = url::QueryParams::parse(parts[1])
@@ -196,15 +196,15 @@ fn codex_callback_wait(world : World, poller : net::Poller, deadline : Int64, st
   count > 0
 }
 
-fn codex_callback_read(world : World, fd : Int, state : String, deadline : Int64, stop : Int) -> Result[String, String] {
+fn codex_callback_read(world : World, fd : Int, state : String, deadline : Int64, stop : Int, path : String) -> Result[String, String] {
   let poller = net::poller_new(world)?
-  let result = codex_callback_read_head(world, poller, fd, state, deadline, stop)
+  let result = codex_callback_read_head(world, poller, fd, state, deadline, stop, path)
   net::poller_close(world, poller)
   result
 }
 
 fn codex_callback_read_head(
-  world : World, poller : net::Poller, fd : Int, state : String, deadline : Int64, stop : Int,
+  world : World, poller : net::Poller, fd : Int, state : String, deadline : Int64, stop : Int, path : String,
 ) -> Result[String, String] {
   if !net::poller_add(world, poller, fd, net::EV_READ) { return Err("Could not watch the Codex callback") }
   if stop >= 0 && !net::poller_add(world, poller, stop, net::EV_READ) { return Err("Could not watch Codex cancellation") }
@@ -217,7 +217,7 @@ fn codex_callback_read_head(
         if raw.contains("\r\n\r\n") || raw.contains("\n\n") {
           let request = http::parse_request(raw)?
           if request.method != "GET" { return Err("Unexpected Codex callback method") }
-          return codex_callback_code(request.path + "?" + request.query, state)
+          return codex_callback_code(request.path + "?" + request.query, state, path=path)
         }
       }
       .WouldBlock => ()
@@ -229,16 +229,16 @@ fn codex_callback_read_head(
 
 let CODEX_CALLBACK_READ_TIMEOUT_MS : Int = 5000
 
-fn codex_listen_for_code(world : World, listener : Int, state : String, timeout_ms : Int, stop~ : Int = -1, read_ms~ : Int = CODEX_CALLBACK_READ_TIMEOUT_MS) -> Result[String, String] {
+fn codex_listen_for_code(world : World, listener : Int, state : String, timeout_ms : Int, stop~ : Int = -1, read_ms~ : Int = CODEX_CALLBACK_READ_TIMEOUT_MS, path~ : String = "/auth/callback") -> Result[String, String] {
   let deadline = clock_monotonic_us() + timeout_ms.to_int64() * 1000L
   let poller = net::poller_new(world)?
-  let result = codex_accept_code(world, poller, listener, state, deadline, stop, read_ms)
+  let result = codex_accept_code(world, poller, listener, state, deadline, stop, read_ms, path)
   net::poller_close(world, poller)
   result
 }
 
 fn codex_accept_code(
-  world : World, poller : net::Poller, listener : Int, state : String, deadline : Int64, stop : Int, read_ms : Int,
+  world : World, poller : net::Poller, listener : Int, state : String, deadline : Int64, stop : Int, read_ms : Int, path : String,
 ) -> Result[String, String] {
   if !tcp_set_nonblock(world, listener, true) || !net::poller_add(world, poller, listener, net::EV_READ) {
     return Err("Could not watch the Codex loopback listener")
@@ -248,7 +248,7 @@ fn codex_accept_code(
     match net::tcp_accept_nb_result(world, listener) {
       .Accepted(fd) => {
         let end = clock_monotonic_us() + read_ms.to_int64() * 1000L
-        let result = codex_callback_read(world, fd, state, if end < deadline { end } else { deadline }, stop)
+        let result = codex_callback_read(world, fd, state, if end < deadline { end } else { deadline }, stop, path)
         let response = if result is Ok(_) {
           http::HttpResponse::{ status: 200, status_text: "OK", content_type: "text/plain; charset=utf-8",
             body: "Authorization received. You can return to Droppass." }

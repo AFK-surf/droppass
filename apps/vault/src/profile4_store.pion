@@ -1,0 +1,90 @@
+import "droppass_core" as core
+import "droppass_profile4_client" as p4c
+
+// The mobile client uses the same CBOR entry and __entry__ tombstone.
+// The local vault key never leaves this device. Apply records and advance
+// the watermark inside the same SQLite transaction, without echoing them.
+fn p4_merge_records(db : Database, local : P4LocalStore, records : Array[p4c::DecodedRecord], pushed_item~ : Option[String] = None) -> Result[Unit, String] {
+  let world = local.world
+  let vault = local.vault
+  for record in records {
+    let id = record.item_id
+    if read_record(db, "p4_pending", id)?.is_some() {
+      if pushed_item == Some(id) { continue }
+      if read_record(db, "entries", id)? is Some(raw) {
+        p4_fork_entry(db, local, decode_entry(vault, id, raw)?)?
+      }
+      remove_record(db, "p4_pending", id)?
+    }
+    if record.field_key == "__entry__" {
+      if record.kind is .Tombstone {
+        let _ = forget_leases_in(world, db, vault, [id])?
+        if read_record(db, "entries", id)? is Some(raw) {
+          let old = decode_entry(vault, id, raw)?
+          for field in old.fields {
+            if field.value is .BlobReference(blob) { remove_encrypted_blob(db, blob)? }
+          }
+        }
+        for event in all_records(db, "activity:" + id)? { remove_record(db, "activity:" + id, event.0)? }
+        remove_record(db, "entries", id)?
+      } else {
+        guard core::entry_from_value(decode(record.payload)?) is Ok(entry) && entry.id == id else {
+          return Err("Invalid Profile 4 entry")
+        }
+        if read_record(db, "entries", id)? is Some(raw) {
+          let previous = open_envelope(vault, .Metadata, id, "", raw)?
+          let unchanged = previous == record.payload
+          core::zero_bytes(previous)
+          if unchanged { continue }
+          let old = decode_entry(vault, id, raw)?
+          for field in old.fields {
+            if field.value is .BlobReference(blob) {
+              let mut keep = false
+              for next in entry.fields { if next.value is .BlobReference(ref_id) && ref_id == blob { keep = true } }
+              if !keep { remove_encrypted_blob(db, blob)? }
+            }
+          }
+          let _ = forget_leases_in(world, db, vault, [id])?
+        }
+        let encrypted = seal(world, vault, .Metadata, id, "", record.payload)?
+        replace_record(db, "entries", id, encode(core::envelope_value(encrypted))?)?
+      }
+    } else if record.field_key.starts_with("__blob___") {
+      let blob = record.field_key.slice(9, record.field_key.length())
+      if !valid_local_id(blob) { return Err("Invalid Profile 4 attachment") }
+      if record.kind is .Tombstone { remove_encrypted_blob(db, blob)? }
+      else {
+        let encrypted = seal(world, vault, .Blob, id, blob, record.payload)?
+        replace_record(db, "blobs", blob, encode(core::envelope_value(encrypted))?)?
+      }
+    } else { return Err("Unsupported Profile 4 field") }
+  }
+  Ok(())
+}
+
+// Called inside the watermark transaction before applying any incoming blob.
+fn p4_fork_entry(db : Database, local : P4LocalStore, entry : core::SecretEntry) -> Result[Unit, String] {
+  let world = local.world
+  let vault = local.vault
+  let id = random_id(world)?
+  let fields : Array[core::Field] = []
+  let blobs : Array[(String, Bytes)] = []
+  for field in entry.fields {
+    if field.value is .BlobReference(old) {
+      guard read_encrypted_blob(db, old)? is Some(raw) else { return Err("Missing conflict attachment") }
+      let blob = random_id(world)?
+      let plain = open_envelope(vault, .Blob, entry.id, old, raw)?
+      let encrypted = seal(world, vault, .Blob, id, blob, plain)
+      core::zero_bytes(plain)
+      blobs.push((blob, encode(core::envelope_value(encrypted?))?))
+      fields.push(core::Field::{ ..field, value: .BlobReference(blob) })
+    } else { fields.push(field) }
+  }
+  let copy = core::SecretEntry::{ ..entry, id, fields, name: entry.name + "（冲突副本）" }
+  let plain = encode(core::entry_value(copy))?
+  let encrypted = seal(world, vault, .Metadata, id, "", plain)
+  core::zero_bytes(plain)
+  let _ = store_prepared_item(world, db, vault, PreparedItem::{ entry: copy,
+    metadata: encode(core::envelope_value(encrypted?))?, blobs, replacing: false, retired: [] })?
+  Ok(())
+}

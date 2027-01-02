@@ -1,0 +1,207 @@
+import "crypto"
+import "droppass_core" as core
+import "droppass_profile4" as p4
+import "droppass_profile4_client" as p4c
+
+fn desktop_p4[T](result : Result[T, p4c::ClientError]) -> Result[T, String] {
+  match result { Ok(value) => Ok(value); Err(error) => Err(p4_error_message(error)) }
+}
+
+struct P4Binding {
+  sub : String
+  server : String
+  remote : String
+  bearer : String
+  root : Bytes
+}
+
+fn p4_load_binding(db : Database, vault : UnlockedVault) -> Result[Option[P4Binding], String] {
+  guard read_record(db, "local", "p4-device")? is Some(raw) else { return Ok(None) }
+  let plain = open_envelope(vault, .Grant, "", "p4-device", raw)?
+  let decoded = decode(plain)
+  core::zero_bytes(plain)
+  guard decoded is Ok(.Array(fields)) && fields.length() == 5 &&
+    fields[0] is .Text(sub) && fields[1] is .Text(server) && fields[2] is .Text(remote) &&
+    fields[3] is .Text(bearer) && fields[4] is .Bytes(root) && root.length() == 32 && valid_local_id(remote) else {
+    return Err("Invalid Profile 4 device record")
+  }
+  Ok(Some(P4Binding::{ sub, server, remote, bearer, root }))
+}
+
+fn p4_restore_view(world : World, dir : String, vault : UnlockedVault) -> Result[Option[P4SessionView], String] {
+  with_db(world, dir, fn(db : Database) -> Result[Option[P4SessionView], String] {
+    guard p4_load_binding(db, vault)? is Some(binding) else { return Ok(None) }
+    core::zero_bytes(binding.root)
+    if binding.bearer == "" { return Ok(None) }
+    let session = desktop_p4(p4_open_session_db(db, binding.remote, binding.sub, binding.server, binding.bearer))?
+    Ok(Some(p4_session_view(session)))
+  })
+}
+
+fn p4_attach_local(world : World, dir : String, vault : UnlockedVault, binding : P4Binding) -> Result[Unit, String] {
+  let plain = encode(.Array([.Text(binding.sub), .Text(binding.server), .Text(binding.remote), .Text(binding.bearer), .Bytes(binding.root)]))?
+  let sealed = seal(world, vault, .Grant, "", "p4-device", plain)
+  core::zero_bytes(plain)
+  let raw = encode(core::envelope_value(sealed?))?
+  with_db(world, dir, fn(db : Database) -> Result[Unit, String] {
+    transaction(db, fn() -> Result[Unit, String] {
+      if p4_load_binding(db, vault)? is Some(previous) {
+        core::zero_bytes(previous.root)
+        if previous.sub != binding.sub || previous.remote != binding.remote || previous.server != binding.server {
+          return Err("This local vault is already linked to another account")
+        }
+      } else {
+        for row in all_records(db, "entries")? {
+          replace_record(db, "p4_pending", row.0, random_bytes(world, ID_RANDOM_BYTES)?)?
+        }
+      }
+      replace_record(db, "local", "p4-device", raw)
+    })
+  })
+}
+
+// Coalesce repeated local edits by item. A newer edit gets a new marker
+// and survives a delayed acknowledgement of the older write.
+fn p4_queue_local(world : World, db : Database, id : String) -> Result[Bool, String] {
+  if read_record(db, "local", "p4-device")?.is_none() { return Ok(false) }
+  replace_record(db, "p4_pending", id, random_bytes(world, ID_RANDOM_BYTES)?)?
+  Ok(true)
+}
+
+fn p4_push_local(db : Database, local : P4LocalStore, client : p4c::P4Client, session : P4VaultSession,
+  keys : p4::DerivedUserKeys, id : String, marker : Bytes,
+) -> Result[Unit, String] {
+  let mutations : Array[p4c::FieldMutation] = []
+  let payloads : Array[Bytes] = []
+  let result = fn() -> Result[Unit, String] {
+    let live : Array[String] = []
+    let intent : p4c::RecordWriteIntent = match read_record(db, "entries", id)? {
+      None => .Tombstone
+      Some(raw) => {
+        let entry = decode_entry(local.vault, id, raw)?
+        for field in entry.fields {
+          if field.value is .BlobReference(blob) && !live.contains("__blob___" + blob) {
+            guard read_encrypted_blob(db, blob)? is Some(data) else { return Err("Missing attachment") }
+            let payload = open_envelope(local.vault, .Blob, id, blob, data)?
+            payloads.push(payload)
+            live.push("__blob___" + blob)
+            mutations.push(p4c::FieldMutation::{ item_id: id, field_key: "__blob___" + blob, intent: .AutoBlob(payload) })
+          }
+        }
+        let payload = encode(core::entry_value(entry))?
+        payloads.push(payload)
+        .AutoBlob(payload)
+      }
+    }
+    for version in session.state.versions {
+      if version.item_id == id && version.field_key.starts_with("__blob___") && !live.contains(version.field_key) &&
+        p4::p4_get_record_ver(session.state.watermark.seen_tombstones, id, version.field_key) < version.ver {
+        mutations.push(p4c::FieldMutation::{ item_id: id, field_key: version.field_key, intent: .Tombstone })
+      }
+    }
+    mutations.push(p4c::FieldMutation::{ item_id: id, field_key: "__entry__", intent })
+    desktop_p4(p4_ensure_unblocked_db(db, session))?
+    let expected_base_ver = session.state.watermark.max_seq
+    let outcome = match p4c::commit_records_with_retry(client, session.vault_id, session.state, session.my_sub,
+      keys.user_enc_key, keys.user_sign_sk, fn(head, _, seen) {
+        if head.seq != expected_base_ver || !seen.is_empty() { p4_zero_records(seen); return [] }
+        mutations
+      }) {
+      Ok(value) => value
+      Err(error) => return Err(p4_error_message(p4_capture_error_alert_db(db, session, error)))
+    }
+    let committed = desktop_p4(p4_finish_commit_db(db, session, outcome, store=Some(local), pushed_item=Some(id)))?
+    p4_zero_records(committed.records)
+    Ok(())
+  }()
+  for payload in payloads { core::zero_bytes(payload) }
+  result?
+  write_record(db, "DELETE FROM records WHERE collection = ? AND id = ? AND value = ?", "p4_pending", id, marker)
+}
+
+fn p4_exchange_local(db : Database, local : P4LocalStore, client : p4c::P4Client, session : P4VaultSession,
+  keys : p4::DerivedUserKeys,
+) -> Result[Int64, String] {
+  let pulled = match desktop_p4(p4_sync_vault_db(db, client, session, keys.user_enc_key, store=Some(local))) {
+    Ok(outcome) => outcome
+    Err(error) => return Err("Pull: " + error)
+  }
+  p4_zero_records(pulled.records)
+  for row in all_records(db, "p4_pending")? {
+    p4_push_local(db, local, client, session, keys, row.0, row.1)?
+  }
+  Ok(session.state.watermark.max_seq as Int64)
+}
+
+fn p4_run_exchange(world : World, state : Mutex[Session], target : ActiveSync, events : AppEvents) -> Result[Int64, String] {
+  let vault = state.with_lock(fn(session : Session) -> Result[UnlockedVault, String] {
+    let vault = sync_epoch(session, target)?
+    guard session.p4_session is Some(view) && view.vault_id == target.client.vault &&
+      view.bearer_token == target.client.bearer else { return Err("Profile 4 session changed") }
+    if view.security_alert is Some(alert) { return Err(p4_alert_message(alert)) }
+    Ok(vault)
+  })?
+  let binding = with_db(world, target.dir, fn(db : Database) { p4_load_binding(db, vault) })?
+  guard binding is Some(account) else { return Err("Missing Profile 4 session") }
+  if account.bearer != target.client.bearer || account.remote != target.client.vault || account.server != target.client.base {
+    core::zero_bytes(account.root)
+    return Err("Profile 4 session changed")
+  }
+  let derived = p4::p4_derive_user_keys_from_root(account.root)
+  core::zero_bytes(account.root)
+  guard derived is Ok(keys) else { return Err("Invalid Profile 4 keys") }
+  let base = desktop_p4(p4_default_client(world, account.server))
+  let opened = desktop_p4(p4_open_session(world, target.dir, account.remote, account.sub, account.server, account.bearer))
+  if base is Err(_) || opened is Err(_) { p4::p4_zeroize_derived_keys(keys) }
+  let client = p4_with_bearer(base?, account.bearer)
+  let remote = opened?
+  let exchanged = with_db(world, target.dir, fn(db : Database) -> Result[Int64, String] {
+    p4_exchange_local(db, P4LocalStore::{ world, vault }, client, remote, keys)
+  })
+  p4::p4_zeroize_derived_keys(keys)
+  state.with_lock(fn(session : Session) -> Result[Int64, String] {
+    let _ = sync_epoch(session, target)?
+    guard session.p4_session is Some(active) && active.bearer_token == account.bearer else {
+      return Err("Profile 4 session changed")
+    }
+    session.p4_session = Some(P4SessionView::{ ..active, security_alert: remote.security_alert })
+    events.emit(.SecurityAlert(remote.security_alert))
+    if remote.security_alert is Some(alert) { return Err(p4_alert_message(alert)) }
+    session.access = load_grants(world, target.dir, vault)?
+    events.emit(.Agents(all_agent_summaries(session)))
+    refresh(world, target.dir, vault, fn(event) { events.emit(event) })?
+    if exchanged is Ok(_) { events.emit(.SyncStatus("SYNCED", "")) }
+    exchanged
+  })
+}
+
+fn clear_afk_session(world : World, dir : String, vault : UnlockedVault) -> Result[Unit, String] {
+  guard with_db(world, dir, fn(db : Database) { p4_load_binding(db, vault) })? is Some(binding) else {
+    return Err("Missing Profile 4 session")
+  }
+  core::zero_bytes(binding.root)
+  // Preserve account affinity and pending edits across sign-out.
+  p4_attach_local(world, dir, vault, P4Binding::{ ..binding, bearer: "", root: Bytes::new(32) })
+}
+
+fn afk_sign_out(world : World, root : String, state : Mutex[Session], epoch : Int64,
+  emit : (AppEvent) -> Unit,
+) -> Result[Unit, String] {
+  let view = state.with_lock(fn(session : Session) -> Result[P4SessionView, String] {
+    guard session.runtime.generation == epoch && session.runtime.current is Some(vault) &&
+      session.p4_session is Some(active) else { return Err("密钥库已切换") }
+    clear_afk_session(world, active_directory(root, session)?, vault)?
+    cancel_pending_approvals(world, session.answers, emit)
+    session.p4_session = None
+    emit(.RemoteVaultId("", ""))
+    emit(.RecoveryWords(""))
+    emit(.SyncStatus("LOCAL ONLY", ""))
+    Ok(active)
+  })?
+  let client = p4_with_bearer(desktop_p4(p4_default_client(world, view.base_url))?, view.bearer_token)
+  let token = desktop_p4(p4c::b64url_decode(view.bearer_token))?
+  let hash = crypto::sha256_hex(token)
+  core::zero_bytes(token)
+  if p4c::revoke_session(client, hash) is Err(_) { emit(.Error("本机已退出，未能撤销服务端会话")) }
+  Ok(())
+}

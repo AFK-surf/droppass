@@ -207,12 +207,11 @@ fn vault_gate(
   let _ = manage
   let _ = idle_minutes
   let _ = browser
-  // Modes: "unlock" | "create" | "connect"
+  // Modes: "unlock" | "create"
   let mode = signals::signal(if existing { "unlock" } else { "create" })
   let cloud = signals::signal(false)
   let master = ui::Field::new()
   let vault_name_field = ui::Field::new()
-  let remote_id = ui::Field::new()
   let compact = fn() -> Bool { touch_layout(parent) }
   let active_name = fn() -> String {
     let id = active()
@@ -223,7 +222,6 @@ fn vault_gate(
   }
   let select = fn(next : String) -> Unit {
     master.set("")
-    remote_id.set("")
     error.set("")
     mode.set(next)
   }
@@ -231,12 +229,9 @@ fn vault_gate(
     let value = master.text()
     if value == "" { return }
     let current = mode.untracked()
-    if current == "connect" && remote_id.text().trim() == "" { return }
     master.set("")
     error.set("")
-    if current == "connect" {
-      let _ = worker.send(.ConnectVault(remote_id.text().trim(), value))
-    } else if current == "create" && cloud.untracked() {
+    if current == "create" && cloud.untracked() {
       let _ = worker.send(.CreateSynced(vault_name_field.text().trim(), value))
     } else if current == "unlock" {
       let _ = worker.send(.Unlock(value))
@@ -349,11 +344,6 @@ fn vault_gate(
               gate_input(slot, vault_name_field, "个人", false, fn(_) {})
             })
           }
-          if current == "connect" {
-            let _ = desktop_ui::Field(fields, label=fn() { "同步库凭证" }, children=fn(slot : view::View) -> Unit {
-              gate_input(slot, remote_id, "输入同步库标识", false, fn(_) {})
-            })
-          }
           let _ = desktop_ui::Field(fields, label=fn() { "主密码" }, children=fn(slot : view::View) -> Unit {
             gate_input(slot, master, "输入主密码", true, submit)
           })
@@ -375,7 +365,7 @@ fn vault_gate(
           _ => "连接"
         }
         let disabled = fn() {
-          master.text() == "" || (current == "connect" && remote_id.text().trim() == "")
+          master.text() == ""
         }
         if current == "unlock" {
           section.switch_by(touch_id, fn(btn_slot : view::View, has_touch : Bool) -> Unit {
@@ -398,17 +388,10 @@ fn vault_gate(
             let _ = links.row(view::Live::Is(true)).gap(view::Live::Is(desktop_tokens::sp_8)).center()
             if current == "unlock" {
               gate_link_button(links, "新建密钥库", fn() { select("create") })
-              gate_link_button(links, "同步已有密钥库", fn() { select("connect") })
-            } else {
-              gate_link_button(links, "同步已有密钥库", fn() { select("connect") })
             }
           })
         }
-        if current == "connect" {
-          let _ = remote_id.focus()
-        } else {
           let _ = master.focus()
-        }
       })
     })
   })
@@ -1784,6 +1767,9 @@ pub fn build_view(
   let touch_id = signals::signal(false)
   let ready = signals::signal(false)
   let unlocked = signals::signal(false)
+  let remote_id = signals::signal("")
+  let remote_server = signals::signal("")
+  let recovery_words = signals::signal("")
   let sync_status = signals::signal(("LOCAL ONLY", ""))
   let security_alert : signals::Signal[Option[P4SecurityAlert]] = signals::signal(None)
   let current_sync = fn() { sync_status.get() }
@@ -1964,7 +1950,7 @@ pub fn build_view(
         .VaultReady(initialized, locked_open) => {
           exists.set(initialized)
           unlocked.set(locked_open)
-          if !locked_open { reset_session_view() }
+          if !locked_open { recovery_words.set(""); reset_session_view() }
           ready.set(true)
           error.set("")
         }
@@ -1978,6 +1964,7 @@ pub fn build_view(
           items.set(entries)
           reconcile_open_item(entries)
           agents.set(grants)
+          recovery_words.set("")
           sync_status.set((sync, ""))
           exists.set(true)
           unlocked.set(true)
@@ -2030,6 +2017,8 @@ pub fn build_view(
           if id != "" { let _ = worker.send(.LoadActivity(id)) }
           error.set("")
         }
+        .RemoteVaultId(id, server) => { remote_id.set(id); remote_server.set(server); if id == "" { agent_code.set(.Idle) } }
+        .RecoveryWords(words) => { recovery_words.set(words); if words != "" { settings_open.set(true) } }
         .SyncStatus(status, message) => sync_status.set((status, message))
         .SecurityAlert(alert) => security_alert.set(alert)
         .AgentCodeIssued(result) => match result {
@@ -2113,7 +2102,7 @@ pub fn build_view(
             Some(pending) if approval_window.get() <= 0 => pending.request_id
             _ => {
               if !ready.get() { "loading" }
-              else if settings_open.get() { "settings" }
+              else if settings_open.get() || recovery_words.get() != "" { "settings" }
               else if unlocked.get() && agents_open.get() { "agents" }
               else if unlocked.get() { "vault" }
               else if exists.get() { "locked" }
@@ -2153,7 +2142,7 @@ pub fn build_view(
                     if stage_name == "settings" {
                       settings_view(body_slot, worker, settings, active_vault.untracked(),
                         signals::untracked(vault_name), vaults, is_unlocked, open_manager, close_settings,
-                        current_sync, touch_id=fn() { touch_id.get() }, agents=agents,
+                        current_sync, security_alert=security_alert, recovery_words=recovery_words, touch_id=fn() { touch_id.get() }, agents=agents,
                         update_state=update_state, app_version=fn() { app_version.get() },
                         on_open_import=fn() {
                           active_item.set("")
@@ -2195,9 +2184,9 @@ pub fn build_view(
       }} />
       <ModalShow when=>{ setup_open.get() } children={fn(modal : view::View) -> Unit {
         setup_agent_view(
-          modal, active_vault.untracked(), fn() { setup_open.set(false) },
-          sync_status=current_sync, sync_server=fn() { settings.get().sync_server },
-          agent_code=agent_code, on_issue_code=fn() { let _ = worker.send(.IssueAgentCode) },
+          modal, if remote_id.untracked() == "" { active_vault.untracked() } else { remote_id.untracked() }, fn() { setup_open.set(false) },
+          sync_status=current_sync, sync_server=fn() { if remote_server.get() == "" { settings.get().sync_server } else { remote_server.get() } },
+          agent_code=agent_code, on_issue_code=fn(keys) { let _ = worker.send(.IssueAgentCode(keys)) },
           runtime=runtime,
         )
       }} />

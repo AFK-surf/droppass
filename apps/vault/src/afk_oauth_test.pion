@@ -1,0 +1,56 @@
+import "droppass_profile4_client" as p4c
+import "json"
+import "base64"
+import "crypto"
+import "url"
+
+test "AFK ID binds S256 and state to the loopback callback" (world : World) {
+  let redirect = "http://127.0.0.1:12345/oauth/callback"
+  let auth = match afk_authorization(world, "https://issuer.example.com", "droppass", "https://sync.example.com", redirect) {
+    Ok(value) => value
+    Err(error) => panic(error)
+  }
+  let parts = auth.authorize_url.split("?")
+  debug_assert(parts[0] == "https://issuer.example.com/oauth2/authorize", "AFK ID endpoint")
+  let query = url::QueryParams::parse(parts[1])
+  debug_assert(query.get("redirect_uri") == Some(redirect), "redirect")
+  debug_assert(query.get("resource") == Some("https://sync.example.com") && query.has("nonce"), "narrow identity grant")
+  debug_assert(query.get("state") == Some(auth.state), "state")
+  debug_assert(query.get("code_challenge_method") == Some("S256"), "method")
+  debug_assert(query.get("code_challenge") == Some(base64::url_encode_no_pad(crypto::sha256(auth.verifier.to_bytes()))), "challenge")
+  debug_assert(codex_callback_code("/oauth/callback?state=wrong&code=test", auth.state, path="/oauth/callback") is Err(_), "reject mismatched state")
+}
+
+test "AFK ID session discovers the personal vault with its device bearer" {
+  let server = new_bridge_mock()
+  let auth = bridge_mock_transport(server)
+  let id = "0123456789abcdef0123456789abcdef"
+  let transport = p4c::HttpTransport::{
+    send: fn(req : p4c::HttpRequest) -> Result[p4c::HttpResponse, p4c::ClientError] {
+      if req.url != "https://sync.example.com/v4/vaults" { return (auth.send)(req) }
+      debug_assert(req.method == "GET" && req.headers[0].value == "Bearer tok_1", "device session")
+      return Ok(bridge_json_resp(200, [], .JObj([json::field("vaults", .JArr([
+        .JObj([json::field("vault_id", .JStr("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")), json::field("org_id", .JStr("org")), json::field("role", .JStr("owner"))]),
+        .JObj([json::field("vault_id", .JStr(id)), json::field("org_id", .JNull), json::field("role", .JStr("owner"))]),
+      ]))])))
+    },
+  }
+  let base = bridge_ok(p4_injected_client("https://sync.example.com", transport, bridge_det_rng(10)), "client")
+  let (_, client) = bridge_ok(p4_exchange_afk_token(base, "fixture", "dev_desktop"), "exchange")
+  debug_assert(bridge_ok(afk_personal_vault(client), "discovery") == Some(id), "personal vault")
+}
+
+test "a rejected keyset never installs recovery words" (world : World) {
+  let mut sent = false
+  let mut saved = false
+  let transport = p4c::HttpTransport::{ send: fn(req) {
+    if req.method == "PUT" { sent = true }
+    Ok(bridge_json_resp(if req.method == "GET" { 404 } else { 403 }, [], .JObj([])))
+  } }
+  let base = bridge_ok(p4_injected_client("https://sync.example.com", transport, bridge_det_rng(12)), "client")
+  let device = bridge_hybrid(14)
+  let result = afk_unlock_account(world, p4_with_bearer(base, "fixture"), "usr_alice", device, "",
+    fn(_) { saved = true; Ok(()) })
+  device.zeroize()
+  debug_assert(sent && result is Err(_) && !saved, "no false backup after rejected PUT")
+}

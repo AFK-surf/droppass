@@ -1,0 +1,95 @@
+import "base64"
+import "crypto"
+import "droppass_profile4_client" as p4c
+import "fetch"
+import "json"
+
+struct AfkAuthorization {
+  state : String
+  verifier : String
+  authorize_url : String
+}
+
+fn afk_authorization(world : World, issuer : String, client : String, resource : String, redirect : String) -> Result[AfkAuthorization, String] {
+  let verifier = base64::url_encode_no_pad(random_bytes(world, 32)?)
+  let state = random_id(world)?
+  let nonce = random_id(world)?
+  let challenge = base64::url_encode_no_pad(crypto::sha256(verifier.to_bytes()))
+  let query = codex_form([
+    ("response_type", "code"), ("client_id", client), ("redirect_uri", redirect),
+    ("resource", resource), ("nonce", nonce), ("scope", "openid profile email offline_access"), ("code_challenge", challenge),
+    ("code_challenge_method", "S256"), ("state", state),
+  ])
+  Ok(AfkAuthorization::{ state, verifier, authorize_url: issuer + "/oauth2/authorize?" + query })
+}
+
+fn afk_token(world : World, issuer : String, client : String, resource : String, redirect : String, verifier : String, code : String) -> Result[String, String] {
+  let req = fetch::request("POST", issuer + "/oauth2/token")
+  fetch::no_redirects(req)
+  if issuer.starts_with("http://127.0.0.1:") { fetch::allow_http(req) }
+  if fetch::set_header(req, "Content-Type", "application/x-www-form-urlencoded") is Err(_) {
+    return Err("Could not prepare AFK ID request")
+  }
+  fetch::set_body_string(req, codex_form([
+    ("resource", resource), ("grant_type", "authorization_code"), ("client_id", client), ("redirect_uri", redirect),
+    ("code_verifier", verifier), ("code", code),
+  ]))
+  let response = match fetch::send(world, req) {
+    Ok(value) => value
+    Err(_) => return Err("Could not reach AFK ID")
+  }
+  if response.status != 200 { return Err("AFK ID rejected the authorization code") }
+  let body = match json::parse(response.body.to_string()) {
+    Ok(value) => value
+    Err(_) => return Err("Invalid AFK ID response")
+  }
+  // RFC 8707 narrow grants carry the signed identity JWT in access_token.
+  if provider_json_string(body, "access_token") is Some(token) { return Ok(token) }
+  Err("Missing AFK ID token")
+}
+
+fn afk_sign_in(world : World, device_id : String, stop : Int, configured_server : String) -> Result[(p4c::SessionDto, p4c::P4Client), String] {
+  let issuer = env_get(world, "DROPPASS_AFK_ID_ISSUER").unwrap_or("https://auth.afk.surf")
+  let client = env_get(world, "DROPPASS_AFK_ID_CLIENT_ID").unwrap_or("droppass")
+  let server = sync_server_origin(env_get(world, "DROPPASS_SYNC_SERVER").unwrap_or(configured_server))?
+  if issuer.contains("#") || fetch::parse_url(issuer)?.target != "/" || sync_server_origin(issuer)? != issuer { return Err("Invalid AFK issuer") }
+  if !issuer.starts_with("https://") && !issuer.starts_with("http://127.0.0.1:") { return Err("AFK ID requires HTTPS") }
+  let base = match p4_default_client(world, server) {
+    Ok(value) => value
+    Err(error) => return Err(p4_error_message(error))
+  }
+  let listener = tcp_listen(world, "127.0.0.1", 0)
+  if listener < 0 { return Err("Could not bind the AFK ID callback") }
+  let redirect = "http://127.0.0.1:" + tcp_local_port(world, listener).to_string() + "/oauth/callback"
+  let result = match afk_authorization(world, issuer, client, server, redirect) {
+    Err(error) => Err(error)
+    Ok(auth) => match open_provider_browser(world, auth.authorize_url) {
+      Err(error) => Err(error)
+      Ok(_) => match codex_listen_for_code(world, listener, auth.state, CODEX_AUTH_TIMEOUT_MS, stop=stop, path="/oauth/callback") {
+        Err(_) => Err("AFK ID authorization did not complete")
+        Ok(code) => Ok((code, auth.verifier))
+      }
+    }
+  }
+  tcp_close(world, listener)
+  let (code, verifier) = result?
+  let token = afk_token(world, issuer, client, server, redirect, verifier, code)?
+  match p4_exchange_afk_token(base, token, device_id) {
+    Ok(value) => Ok(value)
+    Err(error) => Err(p4_error_message(error))
+  }
+}
+
+// Only an owned, non-organization vault can be the personal vault.
+// Fail closed on ambiguous or malformed results so we never create a
+// duplicate or silently attach an unrelated team vault.
+fn afk_personal_vault(client : p4c::P4Client) -> Result[Option[String], p4c::ClientError] {
+  let mut personal : Option[String] = None
+  for row in p4c::list_account_vaults(client)? {
+    if row.role == "owner" && row.org_id.is_none() {
+      if personal.is_some() { return Err(.InvalidFormat("multiple personal vaults")) }
+      personal = Some(row.vault_id)
+    }
+  }
+  Ok(personal)
+}

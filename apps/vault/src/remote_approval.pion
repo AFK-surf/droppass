@@ -1,5 +1,6 @@
+import "droppass_profile4" as p4
+import "droppass_profile4_client" as p4c
 import "droppass_vault_service" as vault_service
-import "base64"
 import "cbor"
 import "droppass_core" as core
 import "droppass_local_ipc" as ipc
@@ -13,108 +14,101 @@ fn serve_remote_requests(
   scope(world, fn(tasks : Scope) -> Unit {
     while requests.recv() is Some((target, id)) {
       spawn(tasks, fn() -> Unit {
-        let _ = handle_remote_request(world, root, target, id, state, answers, events, remote_round_trip, sync_wake=sync_wake)
+        let _ = p4_handle_remote(world, root, target, id, state, answers, events, sync_wake=sync_wake)
       })
     }
   })
 }
 
-fn remote_round_trip(
-  world : World, client : SyncClient, method : String, path : String, body : Option[json::JsonValue],
-) -> Result[json::JsonValue, SyncFailure] {
-  sync_request(world, client, method, path, body)
-}
-
-fn remote_request_ciphertext(value : json::JsonValue) -> Result[Bytes, String] {
-  let encoded = match vault_service::sync_key(value, "packet") {
-    .JStr(value) => value
-    _ => return Err("Missing signed remote packet"),
+fn p4_handle_remote(world : World, root : String, target : ActiveSync, id : String, state : Mutex[Session],
+  answers : Mutex[vault_service::ApprovalInbox[DecisionMailbox]], events : AppEvents,
+  sync_wake~ : Option[(Channel[Unit], Mutex[ActiveSyncStream])] = None,
+) -> Result[Unit, String] {
+  let vault = state.with_lock(fn(session : Session) -> Result[UnlockedVault, String] {
+    guard session.p4_session is Some(view) && view.security_alert.is_none() && view.vault_id == target.client.vault &&
+      view.bearer_token == target.client.bearer else { return Err("Inactive approval session") }
+    sync_epoch(session, target)
+  })?
+  let client = p4_with_bearer(desktop_p4(p4_default_client(world, target.client.base))?, target.client.bearer)
+  let approval = desktop_p4(p4c::fetch_approval_remote(client, id, None))?
+  if approval.status != "pending" || approval.req_id != id || approval.vault_id != target.client.vault ||
+    !p4_approval_ttl_valid(approval.ttl_secs) { return Err("Invalid approval") }
+  let caller = desktop_p4(p4c::fetch_caller_remote(client, approval.vault_id, approval.caller_id))?
+  let request = desktop_p4(p4c::approval_dto_to_request(approval))?
+  if !caller.active || !p4::p4_verify_approval_request_sig(request, caller.caller_sign_pk) ||
+    !(request.source is .DropPassCli) || p4::p4_validate_approval_request(request) is Err(_) {
+    return Err("Invalid caller signature")
   }
-  match base64::decode(encoded) {
-    Ok(bytes) => Ok(bytes)
-    Err(_) => Err("Invalid remote packet"),
+  guard with_db(world, target.dir, fn(db : Database) { p4_load_binding(db, vault) })? is Some(account) else {
+    return Err("Missing Profile 4 account")
   }
-}
-
-fn read_remote_signing_seed(world : World, dir : String, vault : UnlockedVault) -> Result[Bytes, String] {
-  let bootstrap = match bootstrap_record(world, dir)? {
-    Some(raw) => match decode(raw)? {
-      .Array(parts) if parts.length() == 6 => parts
-      _ => return Err("Invalid vault signing record"),
+  let derived = p4::p4_derive_user_keys_from_root(account.root)
+  core::zero_bytes(account.root)
+  guard derived is Ok(keys) else { return Err("Invalid account key") }
+  let result = fn() -> Result[Unit, String] {
+    if caller.registered_by != account.sub || !p4::p4_verify_caller_credential(p4c::caller_dto_to_p4(caller),
+      keys.user_sign_pk, account.remote, approval.caller_id) { return Err("Untrusted caller") }
+    guard p4::p4_open_approval_request_envelope(id, account.remote, caller.caller_id, keys.user_enc_key,
+      approval.request_envelope) is Ok(plain) else { return Err("Invalid encrypted approval") }
+    let decoded = core::decode_local_request(plain)
+    core::zero_bytes(plain)
+    guard decoded is Ok(local_request) else { return Err("Invalid caller request") }
+    let decide = fn(payload : Bytes, allow : Bool) -> Result[Unit, SyncFailure] {
+      let remote = match p4_open_session(world, target.dir, account.remote, account.sub, account.server, account.bearer) {
+        Ok(value) => value
+        Err(_) => return Err(protocol_failure("Cannot load approval state"))
+      }
+      let result = with_db(world, target.dir, fn(db : Database) -> Result[Bool, String] {
+        let synced = desktop_p4(p4_sync_vault_db(db, client, remote, keys.user_enc_key, store=Some(P4LocalStore::{ world, vault })))?
+        p4_zero_records(synced.records)
+        if !state.with_lock(fn(session : Session) {
+          session.runtime.generation == target.epoch && session.p4_session is Some(view) &&
+            view.security_alert.is_none() && view.bearer_token == account.bearer
+        }) { return Err("Approval session changed") }
+        let (outcome, _) = desktop_p4(p4_decide_approval_checked_db(db, client, remote, approval, caller,
+          synced.head, synced.manifest, if allow { .Approved } else { .Denied }, keys.user_sign_sk,
+          unsafe { unix_seconds() } as UInt64, [], [], None, payload))?
+        Ok(outcome is .Resolved(_))
+      })
+      if remote.security_alert is Some(alert) {
+        state.with_lock(fn(session : Session) {
+          if session.p4_session is Some(view) && view.bearer_token == account.bearer && session.runtime.generation == target.epoch {
+            session.p4_session = Some(P4SessionView::{ ..view, security_alert: Some(alert) })
+            events.emit(.SecurityAlert(Some(alert)))
+          }
+        })
+      }
+      match result {
+        Ok(true) => Ok(())
+        Ok(false) => Err(SyncFailure::{ status: 409, code: "already_decided", message: "Already decided" })
+        Err(error) => Err(protocol_failure(error))
+      }
     }
-    None => return Err("Missing vault signing record"),
+    process_remote_approval(world, root, target, id, state, answers, events, sync_request, local_request,
+      core::agent_fingerprint(caller.caller_sign_pk), "CLI", approval.created_at + approval.ttl_secs, true, decide, sync_wake=sync_wake)
   }
-  open_signing_seed(vault, bootstrap[4])
+  let done = result()
+  p4::p4_zeroize_derived_keys(keys)
+  done
 }
 
-fn authenticate_remote_request(
-  vault : String, id : String, incoming : json::JsonValue, seed : Bytes,
-) -> Result[(core::RemotePacket, core::RemoteTranscript), String] {
-  let expires = match vault_service::sync_key(incoming, "expires") {
-    .JInt(seconds) if seconds > 0L => seconds as UInt64
-    _ => return Err("Invalid remote request expiry"),
-  }
-  if !remote_request_live(expires) { return Err("Remote approval expired") }
-  let encrypted = remote_request_ciphertext(incoming)?
-  let plain = match core::open_remote_packet(vault, id, expires, seed, encrypted) {
-    Ok(bytes) => bytes
-    Err(_) => return Err("Could not authenticate the encrypted remote request"),
-  }
-  let packet = match core::decode_remote_packet(plain) {
-    Ok(packet) => packet
-    Err(_) => return Err("Invalid signed remote request"),
-  }
-  let signed = match core::verify_remote_transcript(packet.transcript, packet.signature, packet.agent_key) {
-    Ok(signed) => signed
-    Err(_) => return Err("Invalid signed remote approval"),
-  }
-  if signed.vault_id != vault || signed.request_id != id || signed.expires_at != expires || !remote_request_live(signed.expires_at) {
-    return Err("Remote approval has expired or targets a different vault")
-  }
-  Ok((packet, signed))
-}
-
-fn handle_remote_request(
+fn process_remote_approval(
   world : World, root : String, target : ActiveSync, id : String, state : Mutex[Session],
   answers : Mutex[vault_service::ApprovalInbox[DecisionMailbox]], events : AppEvents,
   relay : (World, SyncClient, String, String, Option[json::JsonValue]) -> Result[json::JsonValue, SyncFailure],
+  request : core::LocalRequest, agent : String, device_name : String, expires : UInt64, accepts_lease : Bool,
+  decide : (Bytes, Bool) -> Result[Unit, SyncFailure],
   sync_wake~ : Option[(Channel[Unit], Mutex[ActiveSyncStream])] = None,
 ) -> Result[Unit, String] {
-  if !valid_approval_id(id) { return Err("Invalid remote approval ID") }
-  let path = "/approvals/" + id
-  let incoming = match relay(world, target.client, "GET", path + "/request", None) {
-    Ok(value) => value
-    Err(failure) => return Err(failure.message),
-  }
-  // Only a CLI that announced lease support receives the three-element reply.
-  let accepts_lease = vault_service::sync_key(incoming, "lease") is .JBool(true)
-  // Local failures cannot establish that another device should drop this request.
-  let checked = state.with_lock(fn(session : Session) -> Result[Result[(core::RemotePacket, core::RemoteTranscript), String], String] {
-    if session.runtime.generation != target.epoch { return Err("Remote approval is no longer current") }
-    let vault = match session.runtime.current { Some(vault) => vault; None => return Err("Vault is locked") }
-    if vault.id != target.client.vault { return Err("Remote approval is no longer current") }
-    let seed = read_remote_signing_seed(world, target.dir, vault)?
-    let result = authenticate_remote_request(vault.id, id, incoming, seed)
-    core::zero_bytes(seed)
-    Ok(result)
-  })?
-  let (packet, signed) = match checked {
-    Ok(pair) => pair
-    Err(error) => {
-      let _ = relay(world, target.client, "DELETE", path + "/request", None)
-      return Err(error)
-    }
-  }
-  let agent = core::agent_fingerprint(packet.agent_key)
   let initial = state.with_lock(fn(session : Session) -> Result[Result[RequestStage, String], String] {
-    if session.runtime.generation != target.epoch || !remote_request_live(signed.expires_at) { return Err("Remote approval is no longer current") }
-    remember_remote_request(world, target.dir, id, signed.expires_at)?
-    Ok(begin_request(world, root, session, agent, signed.request, -1, events, remote=Some((id, signed.device_name)), defer_commit=true))
+    if session.runtime.generation != target.epoch || !remote_request_live(expires) { return Err("Remote approval is no longer current") }
+    remember_remote_request(world, target.dir, id, expires)?
+    Ok(begin_request(world, root, session, agent, request, -1, events, remote=Some((id, device_name)), defer_commit=true))
   })?
   let staged = match initial {
     Ok(.Result(value)) => Ok(StagedApproval::{ payload: value, has_grants: false, base: [], grants: [], activity: None, lease: None })
     Ok(.Staged(stage)) => Ok(stage)
-    Ok(.Pending(approval)) => wait_for_remote_decision(world, root, state, answers, approval, signed.expires_at, events)
+    Ok(.Pending(approval)) => wait_for_remote_decision(world, root, state, answers, approval, expires, events)
     Err(error) => Err(error),
   }
   let mut prepared : Option[PreparedLease] = None
@@ -135,61 +129,19 @@ fn handle_remote_request(
       Err(error) => encode(.Array([.Text("error"), .Text(error)])),
     }
   }
-  let mut plain = reply_plain(true)?
-  let mut prepared_activity : Option[(String, String, ImmBytes)] = None
-  let seal = fn(plain : Bytes) -> Result[Bytes, String] { state.with_lock(fn(session : Session) -> Result[Bytes, String] {
-    if session.runtime.generation != target.epoch || !remote_request_live(signed.expires_at) { return Err("Remote approval is no longer current") }
-    let vault = match session.runtime.current { Some(vault) => vault; None => return Err("Vault is locked") }
-    if prepared_activity.is_none() && staged is Ok(stage) && stage.activity is Some((item_id, event)) {
+  let prepared_activity = state.with_lock(fn(session : Session) -> Result[Option[(String, String, ImmBytes)], String] {
+    let vault = sync_epoch(session, target)?
+    if !remote_request_live(expires) { return Err("Expired request") }
+    if staged is Ok(stage) && stage.activity is Some((item_id, event)) {
       let (row_id, row_bytes) = prepare_activity(world, vault, item_id, event)?
-      prepared_activity = Some((item_id, row_id, row_bytes.to_imm()))
+      return Ok(Some((item_id, row_id, row_bytes.to_imm())))
     }
-    let nonce = random_bytes(world, core::RECORD_NONCE_BYTES)?
-    let seed = read_remote_signing_seed(world, target.dir, vault)?
-    let random = random_bytes(world, 64)
-    let result = match random {
-      Ok(bytes) => {
-        let kem = bytes.slice(0, 32)
-        let secret = bytes.slice(32, 64)
-        core::zero_bytes(bytes)
-        let sealed = core::seal_remote_response(signed, packet.transcript, packet.signature, seed, plain, kem, secret, nonce)
-        core::zero_bytes(kem)
-        core::zero_bytes(secret)
-        sealed
-      }
-      Err(error) => { core::zero_bytes(seed); return Err(error) }
-    }
-    core::zero_bytes(seed)
-    let envelope = match result {
-      Ok(value) => value
-      Err(_) => return Err("Could not sign and encrypt remote approval"),
-    }
-    match core::encode_remote_envelope(envelope) {
-      Ok(bytes) => Ok(bytes)
-      Err(_) => Err("Could not encode signed remote approval"),
-    }
-  }) }
-  let mut encoded = seal(plain)
-  // Should a lease reply still exceed the relay limit, discard the prepared
-  // lease in memory and answer with the plain reply.
-  if prepared.is_some() && encoded is Ok(bytes) && core::remote_reply_body_bytes(bytes.length()) > core::REMOTE_APPROVAL_MAX_BYTES {
-    if prepared is Some(lease) { zero_prepared_lease(lease) }
-    prepared = None
-    if bundle_wire is Some(wire) { core::zero_bytes(wire) }
-    bundle_wire = None
-    core::zero_bytes(plain)
-    plain = reply_plain(false)?
-    encoded = seal(plain)
-  }
+    Ok(None)
+  })?
+  let plain = reply_plain(true)?
   if bundle_wire is Some(wire) { core::zero_bytes(wire) }
+  let decision = decide(plain, staged is Ok(_))
   core::zero_bytes(plain)
-  let encoded = match encoded {
-    Ok(bytes) => bytes
-    Err(error) => {
-      if prepared is Some(lease) { zero_prepared_lease(lease) }
-      return Err(error)
-    }
-  }
   let save_audit_only = fn(audit : (String, String, ImmBytes)) -> Unit {
     let (item_id, row_id, row_bytes) = audit
     if with_db(world, target.dir, fn(db : Database) -> Result[Unit, String] {
@@ -201,13 +153,11 @@ fn handle_remote_request(
   }
   // Win the server's single-point CAS BEFORE committing local grants, audit,
   // or publishing the two-of-two lease half.
-  match relay(world, target.client, "PUT", path + "/response",
-    Some(.JObj([json::field("packet", .JStr(base64::encode(encoded)))]))) {
+  match decision {
     Ok(_) => ()
     Err(failure) => {
       if prepared is Some(lease) { zero_prepared_lease(lease) }
       if failure.status == 409 {
-        let _ = relay(world, target.client, "GET", path + "/request", None)
         return Err("Remote approval was already answered")
       }
       let definite_rejection = failure.status == 400 || failure.status == 401 || failure.status == 403 || failure.status == 404 || failure.status == 410 || failure.status == 411 || failure.status == 413

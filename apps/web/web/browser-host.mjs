@@ -56,7 +56,10 @@ host.post = (channel, json, bytes) => {
     return;
   }
   requests.add(command.request);
-  port.postMessage(command);
+  if (["enable-sync", "recover", "create-cloud"].includes(command.kind)) {
+    authorizeAfk().then(jwt => port.postMessage({ ...command, jwt }),
+      error => reply({ request: command.request, error: error.message }));
+  } else port.postMessage(command);
 };
 
 globalThis.addEventListener("pageshow", event => {
@@ -65,3 +68,36 @@ globalThis.addEventListener("pageshow", event => {
 globalThis.addEventListener("pagehide", event => {
   if (!event.persisted) port.postMessage({ disconnect: true });
 });
+
+async function authorizeAfk() {
+  const popup = window.open("about:blank", "_blank", "popup,width=500,height=700");
+  if (!popup) throw new Error("请允许 AFK ID 登录弹窗");
+  const b64 = bytes => btoa(String.fromCharCode(...bytes)).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+  const random = () => b64(crypto.getRandomValues(new Uint8Array(32)));
+  const state = random(), nonce = random(), verifier = random();
+  const issuer = "https://auth.afk.surf";
+  const shared = { client_id: "droppass", redirect_uri: location.origin + "/auth/callback", resource: location.origin };
+  try {
+    const challenge = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
+    const query = new URLSearchParams({ ...shared, nonce, state, response_type: "code", scope: "openid profile email offline_access",
+      code_challenge_method: "S256", code_challenge: b64(new Uint8Array(challenge)) });
+    popup.location.replace(issuer + "/oauth2/authorize?" + query);
+    const deadline = Date.now() + 180000;
+    while (!popup.closed && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 200));
+      let url;
+      try { url = new URL(popup.location.href); } catch { continue; }
+      if (url.origin !== location.origin || url.pathname !== "/auth/callback") continue;
+      const code = url.searchParams.get("code");
+      if (url.searchParams.getAll("state").length !== 1 || url.searchParams.getAll("code").length !== 1 || url.searchParams.has("error") || url.searchParams.get("state") !== state || !code) throw new Error("AFK ID 回调验证失败");
+      popup.close();
+      const response = await fetch(issuer + "/oauth2/token", { method: "POST", redirect: "error", credentials: "omit",
+        body: new URLSearchParams({ ...shared, code, grant_type: "authorization_code", code_verifier: verifier }) });
+      if (!response.ok) throw new Error("AFK ID 登录失败");
+      const { access_token } = await response.json();
+      if (!access_token) throw new Error("AFK ID 未返回令牌");
+      return access_token;
+    }
+    throw new Error("AFK ID 登录已取消或超时");
+  } finally { popup.close(); }
+}

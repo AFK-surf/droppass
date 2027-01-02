@@ -56,13 +56,13 @@ The local slice introduces no item-count quota or field-size preference. CBOR de
 
 | Name | Value | Location | Purpose |
 | --- | --- | --- | --- |
-| Service API and access | `/v1/vaults`, 32-byte bearer, canonical CBOR profile 3 | [sync_http.gleam](server/src/droppass/sync_http.gleam), [sync_wire.pion](apps/vault/src/sync_wire.pion) | Versions the sync API. Bootstrap must match the exact wire shape, path vault ID, the signing key SHA-256 prefix (16 bytes, lowercase hex), bounded Argon2id parameters, salt, nonce and authentication tag lengths. HKDF derives the bearer from the sync key and the vault ID. |
+| Client sync and access | `/v4/vaults`, AFK ID OAuth 2.1 S256, Profile 4 | [AFK login](apps/vault/src/afk_oauth.pion), [sync](apps/vault/src/profile4_runtime.pion) | Default issuer `https://auth.afk.surf`, client `droppass`, resource `https://sync.droppass.ai`. Device sessions and account keys are encrypted with local vault keys. |
 | Automatic snapshot threshold | Compared using persisted encoded bytes. No segment-count threshold. | [sync_state.gleam](server/src/droppass/sync_state.gleam), [sync_store.gleam](server/src/droppass/sync_store.gleam) | Replaces the proposed 128-segment limit. The compactor wakes when the log bytes since the last checkpoint exceed that checkpoint’s size. It publishes if the checkpoint reduces replay bytes or covers a pending blob retirement. |
 | Removed Wisp request cap | 8,000,000 bytes | [Wisp 2.2.2 connection defaults](https://github.com/gleam-wisp/wisp/blob/v2.2.2/src/wisp/internal.gleam) | Only append and compact accept JSON without a size cap. Registration accepts up to 16 KiB and approval request, response and receive each accept up to 64 KiB. The JSON API still decodes in memory. |
 | JSON request working buffer | 16 KiB | [json_http.gleam](server/src/droppass/json_http.gleam) | One maximum TLS record per read, consistent with the blob stream buffer. Independent of accepted document size. |
 | Individual log segment and blob object | No application file-size quota | [sync_http.gleam](server/src/droppass/sync_http.gleam), [blob_http.gleam](server/src/droppass/blob_http.gleam) | Removes the proposed 16 MiB segment limit. The journal holds encrypted metadata and digest references. Blob bytes stream separately and use the storage provider’s object contract. |
-| Pull unit | One snapshot or one committed log segment per response | [sync_store.gleam](server/src/droppass/sync_store.gleam), [sync_store.pion](apps/vault/src/sync_store.pion) | Removes the proposed 32 MiB and segment-count page budgets. Each response ends at an atomic boundary the desktop can verify, apply and persist as its next cursor. |
-| Blob stream buffer | 16 KiB per service read and desktop hash update. SQLite import uses its configured page size. | [open_loop_s3_http.erl](server/src/open_loop_s3_http.erl), [sync_blobs.pion](apps/vault/src/sync_blobs.pion), [sqlite.c](apps/vault/csrc/sqlite.c) | One maximum TLS record per read and one SQLite page per import write. These are working buffers independent of object length. |
+| Pull unit | Verified Profile 4 log and manifest | [bridge](apps/vault/src/profile4_bridge.pion) | Commit local records with the verified watermark. Pending edits are coalesced per item. |
+| Attachment field | `__blob___` plus 32 lowercase hex characters | [local store](apps/vault/src/profile4_store.pion) | Profile 4 safe identifiers allow underscores. The shared client selects inline or encrypted attachment storage. |
 
 
 ### Review decisions for synchronization transport
@@ -83,7 +83,7 @@ The local slice introduces no item-count quota or field-size preference. CBOR de
 | S3 pool idle (10 s) and log suppression (1 s) | **Remove.** Each request closes its socket and emits its own categorized failure without a pool timer or aggregation timer. |
 | Desktop idle socket wait (250 ms) | **Remove.** TLS uses its own wake fd, and the loopback poller waits on both the socket and the wake fd. Edits, lock and shutdown signal the worker immediately. |
 | Desktop reconnect (1–16 s) | **Replace with a single 1-second retry interval.** Both desktop and browser use [the shared Pion reconnect policy](packages/vault_service/src/timing.pion). A failed connection waits one interval to avoid spinning. A local desktop action can wake it immediately. |
-| Desktop event (4 KiB) | **Replace with 125 bytes.** The largest supported WebSocket control payload is RFC 6455's 125 bytes, and the sync head announcement is shorter. The 4 KiB read buffer remains an I/O chunk only. |
+| Desktop event (8192 bytes) | Bound text events separately from the 125-byte control frame limit. |
 | Desktop upgrade headers (8 KiB) | **Keep.** Bound the incomplete HTTP upgrade headers while accepting conventional reverse-proxy headers. The authenticated sync events start only after this envelope is parsed. |
 | Desktop HTTP / handshake (15 s) | **Keep.** One inherited bound covers connection establishment, inactive HTTP reads and the total upgrade handshake so an unavailable endpoint can report offline. The server uses the same 15 s deadline to receive the WebSocket authentication frame. The idle authenticated connection has no timeout. |
 | Bootstrap (4 KiB) | **Replace with strict structure.** Accept exactly the deterministic CBOR profile, including path identity, positive KDF parameters, AEAD byte widths, and the public encryption descriptor wire shape. The client verifies the descriptor signature before deriving keys with the stored profile. |
@@ -174,7 +174,6 @@ register. Repeated uses of the same setting in one file share a row.
 | `pion.toml` | `rev 2523e2f6d6758a19f4bc588c6d37a81d952ba3c9` | Shared `invar-ui` revision supplying `desktop_ui`, `desktop_tokens`, `invar_icons`, and `desktop_audit`. |
 | `apps/vault/pion.toml` | `rev 5f6137f580d12e805b79a7e98afa1b0dbc975adb` | Existing date/time formatting package revision. |
 | `apps/cli/src/remote.pion` | `REMOTE_QUEUE_RETRIES 3` | Allow three one-second retries for a vault holder to discard invalid requests within the signed deadline. |
-| `apps/cli/src/remote.pion` | `REMOTE_CONNECT_MS 15000` | Reuses the desktop sync HTTP connection budget. |
 | `apps/cli/src/main.pion` | `DEFAULT_SEARCH_LIMIT 5` | Preserves the legacy CLI search page size in `cli/cmd/search.go`. |
 | `apps/cli/src/run.pion` | `ENV_FILE_MAX_BYTES 1048576` | Caps each `--env-file` stream read at 1 MiB to match `UNAUTHENTICATED_FRAME_MAX_BYTES` and `STDIN_READ_LIMIT` while preventing unbounded memory allocation on accidental large files or device paths. |
 | `apps/cli/src/run.pion` | `RUN_STREAM_CHUNK_BYTES 65536` | Matches `fs::CHUNK` and `release_verify.pion` for streaming `--env-file` reads and child stdout/stderr masking pipe reads. |
@@ -192,7 +191,7 @@ register. Repeated uses of the same setting in one file share a row.
 | `apps/vault/src/sync_e2e_test.pion` | `deadline 20000000L` | Existing 20-second guard for an expected sync or approval event. |
 | `apps/vault/src/sync_store.pion` | `LIMIT 1` | Select the next durable outbox operation in order. |
 | `apps/vault/src/sync_wire.pion` | `SYNC_HTTP_TIMEOUT_MS 15000` | Inherited desktop HTTP and handshake deadline. |
-| `apps/vault/src/sync_wire.pion` | `max_body_bytes 2147483647L` | Pion Bytes' signed indexing range in place of fetch's implicit body cap. |
+| `apps/vault/src/sync_wire.pion` | `max_body_bytes 65536L` | Limit lease responses to 64 KiB. |
 | `packages/vault_service/src/metadata_browse_test.pion` | `limit 0` | Exercise all matching records without pagination in the historical preview fixture. |
 | `packages/core/src/crypto.pion` | `MIN_KDF_MEMORY_KIB 8192` | Match relay Argon2id policy during bootstrap decoding and derivation. Output must be the 32-byte AES key size. |
 | `packages/core/src/crypto.pion` | `MAX_KDF_MEMORY_KIB 1048576` | Match relay Argon2id policy during bootstrap decoding and derivation. Output must be the 32-byte AES key size. |
@@ -334,9 +333,8 @@ register. Repeated uses of the same setting in one file share a row.
 | `apps/vault/src/desktop_update.pion` | `follow_redirects fetch::DEFAULT_MAX_REDIRECTS` | Bounds HTTPS redirect hops when fetching release manifests and installers. |
 | `apps/vault/src/desktop_update.pion` | `max_body_bytes core::RELEASE_MANIFEST_MAX_BYTES` | Bounds release manifest response bodies to 64 KiB. |
 | `apps/vault/src/desktop_update.pion` | `max_body_bytes core::RELEASE_SIGNATURE_BYTES.to_int64()` | Bounds detached manifest signature responses to ML-DSA-87's fixed 4,627-byte signature size. |
-| `apps/vault/src/sync_blobs.pion` | `SYNC_STREAM_READ_BYTES 16384` | One maximum TLS record per desktop blob hashing chunk; bounds working memory, not file size. |
 | `apps/vault/src/sync_events.pion` | `header_end 8192` | Bounds incomplete WebSocket HTTP upgrade response headers to 8 KiB. |
-| `apps/vault/src/sync_events.pion` | `ws::Decoder::new 125` | Caps incoming sync WebSocket frame payloads at RFC 6455's 125-byte control-frame limit. |
+| `apps/vault/src/sync_events.pion` | `ws::Decoder::new 8192` | Bounds event frames including vault and approval identifiers. |
 | `apps/vault/src/sync_events.pion` | `raw.length() 8192` | Rejects WebSocket HTTP upgrade responses exceeding the 8 KiB header envelope. |
 | `packages/core/src/release_signature.pion` | `RELEASE_MANIFEST_MAX_BYTES 65536L` | Bounds signed `latest.json` release manifests to 64 KiB before signature verification. |
 | `server/src/open_loop_redis_ffi.erl` | `retry 250` | Suppresses Redis publisher redial for 250 ms after a failed connect while S3 stays available. |

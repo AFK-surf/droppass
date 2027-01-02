@@ -38,10 +38,17 @@ export async function commitEncryptedRecords(database, changes) {
     const transaction = database.transaction(RECORDS, "readwrite");
     const records = transaction.objectStore(RECORDS);
     transaction.oncomplete = () => resolve();
-    transaction.onabort = () => reject(transaction.error);
+    transaction.onabort = () => reject(transaction.error ?? new Error("Storage changed during sync"));
     try {
-      for (const { key, value } of changes) {
-        if (value === null) records.delete(key);
+      for (const { key, value, expected, strict } of changes) {
+        if (expected) {
+          const read = records.get(key);
+          read.onsuccess = () => {
+            const current = read.result;
+            if (current?.length === expected.length && expected.every((byte, i) => current[i] === byte)) records.delete(key);
+            else if (strict) transaction.abort();
+          };
+        } else if (value === null) records.delete(key);
         else records.put(value, key);
       }
     } catch (error) {

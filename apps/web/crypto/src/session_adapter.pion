@@ -3,10 +3,10 @@ import "json"
 
 fn commit_browser_vault(session : service::VaultSession[BrowserVault], request : json::JsonValue) -> Result[Unit, String] {
   staged_vault.with_lock(fn(staging : BrowserVaultStaging) -> Result[Unit, String] {
-    guard staging.candidate is Some((id, keys, bearer)) else { return Err("No vault is ready to install") }
+    guard staging.candidate is Some((id, keys)) else { return Err("No vault is ready to install") }
     staging.candidate = None
     let cloud = json::as_bool(property(request, "cloud")).unwrap_or(false)
-    session.install(BrowserVault::{ id, keys, bearer, cloud, sync_error: "" }, 0L)
+    session.install(BrowserVault::{ id, keys, cloud, sync_error: "" }, 0L)
     Ok(())
   })
 }
@@ -27,12 +27,12 @@ fn browser_session(session : service::VaultSession[BrowserVault], request : json
       match kind {
         "status" | "load" | "commit" | "transport" => ()
         "cloud" => vault.cloud = true
+        "offline" => { vault.cloud = false; vault.sync_error = "" }
         "sync_result" => vault.sync_error = text(request, "error")
         _ => return Err("Invalid browser session event"),
       }
       .JObj([
         json::field("id", .JStr(vault.id)),
-        json::field("bearer", .JStr(vault.bearer)),
         json::field("cloud", .JBool(vault.cloud)),
         json::field("syncError", .JStr(vault.sync_error)),
       ])
@@ -55,7 +55,6 @@ fn browser_setup_plan(request : json::JsonValue) -> Result[Bytes, String] {
   let setup : service::VaultSetup = match text(request, "kind") {
     "create" => .Create(false)
     "create-cloud" => .Create(true)
-    "connect" => .Connect(text(request, "id").trim())
     "unlock" => .Unlock(text(request, "id"), json::as_bool(property(request, "cloud")).unwrap_or(false))
     _ => return Err("Invalid vault setup command"),
   }
@@ -89,14 +88,15 @@ fn browser_command_effect(session : service::VaultSession[BrowserVault], request
     "touch" => "touch"
     "preferences" => "preferences"
     "switch" => "switch"
-    "create" | "create-cloud" | "connect" => "open"
+    "create" | "create-cloud" => "open"
     "unlock" => "open-saved"
     "lock" => "lock"
     "decide" => "respond"
     _ => {
       guard session.current is Some(vault) else { return Err("Unlock the vault first") }
       match command {
-        "enable-sync" => if vault.cloud { "register" } else { "register-and-attach" }
+        "enable-sync" | "recover" => "register"
+        "sign-out" => "sign-out"
         "sync" => "sync"
         "agent-code" if vault.cloud => "agent-code"
         "agent-code" => return Err("Sync is not enabled for this vault")
@@ -108,8 +108,6 @@ fn browser_command_effect(session : service::VaultSession[BrowserVault], request
         "delete" => "erase"
         "rename" => "rename"
         "remove" => "remove"
-        "delete-remote" if vault.cloud => "delete-remote"
-        "delete-remote" => return Err("Sync is not enabled for this vault")
         "import-preview" => "import-preview"
         "import-apply" => "import-apply"
         "import-discard" => "import-discard"

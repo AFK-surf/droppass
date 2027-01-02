@@ -231,8 +231,8 @@ fn store_prepared_item(world : World, db : Database, vault : UnlockedVault, item
   append_activity(world, db, vault, id, ActivityEvent::{
     time: item.entry.updated_at, action: vault_service::item_save_activity(item.replacing), fields: "",
   })?
-  collect_retired_blobs(db, id, item.retired)?
-  sync_queue_item(world, db, id, item.metadata, item.blobs)?
+  for retired in item.retired { remove_encrypted_blob(db, retired)? }
+  let _ = p4_queue_local(world, db, id)?
   Ok(item.entry)
 }
 
@@ -325,7 +325,8 @@ fn update_item(
         append_activity(world, db, vault, entry.id, ActivityEvent::{ time: now, action: "Updated", fields: "" })?
       }
       if forget_leases { let _ = forget_leases_in(world, db, vault, [entry.id])? }
-      sync_queue_item(world, db, entry.id, bytes, [])
+      let _ = p4_queue_local(world, db, entry.id)?
+      Ok(())
     })
   })
 }
@@ -335,10 +336,6 @@ fn delete_item(world : World, dir : String, vault : UnlockedVault, entry : core:
   with_db(world, dir, fn(db : Database) -> Result[Unit, String] {
     transaction(db, fn() -> Result[Unit, String] {
       let _ = forget_leases_in(world, db, vault, [entry.id])?
-      if sync_association(db)?.is_some() {
-        sync_remove_item(db, vault, entry.id)?
-        return sync_queue_delete(world, db, entry.id)
-      }
       for field in entry.fields {
         match field.value {
           .BlobReference(id) => remove_encrypted_blob(db, id)?
@@ -347,7 +344,7 @@ fn delete_item(world : World, dir : String, vault : UnlockedVault, entry : core:
       }
       let collection = "activity:" + entry.id
       for row in all_records(db, collection)? { remove_record(db, collection, row.0)? }
-      sync_queue_delete(world, db, entry.id)?
+      let _ = p4_queue_local(world, db, entry.id)?
       remove_record(db, "entries", entry.id)
     })
   })

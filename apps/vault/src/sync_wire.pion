@@ -1,6 +1,4 @@
 import "droppass_vault_service" as vault_service
-import "base64"
-import "droppass_core" as core
 import "fetch"
 import "json"
 
@@ -16,14 +14,6 @@ struct SyncFailure {
   message : String
   status : Int
   code : String
-}
-
-fn sync_client(server : String, vault : UnlockedVault) -> Result[SyncClient, String] {
-  let token = match core::vault_sync_bearer(vault.keys, vault.id) {
-    Ok(token) => base64::encode(token)
-    Err(_) => return Err("Could not derive the vault synchronization credential")
-  }
-  Ok(SyncClient::{ base: sync_server_origin(server)?, vault: vault.id, bearer: token })
 }
 
 fn sync_server_origin(server : String) -> Result[String, String] {
@@ -46,12 +36,13 @@ fn protocol_failure(message : String) -> SyncFailure {
 fn sync_request(
   world : World, client : SyncClient, method : String, path : String, body : Option[json::JsonValue],
 ) -> Result[json::JsonValue, SyncFailure] {
-  let req = fetch::minimal(method, client.base + "/v1/vaults/" + client.vault + path)
+  let prefix = "/v4/vaults/"
+  let req = fetch::minimal(method, client.base + prefix + client.vault + path)
   if client.base.starts_with("http://") { fetch::allow_http(req) }
   req.connect_timeout_ms = SYNC_HTTP_TIMEOUT_MS
   req.read_timeout_ms = SYNC_HTTP_TIMEOUT_MS
-  // An in-memory Pion Bytes is indexed by Int. Avoid fetch's default 64 MiB cap.
-  req.max_body_bytes = 2147483647L
+  fetch::no_redirects(req)
+  req.max_body_bytes = 65536L
   if client.bearer != "" {
     if fetch::set_bearer(req, client.bearer) is Err(_) { return Err(protocol_failure("Invalid vault credential")) }
   }
@@ -87,56 +78,4 @@ fn sync_request(
     _ => "The sync server returned HTTP " + response.status.to_string()
   }
   Err(SyncFailure::{ message, status: response.status, code })
-}
-
-fn sync_delete_remote(world : World, client : SyncClient) -> Result[Unit, String] {
-  match sync_request(world, client, "DELETE", "", None) {
-    Ok(_) => Ok(())
-    Err(error) if error.status == 404 && error.code == "not_found" => Ok(())
-    Err(error) => Err(error.message),
-  }
-}
-
-fn sync_fetch_bootstrap(world : World, server : String, vault : String, bearer~ : String = "") -> Result[Bytes, String] {
-  if !valid_local_id(vault) { return Err("Enter a valid Vault ID") }
-  let client = SyncClient::{ base: sync_server_origin(server)?, vault, bearer }
-  match sync_request(world, client, "GET", "/bootstrap", None) {
-    Ok(response) => vault_service::sync_binary(vault_service::sync_key(response, "bootstrap"))
-    Err(error) => Err(error.message),
-  }
-}
-
-fn sync_issue_agent_code(world : World, client : SyncClient) -> Result[(String, Int64), String] {
-  match sync_request(world, client, "POST", "/agents/codes", None) {
-    Ok(response) => {
-      let code = vault_service::sync_string(vault_service::sync_key(response, "code"))?
-      let expires = vault_service::sync_int(vault_service::sync_key(response, "expires"))?
-      Ok((code, expires))
-    }
-    Err(error) => Err(error.message),
-  }
-}
-
-fn sync_register(world : World, client : SyncClient, bootstrap : Bytes) -> Result[Unit, String] {
-  let body : json::JsonValue = .JObj([json::field("bootstrap", .JStr(base64::encode(bootstrap)))])
-  match sync_request(world, client, "PUT", "", Some(body)) {
-    Ok(_) => Ok(())
-    Err(error) => Err(error.message),
-  }
-}
-
-fn sync_push(world : World, client : SyncClient, operation : vault_service::SyncOperation) -> Result[Int64, SyncFailure] {
-  let response = sync_request(world, client, "POST", "/append", Some(vault_service::sync_operation_json(operation)))?
-  match vault_service::sync_int(vault_service::sync_key(response, "sequence")) {
-    Ok(sequence) => Ok(sequence)
-    Err(error) => Err(protocol_failure(error)),
-  }
-}
-
-fn sync_pull(world : World, client : SyncClient, after : Int64) -> Result[vault_service::SyncPull, String] {
-  let response = match sync_request(world, client, "GET", "/pull?after=" + after.to_string(), None) {
-    Ok(response) => response
-    Err(error) => return Err(error.message),
-  }
-  vault_service::parse_sync_pull(response, after)
 }
