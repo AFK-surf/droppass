@@ -1514,6 +1514,8 @@ test "R2 P2-1/P2-2/P2-3: __entry__ mismatch rejected, kind inferred, tombstones 
     entries: [], grants: [], logs: [], prefs: default_preferences(),
     p4_watermark_cbor: None, p4_vault_id: "", p4_sub: "", p4_server_url: "ftp://evil.example",
     device_seed: None, p4_alert_kind: "", p4_alert_detail: "",
+    pending_mutations: [], pending_recovery_phrase: "", p4_vaults: [],
+    p4_session_token: "", p4_session_expires_at: 0UL,
   }
   let bad_url_bytes = match encode_snapshot_cbor(bad_url_snap) { Ok(b) => b; Err(e) => panic(e) }
   debug_assert(decode_snapshot_cbor(bad_url_bytes) is Err(_), "invalid p4_server_url rejected")
@@ -1705,7 +1707,8 @@ test "R3 R2-P0-1: real ui::Worker::pair() executes .Connect -> dispatch_p4_refre
       st.delete_item(st.entries.untracked()[0].id)
     }
     pump_one()
-    debug_assert(events.v.length() == 2, "pre-sync and commit")
+    debug_assert(events.v.length() == 3, "pre-sync, mutation ack, and commit")
+    debug_assert(events.v[1] is .MutationCommitted(_, _, _, Ok(())), "mutation ack emitted")
     for ev in events.v {
       if ev is .SyncResult(Err(e)) { panic(e.message) }
       st.apply_p4_event(ev)

@@ -176,6 +176,9 @@ pub struct MobileState {
   pub backup_sheet : mobile_ui::SheetHost
   pub backup_copied : signals::Signal[Bool]
   pub backup_saved_photo : signals::Signal[Bool]
+  pub backup_save_status : signals::Signal[String]
+  pub backup_keep_handle : signals::Ref[Option[(hostapi::Keep, String, ImmBytes)]]
+  pub backup_keep_waiting : signals::Signal[Bool]
   pub save_photo_fn : signals::Ref[(String, Bytes) -> Bool]
   pub device_seed : signals::Ref[Option[Bytes]]
   pub editor_secret : ui::Field
@@ -188,11 +191,19 @@ pub struct MobileState {
   pub p4_worker : ui::Worker[P4WorkerCmd, P4WorkerEvent]
   pub p4_session : signals::Ref[Option[MobileP4Session]]
   pub p4_connected : signals::Signal[Bool]
+  pub p4_connecting : signals::Ref[Bool]
   pub p4_watermark_cbor : signals::Ref[Option[Bytes]]
   pub p4_vault_id : signals::Ref[String]
   pub p4_sub : signals::Ref[String]
   pub p4_server_url : signals::Ref[String]
+  pub p4_vaults : signals::Ref[Array[p4c::AccountVaultDto]]
+  pub p4_session_token : signals::Ref[String]
+  pub p4_session_expires_at : signals::Ref[UInt64]
   pub p4_applied_vers : signals::Ref[Map[String, UInt64]]
+  pub p4_blobs : signals::Ref[Map[String, Bytes]]
+  pub pending_mutations : signals::Ref[Array[PendingMutation]]
+  pub pending_recovery_phrase : signals::Ref[String]
+  pub p4_approval_previews : signals::Ref[Map[String, ApprovalPreview]]
   pub p4_security_alert : signals::Signal[Option[SecurityAlert]]
   pub p4_sync_blocked : signals::Signal[Bool]
   pub p4_pending_succession : signals::Ref[Option[p4c::SyncOutcome]]
@@ -301,6 +312,9 @@ pub fn MobileState::new(
     recovery_sheet: mobile_ui::SheetHost::new(), backup_words: signals::signal(""),
     backup_sheet: mobile_ui::SheetHost::new(), backup_copied: signals::signal(false),
     backup_saved_photo: signals::signal(false),
+    backup_save_status: signals::signal(""),
+    backup_keep_handle: signals::ref_new(None),
+    backup_keep_waiting: signals::signal(false),
     save_photo_fn: signals::ref_new(default_save_photo),
     device_seed: signals::ref_new(None),
     editor_secret: ui::Field::new(),
@@ -311,11 +325,19 @@ pub fn MobileState::new(
     p4_worker: net_worker,
     p4_session: p4_session_ref,
     p4_connected: signals::signal(false),
+    p4_connecting: signals::ref_new(false),
     p4_watermark_cbor: signals::ref_new(None),
     p4_vault_id: signals::ref_new(""),
     p4_sub: signals::ref_new(""),
     p4_server_url: signals::ref_new(""),
+    p4_vaults: signals::ref_new([]),
+    p4_session_token: signals::ref_new(""),
+    p4_session_expires_at: signals::ref_new(0UL),
     p4_applied_vers: signals::ref_new(Map::new()),
+    p4_blobs: signals::ref_new(Map::new()),
+    pending_mutations: signals::ref_new([]),
+    pending_recovery_phrase: signals::ref_new(""),
+    p4_approval_previews: signals::ref_new(Map::new()),
     p4_security_alert: signals::signal(None),
     p4_sync_blocked: signals::signal(false),
     p4_pending_succession: p4_pending_succ_ref,
@@ -329,6 +351,9 @@ pub fn MobileState::new(
     last_notice: signals::signal(""),
     save_error_toast_gen: signals::ref_new(0),
   }
+  state.p4_approval_ctx_provider.v = Some(fn(dto : p4c::ApprovalRecordDto, decision : p4::ApprovalDecisionP4, duration_idx : Int) -> Result[P4ApprovalContext, String] {
+    state.build_p4_approval_context(dto, decision, duration_idx)
+  })
   state.worker.bind(fn(ev : MobileEvent) -> Unit { state.apply_event(ev) })
   state.p4_worker.bind(fn(ev : P4WorkerEvent) -> Unit { state.apply_p4_event(ev) })
   state
@@ -473,11 +498,17 @@ pub fn MobileState::touch_activity(self : MobileState) -> Unit {
 }
 
 ///| Foreground resume hook for native hosts (`sceneDidBecomeActive` / `onResume`).
-///| Dispatches non-blocking one-shot Profile 4 refresh onto `p4_worker` (zero polling, zero blocking HTTP).
+///| Dispatches non-blocking one-shot Profile 4 refresh (or auto-reconnect when bound) onto `p4_worker`.
 pub fn MobileState::on_app_foreground(self : MobileState) -> Unit {
   self.refresh_clock()
-  if self.can_mutate_vault() && self.p4_connected.untracked() && !self.p4_sync_blocked.untracked() {
+  if !self.can_mutate_vault() || self.p4_sync_blocked.untracked() {
+    return
+  }
+  if self.p4_connected.untracked() {
     self.dispatch_p4_refresh_remote()
+    self.flush_pending_mutations()
+  } else {
+    let _ = self.try_auto_reconnect()
   }
 }
 
@@ -590,6 +621,14 @@ pub fn MobileState::find_entry(self : MobileState, id : String) -> Option[core::
 
 pub fn MobileState::snapshot(self : MobileState) -> MobileSnapshot {
   let (alert_kind, alert_detail) = security_alert_to_fields(self.p4_security_alert.untracked())
+  let pending_copy : Array[PendingMutation] = []
+  for m in self.pending_mutations.v {
+    pending_copy.push(m)
+  }
+  let vaults_copy : Array[p4c::AccountVaultDto] = []
+  for v in self.p4_vaults.v {
+    vaults_copy.push(v)
+  }
   MobileSnapshot::{
     entries: self.entries.untracked(),
     grants: self.grants.untracked(),
@@ -602,6 +641,11 @@ pub fn MobileState::snapshot(self : MobileState) -> MobileSnapshot {
     p4_alert_kind: alert_kind,
     device_seed: self.device_seed.v,
     p4_alert_detail: alert_detail,
+    pending_mutations: pending_copy,
+    pending_recovery_phrase: self.pending_recovery_phrase.v,
+    p4_vaults: vaults_copy,
+    p4_session_token: self.p4_session_token.v,
+    p4_session_expires_at: self.p4_session_expires_at.v,
   }
 }
 
@@ -719,6 +763,12 @@ pub fn MobileState::apply_event(self : MobileState, ev : MobileEvent) -> Unit {
               self.p4_vault_id.v = snap.p4_vault_id
               self.p4_sub.v = snap.p4_sub
               self.p4_server_url.v = snap.p4_server_url
+              self.p4_vaults.v = snap.p4_vaults
+              self.p4_session_token.v = snap.p4_session_token
+              self.p4_session_expires_at.v = snap.p4_session_expires_at
+              self.pending_mutations.v = snap.pending_mutations
+              self.pending_recovery_phrase.v = snap.pending_recovery_phrase
+              self.backup_words.set(snap.pending_recovery_phrase)
               match security_alert_from_fields(snap.p4_alert_kind, snap.p4_alert_detail) {
                 Ok(alert_opt) => {
                   self.p4_security_alert.set(alert_opt)
@@ -743,6 +793,9 @@ pub fn MobileState::apply_event(self : MobileState, ev : MobileEvent) -> Unit {
                 self.has_unsaved_changes.set(self.save_in_flight_count.v > 0 || self.save_dirty.v)
               }
               self.touch_activity()
+              if !self.p4_sync_blocked.untracked() {
+                let _ = self.try_auto_reconnect()
+              }
             }
             Err(err) => {
               self.load_state.set(LoadState::LoadFailed(err))
@@ -1008,6 +1061,20 @@ pub fn MobileState::save_editor_item(self : MobileState) -> Bool {
     }
     Ok(_) => ()
   }
+  let target_vault_id = if owner_scope == .Team {
+    match self.team_vault_id() {
+      Some(tid) => tid
+      None => {
+        if self.p4_connected.untracked() || !self.p4_vaults.v.is_empty() {
+          self.editor_error.set("当前账号暂无团队共享库，无法保存到团队")
+          return false
+        }
+        self.p4_vault_id.v
+      }
+    }
+  } else {
+    self.p4_vault_id.v
+  }
   self.touch_activity()
   let now = self.now_sec.untracked()
   let cur = self.entries.untracked()
@@ -1040,6 +1107,19 @@ pub fn MobileState::save_editor_item(self : MobileState) -> Bool {
       new_id
     }
   }
+  let base_ver = self.entry_base_ver(saved_id)
+  let mut encoded_opt : Option[Bytes] = None
+  for entry in next {
+    if entry.id == saved_id {
+      if core::local_wire_encode(core::entry_value(entry)) is Ok(raw) {
+        encoded_opt = Some(raw)
+      }
+      break
+    }
+  }
+  if encoded_opt is Some(raw) {
+    self.enqueue_pending_mutation(saved_id, .Write, raw, base_ver, target_vault_id)
+  }
   self.entries.set(next)
   self.clear_editor_fields()
   self.editor_sheet.close()
@@ -1047,16 +1127,18 @@ pub fn MobileState::save_editor_item(self : MobileState) -> Bool {
   let ok_msg = if is_edit { "已更新条目" } else { "已保存密钥" }
   let saved = self.persist_with_notice(Some((mobile_ui::ToastKind::Success, ok_msg)))
   if saved && self.p4_connected.untracked() && !self.p4_sync_blocked.untracked() {
-    for entry in next {
-      if entry.id == saved_id {
-        match core::local_wire_encode(core::entry_value(entry)) {
-          Ok(raw) => {
-            if !self.send_p4(.WriteEntry(saved_id, raw.to_imm(), self.entry_base_ver(saved_id))) { self.notify(.Failure, "已保存在本机，恢复同步后将自动上传") }
-          }
-          Err(_) => self.notify(.Failure, "条目编码失败")
+    match encoded_opt {
+      Some(raw) => {
+        let sent = if target_vault_id != "" && target_vault_id != self.p4_vault_id.v {
+          self.send_p4(.WriteEntryToVault(target_vault_id, saved_id, raw.to_imm(), base_ver))
+        } else {
+          self.send_p4(.WriteEntry(saved_id, raw.to_imm(), base_ver))
         }
-        break
+        if !sent {
+          self.notify(.Failure, "已保存在本机，恢复同步后将自动上传")
+        }
       }
+      None => self.notify(.Failure, "条目编码失败")
     }
   }
   saved
@@ -1069,14 +1151,23 @@ pub fn MobileState::delete_item(self : MobileState, item_id : String) -> Unit {
   self.touch_activity()
   let kept_entries : Array[core::SecretEntry] = []
   let mut removed = false
+  let mut removed_scope : VaultScope = .Personal
   for item in self.entries.untracked() {
     if !removed && item.id == item_id {
       removed = true
+      removed_scope = entry_scope(item)
     } else {
       kept_entries.push(item)
     }
   }
   if !removed { return }
+  let base_ver = self.entry_base_ver(item_id)
+  let target_vault_id = if removed_scope == .Team {
+    self.team_vault_id().unwrap_or(self.p4_vault_id.v)
+  } else {
+    self.p4_vault_id.v
+  }
+  self.enqueue_pending_mutation(item_id, .Delete, Bytes::new(0), base_ver, target_vault_id)
   self.entries.set(kept_entries)
   let kept_grants : Array[core::AuthorizationRecord] = []
   for gr in self.grants.untracked() {
@@ -1090,7 +1181,14 @@ pub fn MobileState::delete_item(self : MobileState, item_id : String) -> Unit {
   }
   let saved = self.persist_with_notice(Some((mobile_ui::ToastKind::Note, "已删除条目")))
   if saved && self.p4_connected.untracked() && !self.p4_sync_blocked.untracked() {
-    if !self.send_p4(.DeleteEntry(item_id, self.entry_base_ver(item_id))) { self.notify(.Failure, "已保存在本机，恢复同步后将自动上传") }
+    let sent = if target_vault_id != "" && target_vault_id != self.p4_vault_id.v {
+      self.send_p4(.DeleteEntryInVault(target_vault_id, item_id, base_ver))
+    } else {
+      self.send_p4(.DeleteEntry(item_id, base_ver))
+    }
+    if !sent {
+      self.notify(.Failure, "已保存在本机，恢复同步后将自动上传")
+    }
   }
 }
 
@@ -1128,14 +1226,16 @@ pub fn MobileState::approve_request(self : MobileState, req_id : String, duratio
       self.notify(.Failure, "该审批请求已失效，请刷新后重试")
       return false
     }
-    let ctx = match provider(dto, .Approved, duration_idx) {
-      Ok(c) => c
+    match provider(dto, .Approved, duration_idx) {
+      Ok(ctx) => return self.dispatch_p4_decide_approval(req_id, .Approved, ctx, now.to_uint64())
       Err(msg) => {
+        if self.p4_session.v.is_none() && (dto.source == "monoid_chat" || dto.source == "droppass_cli") {
+          return self.dispatch_p4_decide_approval_live(req_id, .Approved, duration_idx, now.to_uint64())
+        }
         self.notify(.Failure, msg)
         return false
       }
     }
-    return self.dispatch_p4_decide_approval(req_id, .Approved, ctx, now.to_uint64())
   }
   let taken = self.inbox.v.take(req_id)
   guard taken is Some(req) else { return false }
@@ -1213,14 +1313,16 @@ pub fn MobileState::deny_request(self : MobileState, req_id : String) -> Bool {
       self.notify(.Failure, "该审批请求已失效，请刷新后重试")
       return false
     }
-    let ctx = match provider(dto, .Denied, 0) {
-      Ok(c) => c
+    match provider(dto, .Denied, 0) {
+      Ok(ctx) => return self.dispatch_p4_decide_approval(req_id, .Denied, ctx, now.to_uint64())
       Err(msg) => {
+        if self.p4_session.v.is_none() && (dto.source == "monoid_chat" || dto.source == "droppass_cli") {
+          return self.dispatch_p4_decide_approval_live(req_id, .Denied, 0, now.to_uint64())
+        }
         self.notify(.Failure, msg)
         return false
       }
     }
-    return self.dispatch_p4_decide_approval(req_id, .Denied, ctx, now.to_uint64())
   }
   let taken = self.inbox.v.take(req_id)
   guard taken is Some(req) else { return false }
@@ -1351,25 +1453,35 @@ pub fn MobileState::lock_vault(self : MobileState) -> Unit {
   }
   self.p4_session.v = None
   self.p4_connected.set(false)
+  self.p4_connecting.v = false
   self.afk_pending.v = None
   self.afk_wait_save.v = false
   self.afk_busy.set(false)
   self.recovery_sheet.close()
   self.recovery_clear_cells()
+  self.cancel_backup_keep()
   self.backup_sheet.close()
   self.backup_words.set("")
+  self.pending_recovery_phrase.v = ""
   if self.backup_copied.untracked() {
     hostapi::clipboard_set("")
   }
   self.backup_copied.set(false)
   self.backup_saved_photo.set(false)
+  self.backup_save_status.set("")
   if self.device_seed.v is Some(seed) { p4::p4_zero_bytes(seed) }
   self.device_seed.v = None
   self.p4_watermark_cbor.v = None
   self.p4_vault_id.v = ""
   self.p4_sub.v = ""
   self.p4_server_url.v = ""
+  self.p4_vaults.v = []
+  self.p4_session_token.v = ""
+  self.p4_session_expires_at.v = 0UL
   self.p4_applied_vers.v = Map::new()
+  self.zeroize_p4_blobs()
+  self.pending_mutations.v = []
+  self.p4_approval_previews.v = Map::new()
   self.p4_security_alert.set(None)
   self.p4_sync_blocked.set(false)
   self.p4_pending_succession.v = None
@@ -1570,20 +1682,160 @@ pub fn MobileState::recovery_is_valid(self : MobileState) -> Bool {
   }
 }
 
+///| Cancel any active async recovery-card save handle.
+pub fn MobileState::cancel_backup_keep(self : MobileState) -> Unit {
+  if self.backup_keep_handle.v is Some((k, _, _)) {
+    k.end()
+  }
+  self.backup_keep_handle.v = None
+  if self.backup_keep_waiting.untracked() {
+    self.backup_keep_waiting.set(false)
+  }
+}
+
+///| User explicitly confirmed the 24 recovery words are saved; clear RAM and encrypted disk copy.
+pub fn MobileState::confirm_backup_words_saved(self : MobileState) -> Unit {
+  self.cancel_backup_keep()
+  self.backup_words.set("")
+  self.pending_recovery_phrase.v = ""
+  self.backup_copied.set(false)
+  self.backup_saved_photo.set(false)
+  self.backup_save_status.set("")
+  self.backup_sheet.close()
+  self.persist_silent()
+  self.notify(.Success, "已确认保存")
+}
+
+///| Poll an active `hostapi::Keep` handle for the recovery card photo until terminal state.
+///| Returns `true` when still `.Keeping`.
+pub fn MobileState::poll_backup_keep(self : MobileState) -> Bool {
+  match self.backup_keep_handle.v {
+    None => {
+      if self.backup_keep_waiting.untracked() {
+        self.backup_keep_waiting.set(false)
+      }
+      false
+    }
+    Some((k, _name, _data)) => {
+      match k.kept() {
+        hostapi::Kept::Keeping => true
+        hostapi::Kept::KeptAt(_) => {
+          k.end()
+          self.backup_keep_handle.v = None
+          self.backup_keep_waiting.set(false)
+          self.backup_saved_photo.set(true)
+          self.backup_save_status.set("photos")
+          self.notify(.Success, "已保存恢复卡片到相册")
+          false
+        }
+        hostapi::Kept::CalledOff => {
+          k.end()
+          self.backup_keep_handle.v = None
+          self.backup_keep_waiting.set(false)
+          self.backup_saved_photo.set(false)
+          self.backup_save_status.set("")
+          self.notify(.Note, "已取消保存")
+          false
+        }
+        hostapi::Kept::Failed => {
+          k.end()
+          self.backup_keep_handle.v = None
+          self.backup_keep_waiting.set(false)
+          self.backup_saved_photo.set(false)
+          self.backup_save_status.set("")
+          self.notify(.Failure, "保存失败，请检查相册权限后重试")
+          false
+        }
+      }
+    }
+  }
+}
+
 ///| Render the current backup phrase as a crisp 960×1280 PNG card with embedded `tEXt` metadata
-///| and save it via `save_photo_fn` (`hostapi::keep(..., Photos)` by default).
+///| and save it via `hostapi::keep_begin(..., Photos)`, waiting for terminal `kept()` status.
+///| Falls back honestly to `hostapi::save_file` only when the host does not support `keep`.
 pub fn MobileState::save_backup_photo(self : MobileState) -> Bool {
   let words = self.backup_words.untracked()
   if words == "" { return false }
+  self.cancel_backup_keep()
+  let name = "droppass-recovery-kit.png"
   let png = render_recovery_card_png(words)
-  let ok = (self.save_photo_fn.v)("droppass-recovery-kit.png", png)
-  if ok {
-    self.backup_saved_photo.set(true)
-    self.notify(.Success, "已保存恢复卡片到相册")
-  } else {
-    self.notify(.Failure, "无法保存恢复卡片到相册")
+  match hostapi::keep_begin(name, "image/png", way=hostapi::KeepWay::Photos) {
+    Some(k) => {
+      if !k.append(png) {
+        k.end()
+        if hostapi::save_file(name, png) {
+          self.backup_saved_photo.set(true)
+          self.backup_save_status.set("file")
+          self.notify(.Success, "已保存恢复卡片文件")
+          return true
+        }
+        self.backup_saved_photo.set(false)
+        self.backup_save_status.set("")
+        self.notify(.Failure, "保存失败，请检查相册权限后重试")
+        return false
+      }
+      k.finish()
+      match k.kept() {
+        hostapi::Kept::KeptAt(_) => {
+          k.end()
+          self.backup_saved_photo.set(true)
+          self.backup_save_status.set("photos")
+          self.notify(.Success, "已保存恢复卡片到相册")
+          true
+        }
+        hostapi::Kept::Keeping => {
+          self.backup_saved_photo.set(false)
+          self.backup_save_status.set("saving")
+          self.backup_keep_handle.v = Some((k, name, png.to_imm()))
+          self.backup_keep_waiting.set(true)
+          false
+        }
+        hostapi::Kept::CalledOff => {
+          k.end()
+          self.backup_saved_photo.set(false)
+          self.backup_save_status.set("")
+          self.notify(.Note, "已取消保存")
+          false
+        }
+        hostapi::Kept::Failed => {
+          k.end()
+          self.backup_saved_photo.set(false)
+          self.backup_save_status.set("")
+          self.notify(.Failure, "保存失败，请检查相册权限后重试")
+          false
+        }
+      }
+    }
+    None => {
+      if hostapi::save_file(name, png) {
+        self.backup_saved_photo.set(true)
+        self.backup_save_status.set("file")
+        self.notify(.Success, "已保存恢复卡片文件")
+        true
+      } else {
+        self.backup_saved_photo.set(false)
+        self.backup_save_status.set("")
+        self.notify(.Failure, "保存失败，请检查相册权限后重试")
+        false
+      }
+    }
   }
-  ok
+}
+
+fn MobileState::apply_imported_recovery_bytes(self : MobileState, bytes : Bytes, source_label : String) -> Unit {
+  let words = parse_recovery_kit_bytes(bytes)
+  if words.length() == 0 {
+    self.notify(.Failure, "未在所选" + source_label + "中找到恢复词")
+    return
+  }
+  self.recovery_clear_cells()
+  let n = self.recovery_fill_words(words, start=0)
+  if n >= 24 && self.recovery_is_valid() {
+    self.notify(.Success, "已从" + source_label + "导入 24 个恢复词")
+  } else {
+    self.notify(.Note, "已导入 \{n} 个词，请检查其余位置")
+  }
 }
 
 ///| Import a DropPass Recovery Kit PNG (or text fallback) from the system Photos picker.
@@ -1594,18 +1846,20 @@ pub fn MobileState::recovery_import_from_photos(self : MobileState) -> Unit {
     images_only=true,
     on_got=fn(files : Array[hostapi::Picked]) -> Unit {
       if files.length() == 0 { return }
-      let words = parse_recovery_kit_bytes(files[0].bytes)
-      if words.length() == 0 {
-        self.notify(.Failure, "未在所选图片中找到恢复词")
-        return
-      }
-      self.recovery_clear_cells()
-      let n = self.recovery_fill_words(words, start=0)
-      if n >= 24 && self.recovery_is_valid() {
-        self.notify(.Success, "已从相册导入 24 个恢复词")
-      } else {
-        self.notify(.Note, "已导入 \{n} 个词，请检查其余位置")
-      }
+      self.apply_imported_recovery_bytes(files[0].bytes, "相册")
+    },
+  )
+}
+
+///| Import a DropPass Recovery Kit TXT or PNG file from the system file picker.
+pub fn MobileState::recovery_import_from_file(self : MobileState) -> Unit {
+  let _ = ui::pick(
+    hostapi::PickKind::Files,
+    single=true,
+    images_only=false,
+    on_got=fn(files : Array[hostapi::Picked]) -> Unit {
+      if files.length() == 0 { return }
+      self.apply_imported_recovery_bytes(files[0].bytes, "文件")
     },
   )
 }

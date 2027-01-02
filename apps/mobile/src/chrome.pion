@@ -381,6 +381,7 @@ pub fn dp_outline_button(
   size~ : mobile_ui::ButtonSize = mobile_ui::ButtonSize::S,
   icon? : invar_icons::Icon,
   fill~ : Bool = false,
+  disabled? : () -> Bool,
   said_by? : () -> String,
 ) -> view::View {
   let (h, pad_x, gap, glyph_sz, text_style) = match size {
@@ -390,11 +391,13 @@ pub fn dp_outline_button(
     mobile_ui::ButtonSize::L => (50.0, 20.0, 8.0, 20.0, mobile_tokens::TextStyle::Body)
   }
   let accessible_name = match said_by { Some(f) => f; None => label }
+  let is_disabled = fn() -> Bool { match disabled { Some(f) => f(); None => false } }
   parent.box(fn(node : view::View) -> Unit {
     if fill {
       let _ = node.fills_across(view::Live::Is(true))
     }
     let _ = headless::button(node, accessible_name, fn(_b : view::View) -> Unit {
+      if is_disabled() { return }
       mobile_tokens::haptic_select()
       on_press()
     }, fn(hit : view::View, _btn : headless::Button) -> Unit {
@@ -448,6 +451,6 @@ pub fn dp_outline_button(
           trim=true,
         )
       })
-    }, in_node=true)
+    }, in_node=true, disabled=is_disabled)
   })
 }

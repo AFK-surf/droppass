@@ -89,14 +89,26 @@ pub fn MobileState::handle_oauth_callback_url(self : MobileState, target : Strin
   sent
 }
 
-fn personal_vault(client : p4c::P4Client, sub : String, root : Bytes, ks : p4::AccountKeyset, preferred : String) -> Result[String, p4c::ClientError] {
+fn discover_account_vaults(
+  client : p4c::P4Client,
+  sub : String,
+  root : Bytes,
+  ks : p4::AccountKeyset,
+  preferred : String,
+) -> Result[(String, Array[p4c::AccountVaultDto]), p4c::ClientError] {
   let vaults = p4c::list_account_vaults(client)?
   if preferred != "" {
-    for row in vaults { if row.vault_id == preferred { return Ok(preferred) } }
+    for row in vaults {
+      if row.vault_id == preferred {
+        return Ok((preferred, vaults))
+      }
+    }
     return Err(.NotFound)
   }
   for row in vaults {
-    if row.org_id.is_none() && row.role == "owner" { return Ok(row.vault_id) }
+    if row.org_id.is_none() && row.role == "owner" {
+      return Ok((row.vault_id, vaults))
+    }
   }
   let epoch = p4c::next_random_bytes(client.rng, 32)?
   let keys = match p4::p4_derive_user_keys_from_root(root) {
@@ -108,7 +120,9 @@ fn personal_vault(client : p4c::P4Client, sub : String, root : Bytes, ks : p4::A
   p4::p4_zero_bytes(epoch)
   p4::p4_zeroize_derived_keys(keys)
   let (head, _, _, _) = created?
-  Ok(head.vault_id)
+  let all : Array[p4c::AccountVaultDto] = [p4c::AccountVaultDto::{ vault_id: head.vault_id, role: "owner", org_id: None }]
+  for row in vaults { all.push(row) }
+  Ok((head.vault_id, all))
 }
 
 fn login_keyset(client : p4c::P4Client, sub : String, target : p4::DeviceTarget, key : mlkem768::X25519MlKem768ClientKey, words : String) -> Result[(p4::AccountKeyset, Bytes, String), p4c::ClientError] {
@@ -179,7 +193,7 @@ fn login_keyset(client : p4c::P4Client, sub : String, target : p4::DeviceTarget,
   }
 }
 
-fn mobile_login(deps : MobileP4Deps, req : AfkRequest, code : String, saved_seed : Option[ImmBytes], expected : String, preferred : String, words : String, on_backup : (String) -> Unit) -> Result[(P4WorkerConnectPayload, ImmBytes), p4c::ClientError] {
+fn mobile_login(deps : MobileP4Deps, req : AfkRequest, code : String, saved_seed : Option[ImmBytes], expected : String, preferred : String, words : String, on_backup : (String) -> Unit, on_vaults? : (Array[p4c::AccountVaultDto]) -> Unit) -> Result[(P4WorkerConnectPayload, ImmBytes), p4c::ClientError] {
   let seed = match saved_seed { Some(raw) => raw.to_bytes(); None => p4c::next_random_bytes(deps.rng, 32)? }
   let immutable_seed = seed.to_imm()
   let derived = crypto::hkdf_sha256(Bytes::new(0), seed, "DropPass mobile device v1".to_bytes(), 96)
@@ -207,10 +221,11 @@ fn mobile_login(deps : MobileP4Deps, req : AfkRequest, code : String, saved_seed
   // The recovery envelope is committed before discovery. A discovery failure
   // must not discard the only copy of the newly created recovery phrase.
   if backup != "" { on_backup(backup) }
-  let vault = match personal_vault(client, dto.sub, root, ks, preferred) {
-    Ok(id) => id
+  let (vault, all_vaults) = match discover_account_vaults(client, dto.sub, root, ks, preferred) {
+    Ok(pair) => pair
     Err(e) => { p4::p4_zero_bytes(root); return Err(e) }
   }
+  if on_vaults is Some(cb) { cb(all_vaults) }
   let payload = P4WorkerConnectPayload::{
     server_url: req.origin, auth: .SessionToken(dto.session_token, dto.expires_at), device_id: id,
     vault_id: vault, expected_sub: dto.sub, key_material: .RootKey(root.to_imm()), watermark_cbor: None,
