@@ -699,6 +699,36 @@ test("Web Crypto plugin opens encrypted records, plans replay and resets shared 
     function vault_cmd_effect(kind) { return json("vault_command_effect", { kind }); }
   });
 
+  await t.test("approval inbox and dispatch accept hex and r_<ULID> IDs while rejecting unsafe IDs", () => {
+    const hexId = "1".repeat(32);
+    const ulidId = "r_01JXYZ0123456789ABCDEFGHJK";
+    for (const validId of [hexId, ulidId]) {
+      assert.equal(json("vault_approval_inbox", { kind: "can_fetch", id: validId, now: 100 }), true, `can_fetch ${validId}`);
+      const plan = json("plan_browser_approval", {
+        id: validId,
+        now: 100,
+        wire: { request_id: validId, expires: 200, digest: "d".repeat(64), accepts_lease: true },
+        signed: { operation: "status", read_records: false, fingerprint: "f".repeat(64), agent: "Monoid", description: "", reason: "test" },
+        entries: [],
+        grants: "",
+      });
+      assert.ok(plan && plan.answer?.id === validId, `plan_browser_approval ${validId}`);
+    }
+    json("vault_approval_inbox", { kind: "clear", now: 100 });
+    for (const badId of ["", "../escape", "a/b", "bad id", "..", "x".repeat(129)]) {
+      assert.equal(json("vault_approval_inbox", { kind: "can_fetch", id: badId, now: 100 }), false, `reject can_fetch ${badId}`);
+      const plan = json("plan_browser_approval", {
+        id: badId,
+        now: 100,
+        wire: { request_id: badId, expires: 200, digest: "d".repeat(64), accepts_lease: true },
+        signed: { operation: "status", read_records: false, fingerprint: "f".repeat(64), agent: "Monoid", description: "", reason: "test" },
+        entries: [],
+        grants: "",
+      });
+      assert.equal(plan, null, `reject plan_browser_approval ${badId}`);
+    }
+  });
+
   await t.test("vault_idle_timer ignores the first tab's stale expiry after a second-tab touch", () => {
     const timer = (kind, now, generation) => json("vault_idle_timer", { kind, now, generation });
     const first = timer("replace", 0);

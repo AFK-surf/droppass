@@ -1532,3 +1532,53 @@ test "p4_create_plugin_grant_db creates and revokes standing plugin grant in pro
     }) is Ok(()), "standing plugin grant lifecycle")
   })
 }
+
+test "desktop valid_approval_id and approval backfill accept hex and r_<ULID> while rejecting unsafe IDs" (world : World) {
+  let _ = world
+  let hex_id = "11111111111111111111111111111111"
+  let ulid_id = "r_01JXYZ0123456789ABCDEFGHJK"
+  debug_assert(valid_approval_id(hex_id), "32-char hex approval id accepted")
+  debug_assert(valid_approval_id(ulid_id), "Monoid Station r_<ULID> approval id accepted")
+  debug_assert(!valid_approval_id(""), "empty approval id rejected")
+  debug_assert(!valid_approval_id(".."), "dot-dot approval id rejected")
+  debug_assert(!valid_approval_id("../escape"), "path traversal approval id rejected")
+  debug_assert(!valid_approval_id("a/b"), "slash approval id rejected")
+  debug_assert(!valid_approval_id("bad id"), "space approval id rejected")
+  let mut too_long = ""
+  for _ in 0..<129 { too_long = too_long + "a" }
+  debug_assert(!valid_approval_id(too_long), "overlong approval id rejected")
+
+  let st = new_bridge_mock()
+  let base_client = bridge_ok(p4_injected_client("https://sync.example.com", bridge_mock_transport(st), bridge_det_rng(92)), "client")
+  let (_, authed) = bridge_ok(p4_exchange_afk_token(base_client, "afk_jwt_r2_id", "dev_a"), "exchange")
+  let alice = bridge_p4_ok(p4::p4_derive_user_keys_from_root(bridge_pattern(32, 921)), "alice keys")
+  let (alice_rec_pk, _) = bridge_p4_ok(p4::p4_derive_recovery_sign_key(bridge_pattern(32, 922)), "alice rec")
+  let ek1 = bridge_pattern(32, 923)
+  let (head0, _, _, _) = bridge_ok(p4_create_vault(
+    authed, None, "usr_alice", alice.user_enc_key.share,
+    alice.user_sign_pk, alice.user_sign_sk, alice_rec_pk, ek1, Some(1UL),
+  ), "create vault")
+  let vid = head0.vault_id
+  let caller_sign = bridge_p4_ok(p4::p4_mldsa87_keygen(bridge_pattern(32, 924)), "caller sign")
+  let caller_disk = bridge_hybrid(925)
+  let _ = bridge_ok(p4c::submit_approval_remote(
+    authed, "ctok_hex", hex_id, vid, "caller_cli", caller_disk.share, caller_sign.1,
+    alice.user_enc_key.share, .DropPassCli, .Once,
+    "hex prompt".to_bytes(), 1700000000UL, 300UL,
+  ), "submit hex approval")
+  let _ = bridge_ok(p4c::submit_approval_remote(
+    authed, "ctok_ulid", ulid_id, vid, "caller_chat", caller_disk.share, caller_sign.1,
+    alice.user_enc_key.share, .MonoidChat, .Once,
+    "ulid prompt".to_bytes(), 1700000000UL, 300UL,
+  ), "submit r_<ULID> approval")
+  let listed = bridge_ok(p4c::list_pending_approvals_remote(authed, vid), "list pending via /v4/vaults/:id/approvals")
+  let mut saw_hex = false
+  let mut saw_ulid = false
+  for item in listed {
+    if item.status == "pending" && valid_approval_id(item.req_id) {
+      if item.req_id == hex_id { saw_hex = true }
+      if item.req_id == ulid_id { saw_ulid = true }
+    }
+  }
+  debug_assert(saw_hex && saw_ulid, "both hex and r_<ULID> approvals accepted from vault approval listing")
+}
