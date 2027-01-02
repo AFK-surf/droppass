@@ -21,6 +21,7 @@ import "droppass_profile4" as p4
 import "droppass_profile4_client" as p4c
 import "invar_icons"
 import "invar_logos"
+import "json"
 import "mlkem768"
 import "mobile_tokens"
 import "mobile_ui"
@@ -1420,7 +1421,7 @@ pub fn handle_p4_worker_cmd(
         Err(err) => emit(.RevokePluginResult(grant_id, Err(worker_err_from_client(err))))
       }
     }
-    .DecideApprovalLive(req_id, decision_code, _duration_idx, now_unix, entries_cbor, blobs_cbor) => {
+    .DecideApprovalLive(req_id, decision_code, duration_idx, now_unix, entries_cbor, blobs_cbor) => {
       if now_unix == 0UL {
         emit(.DecideApprovalResult(req_id, decision_code, Err(worker_err_from_client(.InvalidInput("invalid_clock")))))
         return
@@ -1467,18 +1468,35 @@ pub fn handle_p4_worker_cmd(
         return
       }
       let decision = decision_from_code(decision_code)
-      let payload_plain = if decision == .Approved {
+      let rng_opt = match deps_opt { Some(deps) => Some(deps.rng); None => None }
+      let (payload_plain, plugin_grant_opt) = if decision == .Approved {
         let local_entries = decode_entries_snapshot_cbor(entries_cbor)
         let local_blobs = decode_blobs_snapshot_cbor(blobs_cbor)
-        match build_approval_reply_payload(approval_dto, session.user_enc_key, local_entries, local_blobs) {
+        let local_req = match open_mobile_approval_request(approval_dto, session.user_enc_key) {
+          Ok(r) => r
+          Err(err) => {
+            emit(.DecideApprovalResult(req_id, decision_code, Err(worker_err_from_client(err))))
+            return
+          }
+        }
+        let reply = match build_approval_reply_for_request(approval_dto.req_id, local_req, local_entries, local_blobs) {
           Ok(p) => p
           Err(err) => {
             emit(.DecideApprovalResult(req_id, decision_code, Err(worker_err_from_client(err))))
             return
           }
         }
+        let pg_opt = match maybe_create_standing_plugin_grant(session, approval_dto, local_req, duration_idx, rng_opt) {
+          Ok(g) => g
+          Err(err) => {
+            p4::p4_zero_bytes(reply)
+            emit(.DecideApprovalResult(req_id, decision_code, Err(worker_err_from_client(err))))
+            return
+          }
+        }
+        (reply, pg_opt)
       } else {
-        Bytes::new(0)
+        (Bytes::new(0), None)
       }
       let res = p4c::decide_approval_checked_remote(
         session.client,
@@ -1493,7 +1511,7 @@ pub fn handle_p4_worker_cmd(
         now_unix,
         [],
         [],
-        None,
+        plugin_grant_opt,
         payload_plain,
       )
       p4::p4_zero_bytes(payload_plain)
@@ -1510,6 +1528,15 @@ pub fn handle_p4_worker_cmd(
         }
         Ok(.Resolved(_)) => {
           pending_dtos_ref.v.remove(req_id)
+          if plugin_grant_opt.is_some() {
+            if p4c::list_plugin_grants_remote(session.client, session.vault_id) is Ok(all_grants) {
+              if verify_plugin_grants_against_manifest(session, all_grants) is Ok(active) {
+                if encode_plugin_grants_cbor(active) is Ok(raw) {
+                  emit(.PluginGrantsResult(Ok(raw)))
+                }
+              }
+            }
+          }
           emit(.DecideApprovalResult(req_id, decision_code, Ok(false)))
         }
       }
@@ -2050,6 +2077,95 @@ pub fn filter_pending_approval_dtos(
   out
 }
 
+fn json_non_empty_str(obj : json::JsonValue, key : String) -> Option[String] {
+  if json::obj_get(obj, key) is Some(field) {
+    if json::as_str(field) is Some(text) && text != "" {
+      return Some(text)
+    }
+  }
+  None
+}
+
+fn decode_mobile_remote_request(
+  source : String,
+  grant_kind : String,
+  plain : Bytes,
+) -> Result[core::LocalRequest, String] {
+  let is_monoid_chat = source == "monoid_chat"
+  let parsed_grant = p4c::parse_grant_kind_text(grant_kind)
+  if core::decode_local_request(plain) is Ok(req) {
+    let mut agent = req.agent_name
+    let mut desc = req.agent_description
+    if is_monoid_chat && agent == "" { agent = "Monoid 聊天" }
+    if parsed_grant is Ok(.PluginStanding(plugin_id, grant_scope)) {
+      if agent == "" && plugin_id != "" { agent = plugin_id }
+      if !desc.contains("长期插件授权") {
+        desc = if desc == "" {
+          "长期插件授权：" + grant_scope
+        } else {
+          "长期插件授权：" + grant_scope + " · " + desc
+        }
+      }
+    }
+    return Ok(core::LocalRequest::{ ..req, agent_name: agent, agent_description: desc })
+  }
+  if !is_monoid_chat {
+    return Err("invalid_local_request")
+  }
+  let text = plain.to_string().trim()
+  if text == "" {
+    return Err("invalid_local_request")
+  }
+  let mut agent_name = "Monoid 聊天"
+  let mut agent_description = "Monoid 聊天请求"
+  let mut reason = text
+  let mut item = ""
+  let fields : Array[String] = []
+  if json::parse(text) is Ok(obj) {
+    reason = "请求访问密钥"
+    if json_non_empty_str(obj, "agent_name") is Some(v) { agent_name = v }
+    if json_non_empty_str(obj, "description") is Some(v) {
+      agent_description = v
+    } else {
+      let station = json_non_empty_str(obj, "station_name").unwrap_or("")
+      let device = json_non_empty_str(obj, "device_desc").unwrap_or("")
+      if station != "" && device != "" {
+        agent_description = station + " · " + device
+      } else if station != "" {
+        agent_description = station
+      } else if device != "" {
+        agent_description = device
+      }
+    }
+    if json_non_empty_str(obj, "reason") is Some(v) { reason = v }
+    if json_non_empty_str(obj, "item") is Some(v) { item = v }
+    else if json_non_empty_str(obj, "item_name") is Some(v) { item = v }
+    else if json_non_empty_str(obj, "item_id") is Some(v) { item = v }
+    if json_non_empty_str(obj, "field") is Some(v) {
+      fields.push(v)
+    } else if json::obj_get(obj, "fields") is Some(.JArr(arr)) {
+      for elem in arr {
+        if elem is .JStr(f) && f != "" { fields.push(f) }
+      }
+    }
+  }
+  if parsed_grant is Ok(.PluginStanding(plugin_id, grant_scope)) {
+    if agent_name == "Monoid 聊天" && plugin_id != "" { agent_name = plugin_id }
+    agent_description = "长期插件授权：" + grant_scope
+    if item == "" && grant_scope.starts_with("read:") {
+      item = grant_scope.slice(5, grant_scope.length())
+    }
+  }
+  let operation : core::LocalOperation = if item == "" {
+    .Status
+  } else if !fields.is_empty() {
+    .Blob(item, fields)
+  } else {
+    .Metadata(item, false)
+  }
+  Ok(core::LocalRequest::{ agent_name, agent_description, reason, operation })
+}
+
 ///| Decrypt an approval request's encrypted envelope into human-readable preview details.
 pub fn decrypt_approval_preview(
   dto : p4c::ApprovalRecordDto,
@@ -2065,7 +2181,7 @@ pub fn decrypt_approval_preview(
     Ok(b) => b
     Err(_) => return None
   }
-  let decoded = core::decode_local_request(plain)
+  let decoded = decode_mobile_remote_request(dto.source, dto.grant_kind, plain)
   p4::p4_zero_bytes(plain)
   guard decoded is Ok(req) else { return None }
   let (item_id, item_name, fields) = match req.operation {
@@ -2226,12 +2342,10 @@ fn decode_blobs_snapshot_cbor(raw : ImmBytes) -> Map[String, Bytes] {
   out
 }
 
-fn build_approval_reply_payload(
+fn open_mobile_approval_request(
   dto : p4c::ApprovalRecordDto,
   user_enc_key : mlkem768::X25519MlKem768ClientKey,
-  entries : Array[core::SecretEntry],
-  blobs : Map[String, Bytes],
-) -> Result[Bytes, p4c::ClientError] {
+) -> Result[core::LocalRequest, p4c::ClientError] {
   if dto.request_envelope.length() == 0 {
     return Err(.InvalidFormat("empty_request_envelope"))
   }
@@ -2241,11 +2355,83 @@ fn build_approval_reply_payload(
     Ok(b) => b
     Err(e) => return Err(p4c::map_p4_error(e))
   }
-  let decoded = core::decode_local_request(plain)
+  let decoded = decode_mobile_remote_request(dto.source, dto.grant_kind, plain)
   p4::p4_zero_bytes(plain)
-  guard decoded is Ok(req) else {
-    return Err(.InvalidFormat("invalid_local_request"))
+  match decoded {
+    Ok(req) => Ok(req)
+    Err(_) => Err(.InvalidFormat("invalid_local_request"))
   }
+}
+
+fn should_create_standing_plugin_grant(grant_kind : p4::GrantKindP4, duration_idx : Int) -> Bool {
+  approval_duration_minutes(duration_idx) == Some(0) || (grant_kind is .PluginStanding(_, _))
+}
+
+fn remote_plugin_grant_spec(
+  grant_kind : p4::GrantKindP4,
+  caller_id : String,
+  local_request : core::LocalRequest,
+) -> (String, String) {
+  match grant_kind {
+    .PluginStanding(plugin_id, grant_scope) => (
+      if plugin_id != "" { plugin_id } else { caller_id },
+      if grant_scope != "" { grant_scope } else { "read:*" },
+    )
+    _ => {
+      let grant_scope = match local_request.operation {
+        .Blob(item, _) => "read:" + item
+        .Metadata(item, _) => "read:" + item
+        _ => "read:*"
+      }
+      (caller_id, grant_scope)
+    }
+  }
+}
+
+fn next_plugin_grant_id(
+  dto : p4c::ApprovalRecordDto,
+  plugin_id : String,
+  grant_scope : String,
+  rng_opt : Option[p4c::RandomSource],
+) -> Result[String, p4c::ClientError] {
+  if rng_opt is Some(rng) {
+    let raw = p4c::next_random_bytes(rng, 16)?
+    return Ok(crypto::bytes_to_hex(raw))
+  }
+  Ok("pg-" + crypto::bytes_to_hex(crypto::sha256((dto.req_id + ":" + plugin_id + ":" + grant_scope).to_bytes())).slice(0, 24))
+}
+
+fn maybe_create_standing_plugin_grant(
+  session : MobileP4Session,
+  dto : p4c::ApprovalRecordDto,
+  local_req : core::LocalRequest,
+  duration_idx : Int,
+  rng_opt : Option[p4c::RandomSource],
+) -> Result[Option[p4c::PluginGrantDto], p4c::ClientError] {
+  let parsed_grant = p4c::parse_grant_kind_text(dto.grant_kind)?
+  if !should_create_standing_plugin_grant(parsed_grant, duration_idx) {
+    return Ok(None)
+  }
+  let (plugin_id, grant_scope) = remote_plugin_grant_spec(parsed_grant, dto.caller_id, local_req)
+  let grant_id = next_plugin_grant_id(dto, plugin_id, grant_scope, rng_opt)?
+  let created = p4c::create_plugin_grant_remote(
+    session.client,
+    grant_id,
+    dto.vault_id,
+    plugin_id,
+    grant_scope,
+    session.sub,
+    session.user_sign_sk,
+  )?
+  Ok(Some(created))
+}
+
+fn build_approval_reply_for_request(
+  req_id : String,
+  req : core::LocalRequest,
+  entries : Array[core::SecretEntry],
+  blobs : Map[String, Bytes],
+) -> Result[Bytes, p4c::ClientError] {
   let inner : cbor::CborValue = match req.operation {
     .Status => .Array([.Text("status"), .Text("ok")])
     .MetadataList(q) => {
@@ -2257,7 +2443,7 @@ fn build_approval_reply_payload(
         }
         matched.push(e)
       }
-      core::metadata_page_value(dto.req_id, matched.length(), matched)
+      core::metadata_page_value(req_id, matched.length(), matched)
     }
     .Add(_provider, _name) => return Err(.InvalidTransition)
     .Metadata(item, by_id) => {
@@ -2314,6 +2500,16 @@ fn build_approval_reply_payload(
     Ok(b) => Ok(b)
     Err(_) => Err(.InvalidFormat("encode_reply_envelope"))
   }
+}
+
+fn build_approval_reply_payload(
+  dto : p4c::ApprovalRecordDto,
+  user_enc_key : mlkem768::X25519MlKem768ClientKey,
+  entries : Array[core::SecretEntry],
+  blobs : Map[String, Bytes],
+) -> Result[Bytes, p4c::ClientError] {
+  let req = open_mobile_approval_request(dto, user_enc_key)?
+  build_approval_reply_for_request(dto.req_id, req, entries, blobs)
 }
 
 ///| Convert a `/v4/` `ApprovalRecordDto` into a mobile `PendingApproval`, enforcing 24h TTL ceiling.
@@ -2679,9 +2875,18 @@ fn MobileState::apply_current_p4_event(self : MobileState, ev : P4WorkerEvent) -
       self.afk_busy.set(false)
       self.p4_connected.set(false)
       self.p4_connecting.v = false
+      if err.alert_kind != "" {
+        if security_alert_from_fields(err.alert_kind, err.alert_detail) is Ok(Some(alert)) {
+          self.p4_security_alert.set(Some(alert))
+          self.p4_sync_blocked.set(true)
+          self.sync_p4_worker_blocked()
+          self.persist_silent()
+        }
+      }
       self.notify(.Failure, "连接远程同步失败：" + err.message)
     }
     .Connected(Ok(info)) => {
+      let should_refresh = self.afk_busy.untracked() || self.p4_connecting.v
       self.p4_connecting.v = false
       self.p4_vault_id.v = info.vault_id
       self.p4_sub.v = info.sub
@@ -2698,17 +2903,22 @@ fn MobileState::apply_current_p4_event(self : MobileState, ev : P4WorkerEvent) -
       }
       if self.afk_busy.untracked() {
         self.afk_busy.set(false)
-        self.dispatch_p4_refresh_remote()
       }
       if !self.p4_sync_blocked.untracked() {
+        if should_refresh {
+          self.dispatch_p4_refresh_remote()
+        }
         self.flush_pending_mutations()
       }
     }
-    .MutationCommitted(_vid, item_id, _ver, res) => {
+    .MutationCommitted(vid, item_id, ver, res) => {
       match res {
         Ok(()) => {
-          self.remove_pending_mutation(item_id)
+          let retry_opt = self.ack_pending_mutation(vid, item_id, ver)
           self.persist_silent()
+          if retry_opt is Some(m) {
+            self.dispatch_pending_mutation(m)
+          }
         }
         Err(_) => ()
       }
@@ -2734,7 +2944,7 @@ fn MobileState::apply_current_p4_event(self : MobileState, ev : P4WorkerEvent) -
         return
       }
       if decode_decoded_records_cbor(data.records_cbor) is Ok(records) {
-        self.apply_synced_records(records)
+        self.apply_synced_records(records, vault_id=data.vault_id)
       }
       if data.vault_id == self.p4_vault_id.v || self.p4_vault_id.v == "" {
         self.p4_watermark_cbor.v = Some(data.watermark_cbor.to_bytes())
@@ -2760,7 +2970,7 @@ fn MobileState::apply_current_p4_event(self : MobileState, ev : P4WorkerEvent) -
     }
     .AckSuccessionResult(Ok(data)) => {
       if decode_decoded_records_cbor(data.records_cbor) is Ok(records) {
-        self.apply_synced_records(records)
+        self.apply_synced_records(records, vault_id=data.vault_id)
       }
       self.p4_watermark_cbor.v = Some(data.watermark_cbor.to_bytes())
       self.p4_vault_id.v = data.vault_id
@@ -2793,7 +3003,7 @@ fn MobileState::apply_current_p4_event(self : MobileState, ev : P4WorkerEvent) -
         return
       }
       if decode_decoded_records_cbor(data.records_cbor) is Ok(records) {
-        self.apply_synced_records(records)
+        self.apply_synced_records(records, vault_id=data.vault_id)
       }
       self.p4_watermark_cbor.v = Some(data.watermark_cbor.to_bytes())
       self.p4_vault_id.v = data.vault_id
@@ -2873,7 +3083,8 @@ fn MobileState::apply_current_p4_event(self : MobileState, ev : P4WorkerEvent) -
       self.persist_silent()
       self.notify(.Note, "已撤销插件授权")
     }
-    .DecideApprovalResult(_req_id, _decision_code, Err(err)) => {
+    .DecideApprovalResult(req_id, _decision_code, Err(err)) => {
+      self.p4_pending_decisions.v.remove(req_id)
       if err.alert_kind != "" {
         if security_alert_from_fields(err.alert_kind, err.alert_detail) is Ok(Some(alert)) {
           self.p4_security_alert.set(Some(alert))
@@ -2885,19 +3096,24 @@ fn MobileState::apply_current_p4_event(self : MobileState, ev : P4WorkerEvent) -
       self.notify(.Failure, "提交审批失败：" + err.message)
     }
     .DecideApprovalResult(req_id, decision_code, Ok(already_decided)) => {
-      let _ = self.p4_remove_pending_local(req_id)
+      let pending_meta = self.p4_pending_decisions.v.get(req_id)
+      self.p4_pending_decisions.v.remove(req_id)
+      let taken_local = self.p4_remove_pending_local(req_id)
       if already_decided {
         self.prepend_log(self.p4_vault_id.v, "远程设备", "已在其他设备处理", "刚刚")
         self.persist_silent()
         self.notify(.Note, "已在其他设备处理")
       } else {
         let decision = decision_from_code(decision_code)
-        let msg = match decision {
-          .Approved => "已允许授权请求"
-          .Denied => "已拒绝授权请求"
-          _ => "已处理授权请求"
+        let msg = if decision == .Approved {
+          self.record_remote_approval_grant(pending_meta, taken_local)
+        } else if decision == .Denied {
+          self.prepend_log(self.p4_vault_id.v, "本机", "已拒绝授权请求", "刚刚")
+          "已拒绝授权请求"
+        } else {
+          self.prepend_log(self.p4_vault_id.v, "本机", "已处理授权请求", "刚刚")
+          "已处理授权请求"
         }
-        self.prepend_log(self.p4_vault_id.v, "本机", msg, "刚刚")
         self.persist_silent()
         self.notify(if decision == .Approved { .Success } else { .Note }, msg)
       }
@@ -2940,14 +3156,13 @@ pub fn MobileState::disconnect_p4_worker(self : MobileState) -> Unit {
   self.afk_busy.set(false)
   self.afk_wait_save.v = false
   self.backup_sheet.close()
-  self.backup_words.set("")
-  self.pending_recovery_phrase.v = ""
   self.backup_copied.set(false)
   self.backup_saved_photo.set(false)
   self.backup_save_status.set("")
   self.recovery_clear_cells()
   self.recovery_sheet.close()
   self.p4_pending_dtos.v = Map::new()
+  self.p4_pending_decisions.v = Map::new()
   self.p4_approval_previews.v = Map::new()
   if self.p4_pending_succession.v is Some(old) { zeroize_sync_outcome(old) }
   self.p4_pending_succession.v = None
@@ -2964,8 +3179,6 @@ pub fn MobileState::disconnect_p4_worker(self : MobileState) -> Unit {
   self.p4_vaults.v = []
   self.p4_session_token.v = ""
   self.p4_session_expires_at.v = 0UL
-  self.pending_mutations.v = []
-  self.zeroize_p4_blobs()
   self.p4_sync_blocked.set(false)
   self.p4_security_alert.set(None)
   self.persist_silent()
@@ -3593,6 +3806,70 @@ pub fn MobileState::p4_refresh_pending_approvals(self : MobileState) -> Result[A
   Ok(self.apply_pending_approval_dtos(valid))
 }
 
+///| Snapshot chosen approval duration and request row so async completion can apply the matching grant.
+fn MobileState::remember_p4_pending_decision(self : MobileState, req_id : String, duration_idx : Int) -> Unit {
+  for row in self.pending.untracked() {
+    if row.id == req_id {
+      self.p4_pending_decisions.v.set(req_id, (duration_idx, row))
+      return
+    }
+  }
+}
+
+///| Apply the local grant and audit entry corresponding to a resolved remote approval's duration option.
+fn MobileState::record_remote_approval_grant(
+  self : MobileState,
+  meta_opt : Option[(Int, PendingApproval)],
+  taken_local : Option[PendingApproval],
+) -> String {
+  let (duration_idx, req_opt) = match (meta_opt, taken_local) {
+    (Some((idx, req)), _) => (idx, Some(req))
+    (None, Some(req)) => (0, Some(req))
+    (None, None) => (0, None)
+  }
+  guard req_opt is Some(req) else {
+    self.prepend_log(self.p4_vault_id.v, "本机", "已允许授权请求", "刚刚")
+    return "已允许授权请求"
+  }
+  let now = self.now_sec.untracked()
+  let choice = approval_duration_minutes(duration_idx)
+  let _ = vault_service::approval_expiry_choice(now, choice)
+  let principal = vault_service::ApprovalPrincipal::{
+    fingerprint: req.agent_fingerprint,
+    name: "\{req.requester_name} \{req.requester_detail}",
+    description: req.usage_title,
+    device: req.device_name,
+    caller: req.caller_label,
+    reason: req.usage_title,
+    remote: req.remote,
+  }
+  match choice {
+    None => {
+      self.prepend_log(req.item_id, "\{req.requester_name} \{req.requester_detail}", "仅本次允许 " + req.item_name, "刚刚")
+      "已允许本次请求"
+    }
+    Some(minutes) => {
+      let grant_list : Array[core::AuthorizationRecord] = []
+      for g in self.grants.untracked() { grant_list.push(g) }
+      let new_grant_id = self.fresh_id("grant")
+      vault_service::set_approval_grant(
+        grant_list,
+        principal,
+        req.item_id,
+        req.item_name,
+        req.fields.to_array(),
+        new_grant_id,
+        now,
+        minutes,
+      )
+      self.grants.set(grant_list)
+      let label = approval_duration_label(choice)
+      self.prepend_log(req.item_id, "\{req.requester_name} \{req.requester_detail}", "已允许 " + label + " " + req.item_name, "刚刚")
+      "已允许 " + label
+    }
+  }
+}
+
 ///| Remove a decided approval request from local inbox, DTO map, and close the approval sheet.
 fn MobileState::p4_remove_pending_local(self : MobileState, req_id : String) -> Option[PendingApproval] {
   self.p4_pending_dtos.v.remove(req_id)
@@ -3663,6 +3940,7 @@ pub fn MobileState::p4_decide_approval_now(
       Err(err)
     }
     Ok(.AlreadyDecided(terminal)) => {
+      self.p4_pending_decisions.v.remove(req_id)
       let _ = self.p4_remove_pending_local(req_id)
       self.prepend_log(approval_dto.vault_id, "远程设备", "已在其他设备处理", "刚刚")
       self.persist_silent()
@@ -3670,13 +3948,32 @@ pub fn MobileState::p4_decide_approval_now(
       Ok(.AlreadyDecided(terminal))
     }
     Ok(.Resolved(resolved)) => {
-      let _ = self.p4_remove_pending_local(req_id)
-      let msg = match decision {
-        .Approved => "已允许授权请求"
-        .Denied => "已拒绝授权请求"
-        _ => "已处理授权请求"
+      let pending_meta = self.p4_pending_decisions.v.get(req_id)
+      self.p4_pending_decisions.v.remove(req_id)
+      let taken_local = self.p4_remove_pending_local(req_id)
+      if decision == .Approved && ctx.plugin_grant is Some(created) {
+        let next_pgs : Array[p4c::PluginGrantDto] = []
+        let mut seen = false
+        for g in self.p4_plugin_grants.untracked() {
+          if g.grant_id == created.grant_id {
+            next_pgs.push(created)
+            seen = true
+          } else {
+            next_pgs.push(g)
+          }
+        }
+        if !seen { next_pgs.push(created) }
+        self.p4_plugin_grants.set(next_pgs)
       }
-      self.prepend_log(approval_dto.vault_id, "本机", msg, "刚刚")
+      let msg = if decision == .Approved {
+        self.record_remote_approval_grant(pending_meta, taken_local)
+      } else if decision == .Denied {
+        self.prepend_log(approval_dto.vault_id, "本机", "已拒绝授权请求", "刚刚")
+        "已拒绝授权请求"
+      } else {
+        self.prepend_log(approval_dto.vault_id, "本机", "已处理授权请求", "刚刚")
+        "已处理授权请求"
+      }
       self.persist_silent()
       self.notify(if decision == .Approved { .Success } else { .Note }, msg)
       Ok(.Resolved(resolved))
@@ -3792,6 +4089,36 @@ pub fn MobileState::has_team_vault(self : MobileState) -> Bool {
   self.team_vault_id().is_some()
 }
 
+fn MobileState::is_team_mutation_targeting_personal(
+  self : MobileState,
+  kind : PendingMutationKind,
+  payload_cbor : Bytes,
+  target_vault_id : String,
+) -> Bool {
+  if !(kind is .Write) {
+    return false
+  }
+  guard core::local_wire_decode(payload_cbor) is Ok(raw_val) && core::entry_from_value(raw_val) is Ok(entry) else {
+    return false
+  }
+  if entry_scope(entry) != .Team {
+    return false
+  }
+  if self.team_vault_id() is Some(tid) && target_vault_id == tid {
+    return false
+  }
+  let personal = self.personal_vault_id()
+  let has_remote_personal = personal != "" || self.p4_connected.untracked()
+  if !has_remote_personal {
+    return false
+  }
+  target_vault_id == "" || target_vault_id == personal
+}
+
+fn pending_mutation_matches_vault(m : PendingMutation, vault_id : String) -> Bool {
+  m.target_vault_id == "" || vault_id == "" || m.target_vault_id == vault_id
+}
+
 pub fn MobileState::enqueue_pending_mutation(
   self : MobileState,
   item_id : String,
@@ -3800,11 +4127,26 @@ pub fn MobileState::enqueue_pending_mutation(
   base_ver : UInt64,
   target_vault_id : String,
 ) -> Unit {
+  if self.is_team_mutation_targeting_personal(kind, payload_cbor, target_vault_id) {
+    return
+  }
   let next : Array[PendingMutation] = []
   let mut kept_base = base_ver
+  let mut kept_target = target_vault_id
+  let mut min_ver = base_ver + 1UL
   for m in self.pending_mutations.v {
-    if m.item_id == item_id {
+    if m.item_id == item_id && pending_mutation_matches_vault(m, target_vault_id) {
       kept_base = m.base_ver
+      if target_vault_id == "" {
+        kept_target = m.target_vault_id
+      }
+      if m.dispatched {
+        let bumped = m.base_ver + 2UL
+        min_ver = if m.min_ver > bumped { m.min_ver } else { bumped }
+      } else {
+        let floor = kept_base + 1UL
+        min_ver = if m.min_ver > floor { m.min_ver } else { floor }
+      }
     } else {
       next.push(m)
     }
@@ -3814,9 +4156,88 @@ pub fn MobileState::enqueue_pending_mutation(
     kind,
     payload_cbor,
     base_ver: kept_base,
-    target_vault_id,
+    target_vault_id: kept_target,
+    min_ver,
+    dispatched: false,
   })
   self.pending_mutations.v = next
+}
+
+pub fn MobileState::mark_pending_mutation_dispatched(
+  self : MobileState,
+  item_id : String,
+  target_vault_id : String,
+) -> Unit {
+  let next : Array[PendingMutation] = []
+  for m in self.pending_mutations.v {
+    if m.item_id == item_id && pending_mutation_matches_vault(m, target_vault_id) {
+      next.push(PendingMutation::{ ..m, dispatched: true })
+    } else {
+      next.push(m)
+    }
+  }
+  self.pending_mutations.v = next
+}
+
+fn MobileState::ack_pending_mutation(
+  self : MobileState,
+  vault_id : String,
+  item_id : String,
+  committed_ver : UInt64,
+) -> Option[PendingMutation] {
+  let next : Array[PendingMutation] = []
+  let mut retry_opt : Option[PendingMutation] = None
+  for m in self.pending_mutations.v {
+    if m.item_id == item_id && pending_mutation_matches_vault(m, vault_id) {
+      if committed_ver < m.min_ver {
+        let next_base = if committed_ver > m.base_ver { committed_ver } else { m.base_ver }
+        let next_min = if m.min_ver > next_base + 1UL { m.min_ver } else { next_base + 1UL }
+        let kept = PendingMutation::{
+          ..m,
+          base_ver: next_base,
+          min_ver: next_min,
+          dispatched: false,
+        }
+        next.push(kept)
+        retry_opt = Some(kept)
+      }
+    } else {
+      next.push(m)
+    }
+  }
+  self.pending_mutations.v = next
+  retry_opt
+}
+
+fn MobileState::dispatch_pending_mutation(self : MobileState, m : PendingMutation) -> Unit {
+  if !self.can_mutate_vault() || !self.p4_connected.untracked() || self.p4_sync_blocked.untracked() {
+    return
+  }
+  let active_vid = self.p4_vault_id.v
+  let target = if m.target_vault_id != "" { m.target_vault_id } else { active_vid }
+  if self.is_team_mutation_targeting_personal(m.kind, m.payload_cbor, target) {
+    return
+  }
+  let is_secondary = target != "" && active_vid != "" && target != active_vid
+  let sent = match m.kind {
+    .Write => {
+      if is_secondary {
+        self.send_p4(.WriteEntryToVault(target, m.item_id, m.payload_cbor.to_imm(), m.base_ver))
+      } else {
+        self.send_p4(.WriteEntry(m.item_id, m.payload_cbor.to_imm(), m.base_ver))
+      }
+    }
+    .Delete => {
+      if is_secondary {
+        self.send_p4(.DeleteEntryInVault(target, m.item_id, m.base_ver))
+      } else {
+        self.send_p4(.DeleteEntry(m.item_id, m.base_ver))
+      }
+    }
+  }
+  if sent {
+    self.mark_pending_mutation_dispatched(m.item_id, m.target_vault_id)
+  }
 }
 
 pub fn MobileState::remove_pending_mutation(self : MobileState, item_id : String) -> Unit {
@@ -3837,26 +4258,8 @@ pub fn MobileState::flush_pending_mutations(self : MobileState) -> Unit {
   if queue.is_empty() {
     return
   }
-  let active_vid = self.p4_vault_id.v
   for m in queue {
-    let target = if m.target_vault_id != "" { m.target_vault_id } else { active_vid }
-    let is_secondary = target != "" && active_vid != "" && target != active_vid
-    match m.kind {
-      .Write => {
-        if is_secondary {
-          let _ = self.send_p4(.WriteEntryToVault(target, m.item_id, m.payload_cbor.to_imm(), m.base_ver))
-        } else {
-          let _ = self.send_p4(.WriteEntry(m.item_id, m.payload_cbor.to_imm(), m.base_ver))
-        }
-      }
-      .Delete => {
-        if is_secondary {
-          let _ = self.send_p4(.DeleteEntryInVault(target, m.item_id, m.base_ver))
-        } else {
-          let _ = self.send_p4(.DeleteEntry(m.item_id, m.base_ver))
-        }
-      }
-    }
+    self.dispatch_pending_mutation(m)
   }
 }
 
@@ -3899,69 +4302,88 @@ pub fn MobileState::try_auto_reconnect(self : MobileState) -> Bool {
 ///| Apply verified incoming sync records with conflict-copy preservation:
 ///| when `remote.ver > local_pending.base_ver` and a local offline Write exists,
 ///| fork the local entry as `<name>（冲突副本）` before letting remote win the original ID.
-fn MobileState::apply_synced_records(self : MobileState, records : Array[p4c::DecodedRecord]) -> Unit {
+fn MobileState::apply_synced_records(
+  self : MobileState,
+  records : Array[p4c::DecodedRecord],
+  vault_id~ : String = "",
+) -> Unit {
   let cur_entries = self.entries.untracked()
   let mut forked_any = false
+  let filtered : Array[p4c::DecodedRecord] = []
   for rec in records {
+    if rec.field_key != "__entry__" {
+      filtered.push(rec)
+      continue
+    }
     let mut matched_pm : Option[PendingMutation] = None
     for pm in self.pending_mutations.v {
-      if pm.item_id == rec.item_id {
+      if pm.item_id == rec.item_id && pending_mutation_matches_vault(pm, vault_id) {
         matched_pm = Some(pm)
         break
       }
     }
-    guard matched_pm is Some(pm) else { continue }
-    if rec.ver > pm.base_ver {
-      if pm.kind is .Write {
-        let mut local_opt : Option[core::SecretEntry] = None
-        for e in cur_entries {
-          if e.id == pm.item_id {
-            local_opt = Some(e)
-            break
-          }
-        }
-        if local_opt.is_none() && pm.payload_cbor.length() > 0 {
-          if core::local_wire_decode(pm.payload_cbor) is Ok(v) {
-            if core::entry_from_value(v) is Ok(e) {
-              local_opt = Some(e)
-            }
-          }
-        }
-        if local_opt is Some(local_entry) {
-          let copy_id = self.fresh_id("item")
-          let copy_fields : Array[core::Field] = []
-          for f in local_entry.fields {
-            if f.value is .BlobReference(old_bid) {
-              let new_bid = self.fresh_id("blob")
-              if self.p4_blobs.v.get(old_bid) is Some(bbytes) {
-                let dup = Bytes::new(bbytes.length())
-                for bi in 0 ..< bbytes.length() { dup[bi] = bbytes[bi] }
-                self.p4_blobs.v.set(new_bid, dup)
-              }
-              copy_fields.push(core::Field::{ ..f, value: .BlobReference(new_bid) })
-            } else {
-              copy_fields.push(f)
-            }
-          }
-          let conflict_copy = core::SecretEntry::{
-            ..local_entry,
-            id: copy_id,
-            fields: copy_fields,
-            name: local_entry.name + "（冲突副本）",
-            updated_at: self.now_sec.untracked(),
-          }
-          cur_entries.push(conflict_copy)
-          self.prepend_log(copy_id, "本机", "检测到同步冲突，已保留本地副本", "刚刚")
-          forked_any = true
+    guard matched_pm is Some(pm) else {
+      filtered.push(rec)
+      continue
+    }
+    if rec.ver <= pm.base_ver {
+      let vkey = record_ver_map_key(rec.item_id, rec.field_key)
+      let prev = self.p4_applied_vers.v.get(vkey).unwrap_or(0UL)
+      if rec.ver > prev {
+        self.p4_applied_vers.v.set(vkey, rec.ver)
+      }
+      continue
+    }
+    if pm.kind is .Write {
+      let mut local_opt : Option[core::SecretEntry] = None
+      for e in cur_entries {
+        if e.id == pm.item_id {
+          local_opt = Some(e)
+          break
         }
       }
-      self.remove_pending_mutation(pm.item_id)
+      if local_opt.is_none() && pm.payload_cbor.length() > 0 {
+        if core::local_wire_decode(pm.payload_cbor) is Ok(v) {
+          if core::entry_from_value(v) is Ok(e) {
+            local_opt = Some(e)
+          }
+        }
+      }
+      if local_opt is Some(local_entry) {
+        let copy_id = self.fresh_id("item")
+        let copy_fields : Array[core::Field] = []
+        for f in local_entry.fields {
+          if f.value is .BlobReference(old_bid) {
+            let new_bid = self.fresh_id("blob")
+            if self.p4_blobs.v.get(old_bid) is Some(bbytes) {
+              let dup = Bytes::new(bbytes.length())
+              for bi in 0 ..< bbytes.length() { dup[bi] = bbytes[bi] }
+              self.p4_blobs.v.set(new_bid, dup)
+            }
+            copy_fields.push(core::Field::{ ..f, value: .BlobReference(new_bid) })
+          } else {
+            copy_fields.push(f)
+          }
+        }
+        let conflict_copy = core::SecretEntry::{
+          ..local_entry,
+          id: copy_id,
+          fields: copy_fields,
+          name: local_entry.name + "（冲突副本）",
+          updated_at: self.now_sec.untracked(),
+        }
+        cur_entries.push(conflict_copy)
+        self.prepend_log(copy_id, "本机", "检测到同步冲突，已保留本地副本", "刚刚")
+        forked_any = true
+      }
     }
+    self.remove_pending_mutation(pm.item_id)
+    filtered.push(rec)
   }
   let (next_entries, next_grants, count) = p4_apply_decoded_records(
     cur_entries,
     self.grants.untracked(),
-    records,
+    filtered,
     self.p4_applied_vers.v,
     self.now_sec.untracked(),
     blobs=self.p4_blobs.v,
@@ -3977,7 +4399,7 @@ pub fn MobileState::build_p4_approval_context(
   self : MobileState,
   dto : p4c::ApprovalRecordDto,
   decision : p4::ApprovalDecisionP4,
-  _duration_idx : Int,
+  duration_idx : Int,
 ) -> Result[P4ApprovalContext, String] {
   if dto.source != "monoid_chat" && dto.source != "droppass_cli" {
     return Err("不支持的审批来源")
@@ -3999,17 +4421,29 @@ pub fn MobileState::build_p4_approval_context(
   !p4::p4_verify_caller_credential(p4c::caller_dto_to_p4(caller_record), session.user_sign_pk, dto.vault_id, dto.caller_id) {
     return Err("审批请求签名校验失败")
   }
-  let payload_plain = if decision == .Approved {
-    match build_approval_reply_payload(dto, session.user_enc_key, self.entries.untracked(), self.p4_blobs.v) {
+  let (payload_plain, plugin_grant) = if decision == .Approved {
+    let local_req = match open_mobile_approval_request(dto, session.user_enc_key) {
+      Ok(r) => r
+      Err(err) => return Err(p4_user_error_message(err))
+    }
+    let reply = match build_approval_reply_for_request(dto.req_id, local_req, self.entries.untracked(), self.p4_blobs.v) {
       Ok(b) => b
       Err(err) => return Err(p4_user_error_message(err))
     }
+    let pg_opt = match maybe_create_standing_plugin_grant(session, dto, local_req, duration_idx, None) {
+      Ok(g) => g
+      Err(err) => {
+        p4::p4_zero_bytes(reply)
+        return Err(p4_user_error_message(err))
+      }
+    }
+    (reply, pg_opt)
   } else {
-    Bytes::new(0)
+    (Bytes::new(0), None)
   }
   Ok(P4ApprovalContext::{
     caller_record,
-    plugin_grant: None,
+    plugin_grant,
     revoked_callers: [],
     revoked_grants: [],
     payload_plain,

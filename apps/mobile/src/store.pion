@@ -30,6 +30,8 @@ pub struct PendingMutation {
   pub payload_cbor : Bytes
   pub base_ver : UInt64
   pub target_vault_id : String
+  pub min_ver : UInt64
+  pub dispatched : Bool
 }
 
 ///| Serialized vault state persisted across launches (encrypted inside `core::Envelope`).
@@ -50,6 +52,8 @@ pub struct MobileSnapshot {
   pub p4_vaults : Array[p4c::AccountVaultDto]
   pub p4_session_token : String
   pub p4_session_expires_at : UInt64
+  pub p4_applied_vers : Array[(String, UInt64)]
+  pub p4_blobs : Array[(String, Bytes)]
 }
 
 ///| Pure immutable command sent from render thread to Worker (`Send`-safe).
@@ -120,6 +124,7 @@ pub fn encode_snapshot_cbor(snap : MobileSnapshot) -> Result[Bytes, String] {
       .Bytes(m.payload_cbor),
       .Unsigned(m.base_ver),
       .Text(m.target_vault_id),
+      .Unsigned(m.min_ver),
     ]))
   }
   let vault_vals : Array[cbor::CborValue] = []
@@ -134,6 +139,36 @@ pub fn encode_snapshot_cbor(snap : MobileSnapshot) -> Result[Bytes, String] {
     .Text(snap.p4_session_token),
     .Unsigned(snap.p4_session_expires_at),
   ])
+  let sorted_vers : Array[(String, UInt64)] = []
+  for pair in snap.p4_applied_vers {
+    sorted_vers.push(pair)
+    let mut i = sorted_vers.length() - 1
+    while i > 0 && sorted_vers[i - 1].0 > sorted_vers[i].0 {
+      let tmp = sorted_vers[i - 1]
+      sorted_vers[i - 1] = sorted_vers[i]
+      sorted_vers[i] = tmp
+      i = i - 1
+    }
+  }
+  let ver_vals : Array[cbor::CborValue] = []
+  for pair in sorted_vers {
+    ver_vals.push(.Array([.Text(pair.0), .Unsigned(pair.1)]))
+  }
+  let sorted_blobs : Array[(String, Bytes)] = []
+  for pair in snap.p4_blobs {
+    sorted_blobs.push(pair)
+    let mut i = sorted_blobs.length() - 1
+    while i > 0 && sorted_blobs[i - 1].0 > sorted_blobs[i].0 {
+      let tmp = sorted_blobs[i - 1]
+      sorted_blobs[i - 1] = sorted_blobs[i]
+      sorted_blobs[i] = tmp
+      i = i - 1
+    }
+  }
+  let blob_vals : Array[cbor::CborValue] = []
+  for pair in sorted_blobs {
+    blob_vals.push(.Array([.Text(pair.0), .Bytes(pair.1)]))
+  }
   let root : cbor::CborValue = .Array([
     .Unsigned(MOBILE_SNAPSHOT_VERSION),
     .Array(entry_vals),
@@ -145,6 +180,8 @@ pub fn encode_snapshot_cbor(snap : MobileSnapshot) -> Result[Bytes, String] {
     .Text(snap.pending_recovery_phrase),
     .Array(vault_vals),
     session_val,
+    .Array(ver_vals),
+    .Array(blob_vals),
   ])
   match core::local_wire_encode(root) {
     Ok(bytes) => Ok(bytes)
@@ -153,10 +190,11 @@ pub fn encode_snapshot_cbor(snap : MobileSnapshot) -> Result[Bytes, String] {
 }
 
 ///| Decode a `MobileSnapshot` from deterministic CBOR, validating preferences via `droppass_vault_service`.
-///| Accepts legacy 6-element v3 snapshots as well as extended 8-element and 10-element v3 snapshots.
+///| Accepts legacy 6-, 8-, and 10-element v3 snapshots as well as 12-element v3 snapshots
+///| carrying cross-vault record versions and encrypted attachment payloads.
 pub fn decode_snapshot_cbor(bytes : Bytes) -> Result[MobileSnapshot, String] {
   let root = match core::local_wire_decode(bytes) {
-    Ok(.Array(parts)) if parts.length() == 6 || parts.length() == 8 || parts.length() == 10 => parts
+    Ok(.Array(parts)) if parts.length() == 6 || parts.length() == 8 || parts.length() == 10 || parts.length() == 12 => parts
     _ => return Err("本地数据格式无效")
   }
   match root[0] {
@@ -257,7 +295,7 @@ pub fn decode_snapshot_cbor(bytes : Bytes) -> Result[MobileSnapshot, String] {
       .Array(items) => {
         for item in items {
           match item {
-            .Array(mp) if mp.length() == 5 => {
+            .Array(mp) if mp.length() == 5 || mp.length() == 6 => {
               match (mp[0], mp[1], mp[2], mp[3], mp[4]) {
                 (.Text(item_id), .Unsigned(kcode), .Bytes(payload_cbor), .Unsigned(base_ver), .Text(target_vault_id)) => {
                   let kind : PendingMutationKind = match kcode {
@@ -265,7 +303,24 @@ pub fn decode_snapshot_cbor(bytes : Bytes) -> Result[MobileSnapshot, String] {
                     1UL => .Delete
                     _ => return Err("待同步队列类型无效")
                   }
-                  pending_mutations.push(PendingMutation::{ item_id, kind, payload_cbor, base_ver, target_vault_id })
+                  let min_ver = if mp.length() == 6 {
+                    match mp[5] {
+                      .Unsigned(v) if v > base_ver => v
+                      .Unsigned(_) => base_ver + 1UL
+                      _ => return Err("待同步队列版本无效")
+                    }
+                  } else {
+                    base_ver + 1UL
+                  }
+                  pending_mutations.push(PendingMutation::{
+                    item_id,
+                    kind,
+                    payload_cbor,
+                    base_ver,
+                    target_vault_id,
+                    min_ver,
+                    dispatched: false,
+                  })
                 }
                 _ => return Err("待同步队列字段无效")
               }
@@ -284,7 +339,7 @@ pub fn decode_snapshot_cbor(bytes : Bytes) -> Result[MobileSnapshot, String] {
   let p4_vaults : Array[p4c::AccountVaultDto] = []
   let mut p4_session_token = ""
   let mut p4_session_expires_at : UInt64 = 0UL
-  if root.length() == 10 {
+  if root.length() >= 10 {
     match root[8] {
       .Array(items) => {
         for item in items {
@@ -315,6 +370,42 @@ pub fn decode_snapshot_cbor(bytes : Bytes) -> Result[MobileSnapshot, String] {
       _ => return Err("同步会话格式无效")
     }
   }
+  let p4_applied_vers : Array[(String, UInt64)] = []
+  let p4_blobs : Array[(String, Bytes)] = []
+  if root.length() == 12 {
+    match root[10] {
+      .Array(items) => {
+        for item in items {
+          match item {
+            .Array(vp) if vp.length() == 2 => {
+              match (vp[0], vp[1]) {
+                (.Text(vkey), .Unsigned(ver)) => p4_applied_vers.push((vkey, ver))
+                _ => return Err("同步记录版本字段无效")
+              }
+            }
+            _ => return Err("同步记录版本格式无效")
+          }
+        }
+      }
+      _ => return Err("同步记录版本格式无效")
+    }
+    match root[11] {
+      .Array(items) => {
+        for item in items {
+          match item {
+            .Array(bp) if bp.length() == 2 => {
+              match (bp[0], bp[1]) {
+                (.Text(bid), .Bytes(raw)) => p4_blobs.push((bid, raw))
+                _ => return Err("附件缓存字段无效")
+              }
+            }
+            _ => return Err("附件缓存格式无效")
+          }
+        }
+      }
+      _ => return Err("附件缓存格式无效")
+    }
+  }
   Ok(MobileSnapshot::{
     entries,
     grants,
@@ -332,6 +423,8 @@ pub fn decode_snapshot_cbor(bytes : Bytes) -> Result[MobileSnapshot, String] {
     p4_vaults,
     p4_session_token,
     p4_session_expires_at,
+    p4_applied_vers,
+    p4_blobs,
   })
 }
 

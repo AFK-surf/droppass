@@ -208,6 +208,7 @@ pub struct MobileState {
   pub p4_sync_blocked : signals::Signal[Bool]
   pub p4_pending_succession : signals::Ref[Option[p4c::SyncOutcome]]
   pub p4_pending_dtos : signals::Ref[Map[String, p4c::ApprovalRecordDto]]
+  pub p4_pending_decisions : signals::Ref[Map[String, (Int, PendingApproval)]]
   pub p4_leases : RevBox[Array[p4c::LeaseSummaryDto]]
   pub p4_plugin_grants : RevBox[Array[p4c::PluginGrantDto]]
   pub p4_approval_ctx_provider : signals::Ref[Option[(p4c::ApprovalRecordDto, p4::ApprovalDecisionP4, Int) -> Result[P4ApprovalContext, String]]]
@@ -342,6 +343,7 @@ pub fn MobileState::new(
     p4_sync_blocked: signals::signal(false),
     p4_pending_succession: p4_pending_succ_ref,
     p4_pending_dtos: p4_pending_dtos_ref,
+    p4_pending_decisions: signals::ref_new(Map::new()),
     p4_leases: RevBox::new([]),
     p4_plugin_grants: RevBox::new([]),
     p4_approval_ctx_provider: signals::ref_new(None),
@@ -629,6 +631,18 @@ pub fn MobileState::snapshot(self : MobileState) -> MobileSnapshot {
   for v in self.p4_vaults.v {
     vaults_copy.push(v)
   }
+  let vers_copy : Array[(String, UInt64)] = []
+  for vkey in self.p4_applied_vers.v.keys() {
+    if self.p4_applied_vers.v.get(vkey) is Some(ver) {
+      vers_copy.push((vkey, ver))
+    }
+  }
+  let blobs_copy : Array[(String, Bytes)] = []
+  for bid in self.p4_blobs.v.keys() {
+    if self.p4_blobs.v.get(bid) is Some(raw) {
+      blobs_copy.push((bid, raw))
+    }
+  }
   MobileSnapshot::{
     entries: self.entries.untracked(),
     grants: self.grants.untracked(),
@@ -646,6 +660,8 @@ pub fn MobileState::snapshot(self : MobileState) -> MobileSnapshot {
     p4_vaults: vaults_copy,
     p4_session_token: self.p4_session_token.v,
     p4_session_expires_at: self.p4_session_expires_at.v,
+    p4_applied_vers: vers_copy,
+    p4_blobs: blobs_copy,
   }
 }
 
@@ -759,6 +775,16 @@ pub fn MobileState::apply_event(self : MobileState, ev : MobileEvent) -> Unit {
                 for row in watermark.versions {
                   self.p4_applied_vers.v.set(record_ver_map_key(row.item_id, row.field_key), row.ver)
                 }
+              }
+              for pair in snap.p4_applied_vers {
+                let cur = self.p4_applied_vers.v.get(pair.0).unwrap_or(0UL)
+                if pair.1 > cur {
+                  self.p4_applied_vers.v.set(pair.0, pair.1)
+                }
+              }
+              self.p4_blobs.v = Map::new()
+              for pair in snap.p4_blobs {
+                self.p4_blobs.v.set(pair.0, pair.1)
               }
               self.p4_vault_id.v = snap.p4_vault_id
               self.p4_sub.v = snap.p4_sub
@@ -1065,11 +1091,11 @@ pub fn MobileState::save_editor_item(self : MobileState) -> Bool {
     match self.team_vault_id() {
       Some(tid) => tid
       None => {
-        if self.p4_connected.untracked() || !self.p4_vaults.v.is_empty() {
-          self.editor_error.set("当前账号暂无团队共享库，无法保存到团队")
+        if self.p4_vault_id.v != "" || self.p4_connected.untracked() || !self.p4_vaults.v.is_empty() {
+          self.editor_error.set("当前还没有可用的团队库，请先联网同步组织信息后再保存到团队库")
           return false
         }
-        self.p4_vault_id.v
+        ""
       }
     }
   } else {
@@ -1134,7 +1160,9 @@ pub fn MobileState::save_editor_item(self : MobileState) -> Bool {
         } else {
           self.send_p4(.WriteEntry(saved_id, raw.to_imm(), base_ver))
         }
-        if !sent {
+        if sent {
+          self.mark_pending_mutation_dispatched(saved_id, target_vault_id)
+        } else {
           self.notify(.Failure, "已保存在本机，恢复同步后将自动上传")
         }
       }
@@ -1162,12 +1190,18 @@ pub fn MobileState::delete_item(self : MobileState, item_id : String) -> Unit {
   }
   if !removed { return }
   let base_ver = self.entry_base_ver(item_id)
+  let missing_team_vault = removed_scope == .Team && self.team_vault_id().is_none() && (self.p4_vault_id.v != "" || self.p4_connected.untracked() || !self.p4_vaults.v.is_empty())
   let target_vault_id = if removed_scope == .Team {
-    self.team_vault_id().unwrap_or(self.p4_vault_id.v)
+    match self.team_vault_id() {
+      Some(tid) => tid
+      None => ""
+    }
   } else {
     self.p4_vault_id.v
   }
-  self.enqueue_pending_mutation(item_id, .Delete, Bytes::new(0), base_ver, target_vault_id)
+  if !missing_team_vault {
+    self.enqueue_pending_mutation(item_id, .Delete, Bytes::new(0), base_ver, target_vault_id)
+  }
   self.entries.set(kept_entries)
   let kept_grants : Array[core::AuthorizationRecord] = []
   for gr in self.grants.untracked() {
@@ -1180,13 +1214,15 @@ pub fn MobileState::delete_item(self : MobileState, item_id : String) -> Unit {
     let _ = self.vault_nav.pop()
   }
   let saved = self.persist_with_notice(Some((mobile_ui::ToastKind::Note, "已删除条目")))
-  if saved && self.p4_connected.untracked() && !self.p4_sync_blocked.untracked() {
+  if saved && !missing_team_vault && self.p4_connected.untracked() && !self.p4_sync_blocked.untracked() {
     let sent = if target_vault_id != "" && target_vault_id != self.p4_vault_id.v {
       self.send_p4(.DeleteEntryInVault(target_vault_id, item_id, base_ver))
     } else {
       self.send_p4(.DeleteEntry(item_id, base_ver))
     }
-    if !sent {
+    if sent {
+      self.mark_pending_mutation_dispatched(item_id, target_vault_id)
+    } else {
       self.notify(.Failure, "已保存在本机，恢复同步后将自动上传")
     }
   }
@@ -1227,10 +1263,18 @@ pub fn MobileState::approve_request(self : MobileState, req_id : String, duratio
       return false
     }
     match provider(dto, .Approved, duration_idx) {
-      Ok(ctx) => return self.dispatch_p4_decide_approval(req_id, .Approved, ctx, now.to_uint64())
+      Ok(ctx) => {
+        self.remember_p4_pending_decision(req_id, duration_idx)
+        let ok = self.dispatch_p4_decide_approval(req_id, .Approved, ctx, now.to_uint64())
+        if !ok { self.p4_pending_decisions.v.remove(req_id) }
+        return ok
+      }
       Err(msg) => {
         if self.p4_session.v.is_none() && (dto.source == "monoid_chat" || dto.source == "droppass_cli") {
-          return self.dispatch_p4_decide_approval_live(req_id, .Approved, duration_idx, now.to_uint64())
+          self.remember_p4_pending_decision(req_id, duration_idx)
+          let ok = self.dispatch_p4_decide_approval_live(req_id, .Approved, duration_idx, now.to_uint64())
+          if !ok { self.p4_pending_decisions.v.remove(req_id) }
+          return ok
         }
         self.notify(.Failure, msg)
         return false
@@ -1314,9 +1358,13 @@ pub fn MobileState::deny_request(self : MobileState, req_id : String) -> Bool {
       return false
     }
     match provider(dto, .Denied, 0) {
-      Ok(ctx) => return self.dispatch_p4_decide_approval(req_id, .Denied, ctx, now.to_uint64())
+      Ok(ctx) => {
+        self.p4_pending_decisions.v.remove(req_id)
+        return self.dispatch_p4_decide_approval(req_id, .Denied, ctx, now.to_uint64())
+      }
       Err(msg) => {
         if self.p4_session.v.is_none() && (dto.source == "monoid_chat" || dto.source == "droppass_cli") {
+          self.p4_pending_decisions.v.remove(req_id)
           return self.dispatch_p4_decide_approval_live(req_id, .Denied, 0, now.to_uint64())
         }
         self.notify(.Failure, msg)
@@ -1486,6 +1534,7 @@ pub fn MobileState::lock_vault(self : MobileState) -> Unit {
   self.p4_sync_blocked.set(false)
   self.p4_pending_succession.v = None
   self.p4_pending_dtos.v = Map::new()
+  self.p4_pending_decisions.v = Map::new()
   self.p4_leases.set([])
   self.p4_plugin_grants.set([])
   self.session_gen.v = self.session_gen.v + 1UL
